@@ -1874,7 +1874,13 @@ pub enum LifecycleFrame {
     ReportGeoPositions(geo_positions::GeoReportRequest),
     /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
     /// the round with the partitions' positions now.
-    ReportGeoPositionsFolded(geo_positions::GeoReportRequest),
+    ReportGeoPositionsFolded {
+        /// What [`Self::ReportGeoPositions`] asked for.
+        request: geo_positions::GeoReportRequest,
+        /// The primaries of `geo_link` topics whose commits were already clean
+        /// at round start or folded with a committed reply in this round.
+        folded: std::collections::BTreeSet<geo_positions::FoldedPrimary>,
+    },
     /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
     GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),
     /// Shard 0 accepted a shard's followed-partition report for these

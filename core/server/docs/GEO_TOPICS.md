@@ -1787,6 +1787,8 @@ peer](#keep-a-copy-of-a-peer).
   until the position is bound to it.
 - Deleting a group in one cluster stores a tombstone for its name, which keeps its old position
   from coming back from the other clusters. The other clusters keep their groups of that name.
+  The leader of a partition stores the tombstone only once its node's metadata holds the delete.
+  A new leader whose metadata has not caught up with the group's creation keeps its position.
 - A partition holds the positions of up to 4,096 consumer groups, 4,096 external offsets and 4,096
   plain consumers, those of the other datacenters included. Once a kind holds more than 4,032
   entries, cleanup removes only the excess above the 4,032 floor, dropping tombstones and deleted
@@ -1842,8 +1844,16 @@ stored in a bucket, and a peer that has only a bucket gets none.
   positions of every peer this node has a link to and that did not retire, for at most
   `[geo] positions_resume_timeout`. A peer that has a link and no bucket counts, and the bucket of
   a peer counts only for `geo` topics. Until a node has read the positions of its own partitions
-  once since it started, it answers the peers' requests with `TransientNotAccepted` (58), so they
-  ask again rather than take nothing.
+  of a log once since it started, it answers the peers' requests for that log with
+  `TransientNotAccepted` (58), so they ask again rather than take nothing. It has read them once
+  a round found its storage verified and each of its replicas of the log built at the current
+  revision of its partition and leading a running view with its commits folded or following one.
+  So a replica that boot has not built yet, or that still looks for its view or folds its commits
+  after a restart, keeps the answer back, and so does a log that the node's metadata gained while
+  the round ran. A replica that recovery refused at the current revision of its partition, or that
+  awaits state transfer after losing local data, does not, because it cannot lead until repaired
+  and the partition's primary on another node answers for it. A partition that no node of a peer
+  answers for keeps its group polls waiting, until the timeout.
 - A peer that has no link settings gets no positions of `geo_link` topics. The node that adopted
   shadow topics of such a peer logs it once and counts them in `geo_shadow_topics_unlinked`.
 
@@ -3073,9 +3083,12 @@ This version closes fresh objects early at 4 MiB and allows three attempts and 1
 - **Pulls start with the link settings of the node.** Settings added to a peer take effect when
   the node restarts with them.
 - **Offset stores of `geo_link` topics do not wait for peers.** After a local commit, a peer can lag by `positions_publish_interval` plus its `positions_poll_interval`. A full table can block publication or adoption for longer. Missing peer views can also delay a new holder on a crowded partition by up to `positions_resume_timeout`.
-- **A whole cluster that restarts serves no positions of `geo_link` topics until its first
-  round.** Its nodes keep them in memory only and read them again from their partitions, at
-  most `positions_publish_interval` after the start.
+- **A whole cluster that restarts serves no positions of `geo_link` topics until its nodes read
+  them again.** Its nodes keep them in memory only and read them again from their partitions. A
+  node answers for a log at its first round after its storage is verified and each of its
+  replicas of the log is built and has joined a normal view, which can take longer than
+  `positions_publish_interval` after the start. Until then it answers the peers' requests for
+  the log with `TransientNotAccepted`.
 - **Each cluster's geo topic is created there.** Adoption creates only shadow topics. Nothing
   checks that the geo topics of the same name in two clusters have the same partition count or
   options.

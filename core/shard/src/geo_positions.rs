@@ -62,13 +62,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use consensus::{MetadataHandle, PartitionsHandle};
-use crossfire::RecvError;
 use iggy_binary_protocol::requests::consumer_offsets::{
     DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
 };
 use iggy_binary_protocol::{
-    AckLevel, GenericHeader, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation,
-    PrepareHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
+    AckLevel, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, Operation, PrepareHeader,
+    ReplyHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
 };
 use iggy_common::{ConsumerKind, IggyError, IggyTimestamp, calculate_32, is_link_group_name};
 use iggy_object_store::{
@@ -93,6 +92,8 @@ use self::publish::{
     PlannedPut, holds, link_round_snapshot, merge_pending_followed, objects_over,
     partition_positions_snapshot, store_plan, store_positions,
 };
+pub(crate) use self::round_reads::FoldedPrimary;
+use self::round_reads::{CollectedPositions, RoundMetadata, leaves_log_read};
 use crate::geo_commits::{HeldReader, RoundPacing, RoundStart, TopicPace};
 use crate::geo_link_positions::{
     LinkLog, LinkPositions, holds_link_log, is_link_namespace, link_logs, without_link_holders,
@@ -197,6 +198,14 @@ pub struct GeoPositionsReport {
     /// `(namespace, followed_epoch, refresh_epoch)` markers whose acceptance
     /// shard 0 confirms back to the reporting shard.
     pub followed_markers: Vec<(IggyNamespace, u64, u64)>,
+    /// The logs of `geo_link` topics that the shard read every replica of:
+    /// on verified storage, each committed replica that the shard owns of them
+    /// is built at the current revision of its partition, and is either a
+    /// current primary with its commits folded, a normal follower, or a copy
+    /// awaiting state transfer for missing local data, see
+    /// [`LinkPositions::record_with_followed`]. A replica that recovery
+    /// refused at that revision does not count.
+    pub(crate) read_links: BTreeSet<LinkLog>,
 }
 
 /// What the store took of a round.
@@ -241,6 +250,8 @@ struct LedPositions {
     /// `(namespace, followed_epoch, refresh_epoch)` markers to advance once
     /// shard 0 accepts the report.
     followed_markers: Vec<(IggyNamespace, u64, u64)>,
+    /// See [`GeoPositionsReport::read_links`].
+    read_links: BTreeSet<LinkLog>,
 }
 
 /// Where a [`PeerPositions`] hand-out came from.
@@ -729,18 +740,20 @@ where
 
     /// The commands that the primary of the partition of `namespace` owes its
     /// table: the folds of `groups` and of its other readers, and what makes
-    /// room in a crowded one.
+    /// room in a crowded one. `next_group_id` is the topic's next consumer
+    /// group id, see [`IggyPartition::geo_notes`].
     fn geo_table_commands(
         &self,
         settings: &GeoPositionSettings,
         namespace: IggyNamespace,
         partition: &IggyPartition<B, SB>,
         groups: &[LocalGroup],
+        next_group_id: u64,
     ) -> Vec<GeoCommands>
     where
         M: StreamsFrontend,
     {
-        let mut notes = partition.geo_notes(groups);
+        let mut notes = partition.geo_notes(groups, next_group_id);
         let mut commands = Vec::new();
         if partition.geo_positions_crowded() {
             let crowded = self.geo_positions.crowded.borrow();
@@ -1756,19 +1769,22 @@ where
         let Some(settings) = self.geo_settings() else {
             return;
         };
-        let (led, proposals) =
-            self.collect_geo_positions(&settings, scope.as_deref(), followed_epoch);
-        if proposals.is_empty() {
-            self.send_geo_positions_report(round, scope.as_deref(), led);
+        let collected =
+            self.collect_geo_positions(&settings, scope.as_deref(), followed_epoch, None);
+        if collected.proposals.is_empty() {
+            self.send_geo_positions_report(round, scope.as_deref(), collected.led);
             return;
         }
-        let folded =
-            ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositionsFolded(GeoReportRequest {
+        let folded = ShardFrame::lifecycle(LifecycleFrame::ReportGeoPositionsFolded {
+            request: GeoReportRequest {
                 round,
                 scope,
                 followed_epoch,
-            }));
-        self.propose_geo_commands(proposals, Some(folded)).await;
+            },
+            folded: collected.clean_primaries,
+        });
+        self.propose_geo_commands(collected.proposals, Some(folded))
+            .await;
     }
 
     /// Answer a round once the folds this shard proposed for it ended.
@@ -1777,14 +1793,15 @@ where
         round: u64,
         scope: Option<&[(usize, usize)]>,
         followed_epoch: u64,
+        folded: &BTreeSet<FoldedPrimary>,
     ) where
         M: RestorableMetadataStm,
     {
         let Some(settings) = self.geo_settings() else {
             return;
         };
-        let (led, _) = self.collect_geo_positions(&settings, scope, followed_epoch);
-        self.send_geo_positions_report(round, scope, led);
+        let collected = self.collect_geo_positions(&settings, scope, followed_epoch, Some(folded));
+        self.send_geo_positions_report(round, scope, collected.led);
     }
 
     /// Send shard 0 the positions that the shard read just now, and mark the
@@ -1812,6 +1829,7 @@ where
                         carries_held_commits,
                         crowded: led.crowded,
                         followed_markers: led.followed_markers,
+                        read_links: led.read_links,
                     }),
                 )))
                 .ok();
@@ -1841,55 +1859,40 @@ where
         settings: &GeoPositionSettings,
         scope: Option<&[(usize, usize)]>,
         followed_epoch: u64,
-    ) -> (LedPositions, Vec<GeoProposal>)
+        folded: Option<&BTreeSet<FoldedPrimary>>,
+    ) -> CollectedPositions
     where
         M: RestorableMetadataStm,
     {
-        let own_cluster_uid = self.own_cluster_uid();
-        let (logs, groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
-            let logs: Vec<(LocalLog, bool)> = local_logs(inner, &settings.origin)
-                .into_iter()
-                .map(|local| (local, false))
-                .chain(
-                    link_logs(inner, &settings.origin, own_cluster_uid)
-                        .into_iter()
-                        .map(|linked| (linked.local, true)),
-                )
-                .collect();
-            let groups: BTreeMap<(usize, usize), Vec<LocalGroup>> = logs
-                .iter()
-                .filter_map(|(local, linked)| {
-                    let topic = inner
-                        .items
-                        .get(local.stream_id)?
-                        .topics
-                        .get(local.topic_id)?;
-                    let mut groups = topic_groups(topic);
-                    if *linked {
-                        groups.retain(|group| !is_link_group_name(&group.name));
-                    }
-                    Some(((local.stream_id, local.topic_id), groups))
-                })
-                .collect();
-            (logs, groups)
-        });
+        // Read the barrier before metadata so observing `true` happens-after
+        // every commit published before storage verification finished.
+        let storage_verified = self.plane.metadata().applied_frontier().storage_verified();
+        let RoundMetadata { logs, groups } = self.round_logs_and_groups(settings);
         let mut led = LedPositions::default();
         let mut proposals = Vec::new();
+        let mut clean_primaries = BTreeSet::new();
         let partitions = self.plane.partitions();
         let in_flight = self.geo_positions.in_flight.borrow();
         let last_reported = self.geo_positions.last_reported_followed.borrow();
-        for (local, linked) in &logs {
+        for (local, link) in &logs {
             if scope.is_some_and(|topics| !topics.contains(&(local.stream_id, local.topic_id))) {
                 continue;
             }
-            let local_groups = groups
+            let (local_groups, next_group_id) = groups
                 .get(&(local.stream_id, local.topic_id))
-                .map_or(&[][..], Vec::as_slice);
+                .map_or((&[][..], 0), |(groups, next_group_id)| {
+                    (groups.as_slice(), *next_group_id)
+                });
+            let mut read = storage_verified;
             for (partition_id, namespace, created_revision) in &local.partitions {
                 let Some(partition) = partitions
                     .get_by_ns(namespace)
                     .filter(|partition| partition.created_revision() == *created_revision)
                 else {
+                    // Boot builds the replicas once the storage is verified,
+                    // and a replica of another revision is replaced later.
+                    read = read
+                        && (link.is_none() || !self.awaits_replica(*namespace, *created_revision));
                     continue;
                 };
                 let Some(positions) = partition.geo_positions() else {
@@ -1899,50 +1902,70 @@ where
                     led.crowded.push(*namespace);
                 }
                 let marker = (followed_epoch, positions.refresh_epoch());
+                // A staging learner or a retained donor copy outside the
+                // committed replica set cannot lead the partition.
+                let committed =
+                    self.stored_partition_revision(*namespace) == Some(*created_revision);
                 if !partition.state_machines_current() {
+                    read = read && (!committed || leaves_log_read(partition));
                     if partition.local_state_machines_current()
                         && last_reported.get(namespace) != Some(&marker)
                     {
                         led.followed_markers.push((*namespace, marker.0, marker.1));
-                        let target = if *linked {
-                            &mut led.linked_followed
-                        } else {
-                            &mut led.followed
-                        };
-                        target.push(partition_positions_snapshot(
+                        let snapshot = partition_positions_snapshot(
                             &local.log,
                             *partition_id,
                             *namespace,
                             positions,
-                        ));
+                        );
+                        led.add(link.is_some(), true, snapshot);
                     }
+                    continue;
+                }
+                if !committed {
                     continue;
                 }
                 if last_reported.get(namespace) != Some(&marker) {
                     led.followed_markers.push((*namespace, marker.0, marker.1));
                 }
-                if !in_flight.contains(namespace) {
+                let primary_key = (*namespace, *created_revision, partition.consensus().view());
+                if in_flight.contains(namespace) {
+                    // A fold or peer adoption is already running for this
+                    // partition, so its positions do not hold that commit yet.
+                    read = false;
+                } else {
                     self.warn_of_full_table(*namespace, positions);
-                    let commands =
-                        self.geo_table_commands(settings, *namespace, partition, local_groups);
-                    if !commands.is_empty() {
+                    let commands = self.geo_table_commands(
+                        settings,
+                        *namespace,
+                        partition,
+                        local_groups,
+                        next_group_id,
+                    );
+                    if commands.is_empty() {
+                        if link.is_some() {
+                            let _: bool = clean_primaries.insert(primary_key);
+                        }
+                    } else {
+                        if folded.is_some_and(|folded| !folded.contains(&primary_key)) {
+                            read = false;
+                        }
                         proposals.push((*namespace, commands));
                     }
                 }
-                let found = if *linked {
-                    &mut led.linked
-                } else {
-                    &mut led.stored
-                };
-                found.push(partition_positions_snapshot(
-                    &local.log,
-                    *partition_id,
-                    *namespace,
-                    positions,
-                ));
+                let snapshot =
+                    partition_positions_snapshot(&local.log, *partition_id, *namespace, positions);
+                led.add(link.is_some(), false, snapshot);
+            }
+            if read && let Some(link) = link {
+                let _: bool = led.read_links.insert(link.clone());
             }
         }
-        (led, proposals)
+        CollectedPositions {
+            led,
+            proposals,
+            clean_primaries,
+        }
     }
 
     /// Fold what the groups of the partition of `namespace` committed, now:
@@ -1961,14 +1984,14 @@ where
         if self.geo_positions.in_flight.borrow().contains(&namespace) {
             return;
         }
-        let Some(groups) = self.plane.metadata().mux_stm.streams().read(|inner| {
+        let Some((groups, next_group_id)) = self.plane.metadata().mux_stm.streams().read(|inner| {
             let stream = inner.items.get(namespace.stream_id())?;
             let topic = stream.topics.get(namespace.topic_id())?;
             let mut groups = topic_groups(topic);
             if holds_link_log(stream, topic) {
                 groups.retain(|group| !is_link_group_name(&group.name));
             }
-            Some(groups)
+            Some((groups, topic.next_consumer_group_id))
         }) else {
             return;
         };
@@ -1980,7 +2003,7 @@ where
             else {
                 return;
             };
-            self.geo_table_commands(&settings, namespace, partition, &groups)
+            self.geo_table_commands(&settings, namespace, partition, &groups, next_group_id)
         };
         if !commands.is_empty() {
             self.propose_geo_commands(vec![(namespace, commands)], None)
@@ -2352,7 +2375,9 @@ where
     /// the end of their resume wait, until its replies come or time out.
     ///
     /// `then` goes to this shard's pump once every partition's replies came
-    /// or timed out, at once when there was nothing to propose.
+    /// or timed out, at once when there was nothing to propose. A round's
+    /// [`LifecycleFrame::ReportGeoPositionsFolded`] carries the primaries
+    /// whose commands all committed.
     async fn propose_geo_commands(&self, proposals: Vec<GeoProposal>, then: Option<ShardFrame>)
     where
         B: Clone,
@@ -2408,11 +2433,37 @@ where
             // Through the bus, not the runtime directly: the simulator
             // supplies its own executor.
             self.bus.spawn(async move {
+                let mut all_committed = true;
+                let mut committed_key = None;
                 for receiver in replies {
-                    // Only the wait matters: a reply, a closed channel and a
-                    // timeout all end it.
-                    let _: Option<Result<Option<Message<GenericHeader>>, RecvError>> =
-                        bus_timeout(&bus, COMMAND_REPLY_TIMEOUT, receiver.recv()).await;
+                    // Any reply, closed channel or timeout ends the wait, but
+                    // only committed replies mark the partition folded.
+                    let outcome = bus_timeout(&bus, COMMAND_REPLY_TIMEOUT, receiver.recv()).await;
+                    let committed = match outcome {
+                        Some(Ok(Some(reply))) => reply
+                            .try_into_typed::<ReplyHeader>()
+                            .ok()
+                            .filter(|reply| reply.header().has_committed_result())
+                            .map(|reply| {
+                                let header = reply.header();
+                                (namespace, header.partition_incarnation, header.view)
+                            }),
+                        _ => None,
+                    };
+                    if let Some(key) = committed {
+                        committed_key = Some(key);
+                    } else {
+                        all_committed = false;
+                    }
+                }
+                if all_committed
+                    && let Some(key) = committed_key
+                    && let Some(ShardFrame::Lifecycle(LifecycleFrame::ReportGeoPositionsFolded {
+                        folded,
+                        ..
+                    })) = then.borrow_mut().as_mut()
+                {
+                    let _: bool = folded.insert(key);
                 }
                 let _: bool = in_flight.borrow_mut().remove(&namespace);
                 release(&remaining, &then, own.as_ref());
@@ -2473,6 +2524,7 @@ where
             .flatten()
             .map(|report| (report.shard, std::mem::take(&mut report.followed_markers)))
             .collect();
+        let read_links = reporting_round.take_read_links();
         let (mut summary, linked, linked_followed, crowded) = reporting_round.take_positions();
         let round_id = reporting_round.id;
         let now = reporting_round.now;
@@ -2500,6 +2552,7 @@ where
         // A round of every log reads every partition the node leads, so only
         // its positions replace what a peer reads of this node.
         if every_log && let Some(settings) = &settings {
+            let unread: BTreeSet<LinkLog> = held_links.difference(&read_links).cloned().collect();
             let led_links = link_round_snapshot(linked, &held_links);
             let followed_links = link_round_snapshot(linked_followed, &held_links);
             settings.link_positions.record_with_followed(
@@ -2507,6 +2560,7 @@ where
                 followed_links,
                 Some(&hosted_links),
                 &held_links,
+                &unread,
             );
         }
         merge_pending_followed(
@@ -2956,6 +3010,7 @@ fn micros(duration: Duration) -> u64 {
 }
 
 mod publish;
+mod round_reads;
 
 #[cfg(test)]
 mod tests;

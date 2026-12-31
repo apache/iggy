@@ -1593,11 +1593,12 @@ where
                 self.on_report_geo_positions(request.round, request.scope, request.followed_epoch)
                     .await;
             }
-            LifecycleFrame::ReportGeoPositionsFolded(request) => {
+            LifecycleFrame::ReportGeoPositionsFolded { request, folded } => {
                 self.on_report_geo_positions_folded(
                     request.round,
                     request.scope.as_deref(),
                     request.followed_epoch,
+                    &folded,
                 );
             }
             LifecycleFrame::GeoPositionsReported(report) => {
