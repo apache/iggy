@@ -1121,8 +1121,8 @@ where
     }
 
     /// Stage the retention of `namespace`, a shadow partition whose origin
-    /// retired, on this shard's pump. A refused frame is picked up by the
-    /// cleaner's next tick.
+    /// retired, on this shard's pump. Returns `false` when this shard's inbox
+    /// refused the frame, so the cleaner starts its next pass there.
     pub fn request_retain_retired_peer(
         &self,
         namespace: IggyNamespace,
@@ -1130,20 +1130,18 @@ where
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-    ) {
-        let Some(sender) = self.senders.get(self.id as usize) else {
-            return;
-        };
-        // The cleaner's next tick stages a refused frame again.
-        let _: Option<()> = sender
-            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainRetiredPeer {
-                namespace,
-                created_revision,
-                now,
-                message_expiry,
-                max_bytes,
-            }))
-            .ok();
+    ) -> bool {
+        self.senders.get(self.id as usize).is_some_and(|sender| {
+            sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainRetiredPeer {
+                    namespace,
+                    created_revision,
+                    now,
+                    message_expiry,
+                    max_bytes,
+                }))
+                .is_ok()
+        })
     }
 
     /// Forget what this replica knew of the manifests of `namespace`, so its

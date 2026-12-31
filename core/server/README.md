@@ -141,6 +141,8 @@ Revision 33 commits the trim point of a `geo_link` partition that a peer holds i
 
 Revision 34 branches from revision 33. It records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 33 refuses both commands and cannot read the checkpoint of a shadow partition that dropped segments. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-34).
 
+Revision 35 branches from revision 34. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 34 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -1867,7 +1869,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 34 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 33, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-34) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 34, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35) for all voters and learners.
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1880,6 +1882,8 @@ Registration, password changes and client-table receipts use the new replicated 
 A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
 
 Those clusters and clusters on revisions 23 through 33 can also reuse them in a coordinated restart to revision 34. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32, 33 or 34.
+
+Those clusters and clusters on revisions 23 through 34 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 

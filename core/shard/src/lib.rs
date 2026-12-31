@@ -79,6 +79,7 @@ mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
 mod release_activation;
+pub mod retention_starts;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
@@ -440,19 +441,24 @@ pub enum MetadataSubmit {
     /// A `SegmentDelete` query that another node sent. Shard 0 resolves it and
     /// answers that node.
     ForwardedSegmentDelete(Message<SegmentDeleteHeader>),
-    /// The primary of a tiered partition decided that retention removes its
-    /// segments up to `up_to_offset`. Shard 0 commits that as a
+    /// Retention removes the segments of a partition up to `up_to_offset`,
+    /// as the primary of a tiered partition decided or as every voter's
+    /// reported retained start shows. Shard 0 commits that as a
     /// `TruncatePartition` when this node leads the metadata group, and
-    /// relays it to the node that does otherwise. No reply: the next timed
-    /// pass decides again.
+    /// relays a decision to the node that does otherwise. No reply: the next
+    /// timed pass decides again.
     RetentionTruncate {
-        /// The tiered partition.
+        /// The partition.
         namespace: IggyNamespace,
         /// The incarnation the offset was read from. Slab ids are reused
         /// after a delete, so the namespace alone can name a later partition.
         created_revision: u64,
-        /// Retention removes the segments up to this offset.
-        up_to_offset: u64,
+        /// Retention removes the segments up to this offset. `None` for the
+        /// deletion floor of every voter's reported start, which shard 0 of
+        /// the metadata primary reads again in the step that prepares it, so
+        /// a report that applied since the walk is not overtaken. Never
+        /// relayed.
+        up_to_offset: Option<u64>,
     },
     /// A step of a cluster operation that this node observed. Shard 0 commits
     /// it on the metadata primary and relays it there from a backup. No
@@ -2994,6 +3000,8 @@ where
     target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
+    /// Shard 0 of the metadata primary: the retention starts to commit.
+    retention_starts: RefCell<retention_starts::RetentionStartQueue>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
     migration_seal: RefCell<migration_seal::MigrationSealCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.

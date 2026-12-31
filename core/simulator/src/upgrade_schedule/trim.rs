@@ -131,7 +131,7 @@ impl Cluster {
         self.await_caught_up(&[], SETTLE_STEPS)
             .unwrap_or_else(|violation| self.fail(&violation));
         for replica in &self.sim.replicas {
-            replica.partition_shard(namespace).request_clean_partition(
+            let _: bool = replica.partition_shard(namespace).request_clean_partition(
                 namespace,
                 IggyTimestamp::from(0),
                 IggyExpiry::NeverExpire,

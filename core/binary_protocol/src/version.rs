@@ -383,7 +383,24 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// An earlier build refuses both flags and that state, so its copy of a
 /// shadow partition would stop at the first such command while the others
 /// go on. Revisions 33 and 34 refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 34;
+///
+/// Revision 35 branches from revision 34. It adds transition kind 39,
+/// `RetentionStart`, by which a voter tells the metadata primary the first
+/// offset it still retains after local retention trimmed its prefix. The
+/// metadata primary raises the partition's deletion floor to the offset below
+/// the lowest start every voter reports, so a source that retention trimmed
+/// equally on all voters covers its promised range. A start at or below the
+/// first offset that the committed floor keeps retracts the voter's report,
+/// which a voter sends when its first retained offset fell back, as after a
+/// state transfer installed earlier segments. An earlier build cannot decode
+/// the report. It carries no snapshot state, so metadata and partition
+/// transfer formats are unchanged. Revisions 34 and 35 refuse replica links in
+/// both directions. Revision 35 also adds `ManageCluster` action kind 28,
+/// `BeginUntrimmedMigration`, which the metadata primary commits for a new
+/// `BeginMigration`. It refuses to begin an export whose catalog holds a topic
+/// with a finite message expiry or size limit, which an earlier build freezes.
+/// A `BeginMigration` already in the journal replays with its original result.
+pub const REPLICA_WIRE_REVISION: u32 = 35;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

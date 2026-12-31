@@ -289,6 +289,7 @@ where
             primary_rebalance: RefCell::default(),
             target_probe_lock: futures::lock::Mutex::new(()),
             placement_coordinator: RefCell::default(),
+            retention_starts: RefCell::default(),
             release_activation: RefCell::default(),
             migration_seal: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
@@ -482,18 +483,26 @@ where
     /// sender then surfaces as a recv error the caller maps to a transient
     /// failure.
     pub fn forward_metadata_submit(&self, submit: MetadataSubmit) {
+        let _: bool = self.try_forward_metadata_submit(submit);
+    }
+
+    /// [`Self::forward_metadata_submit`], returning whether shard 0's inbox
+    /// took the frame.
+    pub fn try_forward_metadata_submit(&self, submit: MetadataSubmit) -> bool {
         let frame = ShardFrame::lifecycle(LifecycleFrame::MetadataSubmit(submit));
-        if let Err(error) = self.senders[0].try_send(frame) {
-            self.metrics.record_frame_drop(
-                crate::metrics::frame_drop_variant::CONSENSUS,
-                crate::coordinator::classify_try_send_err(&error),
-            );
-            tracing::warn!(
-                target: "shard",
-                shard = self.id,
-                "forward_metadata_submit: shard-0 inbox rejected frame: {error:?}"
-            );
-        }
+        let Err(error) = self.senders[0].try_send(frame) else {
+            return true;
+        };
+        self.metrics.record_frame_drop(
+            crate::metrics::frame_drop_variant::CONSENSUS,
+            crate::coordinator::classify_try_send_err(&error),
+        );
+        tracing::warn!(
+            target: "shard",
+            shard = self.id,
+            "forward_metadata_submit: shard-0 inbox rejected frame: {error:?}"
+        );
+        false
     }
 
     /// Return a clone of the shard-0 coordinator handle, if attached.
@@ -679,6 +688,7 @@ where
             primary_rebalance: RefCell::default(),
             target_probe_lock: futures::lock::Mutex::new(()),
             placement_coordinator: RefCell::default(),
+            retention_starts: RefCell::default(),
             release_activation: RefCell::default(),
             migration_seal: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),

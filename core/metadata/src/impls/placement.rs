@@ -25,7 +25,8 @@ use ahash::AHashMap;
 use consensus::{ReplicaSet, quorum_replication, quorum_view_change};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
-    ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+    ManageClusterResolvedRequest, ReportClusterTransitionRequest, WireClusterAction,
+    WireImportCatalog, WireImportStep,
 };
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
@@ -553,8 +554,8 @@ impl PlacementState {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only the `Operation`s named here add partitions, and every other \
-                  operation of the protocol reserves nothing"
+        reason = "only the `Operation`s named here add partitions or take an empty \
+                  reservation, and every other operation or report reserves nothing"
     )]
     pub(super) fn remember(
         &mut self,
@@ -609,6 +610,17 @@ impl PlacementState {
                     | ShadowTopicRequest::ProveTopics { .. }
                     | ShadowTopicRequest::FinishRecovery { .. }
                     | ShadowTopicRequest::LegacyUnchecked(_) => Vec::new(),
+                }
+            }
+            // A retention start changes no member of the cluster and adds no
+            // partition, so it takes an empty reservation and a create is
+            // placed while it waits. Every other report reserves nothing, so
+            // creates wait for it to commit. The deletion floor still waits
+            // for every report, since it reads the pipeline itself.
+            Operation::ReportClusterTransition => {
+                match ReportClusterTransitionRequest::decode_from(prepare.body()) {
+                    Ok(ReportClusterTransitionRequest::RetentionStart { .. }) => Vec::new(),
+                    _ => return Ok(None),
                 }
             }
             _ => return Ok(None),

@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{IggyMetadata, StreamsFrontend, resolve_acting_user_id, validate_partitions_limit};
-use crate::impls::placement::PlacementCounts;
+use crate::impls::placement::{PlacementCounts, PlacementState};
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
@@ -117,16 +117,35 @@ where
             Error = iggy_common::IggyError,
         >,
 {
+    /// Refuses a move or a placement change while the pipeline may hold an
+    /// uncommitted op that changes a partition's members. A retention start
+    /// changes none, and the apply refuses one that a committed move made
+    /// stale, so it holds back no move.
     pub(super) fn check_pending_placement_changes(&self) -> Result<(), IggyError> {
         let consensus = self
             .consensus
             .as_ref()
             .ok_or(IggyError::TransientNotAccepted)?;
-        if has_pending(consensus, changes_placement)? {
+        let placement = self.placement.borrow();
+        if has_pending(consensus, |header| {
+            changes_placement(header) && !is_retention_start(header, &placement)
+        })? {
             Err(IggyError::TransientNotAccepted)
         } else {
             Ok(())
         }
+    }
+
+    /// Whether the pipeline may hold an uncommitted op that changes a
+    /// partition's members or a cluster transition report, such as a
+    /// retention start that retracts a voter's report. A proposal that
+    /// depends on the applied state of those must wait, since those ops
+    /// apply before it. `true` also when the pipeline cannot be read.
+    #[must_use]
+    pub fn placement_change_pending(&self) -> bool {
+        self.consensus
+            .as_ref()
+            .is_none_or(|consensus| has_pending(consensus, changes_placement).unwrap_or(true))
     }
 
     /// Merge locally published normal views without treating missing reports as
@@ -662,8 +681,9 @@ where
                         | Operation::ShadowTopic
                 )
         })?;
-        // An imported topic reserves partitions under ManageClusterResolved. Other
-        // cluster changes still block placement until the roster is committed.
+        // An imported topic reserves partitions under ManageClusterResolved, and
+        // a retention start reserves none. Other cluster changes still block
+        // placement until the roster is committed.
         if headers
             .iter()
             .any(|header| changes_membership(header) && !self.placement.borrow().contains(header))
@@ -688,6 +708,12 @@ pub(super) const fn changes_placement(header: &PrepareHeader) -> bool {
                 | Operation::DeleteTopic
                 | Operation::DeletePartitions
         )
+}
+
+/// Whether `header` is a retention start: the only cluster transition report
+/// the primary takes a placement reservation for.
+fn is_retention_start(header: &PrepareHeader, placement: &PlacementState) -> bool {
+    header.operation == Operation::ReportClusterTransition && placement.contains(header)
 }
 
 const fn changes_membership(header: &PrepareHeader) -> bool {

@@ -184,6 +184,12 @@ pub enum MigrationError {
     /// A mapped user password has an invalid length or spans multiple lines.
     #[error("password file {0} must contain one line within the server password length limits")]
     Password(PathBuf),
+    /// A source user in the mapping is missing from the frozen catalog.
+    #[error("source user {username} is mapped but missing from the frozen catalog")]
+    MappedUserMissing {
+        /// The source username.
+        username: String,
+    },
     /// An expiry or size cap can trim the frozen transfer.
     #[error("topic {stream}/{topic} has expiry or a finite size limit")]
     Retention {
@@ -1736,6 +1742,7 @@ async fn execute_intent(
             // release both reservations while an earlier copy still commits, so
             // leave the plan open for the operator to resume.
             if uncertain && !MigrationError::capture_refusal_is_final(&error) {
+                world.explain_capture_refusal(current, &error).await;
                 return Err(MigrationError::CaptureHeld(error));
             }
             let cancelling = current.cancel_requested;
@@ -1750,10 +1757,13 @@ async fn execute_intent(
             }
             remove_signing_key(journal.directory(), id)?;
             let _finished = journal.append(JournalEntry::CancellationApplied { generation })?;
+            if let Some(closed) = journal.state().latest_plan() {
+                world.explain_capture_refusal(closed, &error).await;
+            }
             Err(MigrationError::closed_capture(error))
         }
         Err(error) if error.should_abort(intent.effect) => {
-            tracing::warn!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
+            tracing::error!(%error, effect = ?intent.effect, "The migration cannot continue. Requesting a source abort");
             Ok(Some(MigrationOutcome::Withheld))
         }
         other => other.map(Some),
@@ -1960,16 +1970,24 @@ impl MigrationError {
     }
 
     fn should_abort(&self, effect: MigrationEffect) -> bool {
+        // Each of these repeats on every resume. Capture froze the catalog, so
+        // no client can remove a topic or user that does not fit, or restore a
+        // mapped user deleted before capture.
         if effect == MigrationEffect::Export {
             return matches!(
                 self,
-                Self::Transfer(
-                    TransferError::RangeConflict { .. }
-                        | TransferError::Client(
-                            IggyError::HistoryUnavailable
-                                | IggyError::ClusterMigrationUnsupportedProfile
-                        )
-                )
+                Self::Retention { .. }
+                    | Self::Tiered { .. }
+                    | Self::UnsupportedTopic { .. }
+                    | Self::MappedUserMissing { .. }
+                    | Self::Transfer(
+                        TransferError::RangeConflict { .. }
+                            | TransferError::UnmappedUser { .. }
+                            | TransferError::Client(
+                                IggyError::HistoryUnavailable
+                                    | IggyError::ClusterMigrationUnsupportedProfile
+                            )
+                    )
             );
         }
         matches!(

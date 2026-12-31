@@ -781,7 +781,7 @@ blocker record:  [reason:1][namespace:8][incarnation:8][configuration_epoch:8][n
 
 Export phases are 1 Capturing, 2 Sealing, 3 Sealed, 4 Granted, 5 Aborting and 6 Aborted. Import phases are 16 Closed, 17 Prepared, 18 Opened and 6 Aborted. A blocker names a missing seal receipt (1), a missing unseal receipt (2), unsupported producer state (3) or conflicting retained ranges (4). Reason 4 needs protocol 0.12.7. Use the sealed export's manifest in the grant.
 
-The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means no deletion. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
+The ImportCatalog kind selects one step. A topic carries a CreateTopic request with a numeric stream ID. Include the committed delete watermark from each source partition's `ReadEnd` reply in partition ID order. Zero means that no offset or only offset 0 was deleted, so take the first offset to copy from the reply's `start_offset`, not from the watermark. The watermark count must equal the partition count. The client sends zero assignments. The primary assigns the partitions. Groups and users are in strictly increasing ID order.
 
 ```text
 1 Stream: [stream_id:4][created_at_us:8][name:Name][options_len:4][options]

@@ -28,7 +28,7 @@ use crate::migration::export::{
 };
 use crate::migration::import::Importer;
 use crate::migration::records::{
-    FeatureSet, FinalManifest, Manifest, SCHEMA_VERSION, TransferIdentity,
+    Catalog, FeatureSet, FinalManifest, Manifest, SCHEMA_VERSION, TransferIdentity,
 };
 use crate::selection::read_root_identity;
 use crate::supervisor::{Supervisor, digest_file};
@@ -43,6 +43,7 @@ use iggy::prelude::{
     OpenImport, PageQuery, PrepareImport, SealMigration, StreamClient, SystemClient, TopicClient,
     TopicResolvedOptions, UserClient,
 };
+use iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST;
 use iggy_binary_protocol::requests::cluster::import_catalog::{
     MAX_IMPORT_SLOT_GAP, MAX_IMPORTED_CONSUMER_GROUPS,
 };
@@ -93,6 +94,10 @@ pub(super) trait World {
     /// The decision the source committed for this transfer, `None` while undecided.
     async fn source_decision(&mut self, plan: &Plan) -> Result<Option<Outcome>>;
     async fn perform(&mut self, plan: &Plan, intent: &MigrationIntent) -> Result<Outcome>;
+    /// Log what the source checks behind a refused capture. Called only after
+    /// the journal settles the refusal, because a scan cut short before that
+    /// leaves the capture unrecorded and both reservations held.
+    async fn explain_capture_refusal(&mut self, _plan: &Plan, _error: &IggyError) {}
 }
 
 /// Whether a destination check at the grant step failed only to reach the
@@ -301,6 +306,7 @@ impl World for Deployments<'_> {
                 let source = self.link(plan, Side::Source).await?;
                 check_topics(source.client()).await?;
                 let manifest = export_manifest(source, plan.identity(), &mapping).await?;
+                check_frozen_users(&mapping, &manifest.catalog)?;
                 source.check_coverage(&manifest).await?;
                 let capture = phase(
                     source.client(),
@@ -364,6 +370,18 @@ impl World for Deployments<'_> {
                 Ok(Outcome::Verified(control::now()?))
             }
             Effect::Retire => self.retire(plan).await,
+        }
+    }
+
+    async fn explain_capture_refusal(&mut self, plan: &Plan, error: &IggyError) {
+        if !matches!(error, IggyError::ClusterMigrationUnsupportedProfile) {
+            return;
+        }
+        match self.source_client(plan).await {
+            Ok(client) => log_unsupported_profile(check_topics(client).await),
+            Err(cause) => {
+                tracing::warn!(%cause, "Cannot read the source topics to explain the refused capture");
+            }
         }
     }
 }
@@ -1567,6 +1585,27 @@ pub(super) fn check_users<'a>(
     Ok(())
 }
 
+/// Refuse a mapping that names a source user the frozen catalog lacks.
+/// [`check_users`] matched the mapping when the plan was accepted, but a user
+/// deleted before capture leaves its target id vacant, and a gap the plan did
+/// not count can make the destination refuse every copy of the users.
+pub(super) fn check_frozen_users(mapping: &UserMapping, catalog: &Catalog) -> Result<()> {
+    let frozen = catalog
+        .users
+        .iter()
+        .map(|user| user.target_id.0)
+        .collect::<BTreeSet<_>>();
+    match mapping
+        .iter()
+        .find(|(_, target)| !frozen.contains(&target.id))
+    {
+        Some((username, _)) => Err(MigrationError::MappedUserMissing {
+            username: username.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
 pub(super) async fn inventory(
     deployment: &Deployment,
     side: Side,
@@ -1649,6 +1688,20 @@ pub(super) const fn check_topic(
         return Err(MigrationError::UnsupportedTopic { stream, topic });
     }
     Ok(())
+}
+
+/// Log the cause of a capture that the source refused with
+/// `ClusterMigrationUnsupportedProfile`. The refusal names no cause, and
+/// [`check_topics`], whose result is `checked`, covers only part of what the
+/// source checks.
+fn log_unsupported_profile(checked: Result<()>) {
+    if let Err(cause) = checked {
+        tracing::error!(%cause, "The source refused the capture outside the supported profile");
+    } else {
+        tracing::error!(
+            "The source refused the capture outside the supported profile, but every topic passes the supervisor's check. The source also refuses a user with stored options, an encrypted or shadow stream, a stream with more than {MAX_IMPORT_SLOT_GAP} vacant IDs below its ID, a shadow topic and a topic with more than {MAX_PARTITIONS_PER_REQUEST} partitions or {MAX_IMPORTED_CONSUMER_GROUPS} consumer groups"
+        );
+    }
 }
 
 async fn session<'a>(
@@ -1954,6 +2007,57 @@ async fn phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migration::records::{UserEntry, UserId};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged_errors(log: impl FnOnce()) -> String {
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, log);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn given_a_profile_refusal_when_every_topic_passes_should_log_the_causes_the_source_checks() {
+        let passed = logged_errors(|| log_unsupported_profile(Ok(())));
+        assert!(passed.contains("ERROR"), "{passed}");
+        assert!(passed.contains("encrypted or shadow stream"), "{passed}");
+        assert!(passed.contains("4096 consumer groups"), "{passed}");
+        assert!(passed.contains("1000 partitions"), "{passed}");
+
+        let refused = logged_errors(|| {
+            log_unsupported_profile(Err(MigrationError::Retention {
+                stream: 1,
+                topic: 2,
+            }));
+        });
+        assert!(refused.contains("ERROR"), "{refused}");
+        assert!(
+            refused.contains("topic 1/2 has expiry or a finite size limit"),
+            "{refused}"
+        );
+        assert!(!refused.contains("encrypted"), "{refused}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1963,6 +2067,41 @@ mod tests {
         assert!(error.to_string().contains("mount point"));
         let directory = tempfile::tempdir().unwrap();
         check_retirement_path(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn given_a_mapped_user_deleted_before_capture_when_exporting_should_refuse_and_name_it() {
+        let target = |id: u32, username: &str| TargetUser {
+            id,
+            username: username.to_owned(),
+            password: "secret".to_owned(),
+        };
+        let mapping = UserMapping::from([
+            ("alice".to_owned(), target(1, "alice-target")),
+            ("bob".to_owned(), target(2, "bob-target")),
+        ]);
+        let frozen = |ids: &[u32]| Catalog {
+            streams: Vec::new(),
+            users: ids
+                .iter()
+                .map(|&id| UserEntry {
+                    source_id: UserId(id + 10),
+                    target_id: UserId(id),
+                    username: format!("target-{id}"),
+                    active: true,
+                    permissions: None,
+                })
+                .collect(),
+        };
+        assert!(matches!(
+            check_frozen_users(&mapping, &frozen(&[1])),
+            Err(MigrationError::MappedUserMissing { username }) if username == "bob"
+        ));
+        assert!(matches!(
+            check_frozen_users(&mapping, &frozen(&[])),
+            Err(MigrationError::MappedUserMissing { username }) if username == "alice"
+        ));
+        check_frozen_users(&mapping, &frozen(&[1, 2])).unwrap();
     }
 
     #[test]

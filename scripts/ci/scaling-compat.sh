@@ -650,7 +650,7 @@ for edge in 4 11 12 13 14 15 16; do
   fi
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_CANDIDATE_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 34 edge.19 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 35 edge.20 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
