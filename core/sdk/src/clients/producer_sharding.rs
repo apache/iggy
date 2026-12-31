@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::future::pending;
 use std::hash::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -365,6 +367,16 @@ impl Shard {
 
         let closed_clone = closed.clone();
         let handle = tokio::spawn(async move {
+            let deadlines = core.write_deadline_updates();
+            let mut ending = pin!(async move {
+                if let Some(mut updates) = deadlines
+                    && updates.wait_for(Option::is_some).await.is_ok()
+                {
+                    return;
+                }
+                pending::<()>().await;
+            });
+            let mut draining = false;
             let mut lanes = PartitionLanes::new(
                 core,
                 slots_permit,
@@ -395,7 +407,7 @@ impl Shard {
                             let exceed_batch_len = config.batch_length != 0 && buffer.len() >= config.batch_length;
                             let exceed_batch_size = config.batch_size != 0 && buffer_bytes >= config.batch_size;
 
-                            if exceed_batch_len || exceed_batch_size {
+                            if draining || exceed_batch_len || exceed_batch_size {
                                 debug!(
                                     exceed_batch_len,
                                     exceed_batch_size,
@@ -412,6 +424,11 @@ impl Shard {
                             lanes.finish().await;
                             break;
                         }
+                    }
+                    () = &mut ending, if !draining => {
+                        draining = true;
+                        lanes.route(Self::merge_batches(&mut buffer));
+                        buffer_bytes = 0;
                     }
                     () = tokio::time::sleep_until(linger_deadline), if !buffer.is_empty() => {
                         lanes.route(Self::merge_batches(&mut buffer));

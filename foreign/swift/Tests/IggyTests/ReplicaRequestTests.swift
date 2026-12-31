@@ -115,7 +115,8 @@ struct ReplicaRequestTests {
         let client = try await cluster.signedInClient()
         let requests = await cluster.leader.requests.count + cluster.backup.requests.count
         let refused: [CommandCode] = [
-            .createStream, .pollMessages, .pollMessagesDeferred, .cancelDeferredRequest, .getConsumerOffset, .loginUser, .logoutUser,
+            .createStream, .pollMessages, .pollMessagesDeferred, .cancelDeferredRequest, .fetchMessages, .fetchMessagesFromReplica,
+            .getConsumerOffset, .loginUser, .logoutUser,
         ]
 
         for code in refused {

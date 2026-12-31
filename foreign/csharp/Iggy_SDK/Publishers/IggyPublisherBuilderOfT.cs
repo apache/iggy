@@ -75,6 +75,20 @@ public class IggyPublisherBuilder<T> : IggyPublisherBuilder
     }
 
     /// <summary>
+    ///     Sets the rack, or zone, of the client this builder creates. See <see cref="IggyPublisherConfig.ClientRack" />.
+    ///     Only used when the builder creates its own client. Configure
+    ///     <see cref="IggyClientConfigurator.ClientRack" /> on a supplied client instead.
+    /// </summary>
+    /// <param name="clientRack">The rack of the client. Must not be empty or blank.</param>
+    /// <returns>The current instance of <see cref="IggyPublisherBuilder{T}" /> to allow method chaining.</returns>
+    public IggyPublisherBuilder<T> WithClientRack(string clientRack)
+    {
+        Config.ClientRack = clientRack;
+
+        return this;
+    }
+
+    /// <summary>
     ///     Builds and returns a typed <see cref="IggyPublisher{T}" /> instance with the configured settings
     /// </summary>
     /// <returns>A configured instance of <see cref="IggyPublisher{T}" /></returns>
@@ -93,6 +107,7 @@ public class IggyPublisherBuilder<T> : IggyPublisherBuilder
                 SendBufferSize = Config.SendBufferSize,
                 ReconnectionSettings = Config.ReconnectionSettings ?? new ReconnectionSettings(),
                 HeartbeatInterval = Config.HeartbeatInterval,
+                ClientRack = Config.ClientRack,
                 AutoLoginSettings = AutoLogin(),
                 LoggerFactory = Config.LoggerFactory ?? NullLoggerFactory.Instance,
                 MessageEncryptor = _encryptor
