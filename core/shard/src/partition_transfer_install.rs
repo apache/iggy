@@ -662,6 +662,18 @@ where
             self.on_partition_transfer_refused(partition, &header).await;
             return;
         }
+        if partition
+            .transfer()
+            .is_some_and(|session| session.target_accepted)
+        {
+            // A crossed stall-retry descriptor: first-wins already served the
+            // same offer, and re-accepting would discard in-flight progress
+            // and re-run the staging scan for nothing. Ahead of the freshness
+            // check: a repeat stamps the donor's progress now, which can trail
+            // what a newer primary told this node, and the offer it repeats
+            // passed that check when it was accepted.
+            return;
+        }
         if self
             .refuse_untrusted_partition_offer(partition, &header)
             .await
@@ -671,15 +683,6 @@ where
         let Some(entries) = self.decoded_partition_manifest(msg, &header) else {
             return;
         };
-        if partition
-            .transfer()
-            .is_some_and(|session| session.target_accepted)
-        {
-            // A crossed stall-retry descriptor: first-wins already served the
-            // same offer, and re-accepting would discard in-flight progress
-            // and re-run the staging scan for nothing.
-            return;
-        }
         let scan = partition.begin_reuse_scan(&entries);
         let Some(session) = partition.transfer_mut() else {
             return;

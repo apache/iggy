@@ -395,6 +395,11 @@ fn send_during_fetch(
 const STAGING_BYTES: u64 = 4 * 1024 * 1024;
 
 fn blocked_pull() -> (Simulator, IggyNamespace, Acknowledged) {
+    let (sim, namespace, sent, _) = blocked_pull_with_client();
+    (sim, namespace, sent)
+}
+
+fn blocked_pull_with_client() -> (Simulator, IggyNamespace, Acknowledged, SimClient) {
     // The first log needs two chunks, leaving a network boundary inside the file.
     const LOG_BYTES: usize = 320 * 1024;
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -426,11 +431,22 @@ fn blocked_pull() -> (Simulator, IggyNamespace, Acknowledged) {
     ));
     lose_copy_with_transfers_blocked(&mut sim, namespace);
     assert_history_fenced(&mut sim, namespace);
-    (sim, namespace, sent)
+    (sim, namespace, sent, client)
 }
 
 fn start_pull() -> (Simulator, IggyNamespace, Acknowledged, TransferRecord) {
-    let (mut sim, namespace, sent) = blocked_pull();
+    let (sim, namespace, sent, accepted, _) = start_pull_with_client();
+    (sim, namespace, sent, accepted)
+}
+
+fn start_pull_with_client() -> (
+    Simulator,
+    IggyNamespace,
+    Acknowledged,
+    TransferRecord,
+    SimClient,
+) {
+    let (mut sim, namespace, sent, client) = blocked_pull_with_client();
     sim.network.heal();
     assert!(
         step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
@@ -457,7 +473,7 @@ fn start_pull() -> (Simulator, IggyNamespace, Acknowledged, TransferRecord) {
         reserve.free_bytes() < reserve.reserve_bytes() + STAGING_BYTES,
         "no staging space reserved"
     );
-    (sim, namespace, sent, accepted)
+    (sim, namespace, sent, accepted, client)
 }
 
 fn assert_replacement_install(
@@ -827,4 +843,79 @@ fn set_superblock_write_delay(sim: &Simulator, namespace: IggyNamespace, delay: 
         .expect("the receiver holds a superblock of the partition")
         .1
         .set_write_delay(sim.executor.timer(), delay);
+}
+
+#[test]
+fn given_an_accepted_offer_when_its_donor_renews_it_behind_the_new_primary_should_keep_the_pull() {
+    const NEW_PRIMARY: u8 = 1;
+    // The prepares and commits of the new primary reach the old one this many
+    // ticks late, past the commit heartbeat, so the receiver hears of each
+    // commit first.
+    const LINK_DELAY: u64 = 60;
+    const SENDS: usize = 6;
+    let (mut sim, namespace, sent, old, client) = start_pull_with_client();
+    deliver_in_send_order(&mut sim);
+    sim.storage_faults(LAGGING)
+        .pause_next(StorageOperation::FileSync, StoragePhase::BeforeCompletion);
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        sim.storage_faults(LAGGING).is_paused()
+    }));
+    let active = partition_copy(&sim, LAGGING, namespace).transfer().unwrap();
+    assert!(
+        active.nonce == old.session && active.spill.is_some(),
+        "the hold missed the spill"
+    );
+    grant_primary(&sim, namespace, NEW_PRIMARY);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(NEW_PRIMARY), namespace)
+                .is_some_and(|state| {
+                    state.is_primary && state.status == Status::Normal && state.view > old.view
+                })
+        }),
+        "the new primary never took over"
+    );
+    *sim.network.link_extra_delay(
+        ProcessId::Replica(NEW_PRIMARY),
+        ProcessId::Replica(old.donor),
+    ) = LINK_DELAY;
+    let mut expected = vec![sent];
+    for _ in 0..SENDS {
+        expected.push(send_one(
+            &mut sim,
+            &client,
+            namespace,
+            Bytes::from_static(b"during-the-pull"),
+            None,
+        ));
+        let session = partition_copy(&sim, LAGGING, namespace).transfer();
+        assert_eq!(
+            session.map(|session| session.nonce),
+            Some(old.session),
+            "the receiver dropped its accepted pull, sessions {:?}",
+            sim.transfer_history.partition(namespace, LAGGING)
+        );
+    }
+    assert!(sim.storage_faults(LAGGING).is_paused());
+    sim.storage_faults(LAGGING).resume();
+    *sim.network.link_extra_delay(
+        ProcessId::Replica(NEW_PRIMARY),
+        ProcessId::Replica(old.donor),
+    ) = 0;
+    let installed = wait_for_install(&mut sim, namespace);
+    assert_eq!(installed.session, old.session);
+    assert_eq!(
+        sim.transfer_history.partition(namespace, LAGGING).len(),
+        1,
+        "the receiver opened another session"
+    );
+    let head = expected.last().unwrap().op;
+    assert!(step_until_committed(
+        &mut sim,
+        LAGGING,
+        namespace,
+        head,
+        SETUP_TOTAL_STEPS
+    ));
+    assert_receiver_messages(&mut sim, namespace, &expected);
 }
