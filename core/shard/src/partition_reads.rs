@@ -35,6 +35,7 @@ use iggy_common::{IggyDuration, IggyError, PollingKind};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
+use partitions::PollingConsumer;
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +45,65 @@ use std::time::Duration;
 /// The targets of a readiness wait and the partitions that it watches, by the
 /// shard that evaluates them.
 type ReadinessEvaluators = BTreeMap<u16, (Vec<ReadinessTarget>, Vec<IggyNamespace>)>;
+
+impl PartitionRead {
+    pub(crate) const fn requires_primary(&self) -> bool {
+        matches!(
+            self,
+            Self::PollOnPrimary { .. }
+                | Self::UnboundPollOnPrimary { .. }
+                | Self::ConsumerOffsetOnPrimary { .. }
+                | Self::ExternalGroupOffsetOnPrimary { .. }
+                | Self::EndOnPrimary { .. }
+                | Self::ResolveSegmentDeleteOffset { .. }
+        )
+    }
+
+    /// The consumer whose messages the read polls, `None` for any other
+    /// read.
+    #[must_use]
+    pub(crate) const fn polling_consumer(&self) -> Option<PollingConsumer> {
+        match self {
+            Self::PollOnPrimary { consumer, .. }
+            | Self::UnboundPollOnPrimary { consumer, .. }
+            | Self::Poll { consumer, .. } => Some(*consumer),
+            Self::Primary
+            | Self::PrimaryNow
+            | Self::DeferredPoll(_)
+            | Self::SessionsRetired { .. }
+            | Self::RetirementDebt { .. }
+            | Self::ConsumerOffset { .. }
+            | Self::ConsumerOffsetOnPrimary { .. }
+            | Self::ConsumerOffsetsOnPrimary { .. }
+            | Self::ExternalGroupOffsetOnPrimary { .. }
+            | Self::EndOnPrimary { .. }
+            | Self::GroupOffsetState { .. }
+            | Self::ResolveSegmentDeleteOffset { .. } => None,
+        }
+    }
+
+    /// Whether the read returns polled messages or a stored consumer offset.
+    #[must_use]
+    pub(crate) const fn reads_messages_or_offset(&self) -> bool {
+        match self {
+            Self::DeferredPoll(_)
+            | Self::ConsumerOffset { .. }
+            | Self::ConsumerOffsetOnPrimary { .. }
+            | Self::ConsumerOffsetsOnPrimary { .. }
+            | Self::ExternalGroupOffsetOnPrimary { .. }
+            | Self::EndOnPrimary { .. }
+            | Self::PollOnPrimary { .. }
+            | Self::UnboundPollOnPrimary { .. }
+            | Self::Poll { .. } => true,
+            Self::Primary
+            | Self::PrimaryNow
+            | Self::SessionsRetired { .. }
+            | Self::RetirementDebt { .. }
+            | Self::GroupOffsetState { .. }
+            | Self::ResolveSegmentDeleteOffset { .. } => false,
+        }
+    }
+}
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -804,6 +864,7 @@ where
                 | PartitionReadReply::Poll { .. }
                 | PartitionReadReply::ConsumerOffset { .. }
                 | PartitionReadReply::ConsumerOffsets(_)
+                | PartitionReadReply::End { .. }
                 | PartitionReadReply::GroupOffsetState { .. }
                 | PartitionReadReply::SegmentDeleteOffset { .. }
                 | PartitionReadReply::NotFound => {

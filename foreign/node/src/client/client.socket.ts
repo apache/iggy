@@ -1703,6 +1703,8 @@ export class CommandResponseStream extends EventEmitter {
               }
               return;
             }
+            // This dial failed another way, so an earlier refusal is outdated and calls wait for the reconnect.
+            slot.failure = undefined;
           } finally {
             if (permit) this.activeDials -= 1;
             slot.initial = false;
