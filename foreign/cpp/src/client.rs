@@ -17,10 +17,11 @@
 
 use crate::{
     RUNTIME,
+    batch::{SendPayloadBuffer, build_legacy_messages, parse_partitioning},
     consumer::IggyConsumer as ConsumerHandle,
     ffi,
     geo_consumer::GeoConsumer,
-    messages::{Checkpoint, Continuation},
+    messages::{Checkpoint, Continuation, PolledBatch},
     pending_poll::PendingPoll,
     reader::PartitionReader,
     type_conversion::{ffi_options_to_raw, parse_message_expiry},
@@ -32,9 +33,9 @@ use iggy::prelude::{
     IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder, IggyConsumerBuilder,
     IggyDuration as RustIggyDuration, IggyMessage, MessageClient,
     NonZeroIggyDuration as RustNonZeroIggyDuration, OptionsScope as RustOptionsScope,
-    PartitionClient, Partitioning, Permissions as RustPermissions, PersonalAccessTokenClient,
-    PollOptions, PollingStrategy, SegmentClient, SnapshotCompression as RustSnapshotCompression,
-    StreamClient, StreamCreateOptions as RustStreamCreateOptions, StreamEncryptionKey,
+    PartitionClient, Permissions as RustPermissions, PersonalAccessTokenClient, PollOptions,
+    PollingStrategy, SegmentClient, SnapshotCompression as RustSnapshotCompression, StreamClient,
+    StreamCreateOptions as RustStreamCreateOptions, StreamEncryptionKey,
     StreamUpdateOptions as RustStreamUpdateOptions, SystemClient as RustSystemClient,
     SystemSnapshotType as RustSystemSnapshotType, TopicClient,
     TopicCreateOptions as RustTopicCreateOptions, TopicUpdateOptions as RustTopicUpdateOptions,
@@ -133,6 +134,26 @@ impl ffi::ErrorInfo {
 
 pub struct Client {
     pub inner: Arc<RustIggyClient>,
+    is_binary: bool,
+}
+
+impl Client {
+    #[cfg(test)]
+    pub(crate) fn from_test_client(client: RustIggyClient, is_binary: bool) -> Self {
+        Self {
+            inner: Arc::new(client),
+            is_binary,
+        }
+    }
+
+    fn into_raw(client: RustIggyClient) -> *mut Self {
+        let is_binary = RUNTIME.block_on(client.get_connection_info()).protocol
+            != iggy::prelude::TransportProtocol::Http;
+        Box::into_raw(Box::new(Self {
+            inner: Arc::new(client),
+            is_binary,
+        }))
+    }
 }
 
 /// Creates a new client connection and returns a raw pointer to the underlying [`Client`].
@@ -225,9 +246,7 @@ pub fn new_connection(config: ffi::IggyClientConfig) -> Result<*mut Client, Stri
         .build()
         .map_err(|error| format!("Could not build configured connection: {error}"))?;
 
-    Ok(Box::into_raw(Box::new(Client {
-        inner: Arc::new(client),
-    })))
+    Ok(Client::into_raw(client))
 }
 
 #[expect(
@@ -240,9 +259,7 @@ pub fn from_connection_string(connection_string: String) -> Result<*mut Client, 
     let client = RustIggyClient::from_connection_string(&connection_string)
         .map_err(|error| format!("Could not parse connection string: {error}"))?;
 
-    Ok(Box::into_raw(Box::new(Client {
-        inner: Arc::new(client),
-    })))
+    Ok(Client::into_raw(client))
 }
 
 #[expect(
@@ -476,54 +493,63 @@ impl Client {
             .map_err(|error| format!("Could not send messages: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not send messages: {error}"))?;
+        let partitioning = parse_partitioning(&partitioning_kind, &partitioning_value)?;
+        let mut iggy_messages = build_legacy_messages(messages, self.is_binary)?;
+        self.send_built_messages(
+            &rust_stream_id,
+            &rust_topic_id,
+            &partitioning,
+            &mut iggy_messages,
+            error_info,
+        )
+    }
 
-        let partitioning = match partitioning_kind.as_str() {
-            "balanced" => Partitioning::balanced(),
-            "partition_id" => {
-                if partitioning_value.len() != 4 {
-                    return Err(format!(
-                        "Could not send messages: partition_id requires exactly 4 bytes, got {}",
-                        partitioning_value.len()
-                    ));
-                }
-                let id =
-                    u32::from_le_bytes(partitioning_value.as_slice().try_into().map_err(|_| {
-                        "Could not send messages: invalid partition_id value".to_string()
-                    })?);
-                Partitioning::partition_id(id)
-            }
-            "messages_key" => {
-                if partitioning_value.is_empty() {
-                    return Err(
-                        "Could not send messages: messages_key requires a non-empty value"
-                            .to_string(),
-                    );
-                }
-                Partitioning::messages_key(&partitioning_value).map_err(|error| {
-                    format!("Could not send messages: invalid messages key: {error}")
-                })?
-            }
-            _ => {
-                return Err(format!(
-                    "Could not send messages: invalid partitioning kind: {partitioning_kind}"
-                ));
-            }
-        };
+    #[expect(
+        clippy::boxed_local,
+        clippy::too_many_arguments,
+        reason = "CXX transfers opaque Rust values inside a Box and passes flat slices separately"
+    )]
+    pub fn send_batch_flat(
+        &self,
+        stream_id: ffi::Identifier,
+        topic_id: ffi::Identifier,
+        partitioning_kind: &str,
+        partitioning_value: &[u8],
+        metas: &[ffi::FlatMessageMeta],
+        payloads: Box<SendPayloadBuffer>,
+        headers: &[ffi::FlatHeaderMeta],
+        header_bytes: &[u8],
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::SendMessagesResponse, String> {
+        *error_info = ffi::ErrorInfo::default();
+        let rust_stream_id = RustIdentifier::try_from(stream_id)
+            .map_err(|error| format!("Could not send messages: {error}"))?;
+        let rust_topic_id = RustIdentifier::try_from(topic_id)
+            .map_err(|error| format!("Could not send messages: {error}"))?;
+        let partitioning = parse_partitioning(partitioning_kind, partitioning_value)?;
+        let mut iggy_messages =
+            payloads.into_messages(metas, headers, header_bytes, self.is_binary)?;
+        self.send_built_messages(
+            &rust_stream_id,
+            &rust_topic_id,
+            &partitioning,
+            &mut iggy_messages,
+            error_info,
+        )
+    }
 
-        let mut iggy_messages: Vec<IggyMessage> = messages
-            .into_iter()
-            .map(IggyMessage::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-
+    fn send_built_messages(
+        &self,
+        stream_id: &RustIdentifier,
+        topic_id: &RustIdentifier,
+        partitioning: &iggy::prelude::Partitioning,
+        iggy_messages: &mut [IggyMessage],
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::SendMessagesResponse, String> {
         RUNTIME.block_on(async {
             let response = self
                 .inner
-                .send_messages(
-                    &rust_stream_id,
-                    &rust_topic_id,
-                    &partitioning,
-                    &mut iggy_messages,
-                )
+                .send_messages(stream_id, topic_id, partitioning, iggy_messages)
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not send messages: {error}"))?;
@@ -544,7 +570,7 @@ impl Client {
         strategy: ffi::PollingStrategy,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::PolledMessages, String> {
+    ) -> Result<Box<PolledBatch>, String> {
         *error_info = ffi::ErrorInfo::default();
         let strategy = PollingStrategy::try_from(strategy)
             .map_err(|error| format!("Could not poll messages: {error}"))?;
@@ -572,7 +598,7 @@ impl Client {
         continuation: &Continuation,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::PolledMessages, String> {
+    ) -> Result<Box<PolledBatch>, String> {
         *error_info = ffi::ErrorInfo::default();
         self.poll(
             stream_id,
@@ -598,7 +624,7 @@ impl Client {
         strategy: &PollingStrategy,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::PolledMessages, String> {
+    ) -> Result<Box<PolledBatch>, String> {
         let request = PollRequest::new(stream_id, topic_id, consumer, options)?;
         RUNTIME.block_on(async {
             let polled = self
@@ -614,7 +640,7 @@ impl Client {
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not poll messages: {error}"))?;
-            Ok(ffi::PolledMessages::from(polled))
+            Ok(Box::new(PolledBatch::new(polled)))
         })
     }
 
@@ -631,7 +657,8 @@ impl Client {
             .map_err(|error| format!("Could not poll messages: {error}"))?;
         let request = PollRequest::new(stream_id, topic_id, consumer, options)?;
         let client = Arc::clone(&self.inner);
-        let task = RUNTIME.spawn(async move {
+        let is_committing = request.options.commit == iggy::prelude::CommitPolicy::OnRead;
+        let poll = async move {
             client
                 .poll_messages(
                     &request.stream_id,
@@ -642,8 +669,20 @@ impl Client {
                     request.options,
                 )
                 .await
-        });
-        Ok(Box::new(PendingPoll::new(task)))
+        };
+        let (task, cancel_committing) = if is_committing {
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let cancel_triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task = RUNTIME.spawn(iggy::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&cancel_triggered),
+                poll,
+            ));
+            (task, Some((cancel_tx, cancel_triggered)))
+        } else {
+            (RUNTIME.spawn(poll), None)
+        };
+        Ok(Box::new(PendingPoll::new(task, cancel_committing)))
     }
 
     pub fn consumer(
@@ -2173,6 +2212,7 @@ mod tests {
     fn should_preserve_each_calls_exact_operation_identity_under_concurrent_recovery() {
         let client = Arc::new(Client {
             inner: Arc::new(RustIggyClient::default()),
+            is_binary: true,
         });
         let handles: Vec<_> = [(1u64 << 53) + 7, u64::MAX]
             .into_iter()
@@ -2302,6 +2342,7 @@ mod tests {
     fn should_clear_the_previous_error_info_when_a_poll_rejects_its_arguments() {
         let client = Client {
             inner: Arc::new(RustIggyClient::default()),
+            is_binary: true,
         };
         let continuation = Continuation(PollingStrategy::continuation(
             PARTITION,
@@ -2354,6 +2395,7 @@ mod tests {
     fn should_refuse_invalid_reader_settings_before_any_request() {
         let client = Client {
             inner: Arc::new(RustIggyClient::default()),
+            is_binary: true,
         };
         let cases = [
             (

@@ -253,7 +253,40 @@ pub struct IggyClient {
     pub(crate) client: IggyRwLock<ClientWrapper>,
     partitioner: Option<Arc<dyn Partitioner>>,
     pub(crate) encryptor: Option<Arc<EncryptorKind>>,
-    heartbeat: Mutex<Heartbeat>,
+    heartbeat: Arc<HeartbeatOwner>,
+}
+
+/// Shared owner of the heartbeat task. `IggyClient` and every reader, consumer and producer
+/// it builds hold a clone, so the heartbeat keeps recovering links until the last of them drops
+/// or an explicit `disconnect()` / `shutdown()` stops it. The heartbeat task itself never holds
+/// this guard.
+#[derive(Debug, Default)]
+pub(crate) struct HeartbeatOwner {
+    state: Mutex<Heartbeat>,
+}
+
+impl HeartbeatOwner {
+    fn lock(&self) -> MutexGuard<'_, Heartbeat> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks the heartbeat stopped and takes its task, under one lock, so a
+    /// `start_heartbeat` that runs later finds the mark.
+    fn stop(&self) -> Option<JoinHandle<()>> {
+        let mut heartbeat = self.lock();
+        heartbeat.stopped = true;
+        heartbeat.handle.take()
+    }
+}
+
+impl Drop for HeartbeatOwner {
+    fn drop(&mut self) {
+        if let Some(handle) = self.stop() {
+            handle.abort();
+        }
+    }
 }
 
 /// The heartbeat task, and whether an explicit `disconnect()` stopped it.
@@ -511,7 +544,7 @@ impl IggyClient {
             client,
             partitioner: None,
             encryptor: None,
-            heartbeat: Mutex::default(),
+            heartbeat: Arc::default(),
         }
     }
 
@@ -623,7 +656,7 @@ impl IggyClient {
             client,
             partitioner,
             encryptor,
-            heartbeat: Mutex::default(),
+            heartbeat: Arc::default(),
         }
     }
 
@@ -648,6 +681,7 @@ impl IggyClient {
     /// # Ok(())
     /// # }
     /// ```
+    #[must_use]
     pub fn client(&self) -> IggyRwLock<ClientWrapper> {
         self.client.clone()
     }
@@ -715,7 +749,8 @@ impl IggyClient {
             Identifier::named(stream)?,
             Identifier::named(topic)?,
             self.encryptor.clone(),
-        ))
+        )
+        .with_heartbeat(Arc::clone(&self.heartbeat)))
     }
 
     /// Returns an [`IggyConsumerBuilder`] for a member of a consumer group.
@@ -785,7 +820,8 @@ impl IggyClient {
             Identifier::named(stream)?,
             Identifier::named(topic)?,
             self.encryptor.clone(),
-        ))
+        )
+        .with_heartbeat(Arc::clone(&self.heartbeat)))
     }
 
     /// Returns a [`ReaderBuilder`] for a [`PartitionReader`] of `topic` in `stream`, which reads
@@ -820,6 +856,7 @@ impl IggyClient {
     /// ```
     ///
     /// [`PartitionReader`]: crate::prelude::PartitionReader
+    #[must_use]
     pub fn reader(
         &self,
         stream: &Identifier,
@@ -833,6 +870,7 @@ impl IggyClient {
             consumer.clone(),
             self.encryptor.clone(),
         )
+        .with_heartbeat(Arc::clone(&self.heartbeat))
     }
 
     /// Returns an [`IggyProducerBuilder`].
@@ -892,7 +930,8 @@ impl IggyClient {
             topic.to_owned(),
             self.encryptor.clone(),
             self.partitioner.clone(),
-        ))
+        )
+        .with_heartbeat(Arc::clone(&self.heartbeat)))
     }
 
     /// Returns the current [`ConnectionInfo`].
@@ -1267,14 +1306,6 @@ impl Error for ReplayError {
     }
 }
 
-impl Drop for IggyClient {
-    fn drop(&mut self) {
-        if let Some(handle) = self.stop_heartbeat() {
-            handle.abort();
-        }
-    }
-}
-
 impl IggyClient {
     async fn start_heartbeat(&self) {
         let heartbeat_interval = self.client.read().await.heartbeat_interval().await;
@@ -1329,18 +1360,12 @@ impl IggyClient {
         }));
     }
 
-    /// Marks the heartbeat stopped and takes its task, under one lock, so a
-    /// `start_heartbeat` that runs later finds the mark.
     fn stop_heartbeat(&self) -> Option<JoinHandle<()>> {
-        let mut heartbeat = self.heartbeat();
-        heartbeat.stopped = true;
-        heartbeat.handle.take()
+        self.heartbeat.stop()
     }
 
     fn heartbeat(&self) -> MutexGuard<'_, Heartbeat> {
-        self.heartbeat
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.heartbeat.lock()
     }
 }
 
@@ -1372,6 +1397,10 @@ impl Client for IggyClient {
     }
 
     async fn shutdown(&self) -> Result<(), IggyError> {
+        if let Some(handle) = self.stop_heartbeat() {
+            handle.abort();
+            let _: Option<()> = handle.await.ok();
+        }
         self.client.read().await.shutdown().await
     }
 
@@ -2154,6 +2183,163 @@ mod tests {
         assert!(
             restarts >= TICKS as usize,
             "{restarts} link restarts in {TICKS} heartbeat ticks"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_consumer_when_client_is_dropped_should_keep_heartbeat_running_until_consumer_drops()
+     {
+        const TICKS: u32 = 3;
+        let cluster = FakeCluster::new(2);
+        let stopped = endpoint(1);
+        cluster.down.lock().unwrap().insert(stopped.clone());
+        let no_retry = TcpClientReconnectionConfig {
+            max_retries: Some(0),
+            ..TcpClientReconnectionConfig::default()
+        };
+        let links = connected_with(&cluster, 1, ReconnectPolicy::from(&no_retry)).await;
+        eventually("the link to replica 1 gives up", || {
+            !cluster.dials_to(&stopped).is_empty()
+        })
+        .await;
+        let first_dials = cluster.dials_to(&stopped).len();
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(links)));
+        let interval = TcpClientConfig::default().heartbeat_interval.get_duration();
+        client.start_heartbeat().await;
+
+        let consumer = client
+            .consumer("reader", "stream", "topic")
+            .unwrap()
+            .partitions([0])
+            .build();
+        drop(client);
+
+        sleep(interval * TICKS).await;
+        let restarts_while_alive = cluster.dials_to(&stopped).len() - first_dials;
+        assert!(
+            restarts_while_alive >= 1,
+            "heartbeat must keep recovering links while a consumer handle is alive (restarts={restarts_while_alive})"
+        );
+
+        let dials_before_drop = cluster.dials_to(&stopped).len();
+        drop(consumer);
+        sleep(interval * TICKS).await;
+        assert_eq!(
+            cluster.dials_to(&stopped).len(),
+            dials_before_drop,
+            "heartbeat must stop once the last handle drops"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_reader_or_producer_when_disconnect_runs_should_stop_heartbeat_immediately() {
+        const TICKS: u32 = 3;
+        let cluster = FakeCluster::new(2);
+        let stopped = endpoint(1);
+        cluster.down.lock().unwrap().insert(stopped.clone());
+        let no_retry = TcpClientReconnectionConfig {
+            max_retries: Some(0),
+            ..TcpClientReconnectionConfig::default()
+        };
+        let links = connected_with(&cluster, 1, ReconnectPolicy::from(&no_retry)).await;
+        eventually("the link to replica 1 gives up", || {
+            !cluster.dials_to(&stopped).is_empty()
+        })
+        .await;
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(links)));
+        let interval = TcpClientConfig::default().heartbeat_interval.get_duration();
+        client.start_heartbeat().await;
+
+        let producer = client.producer("stream", "topic").unwrap().build();
+        client.disconnect().await.unwrap();
+        let dials_after_disconnect = cluster.dials_to(&stopped).len();
+        sleep(interval * TICKS).await;
+        assert_eq!(
+            cluster.dials_to(&stopped).len(),
+            dials_after_disconnect,
+            "explicit disconnect() must stop the heartbeat even while a producer is alive"
+        );
+        drop(producer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_surviving_reader_after_client_drop_when_replica_recovers_should_reconnect_via_heartbeat()
+     {
+        const TICKS: u32 = 3;
+        let cluster = FakeCluster::new(2);
+        let stopped = endpoint(1);
+        cluster.down.lock().unwrap().insert(stopped.clone());
+        let no_retry = TcpClientReconnectionConfig {
+            max_retries: Some(0),
+            ..TcpClientReconnectionConfig::default()
+        };
+        let links = connected_with(&cluster, 1, ReconnectPolicy::from(&no_retry)).await;
+        eventually("the link to replica 1 gives up", || {
+            !cluster.dials_to(&stopped).is_empty()
+        })
+        .await;
+        let first_dials = cluster.dials_to(&stopped).len();
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(links)));
+        let interval = TcpClientConfig::default().heartbeat_interval.get_duration();
+        client.start_heartbeat().await;
+
+        let reader = client
+            .reader(
+                &Identifier::numeric(1).unwrap(),
+                &Identifier::numeric(1).unwrap(),
+                &Consumer::new(Identifier::numeric(1).unwrap()),
+            )
+            .partitions([0])
+            .build()
+            .await
+            .unwrap();
+        drop(client);
+
+        sleep(interval * TICKS).await;
+        let dials_while_down = cluster.dials_to(&stopped).len();
+        assert!(
+            dials_while_down > first_dials,
+            "heartbeat must keep trying to recover links while a reader survives client drop"
+        );
+
+        // Bring replica 1 back up and verify heartbeat dials and stops failing.
+        assert!(cluster.down.lock().unwrap().remove(&stopped));
+        sleep(interval * 2).await;
+        let dials_after_recovery = cluster.dials_to(&stopped).len();
+        assert!(dials_after_recovery > dials_while_down);
+
+        drop(reader);
+        let dials_at_drop = cluster.dials_to(&stopped).len();
+        sleep(interval * TICKS).await;
+        assert_eq!(
+            cluster.dials_to(&stopped).len(),
+            dials_at_drop,
+            "heartbeat must stop once the last surviving reader drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_an_http_client_when_disconnect_vs_shutdown_runs_should_keep_heartbeat_on_disconnect_and_stop_on_shutdown()
+     {
+        let http = HttpClient::create(Arc::new(iggy_common::HttpClientConfig {
+            api_url: "http://127.0.0.1:1".to_owned(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let client = IggyClient::new(ClientWrapper::Http(http));
+        client.start_heartbeat().await;
+        assert!(heartbeat_runs(&client));
+
+        client.disconnect().await.unwrap();
+        assert!(
+            heartbeat_runs(&client),
+            "HTTP disconnect must leave the heartbeat active"
+        );
+
+        client.shutdown().await.unwrap();
+        assert!(
+            !heartbeat_runs(&client),
+            "shutdown must stop the heartbeat on HTTP too"
         );
     }
 

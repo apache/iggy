@@ -16,8 +16,11 @@
 // under the License.
 
 use crate::diagnostic_events::diagnostic_event_channel;
-use crate::driver::{DeferredLease, MAX_DEFERRED_REQUESTS, fetch_error_is_uncertain};
+use crate::driver::{
+    DeferredLease, MAX_DEFERRED_REQUESTS, OperationDriver, fetch_error_is_uncertain,
+};
 use crate::http::http_transport::HttpTransport;
+use crate::links::{committing_cancel_requested, committing_cancelled, mark_committing_cancelled};
 use crate::prelude::{Client, HttpClientConfig, IggyError, NonZeroIggyDuration};
 use crate::vsr::REFUSAL_RETRY_MAX_INTERVAL;
 use async_broadcast::{Receiver, Sender};
@@ -354,6 +357,10 @@ impl HttpClient {
     /// stays blocked until `abandon_operation`. A failure after the connect proves the outcome
     /// only as a 503 or a 404, or as another 4xx whose error id [`fetch_error_is_uncertain`]
     /// takes as proof, as on binary.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deferred HTTP poll loop keeps lane, lease, cancellation, and retry checks together"
+    )]
     pub(super) async fn get_deferred_poll(
         &self,
         path: &str,
@@ -378,35 +385,65 @@ impl HttpClient {
         }
         let limit = deferred_reply_limit(options.max_bytes);
         let started = Instant::now();
-        let deadline = started + options.request_timeout.get_duration();
+        let mut deadline = started + options.request_timeout.get_duration();
+        if let Some(caller_limit) = caller_deadline() {
+            deadline = deadline.min(caller_limit);
+        }
+        if poll.auto_commit && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+        }
         let _lane = if progress {
-            Some(
-                self.progress_lane(&key, deadline)
-                    .await
-                    .map_err(DecodeError::without_record)?,
-            )
+            Some(tokio::select! {
+                biased;
+                () = committing_cancelled(), if poll.auto_commit => {
+                    mark_committing_cancelled();
+                    return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+                }
+                lane = self.progress_lane(&key, deadline) => {
+                    lane.map_err(DecodeError::without_record)?
+                }
+            })
         } else {
             None
         };
-        let _permit = DeferredLease::acquire(&self.state.deferred_leases, deadline)
-            .await
-            .map_err(DecodeError::without_record)?;
+        let _permit =
+            DeferredLease::acquire(&self.state.deferred_leases, deadline, poll.auto_commit)
+                .await
+                .map_err(DecodeError::without_record)?;
         let url = self.get_url(path).map_err(DecodeError::without_record)?;
         self.fail_if_not_authenticated(path)
             .await
             .map_err(DecodeError::without_record)?;
         let mut retry_interval = REFUSAL_RETRY_INTERVAL;
         loop {
+            if poll.auto_commit && committing_cancel_requested() {
+                mark_committing_cancelled();
+                return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+            }
             // Another call can block the partition during the lane wait or a retry pause.
             if progress {
                 self.fail_if_progress_blocked(&key)
                     .map_err(DecodeError::without_record)?;
             }
+            let Some(budget_left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+            else {
+                return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+            };
             let request = {
                 let token = self.state.access_token.read().await;
-                let remaining = options
+                let mut remaining = options
                     .remaining(started.elapsed())
                     .map_err(DecodeError::without_record)?;
+                let clamped_timeout = remaining.request_timeout.get_duration().min(budget_left);
+                remaining.request_timeout = clamped_timeout.into();
+                remaining.max_wait = remaining
+                    .max_wait
+                    .get_duration()
+                    .min(clamped_timeout)
+                    .into();
                 // Deferred auto-commits cannot replay an ambiguous transport failure. A proxy may
                 // send a GET again, so a poll that stores its offset is a POST.
                 let request = if poll.auto_commit {
@@ -425,6 +462,10 @@ impl HttpClient {
                     ])
                     .timeout(remaining.request_timeout.get_duration())
             };
+            if poll.auto_commit && committing_cancel_requested() {
+                mark_committing_cancelled();
+                return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+            }
             // Armed before the send, because HTTP cannot tell when the request leaves.
             let attempt = self.poll_attempt(&key, poll.auto_commit);
             let error = match Self::deferred_reply(request, poll, limit, deadline).await {
@@ -459,7 +500,14 @@ impl HttpClient {
             if Instant::now() + retry_interval >= deadline {
                 return Err(DecodeError::without_record(error));
             }
-            sleep(retry_interval).await;
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if poll.auto_commit => {
+                    mark_committing_cancelled();
+                    return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+                }
+                () = sleep(retry_interval) => {}
+            }
             retry_interval = (retry_interval * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
@@ -472,14 +520,26 @@ impl HttpClient {
         limit: usize,
         deadline: Instant,
     ) -> Result<PolledMessages, PollFailure> {
-        let sent = request
-            .send()
-            .await
-            .map_err(reqwest_middleware::Error::Reqwest);
+        let sent = match timeout_at(deadline, request.send()).await {
+            Ok(result) => result.map_err(reqwest_middleware::Error::Reqwest),
+            Err(_) => {
+                return Err(if poll.auto_commit {
+                    PollFailure::Unknown(IggyError::TransientNotCommitted)
+                } else {
+                    PollFailure::Refused(IggyError::TransientNotAccepted)
+                });
+            }
+        };
         let uncertain = may_have_committed(&sent);
-        let mut response = sent.map_err(|_| {
+        let mut response = sent.map_err(|error| {
             if uncertain {
-                PollFailure::Unknown(IggyError::TransientNotCommitted)
+                if !poll.auto_commit
+                    && matches!(error, reqwest_middleware::Error::Reqwest(ref req) if req.is_timeout())
+                {
+                    PollFailure::Refused(IggyError::TransientNotAccepted)
+                } else {
+                    PollFailure::Unknown(IggyError::TransientNotCommitted)
+                }
             } else {
                 PollFailure::Refused(IggyError::InvalidHttpRequest)
             }
@@ -794,11 +854,20 @@ impl HttpClient {
         H: Fn(Response) -> R + Send + Sync,
         R: Future<Output = Result<Response, IggyError>> + Send,
     {
+        let caller_limit = caller_deadline();
+        let deadline = caller_limit.map_or(deadline, |limit| deadline.min(limit));
         let outcome_unknown = Arc::new(AtomicBool::new(false));
         let in_flight = may_commit
             .then(|| HTTP_WRITE.try_with(Arc::clone).ok())
             .flatten();
-        let client = if in_flight.is_some() {
+        // Tracked producer writes (`HTTP_WRITE`) manage their own outer deadline and
+        // `WriteState` (`Unsent` vs `InFlight`); bound all other caller-deadlined requests here.
+        let request_deadline = if in_flight.is_none() {
+            caller_limit.map(|_| deadline)
+        } else {
+            None
+        };
+        let client = if in_flight.is_some() || request_deadline.is_some() {
             ClientBuilder::new(self.client.clone())
                 .with(TracingMiddleware::<SpanBackendWithUrl>::new())
                 .build()
@@ -807,9 +876,18 @@ impl HttpClient {
         };
         let mut pause = REFUSAL_RETRY_INTERVAL;
         loop {
-            let response = if let Some(flag) = &in_flight {
-                self.send_tracked_write(&client, &method, &url, &decorate, &outcome_unknown, flag)
-                    .await
+            let response = if in_flight.is_some() || request_deadline.is_some() {
+                self.send_bounded_request(
+                    &client,
+                    &method,
+                    &url,
+                    &decorate,
+                    may_commit,
+                    &outcome_unknown,
+                    in_flight.as_deref(),
+                    request_deadline,
+                )
+                .await?
             } else {
                 // The token is copied into the request, so no pause or slow reply holds its lock.
                 let request = {
@@ -839,8 +917,19 @@ impl HttpClient {
                 }
                 IggyError::FreeSpaceReserveReached
             } else {
-                match handle(response).await {
-                    Ok(response) => return Ok(response),
+                let handled = if let Some(limit) = request_deadline {
+                    timeout_at(limit, handle(response)).await.map_err(|_| {
+                        if may_commit {
+                            IggyError::TransientNotCommitted
+                        } else {
+                            IggyError::TransientNotAccepted
+                        }
+                    })?
+                } else {
+                    handle(response).await
+                };
+                match handled {
+                    Ok(ok_response) => return Ok(ok_response),
                     Err(error) => error,
                 }
             };
@@ -863,59 +952,97 @@ impl HttpClient {
         }
     }
 
-    /// Executes a committing HTTP write with the same retry policy and safety strategy as
-    /// [`Self::retrying_client`], resetting `state` to [`WriteState::Unsent`] while sleeping
-    /// between retries that proved nothing reached the server.
-    async fn send_tracked_write<F>(
+    /// Executes an HTTP request with the same retry policy and safety strategy as
+    /// [`Self::retrying_client`], optionally updating `state` and bounding every attempt and
+    /// retry wait by `request_deadline`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threading the request, retry strategy, tracking state, and deadline"
+    )]
+    async fn send_bounded_request<F>(
         &self,
         client: &ClientWithMiddleware,
         method: &Method,
         url: &Url,
         decorate: &F,
+        may_commit: bool,
         outcome_unknown: &Arc<AtomicBool>,
-        state: &Mutex<WriteState>,
-    ) -> Result<Response, reqwest_middleware::Error>
+        state: Option<&Mutex<WriteState>>,
+        request_deadline: Option<Instant>,
+    ) -> Result<Result<Response, reqwest_middleware::Error>, IggyError>
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
     {
         let strategy = SafeResends {
-            may_commit: true,
+            may_commit,
             outcome_unknown: Arc::clone(outcome_unknown),
         };
         let mut past_retries = 0_u32;
         loop {
-            let attempt = Arc::new(());
+            if let Some(limit) = request_deadline
+                && Instant::now() >= limit
+            {
+                return Err(IggyError::TransientNotAccepted);
+            }
+            let attempt = state.map(|_| Arc::new(()));
             let request = {
                 let token = self.state.access_token.read().await;
-                HTTP_ATTEMPT.sync_scope(Arc::clone(&attempt), || {
+                let build = || {
                     decorate(
                         client
                             .request(method.clone(), url.clone())
                             .bearer_auth(token.as_str()),
                     )
+                };
+                attempt.as_ref().map_or_else(build, |attempt| {
+                    HTTP_ATTEMPT.sync_scope(Arc::clone(attempt), build)
                 })
             };
-            let result = request.send().await;
+            let result = if let Some(limit) = request_deadline {
+                if let Ok(result) = timeout_at(limit, request.send()).await {
+                    result
+                } else {
+                    drop(attempt);
+                    if may_commit {
+                        outcome_unknown.store(true, Ordering::Relaxed);
+                        return Err(IggyError::TransientNotCommitted);
+                    }
+                    return Err(IggyError::TransientNotAccepted);
+                }
+            } else {
+                request.send().await
+            };
             drop(attempt);
-            let status = result.as_ref().ok().map(Response::status);
-            let is_507 = status == Some(StatusCode::INSUFFICIENT_STORAGE);
-            let is_other_2xx = status.is_some_and(|s| s.is_success() && s != StatusCode::CREATED);
-            if status == Some(StatusCode::CREATED) {
-                *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
-            } else if !is_507 && !is_other_2xx && !may_have_committed(&result) {
-                *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
+            if let Some(state) = state {
+                let status = result.as_ref().ok().map(Response::status);
+                let is_507 = status == Some(StatusCode::INSUFFICIENT_STORAGE);
+                let is_other_2xx =
+                    status.is_some_and(|s| s.is_success() && s != StatusCode::CREATED);
+                if status == Some(StatusCode::CREATED) {
+                    *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
+                } else if !is_507 && !is_other_2xx && !may_have_committed(&result) {
+                    *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
+                }
             }
             if !matches!(strategy.handle(&result), Some(Retryable::Transient)) {
-                return result;
+                return Ok(result);
             }
             let now = SystemTime::now();
             match self.state.retry_policy.should_retry(now, past_retries) {
                 RetryDecision::Retry { execute_after } => {
                     let wait = execute_after.duration_since(now).unwrap_or_default();
+                    if request_deadline.is_some_and(|limit| Instant::now() + wait >= limit) {
+                        if let Ok(response) = &result
+                            && response.status() == StatusCode::SERVICE_UNAVAILABLE
+                        {
+                            return Ok(result);
+                        }
+                        return Err(IggyError::TransientNotAccepted);
+                    }
                     sleep(wait).await;
                     past_retries = past_retries.saturating_add(1);
                 }
-                RetryDecision::DoNotRetry => return result,
+                RetryDecision::DoNotRetry => return Ok(result),
             }
         }
     }
@@ -1166,9 +1293,21 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
         .max(MAX_RECORD_JSON_SIZE)
 }
 
-/// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends.
+/// Earlier of the caller's binary/blocking deadline and any active store drain deadline.
+fn caller_deadline() -> Option<Instant> {
+    let binary = iggy_common::binary_deadline_in_force();
+    let store = OperationDriver::current_store_deadline();
+    match (binary, store) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends, capped by any caller
+/// deadline in force.
 pub(super) fn refusal_retry_deadline() -> Instant {
-    Instant::now() + REFUSAL_RETRY_BUDGET
+    let default_deadline = Instant::now() + REFUSAL_RETRY_BUDGET;
+    caller_deadline().map_or(default_deadline, |limit| default_deadline.min(limit))
 }
 
 /// The JSON body of a write.

@@ -21,7 +21,10 @@
 //! each reply goes to the request with its id. So a caller that goes away
 //! never leaves a frame half written or half read on the connection.
 
-use crate::links::{Frame, LateReply, Reply, Transport, committing_cancelled};
+use crate::links::{
+    Frame, LateReply, Reply, Transport, committing_cancel_requested, committing_cancelled,
+    mark_committing_cancelled,
+};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id, response_size};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -67,7 +70,7 @@ const LINK_WRITE_QUEUE: usize = 32;
 const MAX_PENDING_PER_LINK: usize = 256;
 /// A peer that stops reading cannot hold up a shutdown for longer than this.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Socket stream buffer sizes for pipelined batch writes and small/medium reply reads.
+/// Socket stream buffer sizes for pipelined batch writes and large fetch replies.
 const TCP_WRITE_BUFFER_SIZE: usize = 8 * 1024;
 const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
 const WEBSOCKET_CLOSE_REASON: &str = "Client requested shutdown";
@@ -316,6 +319,10 @@ impl MuxLink {
         reason = "the write permit stays held until the frame is queued, and then passes to the \
                   writer"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps permit acquisition, pre-enqueue cancellation, and reply wait in one scope"
+    )]
     pub(crate) async fn send(
         &self,
         frame: Frame,
@@ -325,20 +332,47 @@ impl MuxLink {
     ) -> Result<Reply, IggyError> {
         let request = frame.header.request;
         let unbound = frame.header.session == 0;
+        let cancel_header = frame.header.deferred_cancellation();
+        let is_committing = cancel_header.is_some() && late.is_some();
+        if is_committing && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
         let _unbound_turn = if unbound {
-            let turn = timeout_at(deadline, self.shared.unbound.lock()).await;
-            Some(turn.map_err(|_| IggyError::NotConnected)?)
+            let turn = timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    () = committing_cancelled(), if is_committing => {
+                        mark_committing_cancelled();
+                        Err(IggyError::TransientNotAccepted)
+                    }
+                    guard = self.shared.unbound.lock() => Ok(guard),
+                }
+            })
+            .await
+            .map_err(|_| IggyError::NotConnected)??;
+            Some(turn)
         } else {
             None
         };
-        let _permit = timeout_at(deadline, self.shared.permits.acquire())
-            .await
-            .map_err(|_| IggyError::NotConnected)?
-            .map_err(|_| IggyError::NotConnected)?;
+        let _permit = timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if is_committing => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
+                }
+                permit = self.shared.permits.acquire() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)??;
         let (waiter, reply) = oneshot::channel();
-        let cancellation = if let Some(header) = frame.header.deferred_cancellation() {
+        let cancellation = if let Some(header) = cancel_header {
             Some((
-                self.reserve_cancel_slot(deadline).await?,
+                self.reserve_cancel_slot(deadline, is_committing).await?,
                 Frame {
                     header,
                     body: Bytes::new(),
@@ -347,18 +381,36 @@ impl MuxLink {
         } else {
             None
         };
-        let write_permit = timeout_at(deadline, self.shared.write_permits.acquire())
-            .await
-            .map_err(|_| IggyError::NotConnected)?
-            .map_err(|_| IggyError::NotConnected)?;
+        let write_permit = timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if is_committing => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
+                }
+                permit = self.shared.write_permits.acquire() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)??;
         let late = late.filter(|_| cancellation.is_some());
         let mut entry =
             self.shared
                 .wait_for(request, waiter, frame.response_body_limit(), late.is_some())?;
         entry.reply = Some(reply);
-        if !self.enqueue_frame(frame, deadline).await {
-            return Err(IggyError::NotConnected);
+        let queue_permit = self.reserve_frame_slot(deadline, is_committing).await?;
+        // Final synchronous check right before handing the frame to the writer task so a
+        // committing poll cancelled while waiting for queue capacity never leaves the client.
+        if is_committing && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
         }
+        queue_permit.send(QueuedFrame {
+            frame,
+            uses_write_permit: true,
+        });
         // A successful enqueue transfers the permit to the writer. A failed
         // or cancelled send still returns it through the borrowed guard.
         write_permit.forget();
@@ -376,7 +428,9 @@ impl MuxLink {
                 tokio::select! {
                     biased;
                     replied = &mut *pending_reply => return replied,
-                    () = committing_cancelled() => {}
+                    () = committing_cancelled() => {
+                        mark_committing_cancelled();
+                    }
                 }
                 // The server answers the request once more, which settles it.
                 if let Some((permit, cancel_frame)) = pending_cancellation.take() {
@@ -408,41 +462,50 @@ impl MuxLink {
         }
     }
 
-    async fn enqueue_frame(&self, frame: Frame, deadline: Instant) -> bool {
+    async fn reserve_frame_slot(
+        &self,
+        deadline: Instant,
+        is_committing: bool,
+    ) -> Result<mpsc::Permit<'_, QueuedFrame>, IggyError> {
         if *self.shared.closed.borrow() {
-            return false;
+            return Err(IggyError::NotConnected);
         }
-        let queued_frame = QueuedFrame {
-            frame,
-            uses_write_permit: true,
-        };
-        match self.queue.try_send(queued_frame) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-            Err(mpsc::error::TrySendError::Full(queued_frame)) => {
-                Box::pin(self.enqueue_frame_slow(queued_frame, deadline)).await
+        match self.queue.try_reserve() {
+            Ok(permit) => Ok(permit),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(IggyError::NotConnected),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                Box::pin(self.reserve_frame_slot_slow(deadline, is_committing)).await
             }
         }
     }
 
-    async fn enqueue_frame_slow(&self, queued_frame: QueuedFrame, deadline: Instant) -> bool {
+    async fn reserve_frame_slot_slow(
+        &self,
+        deadline: Instant,
+        is_committing: bool,
+    ) -> Result<mpsc::Permit<'_, QueuedFrame>, IggyError> {
         let closed = self.closed();
-        matches!(
-            timeout_at(deadline, async {
-                tokio::select! {
-                    biased;
-                    () = closed => false,
-                    enqueued = self.queue.send(queued_frame) => enqueued.is_ok(),
+        timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if is_committing => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
                 }
-            })
-            .await,
-            Ok(true)
-        )
+                () = closed => Err(IggyError::NotConnected),
+                permit = self.queue.reserve() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)?
     }
 
     async fn reserve_cancel_slot(
         &self,
         deadline: Instant,
+        is_committing: bool,
     ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
         if *self.shared.closed.borrow() {
             return Err(IggyError::NotConnected);
@@ -451,7 +514,7 @@ impl MuxLink {
             Ok(permit) => Ok(permit),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(IggyError::NotConnected),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                Box::pin(self.reserve_cancel_slot_slow(deadline)).await
+                Box::pin(self.reserve_cancel_slot_slow(deadline, is_committing)).await
             }
         }
     }
@@ -459,11 +522,16 @@ impl MuxLink {
     async fn reserve_cancel_slot_slow(
         &self,
         deadline: Instant,
+        is_committing: bool,
     ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
         let closed = self.closed();
         timeout_at(deadline, async {
             tokio::select! {
                 biased;
+                () = committing_cancelled(), if is_committing => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
+                }
                 () = closed => Err(IggyError::NotConnected),
                 permit = self.queue.clone().reserve_owned() => {
                     permit.map_err(|_| IggyError::NotConnected)

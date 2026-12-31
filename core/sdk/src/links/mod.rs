@@ -40,9 +40,10 @@ use std::fmt;
 use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::time::{Instant, sleep, timeout_at};
 
 pub mod connect;
 mod dial;
@@ -91,6 +92,85 @@ tokio::task_local! {
     /// then sends its cancel and still takes its one reply, which tells whether the server
     /// stored.
     pub(crate) static CANCEL_COMMITTING: watch::Receiver<bool>;
+    /// Turned true only when cancellation actually prevents dispatch of an unsent committing poll
+    /// or sends a server cancel frame for it, so callers can distinguish cancellation from an
+    /// independent `TransientNotAccepted` (such as deferred admission timeout or server refusal).
+    pub(crate) static CANCEL_TRIGGERED: Arc<AtomicBool>;
+    /// Per-consumer share of the client's deferred-request admission limit.
+    pub static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
+}
+
+/// Readiness fanout and fetches share the consumer's wire admission limit.
+pub struct DeferredLease<'a> {
+    _client: SemaphorePermit<'a>,
+    _consumer: Option<OwnedSemaphorePermit>,
+}
+
+impl<'a> DeferredLease<'a> {
+    pub(crate) async fn acquire(
+        client: &'a Semaphore,
+        deadline: Instant,
+        committing: bool,
+    ) -> Result<Self, IggyError> {
+        if committing && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
+        timeout_at(deadline, async {
+            // Queued work from one consumer must not reserve every client slot.
+            let consumer = match DEFERRED_CONSUMER_CAPACITY.try_with(Arc::clone) {
+                Ok(capacity) => Some(tokio::select! {
+                    biased;
+                    () = committing_cancelled(), if committing => {
+                        mark_committing_cancelled();
+                        return Err(IggyError::TransientNotAccepted);
+                    }
+                    permit = capacity.acquire_owned() => {
+                        permit.map_err(|_| IggyError::ClientShutdown)?
+                    }
+                }),
+                Err(_) => None,
+            };
+            let client = tokio::select! {
+                biased;
+                () = committing_cancelled(), if committing => {
+                    mark_committing_cancelled();
+                    return Err(IggyError::TransientNotAccepted);
+                }
+                permit = client.acquire() => {
+                    permit.map_err(|_| IggyError::ClientShutdown)?
+                }
+            };
+            Ok(Self {
+                _client: client,
+                _consumer: consumer,
+            })
+        })
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)?
+    }
+}
+
+/// For language bindings: runs `future` under the committing-cancel signal so cancelling a
+/// parked committing poll sends its cancel frame and still receives the server's one
+/// definitive reply, while `triggered` distinguishes confirmed cancellation from unrelated
+/// `TransientNotAccepted` failures.
+#[doc(hidden)]
+pub fn with_committing_cancel<F: Future>(
+    cancel: watch::Receiver<bool>,
+    triggered: Arc<AtomicBool>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CANCEL_COMMITTING.scope(cancel, CANCEL_TRIGGERED.scope(triggered, future))
+}
+
+/// Records that cancellation actually acted on the current committing poll.
+pub fn mark_committing_cancelled() {
+    let _: Option<()> = CANCEL_TRIGGERED
+        .try_with(|flag| {
+            flag.store(true, Ordering::Release);
+        })
+        .ok();
 }
 
 /// Resolves once the committing reads of this task are to cancel. Never without the signal.

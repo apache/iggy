@@ -424,8 +424,8 @@ picks one of three policies:
   after `poll_messages`, `reader.commit(checkpoint)` or `consumer.commit(received.checkpoint())`.
   This gives at-least-once delivery. The reader skips a checkpoint at or below its last commit. It
   also skips a checkpoint from before a `seek` or a new assignment of its partition. A commit with
-  an unknown outcome returns `OperationUncertain`, and the reader abandons it on the client, so a
-  retry goes out.
+  an unknown outcome is abandoned on the client and returns `TransientNotCommitted` (without a dead
+  operation ID), so a retry goes out; raw client offset stores still retain `OperationUncertain`.
 - `Auto(AutoCommit { interval, every, after })`: the reader and the consumer store the latest
   counted position on an `interval`, on an event (`every`: each message, `Messages(n)` counted
   messages of a partition since its last store, or each batch), or both. `after` decides when a

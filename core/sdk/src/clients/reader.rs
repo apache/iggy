@@ -37,6 +37,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout_at};
 
+use super::client::HeartbeatOwner;
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::driver::{STORE_DEADLINE, with_deadline};
 use membership::Membership;
@@ -116,6 +117,54 @@ pub struct PartitionReader {
     uncounted: Option<(Checkpoint, u32)>,
     /// Stores the counted positions under `CommitPolicy::Auto`.
     committer: Option<Committer>,
+    /// Keeps the client's heartbeat task alive until this reader closes or drops.
+    _heartbeat: Option<Arc<HeartbeatOwner>>,
+}
+
+/// Lock-free handle to commit, mark, query partitions, or end `OnRead` demand on a
+/// [`PartitionReader`] without waiting on an in-flight read or seek.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PartitionReaderState {
+    shared: Arc<Shared>,
+    on_read: bool,
+}
+
+impl PartitionReaderState {
+    /// Stores a checkpoint from this reader, see [`PartitionReader::commit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`PartitionReader::commit`].
+    pub async fn commit(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
+        if self.on_read {
+            return Err(IggyError::InvalidCommand);
+        }
+        self.shared.progress.commit(checkpoint).await
+    }
+
+    /// Counts a checkpoint from this reader under `CommitPolicy::Auto`, see
+    /// [`PartitionReader::mark`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`PartitionReader::mark`].
+    pub fn mark(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
+        self.shared.progress.mark(checkpoint)
+    }
+
+    /// The partitions that the reader currently reads, see [`PartitionReader::partitions`].
+    #[must_use]
+    pub fn partitions(&self) -> Vec<u32> {
+        self.shared.partitions()
+    }
+
+    /// Stops `OnRead` demand and wakes the worker to cancel any parked committing read,
+    /// without needing exclusive access to the reader handle.
+    #[must_use]
+    pub fn end_wait(&self) -> bool {
+        self.shared.end_wait(self.on_read)
+    }
 }
 
 /// The store task of a reader under `CommitPolicy::Auto`. It sends one store at a time, so the
@@ -192,6 +241,8 @@ pub(crate) struct Shared {
     pub(super) epoch: AtomicU64,
     /// With `OnRead`: a `next()` waits, and the queue and the channel are empty.
     pub(super) demand: AtomicBool,
+    /// With `OnRead`: `end_wait()` asked the worker to cancel any parked committing reads.
+    pub(super) cancel_idle: AtomicBool,
     pub(super) closing: AtomicBool,
     pub(super) can_poll: AtomicBool,
     /// The partitions that the reader reads, for `partitions()` and `seek`.
@@ -258,6 +309,7 @@ impl PartitionReader {
         config: Arc<Config>,
         shared: Arc<Shared>,
         events: Option<Receiver<DiagnosticEvent>>,
+        heartbeat: Option<Arc<HeartbeatOwner>>,
     ) -> Self {
         let (receiver, task) = spawn_worker(&config, &shared, events);
         let committer = config
@@ -273,6 +325,7 @@ impl PartitionReader {
             task: Some(task),
             uncounted: None,
             committer,
+            _heartbeat: heartbeat,
         }
     }
 
@@ -289,8 +342,54 @@ impl PartitionReader {
         reason = "the design fixes this public signature, and an error is rare next to the batches"
     )]
     pub async fn next(&mut self) -> Result<PolledMessages, ReadError> {
+        poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    /// For language bindings: polls the next batch without holding an exclusive reference across
+    /// an `.await`, so another thread can `seek()` or `close()` while `next` waits.
+    #[doc(hidden)]
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<PolledMessages, ReadError>> {
         self.count_uncounted();
-        let (batch, hold) = poll_fn(|cx| self.poll_held(cx)).await?;
+        match self.poll_held(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok((batch, hold))) => Poll::Ready(Ok(self.finish_batch(batch, hold))),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
+
+    /// For language bindings: pops an already-buffered batch synchronously without entering the
+    /// async runtime or registering a waker.
+    #[doc(hidden)]
+    pub fn try_next_buffered(&mut self) -> Option<Result<PolledMessages, ReadError>> {
+        loop {
+            if let Some(entry) = self.queue.pop_front() {
+                #[cfg(feature = "reader-diagnostics")]
+                self.split_size.remove_entry(&entry);
+                if let Some(ready) = self.hand_over(entry) {
+                    self.count_uncounted();
+                    return Some(ready.map(|(batch, hold)| self.finish_batch(batch, hold)));
+                }
+                continue;
+            }
+            match self.receiver.try_recv() {
+                Ok(reply) => self.split(reply),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// For language bindings: returns a lock-free handle for `commit`, `mark`, `partitions`,
+    /// and `end_wait`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn state(&self) -> PartitionReaderState {
+        PartitionReaderState {
+            shared: Arc::clone(&self.shared),
+            on_read: self.config.on_read(),
+        }
+    }
+
+    fn finish_batch(&mut self, batch: PolledMessages, hold: Hold) -> PolledMessages {
         if let Some(checkpoint) = batch.checkpoint() {
             self.delivered(&checkpoint);
             let messages = u32::try_from(batch.messages.len()).unwrap_or(u32::MAX);
@@ -301,7 +400,7 @@ impl PartitionReader {
             }
         }
         drop(hold);
-        Ok(batch)
+        batch
     }
 
     /// The next batch with its budget slot, which returns when the hold drops. It records no
@@ -322,8 +421,11 @@ impl PartitionReader {
             }
             match self.receiver.poll_recv(cx) {
                 Poll::Pending => {
-                    if self.config.on_read() && !self.shared.demand.swap(true, ORDERING) {
-                        self.shared.progress.wake.notify_one();
+                    if self.config.on_read() {
+                        self.shared.cancel_idle.store(false, ORDERING);
+                        if !self.shared.demand.swap(true, ORDERING) {
+                            self.shared.progress.wake.notify_one();
+                        }
                     }
                     return Poll::Pending;
                 }
@@ -338,10 +440,13 @@ impl PartitionReader {
         }
     }
 
-    /// With `OnRead`: nobody waits for a batch any more, so no read starts until the next poll.
+    /// For language bindings: nobody waits for a batch any more, so with `OnRead` no new read
+    /// starts until the next poll and any committing read parked on the server is cancelled.
     /// Returns whether a poll had asked for one.
-    pub(crate) fn end_wait(&self) -> bool {
-        self.config.on_read() && self.shared.demand.swap(false, ORDERING)
+    #[doc(hidden)]
+    #[must_use]
+    pub fn end_wait(&self) -> bool {
+        self.shared.end_wait(self.config.on_read())
     }
 
     /// Records the last message that the application took from its partition. With `OnRead`,
@@ -379,9 +484,9 @@ impl PartitionReader {
     /// # Errors
     ///
     /// [`IggyError::InvalidCommand`] with `CommitPolicy::OnRead`, and for a checkpoint that this
-    /// reader did not deliver. The errors of the offset store. After
-    /// [`IggyError::OperationUncertain`] the reader abandons the store on the client, so a later
-    /// commit of the partition goes out.
+    /// reader did not deliver. The errors of the offset store. When the store ends with an
+    /// unknown outcome, the reader abandons the operation on the client and returns
+    /// [`IggyError::TransientNotCommitted`], so a later commit of the partition goes out.
     pub async fn commit(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
         if self.config.on_read() {
             return Err(IggyError::InvalidCommand);
@@ -415,8 +520,8 @@ impl PartitionReader {
     /// A seek dropped before its store or delete changes nothing. Once that write starts, the
     /// seek finishes in the background: it keeps the hold, and it moves on success. A later
     /// seek of the partition and [`close`](Self::close) wait for it. A write with an unknown
-    /// outcome fails the seek, which keeps the old position. HTTP reports such a write as
-    /// [`IggyError::TransientNotCommitted`]. The reader then abandons the operation of the
+    /// outcome fails the seek with [`IggyError::TransientNotCommitted`], which keeps the old
+    /// position. The reader then abandons the operation of the
     /// write, if the client retains one, and reads again what the write may have skipped. A
     /// partition without a delivered message, or whose position names no offset, such as a
     /// start before the first read, makes the seek look the stored offset up first. After an
@@ -969,6 +1074,16 @@ impl Shared {
         if let Some(membership) = &self.membership {
             membership.close();
         }
+    }
+
+    pub(super) fn end_wait(&self, on_read: bool) -> bool {
+        if !on_read {
+            return false;
+        }
+        let demanded = self.demand.swap(false, ORDERING);
+        self.cancel_idle.store(true, ORDERING);
+        self.progress.wake.notify_one();
+        demanded
     }
 
     fn partitions(&self) -> Vec<u32> {

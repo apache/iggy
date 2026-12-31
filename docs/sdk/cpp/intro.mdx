@@ -98,9 +98,13 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `foreign/cpp/include/iggy.hpp` provides typed values for identifiers, consumers, messages, partitioning and polling strategies. Resource options use `StreamCreateOptions`, `TopicCreateOptions` and update patches. Helpers such as `CompressionAlgorithm`, `MaxTopicSize`, `Expiry`, `SnapshotCompression` and `SystemSnapshotType` select values without raw kind strings.
 
+`IggyMessagePolled::Payload()` returns a zero-copy `std::span<const std::uint8_t>` backed by shared ownership of the underlying batch or message handle. The span stays valid while the `IggyMessagePolled` (or any copy or moved-from instance of it) remains alive, even after its `PolledMessages` batch is destroyed. Copy the span into a `std::vector<std::uint8_t>` or `std::string` when you need independent storage past the message's lifetime.
+
 ## Migrating direct bridge callers
 
 If you use the generated `iggy::ffi` API directly, rename references to the old opaque `ffi::Consumer` handle to `ffi::IggyConsumer`. The new `ffi::Consumer` is a value containing a consumer kind and identifier.
+
+Poll and reader calls return opaque `ffi::PolledBatch` handles, and consumer `next()` calls return `ffi::ReceivedMessageHandle` alongside `ffi::ReceivedMessageInfo` metadata so payload slices can be read without copying the batch across the bridge.
 
 Where a poll or consumer-offset call previously took separate kind and ID arguments, pass one `ffi::Consumer` value instead:
 
@@ -118,11 +122,25 @@ It creates, lists and deletes personal access tokens, and `LoginWithPersonalAcce
 
 ## Readers and recovery
 
-`Reader` reads batches from explicit partitions or a group assignment. `StandaloneConsumer` and `GroupConsumer` yield individual messages. Call `Close` before destruction. Manual commits are the default, and reader waits default to five seconds.
+`Reader` reads batches from explicit partitions or a group assignment. `StandaloneConsumer` and `GroupConsumer` yield
+individual messages. Call `Close` before destruction; concurrent `Close` calls wait for admitted commits and marks,
+offset rewinds and group leave before returning. Manual commits are the default, and reader waits default to five
+seconds. Under `CommitPolicy::OnRead`, a timed-out `Next` stops new reads until the next call and cancels parked
+committing reads on binary transports; over HTTP there is no server-side cancel frame, so an already-sent request can
+still advance the stored offset and deliver its late batch on a later read.
 
-`IggyException::OperationId()` identifies retained uncertain operations. `ResolveOperation` retries a mutation with its retained identity, without returning the original payload. `AbandonOperation` frees local state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition progress until a definitive late binary reply settles it or abandonment.
+`IggyException::OperationId()` identifies retained uncertain operations on raw client writes such as
+`StoreConsumerOffset`. When a reader or consumer abandons an uncertain offset write, it throws
+`transient_not_committed` without a dead operation ID so a later commit can proceed. `ResolveOperation` retries a
+retained mutation with its original identity, without returning the original payload. `AbandonOperation` frees local
+state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition
+progress until a definitive late binary reply settles it or abandonment.
 
-`IggyException::Code()` and `Kind()` identify errors returned by the Rust SDK. `StartPollMessages()` returns a `PendingPoll` whose `Wait()` reports the result or throws the poll's error. `GetMetadataChanges()` follows the metadata log, and `SendBinaryRequestToReplica()` targets a node for supported non-replicated commands.
+`IggyException::Code()` and `Kind()` identify errors returned by the Rust SDK. `StartPollMessages()` returns a
+`PendingPoll` whose `Wait()` reports the result or throws the poll's error. `Cancel()` cancels unsent committing polls
+before dispatch and sends a server-side cancel frame on binary transports while keeping any completed batch,
+independent error or in-flight committing reply available to one `Wait()`. `GetMetadataChanges()` follows the metadata
+log, and `SendBinaryRequestToReplica()` targets a node for supported non-replicated commands.
 
 ## Geo topics and their shadow topics
 

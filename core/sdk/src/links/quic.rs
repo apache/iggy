@@ -21,7 +21,10 @@
 //! leaves nothing half read on the connection. The echoed request id must
 //! still match before its result can settle that request.
 
-use crate::links::{Frame, LateReply, Reply, committing_cancelled};
+use crate::links::{
+    Frame, LateReply, Reply, committing_cancel_requested, committing_cancelled,
+    mark_committing_cancelled,
+};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id};
 use bytes::Bytes;
 use futures_util::future::{AbortHandle, Abortable, BoxFuture};
@@ -103,8 +106,24 @@ impl QuicLink {
     ) -> Result<Reply, IggyError> {
         let request = frame.header.request;
         let cancellation = frame.header.deferred_cancellation();
+        let is_committing = cancellation.is_some() && late.is_some();
+        if is_committing && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
         // The send stream lives until the reply is read, as one stream carries both.
-        let (mut send_stream, mut recv_stream) = self.open_streams(request, deadline).await?;
+        let (mut send_stream, mut recv_stream) = tokio::select! {
+            biased;
+            () = committing_cancelled(), if is_committing => {
+                mark_committing_cancelled();
+                return Err(IggyError::TransientNotAccepted);
+            }
+            streams = self.open_streams(request, deadline) => streams?,
+        };
+        if is_committing && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
         *sent = true;
         self.write_request(&mut send_stream, &frame, deadline)
             .await?;
@@ -144,7 +163,9 @@ impl QuicLink {
                 tokio::select! {
                     biased;
                     read = &mut *reply => return read,
-                    () = committing_cancelled() => {}
+                    () = committing_cancelled() => {
+                        mark_committing_cancelled();
+                    }
                 }
                 // The server answers the request once more on its own stream, which settles it.
                 if let Some(cancel_header) = pending_cancel.take()
@@ -653,6 +674,37 @@ mod tests {
         assert_eq!(cancel.reserved, CANCEL_DEFERRED_REQUEST_CODE.to_le_bytes());
         assert_eq!((cancel.request, cancel.session), (1, BOUND_SESSION));
         assert_eq!(replied.unwrap().body[..], *b"cancelled");
+    }
+
+    #[tokio::test]
+    async fn given_a_committing_quic_request_cancelled_before_dispatch_should_not_open_or_write_a_stream()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let late: LateReply = Box::new(|_| panic!("unsent cancelled request must not invoke late"));
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut left = false;
+
+        let result = crate::links::with_committing_cancel(
+            cancel_rx,
+            Arc::clone(&triggered),
+            link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late)),
+        )
+        .await;
+        drop(cancel_tx);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left, "request must not be marked sent");
+        assert!(triggered.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(50), peer.read_request())
+                .await
+                .is_err(),
+            "no QUIC stream may reach the server after pre-dispatch cancel"
+        );
     }
 
     #[tokio::test]

@@ -646,10 +646,7 @@ async fn given_a_lost_seek_reply_when_the_assignment_has_returned_should_not_cre
             .seek(PARTITION, PollingStrategy::offset(SEEK_OFFSET)),
         reassign
     );
-    assert!(
-        matches!(result, Err(IggyError::OperationUncertain(_))),
-        "{result:?}"
-    );
+    assert_eq!(result, Err(IggyError::TransientNotCommitted));
     let generation = progress.generation(PARTITION).unwrap();
     progress.lose_owners();
     let token = progress.owner_verify_token(PARTITION).unwrap();
@@ -796,7 +793,7 @@ async fn given_a_lost_seek_reply_before_delivery_when_another_member_advanced_sh
         .reader
         .seek(PARTITION, PollingStrategy::offset(TARGET))
         .await;
-    assert!(matches!(sought, Err(IggyError::OperationUncertain(_))));
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
 
     cluster.install_owner(CURRENT_OWNER);
     fed.reader.close().await.unwrap();
@@ -848,10 +845,10 @@ async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expi
         .expect(
             "flush_until must finish by the drain deadline without waiting for the stalled lookup",
         );
-    assert_eq!(result, Err(IggyError::OperationUncertain(op)));
+    assert_eq!(result, Err(IggyError::TransientNotCommitted));
     assert!(
         !client_lock.read().await.retains_operation(op).await,
-        "expired retry lookup must return OperationUncertain so abandon_unknown frees the lane"
+        "expired retry lookup must abandon the uncertain store and free the lane"
     );
     cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
 }
@@ -1253,12 +1250,12 @@ async fn given_a_lost_seek_and_a_trimmed_poll_when_closing_should_report_the_amb
         STORE_CONSUMER_OFFSET_CODE,
         [Answer::Silence],
     );
-    assert!(matches!(
+    assert_eq!(
         fed.reader
             .seek(PARTITION, PollingStrategy::offset(20))
             .await,
-        Err(IggyError::OperationUncertain(_))
-    ));
+        Err(IggyError::TransientNotCommitted)
+    );
     fed.progress().record_uncertain_read(PARTITION, 5..=6, 73);
     cluster.install_owner(CURRENT_OWNER);
     assert_eq!(
@@ -1287,4 +1284,178 @@ async fn given_a_new_owner_batch_when_rewind_fails_should_never_store_the_older_
     let result = fed.progress().rewind(vec![batch], Some(&[PARTITION])).await;
     assert_eq!(result, Err(IggyError::Unauthorized));
     assert_eq!(stored_offsets(&cluster), [11]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_automatic_store_in_progress_when_manual_commit_has_caller_deadline_should_expire_without_a_second_store()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(
+        standalone_on(client, [PARTITION]).options(auto(None, CommitAfter::Delivery)),
+    );
+    fed.reader
+        .count(fed.checkpoint(PARTITION, LOWER_OFFSET, CONTEXT), 1, true);
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let auto_progress = Arc::clone(&fed.reader.shared.progress);
+    let auto_flush = tokio::spawn(async move { auto_progress.flush_counted().await });
+    eventually("automatic store sent", || {
+        cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+    })
+    .await;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let higher = fed.checkpoint(PARTITION, DELIVERED_OFFSET, CONTEXT);
+    let result = iggy_common::with_binary_deadline(deadline, fed.reader.commit(higher)).await;
+
+    assert_eq!(result, Err(IggyError::TransientNotAccepted));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(2),
+        "manual commit must expire at the caller deadline while waiting on the partition lock"
+    );
+    assert_eq!(
+        cluster.count(STORE_CONSUMER_OFFSET_CODE),
+        1,
+        "no second store may go out while the automatic store holds the partition lock"
+    );
+
+    cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    auto_flush.await.unwrap().unwrap();
+    assert_eq!(stored_offsets(&cluster), [LOWER_OFFSET]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_standalone_http_on_read_reader_when_timestamp_seek_stalls_under_caller_deadline_should_return_transient_not_accepted()
+ {
+    let server = ScriptedServer::start(vec![HttpReply::stall()]).await;
+    let mut fed = FedReader::new(
+        committing(builder_with(
+            ClientWrapper::Http(server.client()),
+            consumer(),
+            None,
+        ))
+        .partitions([PARTITION]),
+    );
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let result = iggy_common::with_binary_deadline(deadline, async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        fed.reader
+            .seek(PARTITION, PollingStrategy::timestamp(1.into()))
+            .await
+    })
+    .await;
+
+    assert_eq!(result, Err(IggyError::TransientNotAccepted));
+    assert!(
+        started.elapsed() <= Duration::from_secs(2) + Duration::from_millis(50),
+        "HTTP timestamp probe must use only the remaining caller budget, elapsed={:?}",
+        started.elapsed()
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].line.starts_with("GET "),
+        "no offset write may be sent after a timed-out timestamp probe: {requests:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stalled_http_offset_write_under_caller_deadline_should_fail_transient_not_committed_without_retry()
+ {
+    let server = ScriptedServer::start(vec![HttpReply::stall()]).await;
+    let fed = FedReader::new(
+        builder_with(ClientWrapper::Http(server.client()), consumer(), None)
+            .partitions([PARTITION]),
+    );
+    let checkpoint = fed.checkpoint(PARTITION, DELIVERED_OFFSET, CONTEXT);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+
+    let result = iggy_common::with_binary_deadline(deadline, fed.reader.commit(checkpoint)).await;
+
+    assert_eq!(result, Err(IggyError::TransientNotCommitted));
+    assert!(
+        started.elapsed() <= Duration::from_secs(2) + Duration::from_millis(50),
+        "HTTP offset write must end at the caller deadline, elapsed={:?}",
+        started.elapsed()
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "a stalled HTTP PUT must not send a second request: {requests:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_lifecycle_busy_http_offset_writes_under_caller_deadline_should_stop_at_caller_deadline()
+ {
+    let replies = (0..20)
+        .map(|_| HttpReply::error(503, &IggyError::LifecycleBusy))
+        .collect();
+    let server = ScriptedServer::start(replies).await;
+    let fed = FedReader::new(
+        builder_with(ClientWrapper::Http(server.client()), consumer(), None)
+            .partitions([PARTITION]),
+    );
+    let checkpoint = fed.checkpoint(PARTITION, DELIVERED_OFFSET, CONTEXT);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(500);
+
+    let result = iggy_common::with_binary_deadline(deadline, fed.reader.commit(checkpoint)).await;
+
+    assert_eq!(result, Err(IggyError::LifecycleBusy));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "LifecycleBusy retries must stop by the caller deadline, elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(!server.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_reader_commit_vs_raw_client_store_should_abandon_only_reader_operation()
+{
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(standalone_on(client, [PARTITION]));
+    cluster.script(
+        &endpoint(PRIMARY),
+        STORE_CONSUMER_OFFSET_CODE,
+        [Answer::Silence],
+    );
+    let checkpoint = fed.checkpoint(PARTITION, DELIVERED_OFFSET, CONTEXT);
+    let reader_result = fed.reader.commit(checkpoint).await;
+    assert_eq!(
+        reader_result,
+        Err(IggyError::TransientNotCommitted),
+        "reader commit must abandon its uncertain operation and return TransientNotCommitted"
+    );
+
+    // A later commit on the same partition must go out immediately without LaneBlocked.
+    fed.reader.commit(checkpoint).await.unwrap();
+
+    // In contrast, a raw client-level offset store retains its operation id so the caller can
+    // resolve or abandon it explicitly.
+    cluster.script(
+        &endpoint(PRIMARY),
+        STORE_CONSUMER_OFFSET_CODE,
+        [Answer::Silence],
+    );
+    let raw_client = fed.reader.config.client.read().await;
+    let raw_result = raw_client
+        .store_consumer_offset(
+            &consumer(),
+            &iggy_common::Identifier::numeric(1).unwrap(),
+            &iggy_common::Identifier::numeric(1).unwrap(),
+            Some(PARTITION),
+            DELIVERED_OFFSET + 1,
+        )
+        .await;
+    let Err(IggyError::OperationUncertain(operation_id)) = raw_result else {
+        panic!("raw client offset store must retain its operation id: {raw_result:?}");
+    };
+    assert_ne!(operation_id, 0);
+    raw_client.abandon_operation(operation_id).await.unwrap();
 }
