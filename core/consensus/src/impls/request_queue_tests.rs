@@ -144,6 +144,33 @@ fn given_pending_clients_when_checking_capacity_should_reserve_distinct_unprotec
 }
 
 #[test]
+fn given_retry_slots_when_later_clients_take_them_should_refuse_the_first_past_the_capacity() {
+    const CAPACITY: usize = 3;
+    let mut table = ClientTable::with_mode(CAPACITY, ClientTableMode::PartitionSlice);
+    table.commit_capacity(CAPACITY).unwrap();
+    table.commit_request(1, 1, 1, 1).unwrap();
+    let consensus = VsrConsensus::new(1, 0, 1, METADATA_GROUP, NoopBus, LocalPipeline::new());
+    consensus.with_pipeline_mut(|pipeline| {
+        pipeline
+            .push_request(RequestEntry::new(make_request(2, 1)))
+            .unwrap();
+    });
+
+    let mut slots = consensus.retry_slots(&table);
+
+    assert!(slots.admit(&table, 2), "a queued client holds its slot");
+    assert!(slots.admit(&table, 3), "the last slot");
+    assert!(!slots.admit(&table, 4), "client 3 took the last slot");
+    assert!(slots.admit(&table, 3), "client 3 keeps its slot");
+    assert!(slots.admit(&table, 1), "committed protection is reusable");
+    assert!(slots.admit(&table, message_bus::AUTO_COMMIT_CLIENT_ID));
+    assert!(
+        consensus.has_retry_capacity(&table, 4),
+        "the queues reserve nothing for client 3"
+    );
+}
+
+#[test]
 fn queued_contexts_keep_each_reservation_until_their_own_removal() {
     let consumer_id = 7;
     let client_id = 1;

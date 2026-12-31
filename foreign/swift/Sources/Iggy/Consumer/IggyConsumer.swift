@@ -413,7 +413,9 @@ public actor IggyConsumer: AsyncSequence {
     /// checkpoint of an older generation of its partition stores nothing.
     /// For a consumer group, throws ``IggyErrorCode/consumerGroupPartitionNotOwned``
     /// under both ``CommitPolicy/manual`` and ``CommitPolicy/auto(_:)`` if
-    /// another group member already advanced the partition's stored offset.
+    /// another group member already advanced the partition's stored offset, or
+    /// if a new session starts during the commit. After a new session the
+    /// caller can commit the checkpoint again.
     /// Throws ``IggyErrorCode/invalidCommand`` under ``CommitPolicy/onRead``
     /// and once ``shutdown()`` has drained running handlers.
     public func commit(_ checkpoint: Checkpoint) async throws {
@@ -436,7 +438,9 @@ public actor IggyConsumer: AsyncSequence {
 
     /// Sets where `partitionID` reads next, as
     /// ``PartitionReader/seek(partitionID:to:)`` does, and drops its messages
-    /// not handed over yet. A seek back hands the messages over again.
+    /// not handed over yet. A seek back hands the messages over again. A seek
+    /// to `.next` keeps the messages that the server stored for this consumer
+    /// before another group member advanced the stored offset.
     public func seek(partitionID: UInt32, to start: PollingStrategy) async throws {
         let sought = try await requireReader().seekPartition(partitionID: partitionID, to: start)
         if let buffered = buffer, buffered.partitionID == partitionID, (buffered.stamp?.generation ?? 0) < sought {

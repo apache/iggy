@@ -75,8 +75,8 @@ use server_common::sharding::IggyNamespace;
 use super::task::{TopicKey, TopicMembers, TopicPull};
 use super::tests::record;
 use super::{
-    Handover, HandoverOutcome, LinkPullSettings, LinkedLogView, LinkedLogs, LinkedShadowPartition,
-    PeerBucket, PullState,
+    BucketFence, Handover, HandoverOutcome, LinkPullSettings, LinkedLogView, LinkedLogs,
+    LinkedShadowPartition, PeerBucket, PullState,
 };
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{
@@ -151,6 +151,7 @@ impl LinkedLogs for Shadow {
         _: IggyNamespace,
         _: u64,
         handovers: Vec<Handover>,
+        _: Option<BucketFence>,
     ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>> {
         if let Some(last) = handovers.last() {
             self.next.set(last.batch.end_offset());
@@ -322,6 +323,7 @@ fn shadow_at(addresses: SharedLinkAddresses) -> Shadow {
         status: link_status.clone(),
         store_status: None,
         accepted_successor: None,
+        recovery_only: false,
     };
     Shadow {
         links: Rc::new(PeerLinks::new(vec![entry], ShardMetrics::for_shard())),

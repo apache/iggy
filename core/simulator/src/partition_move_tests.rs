@@ -1038,12 +1038,7 @@ impl Moving {
             .borrow();
         let bytes = stores.get(&self.namespace)?.1.read_latest_sync()?;
         let state = VsrState::try_from(bytes.as_slice()).ok()?;
-        Some(
-            state
-                .configuration
-                .as_deref()
-                .map_or(0, |recorded| u64::from(recorded.configuration.epoch())),
-        )
+        Some(u64::from(state.configuration_epoch()))
     }
 
     fn incoming(&self) -> Vec<u8> {

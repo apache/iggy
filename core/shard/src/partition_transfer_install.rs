@@ -1160,6 +1160,9 @@ where
             partition_io_wait_depth = self.partition_io.wait_depth(),
             "partition transfer pulled every artifact"
         );
+        // The installed history can start below the start this voter
+        // reported, so the report goes before the install can.
+        self.retract_retention_start(IggyNamespace::from_raw(namespace), partition);
         let commit_op = session.commit_op;
         let peer = session.peer;
         let Some((offsets_bytes, chain_bytes, staged)) =

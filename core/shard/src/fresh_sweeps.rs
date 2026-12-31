@@ -42,8 +42,10 @@
 //!
 //! A shard answers that it cannot tell while a placing partition that is
 //! still committed may be missing batches its group holds: one outside
-//! normal status, one a state transfer is replacing or waits to replace,
-//! one fenced for a rebuild, and one this shard should hold and does not.
+//! normal status, one recovering its storage after a restart, one whose
+//! journal has yet to prove the log of the view it took, a learner, one a
+//! state transfer is replacing or waits to replace, one fenced for a
+//! rebuild, and one this shard should hold and does not.
 //! The sweep then deletes nothing, and the first shard reports it held until
 //! a sweep settles. A partition whose delete committed holds no sweep back.
 //!
@@ -637,7 +639,7 @@ where
         let (settled, unnamed) = {
             let mut states = sweeps.state.borrow_mut();
             let state = states.entry(replica).or_default();
-            let settled = state.settle(listing, in_use, monotonic_now, sweeps.grace);
+            let settled = state.settle(listing, in_use, &mut floors, monotonic_now, sweeps.grace);
             state.remember_coverage(&settled.due, &mut floors);
             (settled, states.values().map(FreshSweep::len).sum())
         };
@@ -727,10 +729,11 @@ where
             failed: finished.objects.clone(),
             ..FreshDeleted::default()
         });
+        let left: BTreeSet<u128> = failed.iter().chain(&kept).copied().collect();
         let deleted: Vec<u128> = finished
             .objects
             .into_iter()
-            .filter(|object| !failed.contains(object) && !kept.contains(object))
+            .filter(|object| !left.contains(object))
             .collect();
         if !failed.is_empty() {
             tracing::warn!(
@@ -755,7 +758,8 @@ where
             tracing::warn!(
                 shard = self.id,
                 object = format_args!("{object:032x}"),
-                "kept an unreadable fresh object while remote partitions exist; inspect or clean it up once no moved partition needs it"
+                "kept a fresh object whose index the store refuses for good or that does not \
+                 decode; inspect it, and remove it once no partition needs its batches or proofs"
             );
         }
         self.metrics.record_fresh_objects_deleted(deleted.len());

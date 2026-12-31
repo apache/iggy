@@ -39,7 +39,11 @@ async fn given_every_replica_restarted_after_the_tiering_update_before_its_first
         let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, replica_id)).await;
         let mut partition = partition.expect("the copy loads");
 
-        assert_eq!(chain, ChainRecovery::Kept, "replica {replica_id}");
+        assert_eq!(
+            chain,
+            ChainRecovery::Started { skipped: None },
+            "replica {replica_id}"
+        );
         assert_serves_without_its_trim_point(&directory, &partition);
         partition.note_committed_truncation(Some(1));
         assert_eq!(partition.withheld_trim_point(), None);

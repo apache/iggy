@@ -683,9 +683,10 @@ async fn write_replacement<S: DurableStorage>(
     create_parent_dir_with_storage(storage, path).await?;
 
     // Keep the previous cursor intact until the complete replacement exists.
-    // A failed write after truncation otherwise turns a valid cursor into a torn
-    // file that boot discards. The fixed sibling is safe because writes to one
-    // consumer key are serialized by the partition pump.
+    // A failed write after truncation otherwise turns a valid cursor into a
+    // torn file, which boot keeps while it strands its key. The fixed sibling
+    // is safe because writes to one consumer key are serialized by the
+    // partition pump.
     let temporary = replacement_path(path);
     // The replacement is a fresh inode, so its record allocates a block. Renamed
     // over an existing file, it takes the place of the block the rename frees,
@@ -748,7 +749,7 @@ pub(crate) struct PersistedOffset {
 /// [`persist_offset`] and skip covered offsets without reading.
 ///
 /// A file that fails its checksum folds as absent and is overwritten. Its value is
-/// untrusted and the boot loader already discarded it, so nothing is preserved by
+/// untrusted and the boot loader already stranded its key, so nothing is preserved by
 /// refusing, and refusing is not survivable: the caller reads a failed commit as
 /// divergence and aborts the shard, and the key is cold on every boot, so one damaged
 /// file aborts every boot. Redelivery is within at-least-once.
@@ -789,7 +790,7 @@ pub(crate) async fn read_offset_max(
 }
 
 /// Read whatever a consumer-offset file holds. `None` only when absent; a short file
-/// reports [`OffsetRecord::Torn`] and the caller folds it as the boot loader does.
+/// reports [`OffsetRecord::Torn`] and the caller folds it as absent.
 ///
 /// Real I/O errors propagate: unlike a failed checksum, an unreadable file may still
 /// hold an intact cursor, and folding it as absent would rewind the consumer.

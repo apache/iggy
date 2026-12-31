@@ -22,6 +22,7 @@ use super::segment_chain::{PREFIX, tiered_partition};
 use super::segment_upload::Recording;
 use super::*;
 use crate::orphan_sweep_job::read_claim;
+use crate::segment_chain::{Chain, ChainRecord, HEADER_SIZE, RECORD_SIZE};
 use crate::{
     ClaimStamp, DeletedIncarnations, ExecutorDeleter, INCARNATION_DELETE_RETRY, IncarnationSettled,
     MAX_QUEUED_INCARNATIONS, MAX_QUEUED_ORPHANS, ObjectDeleteDone, ObjectDeleteWork, ObjectDeleter,
@@ -39,6 +40,8 @@ use iggy_object_store::{
     SegmentMetadata, SegmentObject, TierJobClass, UserMetadata,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+mod kept_segments;
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
 /// `(start offset, end offset)`. The active segment starts at offset 4.
@@ -93,6 +96,8 @@ pub(super) struct Faulty {
     pub(super) lists_fail: Cell<bool>,
     /// Whether every HEAD fails.
     heads_fail: Cell<bool>,
+    /// The keys whose HEAD fails.
+    failing_heads: RefCell<BTreeSet<String>>,
     /// The moment a HEAD gives the identity object, in place of its own.
     identity_moved_to: Cell<Option<std::time::SystemTime>>,
     head_calls: RefCell<Vec<String>>,
@@ -141,7 +146,7 @@ impl ObjectStore for Faulty {
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
         self.head_calls.borrow_mut().push(key.to_owned());
-        if self.heads_fail.get() {
+        if self.heads_fail.get() || self.failing_heads.borrow().contains(key) {
             return Err(ObjectStoreError::Unavailable("503".to_owned()));
         }
         let result = self.inner.head(key).await;
@@ -333,7 +338,7 @@ async fn upload_sealed(partition: &mut IggyPartition<IggyMessageBus>, store: &Fa
 }
 
 /// Upload the same records with a wider segment boundary on the other replica.
-async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
+pub(super) async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
     let (_directory, other) = Box::pin(wider_partition(records)).await;
     let upload = other.next_segment_upload().unwrap();
     upload_segment(store, &layout(), &upload).await.unwrap();
@@ -365,7 +370,7 @@ pub(super) fn after(moment: IggyTimestamp, micros: u64) -> IggyTimestamp {
     IggyTimestamp::from(moment.as_micros() + micros)
 }
 
-fn grace() -> u64 {
+pub(super) fn grace() -> u64 {
     u64::try_from(RETIRED_OBJECT_GRACE.as_micros()).unwrap()
 }
 
@@ -406,6 +411,8 @@ fn sweep_of(partition: &IggyPartition<IggyMessageBus>, committed_up_to: u64) -> 
         bound: partition
             .object_delete_bound(Some(committed_up_to))
             .unwrap(),
+        keep_up_to: partition.chain_trim_point().unwrap(),
+        from: 0,
     }
 }
 
@@ -418,11 +425,17 @@ fn swept_of(segments: &[(u64, u64)]) -> SweptObjects {
             .map(|(start_offset, _)| *start_offset)
             .collect(),
         end_offsets: segments.iter().copied().collect(),
+        unread_from: None,
     }
 }
 
 fn queued(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
     partition.object_deletes.retired.start_offsets()
+}
+
+/// The segments the listing kept for the bound to pass them.
+fn kept(partition: &IggyPartition<IggyMessageBus>) -> Vec<u64> {
+    partition.object_deletes.kept.start_offsets()
 }
 
 /// Make the replica the primary of a later view, as after primacy moved away
@@ -1340,52 +1353,6 @@ async fn given_a_new_primary_when_it_sweeps_should_delete_the_objects_below_both
     assert!(store(&deleter).inner.is_empty());
 }
 
-/// This replica trimmed both segments, but metadata committed the removal of
-/// the first one only.
-#[compio::test]
-async fn given_a_committed_watermark_below_the_trim_point_when_sweeping_should_keep_what_lies_above_it()
- {
-    let (_directory, mut partition, deleter, _swept) =
-        Box::pin(new_primary_after_removals(SEALED[0].1)).await;
-    assert_eq!(queued(&partition), [SEALED[0].0]);
-
-    // A watermark that moved on does not bring the listing back.
-    let later = past_the_grace_period();
-    assert_eq!(
-        pass(&mut partition, &deleter, later, SEALED[1].1).await,
-        Some(delete_of(&[SEALED[0].0], SEALED[1].1))
-    );
-    assert_eq!(
-        pass(&mut partition, &deleter, later, SEALED[1].1).await,
-        None
-    );
-    assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
-}
-
-/// The second segment left this replica's list without a trim, as when its
-/// front moved for another reason than its own retention.
-#[compio::test]
-async fn given_an_object_below_the_front_and_above_the_trim_point_when_sweeping_should_keep_it() {
-    let (_directory, mut partition) =
-        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
-    let deleter = deleter();
-    upload_sealed(&mut partition, store(&deleter)).await;
-    truncate(&mut partition, SEALED[0].1).await;
-    partition.log.retire_front().unwrap();
-    assert_eq!(partition.log.segments()[0].start_offset, SEALED[1].1 + 1);
-    regain_primacy(&mut partition);
-
-    let committed = SEALED[1].1;
-    assert_eq!(
-        pass(&mut partition, &deleter, IggyTimestamp::now(), committed).await,
-        Some(sweep_of(&partition, committed))
-    );
-    assert_eq!(queued(&partition), [SEALED[0].0]);
-    let later = past_the_grace_period();
-    pass(&mut partition, &deleter, later, committed).await;
-    assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
-}
-
 #[compio::test]
 async fn given_no_committed_watermark_or_no_trim_point_when_a_pass_runs_should_start_no_job() {
     let (_directory, mut partition) =
@@ -1486,12 +1453,19 @@ async fn given_an_object_that_records_an_end_at_the_bound_when_a_primary_sweeps_
         Some(delete_of(&[SEALED[0].0], SEALED[0].1))
     );
 
-    assert_eq!(store(&deleter).inner.keys(), [second]);
-    // The second segment can end above the watermark, so nothing asked it.
+    assert_eq!(store(&deleter).inner.keys(), std::slice::from_ref(&second));
+    // The second segment can end above the watermark, so the sweep reads it
+    // only to keep it until the watermark passes it.
     assert_eq!(
         store(&deleter).head_calls.take(),
-        [first.clone(), keys_of(SEALED[0].0)[0].clone(), first]
+        [
+            first.clone(),
+            second,
+            keys_of(SEALED[0].0)[0].clone(),
+            first
+        ]
     );
+    assert_eq!(kept(&partition), [SEALED[1].0]);
 }
 
 /// Two primaries that sealed at different offsets: the object at the first
@@ -1517,8 +1491,8 @@ async fn given_an_object_that_records_an_end_above_the_bound_when_a_primary_swee
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [wide.clone(), next]);
-    assert_eq!(store(&deleter).head_calls.take(), [wide]);
+    assert_eq!(store(&deleter).inner.keys(), [wide.clone(), next.clone()]);
+    assert_eq!(store(&deleter).head_calls.take(), [wide, next]);
     assert!(store(&deleter).delete_calls.borrow().is_empty());
 }
 
@@ -1537,8 +1511,8 @@ async fn given_an_object_that_records_another_start_than_its_key_when_a_primary_
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [stray.clone(), next]);
-    assert_eq!(store(&deleter).head_calls.take(), [stray]);
+    assert_eq!(store(&deleter).inner.keys(), [stray.clone(), next.clone()]);
+    assert_eq!(store(&deleter).head_calls.take(), [stray, next]);
 }
 
 #[compio::test]
@@ -1557,8 +1531,8 @@ async fn given_a_log_object_without_decodable_metadata_when_a_primary_sweeps_sho
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [bare.clone(), next]);
-    assert_eq!(store(&deleter).head_calls.take(), [bare]);
+    assert_eq!(store(&deleter).inner.keys(), [bare.clone(), next.clone()]);
+    assert_eq!(store(&deleter).head_calls.take(), [bare, next]);
 }
 
 #[compio::test]
@@ -1577,7 +1551,7 @@ async fn given_an_index_without_its_log_when_a_primary_sweeps_should_keep_it_and
     assert_eq!(sweep_then_delete(&mut partition, &deleter).await, None);
 
     assert!(
-        partition.object_deletes.swept,
+        partition.object_deletes.swept(),
         "a missing object is an answer"
     );
     assert_eq!(queued(&partition), [0_u64; 0]);
@@ -1585,7 +1559,8 @@ async fn given_an_index_without_its_log_when_a_primary_sweeps_should_keep_it_and
         store(&deleter).head_calls.take(),
         [
             key_of(PREFIX, SEALED[0].0, SegmentObject::Log),
-            index.clone()
+            index.clone(),
+            next.clone(),
         ]
     );
     assert_eq!(store(&deleter).inner.keys(), [index, next]);
@@ -1654,7 +1629,7 @@ async fn given_a_head_that_fails_when_a_primary_sweeps_should_delete_nothing_and
         pass(&mut partition, &deleter, now, committed).await,
         Some(sweep_of(&partition, committed))
     );
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert_eq!(
         store(&deleter).inner.keys(),
@@ -1859,7 +1834,7 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
             .begin_object_delete(now, Some(committed))
             .is_none()
     );
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
 
     // The next view's primary is another replica.
     let view = partition.consensus.view() + 1;
@@ -1908,7 +1883,7 @@ async fn given_a_listing_that_ends_after_primacy_moved_when_it_finishes_should_q
     partition.finish_object_delete(job.id, listed, now);
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
 }
 
 /// Primacy moved away and came back with no pass in between, so nothing
@@ -1932,7 +1907,61 @@ async fn given_a_listing_of_an_earlier_view_when_it_finishes_should_queue_nothin
     );
 
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert!(!partition.object_deletes.swept);
+    assert!(!partition.object_deletes.swept());
+}
+
+/// A replica listed as the primary of a view, lost the primacy, and leads
+/// the next configuration from the same view number. A segment removed in
+/// between was not queued, since a backup queues nothing, so only a new
+/// listing finds its objects.
+#[compio::test]
+async fn given_a_new_configuration_at_the_view_of_the_listing_when_a_pass_runs_should_list_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = test_partition_on_shared_bus(3);
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    let records = vec![ChainRecord::TrimPoint(SEALED[0].1)];
+    partition
+        .adopt_segment_chain(&Chain {
+            prefix: PREFIX,
+            valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+            records,
+            torn_tail: false,
+        })
+        .unwrap();
+    let committed = Some(SEALED[0].1);
+    let now = IggyTimestamp::now();
+    let (job, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    assert!(matches!(job.work, ObjectDeleteWork::Sweep { .. }));
+    partition.finish_object_delete(
+        job.id,
+        Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
+        now,
+    );
+    assert!(partition.begin_object_delete(now, committed).is_none());
+
+    let listed_in = partition.consensus().view();
+    partition.consensus.set_view(listed_in + 1);
+    assert!(!partition.consensus().is_primary());
+    let next = consensus::GroupConfiguration::new(
+        1.into(),
+        consensus::ReplicaSet::new(&[0, 1, 2]).unwrap(),
+        &[1_u128.into(), 2_u128.into(), 3_u128.into()],
+    )
+    .unwrap();
+    partition
+        .consensus()
+        .enter_configuration_in_place(next, listed_in)
+        .unwrap();
+    assert_eq!(partition.consensus().view(), listed_in);
+    assert!(partition.deletes_objects());
+
+    let work = partition
+        .begin_object_delete(now, committed)
+        .map(|(job, _scope)| job.work);
+    assert!(
+        matches!(work, Some(ObjectDeleteWork::Sweep { .. })),
+        "{work:?}"
+    );
 }
 
 #[compio::test]

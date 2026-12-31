@@ -645,7 +645,11 @@ final class PollRouter: Sendable {
     ///
     /// `deadline` is checked between attempts and caps each exchange. A
     /// request still refused at the deadline fails with the refusal,
-    /// `transientNotAccepted`. `lineage` is the one the call started under:
+    /// `transientNotAccepted`. No attempt of a fetch, and no retry of a
+    /// deferred poll, starts once less than its reply margin is left, as
+    /// `attempt_deadline` in the Rust SDK. After a refusal, a lost route lookup
+    /// does not hide it: the request goes again while the client can recover.
+    /// `lineage` is the one the call started under:
     /// once the caller signed in or out since, the request fails with
     /// `unauthenticated`, as nothing of the call goes out under a session the
     /// caller opened after the call started.
@@ -689,10 +693,11 @@ final class PollRouter: Sendable {
             _ = try await control(.ping, [], lineage: lineage, coordinator: coordinator, deadline: deadline)
         }
         let request = Request(code: code, body: body, key: key, lineage: lineage, deadline: deadline)
+        let retryDeadline = body.isDeferred ? deadline - .microseconds(DeferredPollOptions.replyMarginMicroseconds) : deadline
         var backoff = Backoff()
         var replay = Replay()
-        var refusal = IggyError(.transientNotAccepted, context: "the budget ran out before command \(code.rawValue) was sent")
-        while clock.now < deadline {
+        var refusal: IggyError?
+        while clock.now < (code == .fetchMessages || refusal != nil ? retryDeadline : deadline) {
             if let ended = await coordinator.callRefusal(lineage, code: code.rawValue) {
                 throw replay.outcome.observe(ended)
             }
@@ -713,7 +718,12 @@ final class PollRouter: Sendable {
                 if body.repeats, error.code == .transientNotCommitted {
                     replay = Replay()
                     refusal = error
-                    try await backoff.pause(after: refusal, before: deadline)
+                    try await backoff.pause(after: error, before: retryDeadline)
+                    continue
+                }
+                if let refusal, !replay.outcome.isUncertain, error.isConnectionLoss, error.code != .staleClient, await coordinator.canRecover {
+                    // An exchange that lost its connection is graded or uncertain, so this was a lookup before it.
+                    try await backoff.pause(after: refusal, before: retryDeadline)
                     continue
                 }
                 let reconnects =
@@ -722,17 +732,18 @@ final class PollRouter: Sendable {
                 guard error.code == .transientNotAccepted || error.code == .deferredPollCapacityExceeded || reconnects else {
                     throw replay.outcome.observe(error)
                 }
-                refusal = replay.outcome.observe(error)
+                let refused = replay.outcome.observe(error)
+                refusal = refused
                 if !replay.outcome.isUncertain {
                     if let frame = replay.frame {
                         body.recycle(frame.buffer)
                     }
                     replay.frame = nil
                 }
-                try await backoff.pause(after: refusal, before: deadline)
+                try await backoff.pause(after: refused, before: retryDeadline)
             }
         }
-        throw refusal
+        throw refusal ?? IggyError(.transientNotAccepted, context: "the budget ran out before command \(code.rawValue) was sent")
     }
 
     /// The route context and partition count of `key` for a send, and the
