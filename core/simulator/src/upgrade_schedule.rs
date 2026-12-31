@@ -60,6 +60,7 @@ mod controller;
 mod evidence;
 mod journal_store;
 mod restart;
+mod stop_evidence;
 mod transfer;
 mod trim;
 

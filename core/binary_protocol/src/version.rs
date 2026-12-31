@@ -134,9 +134,24 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
 /// Version 0.12.7 carries signed preparation, expiry and producer history.
-pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// Version 0.12.8 carries the link generation in `owner_generation` of a
+/// `StoreConsumerOffset` of an external group, with the full revision of the
+/// shadow partition after the body, and adds `GetPartitionEnd` (406), which
+/// only a peer cluster's link sends. A `CreateConsumerGroup`
+/// (602) of a link group may end with the revision of its topic. An earlier
+/// server would commit it unchecked, so a link sends it only to a node
+/// bound at 0.12.8 or later.
+pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
+
+/// First client protocol that reads the link generation of a store.
+///
+/// A `StoreConsumerOffset` of an external group may name a link generation in
+/// `owner_generation` and end with the revision of the shadow partition. An
+/// earlier server refuses such a store unless the field is zero, and ignores
+/// what follows the body.
+pub const LINK_GENERATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 8);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
@@ -332,7 +347,29 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 ///
 /// Revision 32 combines the edge.17 revision 28 geo position changes with
 /// revision 31's sealed prepares, truncation and expiry transfer formats.
-pub const REPLICA_WIRE_REVISION: u32 = 32;
+///
+/// Revision 33 branches from revision 32. It adds partition command kind 17 for
+/// machine 9, which commits how far a `geo_link` partition that a peer holds
+/// may remove segments. The machine's trim point is part of the partition's
+/// state machine snapshot, so checkpoints and state transfers carry it. Revision 33 also keeps the
+/// link generation that a `StoreConsumerOffset` of an external group names
+/// in `owner_generation`, with the full revision after the body. A partition
+/// refuses a store that names a lower generation than the one that stored
+/// the offset, ordered by the revision and then the view, and an apply
+/// leaves such a store without effect. The offset file of such a group holds
+/// the revision and the view after the offset record, and partition offsets
+/// artifact version 18 carries both in a checkpoint or a state transfer, with
+/// the append reservation of versions 13 and 14 when an offer has one.
+/// Versions 15, 16 and 17 may wrap version 18. Earlier revisions cannot apply kind 17,
+/// refuse a snapshot that holds machine 9, refuse a store that names a
+/// generation, apply one without the check and read no version 18. An
+/// offset of `u64::MAX` that a peer's link group stores holds every offset
+/// of the partition, which earlier revisions take for a hold of nothing.
+/// A `CreateConsumerGroup` that names a topic revision commits
+/// `HistoryUnavailable` on a topic of another incarnation, where a server
+/// before client protocol 0.12.8 creates the group. Revisions 32 and 33
+/// refuse replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 33;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
@@ -527,7 +564,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 9)));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 use super::replication::PrepareSource;
 use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
-    committed_reply_body, segment_holding,
+    commits::link_store_revision, committed_reply_body, segment_holding,
 };
 use crate::journal::MessageLookup;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
@@ -341,12 +341,14 @@ where
                 kind,
                 consumer_id,
                 offset,
+                link_revision,
             } => {
                 self.apply_consumer_offset_no_ack(
                     request_header,
                     kind,
                     consumer_id,
                     offset,
+                    link_revision,
                     reply.take(),
                 )
                 .await;
@@ -1367,14 +1369,14 @@ where
             _ => message,
         };
         if let Some((kind, consumer_id, _, _)) = consumer_offset
-            && !self.matches_consumer_owner(
+            && (!self.matches_consumer_owner(
                 kind,
                 consumer_id,
                 message.header().client,
                 message.header().session,
                 message.header().owner_generation,
                 message.header().operation,
-            )
+            ) || self.is_stale_link_store(kind, consumer_id, &message))
         {
             Self::send_partition_deny_or_log(
                 consensus,
@@ -1542,11 +1544,13 @@ where
         if let Some((kind, consumer_id, offset)) =
             self.local_no_ack_offset(message.header().operation, consumer_offset)
         {
+            let header = message.header();
             ControlFlow::Continue(Disposition::NoAck {
-                request_header: Box::new(*message.header()),
+                request_header: Box::new(*header),
                 kind,
                 consumer_id,
                 offset,
+                link_revision: link_store_revision(header.operation, kind, message.body()),
             })
         } else {
             let order = match self.next_local_request_order() {
@@ -1799,14 +1803,14 @@ where
         )
         .then(|| Self::parse_consumer_offset_request(header.operation, &request.message));
         if let Some(Ok((kind, consumer_id, _, _))) = offset_request
-            && !self.matches_consumer_owner(
+            && (!self.matches_consumer_owner(
                 kind,
                 consumer_id,
                 header.client,
                 header.session,
                 header.owner_generation,
                 header.operation,
-            )
+            ) || self.is_stale_link_store(kind, consumer_id, &request.message))
         {
             return ControlFlow::Break(
                 self.deny_queued_request(

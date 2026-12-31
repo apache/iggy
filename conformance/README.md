@@ -45,7 +45,8 @@ target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --skips c
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
 cannot reach quorum and a two-node cluster on fixed local ports, each with a new data directory and a random root
-password, so no other client can sign in. It builds the agent, runs the corpus with `--disposable` and the skip list,
+password, so no other client can sign in. The leader of the cluster is in rack `zone-leader` and the follower in
+`zone-follower`. It builds the agent, runs the corpus with `--disposable` and the skip list,
 and writes the reports and the server logs to `reports/`. Its header lists the environment variables. Two runs on one
 machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
 Linux or a loopback alias on macOS.
@@ -148,6 +149,7 @@ create_entities:
 | `login` | `root` (the default), `none`, or `{username, password}`. |
 | `node` | `default` (the single node), `no_quorum`, `leader` or `follower`. |
 | `through_proxy` | `true` connects the client through a fault proxy of its own. `check` refuses it with a `node` other than `default`, because a cluster client moves to the addresses that the nodes advertise. |
+| `rack` | The rack of the client. The orchestrator passes it in the `rack` argument of `create`. It needs the `client_rack` capability. |
 
 A call such as `build_reader` creates an entity of another kind. Its `save_result_as` names the new entity.
 
@@ -230,7 +232,8 @@ expect_frames:
       - {request: {$$ref: lost}, outcome: forwarded}
 ```
 
-`commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`. `frames` is a list.
+`commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`. `frames` is a list,
+or an operator on the list, such as `{$$contains: [...]}` when the number of frames depends on timing.
 `client` can be a list, such as `["@leader", "@follower"]`. Its frames then match as one list in the order the proxy
 read them.
 
@@ -406,6 +409,7 @@ not announce:
 | `describe_options`, `metadata_changes`, `connection_info` | `describe_options`, `get_metadata_changes`, `get_connection_info` |
 | `cluster_metadata` | `get_cluster_metadata` |
 | `wire_operation_ids` | None. The SDK uses the request number on the wire as the recovery id of 14006 to 14010, so a test can match the id against a frame `request`. |
+| `client_rack` | None. The agent gives the `rack` of a client entity to the SDK client that it creates. |
 
 ## Canonical results
 
