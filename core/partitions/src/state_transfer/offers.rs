@@ -22,6 +22,7 @@ use super::{
     ServedRepairTail, StoredFront, StoredFrontCheck, TransferPlan, TransferPlanSlot,
     hash_segment_range, validate_consumer_offset_transfer_count,
 };
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
 use crate::read_runtime::yield_between_chunks;
@@ -552,6 +553,7 @@ where
         if self.repair().is_some() {
             return Err(PartitionTransferUnavailable::RepairInProgress);
         }
+        self.check_consumer_offsets_loaded()?;
         // A primary by index over an empty log passes every gate above yet can
         // know nothing: a group whose directory is absent boots through
         // `consensus.init()`, comes up Normal, and an empty group is trivially
@@ -773,6 +775,7 @@ where
                 ),
             });
         }
+        self.check_consumer_offsets_loaded()?;
         offsets.reserved_append_offset = if let Some(offset) = self.checkpoint_append_reservation()
         {
             if self.consensus().replica_count() != 1 {
@@ -823,6 +826,23 @@ where
             chain,
             offsets,
         })
+    }
+
+    /// Refuse to offer a tiered partition while the offset file of a
+    /// consumer or a consumer group did not load. The offsets of an offer
+    /// replace those of the receiver, so it would lose that offset, which
+    /// may be valid on every other replica, and as the primary it would
+    /// delete objects that a peer still reads for it.
+    fn check_consumer_offsets_loaded(&self) -> Result<(), PartitionTransferUnavailable> {
+        if self.is_tiered()
+            && matches!(
+                self.committed_offset_barrier(),
+                ConsumerBarrier::Unknown { .. }
+            )
+        {
+            return Err(PartitionTransferUnavailable::ConsumerOffsetUnloaded);
+        }
+        Ok(())
     }
 
     fn transfer_segment_gaps(&self) -> Result<Vec<SegmentAnchor>, PartitionTransferUnavailable> {

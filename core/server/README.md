@@ -681,7 +681,20 @@ writes it on each run of the message cleaner, when a segment was uploaded or
 removed since the last one. The cluster reads its own manifests back only to
 check a chain file it rebuilds, as the next paragraphs describe, and to fence
 a deposed primary, and never takes a segment from one. The objects of a
-removed segment are deleted only once the manifest no longer lists it.
+removed segment are deleted only once the manifest no longer lists it, and
+only up to the lowest offset a consumer or a consumer group stored on the
+primary. While the offset file of one of them did not load at boot, the
+primary deletes no object, since a peer may keep a segment for that offset.
+Boot keeps such a file, torn or corrupt ones included, until a store or a
+delete of its consumer replaces it, or until the partition retires its
+consumer group. On a partition with peers, a primary that
+holds such a file refuses a delete of that offset, since it has no entry for
+it, so the consumer stores an offset first, or a primary that loaded the file
+accepts the delete. The gauge `partition_consumer_offsets_stranded` counts
+such files. The file of a consumer group that metadata deleted holds nothing
+back once the partition retires that group, and the next boot after a
+checkpoint that holds the retirement removes it. The files of groups managed
+outside the server hold nothing back either.
 
 The manifest names the primary that wrote it: the `cluster_uid` of the
 cluster and the view of the partition's consensus group. A primary replaces
@@ -711,6 +724,20 @@ record is gone, as on a disk restored from before it was written.
   record covers exactly the last offset of a full WAL checkpoint and the
   recovered WAL tail ends at that checkpoint. Otherwise it refuses the
   partition. The store alone cannot account for every acknowledged message.
+- A consumer or a consumer group stored an offset below the truncation that
+  metadata committed, the first `.log` starts above the offset after it, and
+  the partition has a tiered floor or an `.index` or `.anchor` left without
+  its `.log`: retention kept the segments that end above that offset, and
+  only the chain recorded which of them left the disk. Without such a trace
+  nothing left the disk, and the chain recorded none of them. An offset file
+  that did not load counts as an offset below every `.log`. A replicated partition sets its
+  files aside and rejoins by state transfer from a peer that kept its chain.
+  It is not judged again while it waits for that transfer, so a restart sets
+  nothing aside again. A partition with one replica goes on as the cases below
+  decide. Once it has loaded, the node logs an error that names the partition,
+  the lowest stored offset and the offset the partition serves from, when that
+  consumer skips the offsets between them. While an offset file did not load,
+  the error names the lowest offset among the files that loaded.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on. Its segments at or below the tiered floor stay on disk until the

@@ -93,7 +93,8 @@ use std::time::Instant;
 mod retry_checkpoints;
 
 pub use retry_checkpoints::{
-    ReceiptFrontier, inspect_retry_checkpoint, inspect_retry_checkpoint_frontier,
+    ReceiptCheckpoint, ReceiptFrontier, inspect_receipt_checkpoint, inspect_retry_checkpoint,
+    inspect_retry_checkpoint_frontier,
 };
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
@@ -1553,6 +1554,13 @@ pub enum PartitionTransferUnavailable {
     LocalExpiryUnreadable(std::io::Error),
     /// The machines' snapshot is past the size a receiver accepts.
     StateMachines(StateMachineError),
+    /// The offset file of a consumer or a consumer group of a tiered
+    /// partition did not load, so the offer would carry no offset for it.
+    /// A receiver installs the offsets of the offer in place of its own, and
+    /// as the primary it would then delete objects that a peer still reads
+    /// for that consumer. The refusal ends once a store or a delete of the
+    /// key applies.
+    ConsumerOffsetUnloaded,
 }
 
 impl PartitionTransferUnavailable {
@@ -1573,6 +1581,7 @@ impl PartitionTransferUnavailable {
             | Self::FlushPending
             | Self::AnchorCheckPending
             | Self::StoreCheckPending
+            | Self::ConsumerOffsetUnloaded
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
             | Self::UnprovenAppendReservation { .. }
@@ -1664,6 +1673,11 @@ impl fmt::Display for PartitionTransferUnavailable {
             Self::StateMachines(source) => {
                 write!(f, "cannot offer the state machines: {source}")
             }
+            Self::ConsumerOffsetUnloaded => write!(
+                f,
+                "the offset file of a consumer or a consumer group did not load, so the \
+                 offer of the tiered partition would erase its offset"
+            ),
         }
     }
 }

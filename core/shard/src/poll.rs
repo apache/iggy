@@ -452,11 +452,7 @@ where
         if let Some(waited_for) = hold.and_then(|hold| hold.created_revision) {
             let incarnation = awaited
                 .map(|(_, created_revision)| created_revision)
-                .or_else(|| {
-                    self.plane
-                        .partitions()
-                        .with_partition(&namespace, IggyPartition::created_revision)
-                });
+                .or_else(|| self.mounted_revision(namespace));
             if incarnation.is_some_and(|incarnation| incarnation != waited_for) {
                 // The only reply on this channel of one slot: an error means
                 // that the requester stopped waiting.
@@ -931,10 +927,7 @@ where
     /// whose messages nobody receives.
     fn release_held_reads(&self, namespace: IggyNamespace) {
         let released = self.held_reads.borrow_mut().take(namespace);
-        let built = self
-            .plane
-            .partitions()
-            .with_partition(&namespace, IggyPartition::created_revision);
+        let built = self.mounted_revision(namespace);
         let now = self.bus.monotonic_micros();
         for held in released {
             if matches!(held.read, PartitionRead::Primary) {
@@ -1324,11 +1317,7 @@ where
     /// The answer to a held lookup: that of the partition that is here when
     /// it is the incarnation the lookup waited for, and `NotFound` otherwise.
     fn lookup_answer(&self, namespace: IggyNamespace, created_revision: u64) -> PartitionReadReply {
-        let built_revision = self
-            .plane
-            .partitions()
-            .with_partition(&namespace, IggyPartition::created_revision);
-        (built_revision == Some(created_revision))
+        self.mounts_incarnation(namespace, created_revision)
             .then(|| self.primary_read_reply(namespace))
             .flatten()
             .unwrap_or(PartitionReadReply::NotFound)

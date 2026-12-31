@@ -31,8 +31,8 @@ use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::stm::stream::Partition;
 use partitions::{
-    ChainLoss, IggyPartition, LocalFront, PartitionPersistence, PartitionsConfig, StoreView,
-    WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
+    ChainLoss, ConsumerBarrier, IggyPartition, LocalFront, PartitionPersistence, PartitionsConfig,
+    StoreView, WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
     clamp_peer_consumer_offsets_with_storage, ensure_initial_segment_with_storage,
     holds_neither_chain_nor_log_with_storage, install_backup, read_revision_record_with_storage,
     write_revision_record_with_storage,
@@ -232,7 +232,7 @@ impl LocalPartitionBoot<'_> {
         recovered: RecoveredPartitionWal,
         unbuilt_learner: bool,
         store_view: Option<&StoreView>,
-    ) -> Result<(Instant, Instant), ServerError> {
+    ) -> Result<RecoveredCopy, ServerError> {
         let wal = &recovered.persistence.0;
         // A published frontier proves an earlier life even when the
         // initialization record is gone, as on a disk restored from before
@@ -280,9 +280,15 @@ impl LocalPartitionBoot<'_> {
         if unbuilt_learner {
             partition.consensus().set_recovery_election_allowed(false);
         }
-        if let Some(lost) = lost_chain {
-            settle_lost_chain(partition, directory, &lost, store_view).await?;
-        }
+        // A copy that waits for a state transfer serves nothing until the
+        // transfer replaces its files and brings a peer's chain.
+        let chain_started = match lost_chain {
+            Some(lost) if !partition.requires_state_transfer() => {
+                settle_lost_chain(partition, directory, &lost, store_view).await?;
+                true
+            }
+            _ => false,
+        };
         ensure_initial_segment_with_storage(
             self.storage,
             partition,
@@ -317,7 +323,11 @@ impl LocalPartitionBoot<'_> {
             }
         }
         .inspect_err(|_| partition.stats.zero_out_all())?;
-        Ok((log_loaded, replayed))
+        Ok(RecoveredCopy {
+            log_loaded,
+            replayed,
+            chain_started,
+        })
     }
 
     async fn restore_checkpoint<B: MessageBus, SB: SuperblockStore>(
@@ -373,6 +383,7 @@ impl LocalPartitionBoot<'_> {
                 front: None,
                 watermark: self.metadata.delete_watermark(),
                 floor: None,
+                consumer_barrier: ConsumerBarrier::None,
                 stems_without_log: &[],
                 replica_count: self.placement.replica_count(),
                 front_gap_start: None,
@@ -395,6 +406,16 @@ impl LocalPartitionBoot<'_> {
     fn wal_directory(&self, directory: &str) -> PathBuf {
         Path::new(directory).join(format!("prepares-{}", self.metadata.created_revision))
     }
+}
+
+/// What [`LocalPartitionBoot::recover_copy`] did to a copy.
+pub(super) struct RecoveredCopy {
+    /// When the log finished loading.
+    pub(super) log_loaded: Instant,
+    /// When the WAL finished replaying.
+    pub(super) replayed: Instant,
+    /// Whether the copy lost its chain and starts a new one over its log.
+    pub(super) chain_started: bool,
 }
 
 pub(super) async fn recover_install(
