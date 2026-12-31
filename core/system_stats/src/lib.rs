@@ -104,7 +104,8 @@ impl SystemProbe {
             threads_count: 0,
         };
 
-        if let Some(process) = sys.process(pid) {
+        let process = sys.process(pid);
+        if let Some(process) = process {
             probe.cpu_usage = process.cpu_usage();
             probe.memory_usage = process.memory();
             probe.run_time_secs = process.run_time();
@@ -115,12 +116,18 @@ impl SystemProbe {
             probe.threads_count = process
                 .tasks()
                 .map_or(0, |tasks| u32::try_from(tasks.len()).unwrap_or(u32::MAX));
+        }
 
-            if let Some(memory) = cgroup_scoped_memory(sys, process) {
-                probe.total_memory = memory.total;
-                probe.available_memory = memory.available;
-                probe.cgroup = memory.stats;
-            }
+        // A v2 leaf can lack memory.max even when a parent caps the process.
+        if let Some(memory) = cgroup_memory_stats(probe.total_memory) {
+            probe.total_memory = memory.total;
+            probe.available_memory = memory.stats.available;
+            probe.cgroup = Some(memory.stats);
+        } else if let Some(limits) = process.and_then(Process::cgroup_limits)
+            && limits.total_memory < probe.total_memory
+        {
+            probe.total_memory = limits.total_memory;
+            probe.available_memory = limits.free_memory.min(limits.total_memory);
         }
 
         probe
@@ -186,14 +193,6 @@ fn scan_open_files() -> Option<u64> {
         .map(|count| u64::try_from(count).unwrap_or(u64::MAX))
 }
 
-/// Memory totals scoped to the process's effective cgroup cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CgroupMemory {
-    total: u64,
-    available: u64,
-    stats: Option<CgroupMemoryStats>,
-}
-
 /// Average CPU usage over the cores this process may run on, or the
 /// host-global average when the process is unrestricted.
 ///
@@ -206,32 +205,6 @@ fn scoped_total_cpu_usage(sys: &System) -> f32 {
         .get()
         .and_then(|allowed| allowed_cores_cpu_usage(sys, allowed))
         .unwrap_or_else(|| sys.global_cpu_usage())
-}
-
-/// Memory totals scoped to the process's memory cgroup. `None` when no
-/// ancestor caps memory below the host total; callers keep the host
-/// numbers then.
-///
-/// `process` must be the calling process: the `available` refinement
-/// walks `/proc/self/cgroup`, so a foreign process would silently get
-/// self's reclaim numbers.
-///
-/// `available` adds reclaimable file cache back rather than taking the
-/// kernel's `limit - current`, which trends toward zero on a cache-heavy
-/// workload long before real OOM pressure.
-fn cgroup_scoped_memory(sys: &System, process: &Process) -> Option<CgroupMemory> {
-    let limits = process
-        .cgroup_limits()
-        .filter(|limits| limits.total_memory < sys.total_memory())?;
-    let stats = cgroup_memory_stats(sys.total_memory());
-    let available = stats
-        .map_or(limits.free_memory, |stats| stats.available)
-        .min(limits.total_memory);
-    Some(CgroupMemory {
-        total: limits.total_memory,
-        available,
-        stats,
-    })
 }
 
 /// `None` when the allowed set is not a strict subset of the host's cores
@@ -258,7 +231,7 @@ fn allowed_cores_cpu_usage(sys: &System, allowed: &[usize]) -> Option<f32> {
 mod tests {
     use std::sync::Mutex;
 
-    use sysinfo::{Pid, ProcessesToUpdate};
+    use sysinfo::Pid;
 
     use super::*;
 
@@ -360,22 +333,16 @@ mod tests {
     #[test]
     fn given_own_process_when_probing_cgroup_memory_should_reflect_confinement() {
         let mut sys = System::new().expect("sysinfo supports this platform");
-        sys.refresh_memory();
-        let pid = Pid::from_u32(std::process::id());
-        let _: usize = sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-        let process = sys.process(pid).expect("own process must be visible");
-
-        match cgroup_scoped_memory(&sys, process) {
-            Some(memory) => {
-                assert!(memory.total < sys.total_memory());
-                assert!(memory.available <= memory.total);
-            }
-            None => assert!(
-                process
-                    .cgroup_limits()
-                    .is_none_or(|limits| limits.total_memory >= sys.total_memory()),
-                "None must mean no ancestor caps memory below the host total"
-            ),
+        let probe = SystemProbe::capture(&mut sys);
+        assert!(probe.total_memory <= sys.total_memory());
+        assert!(probe.available_memory <= probe.total_memory);
+        if let Some(stats) = probe.cgroup {
+            assert!(probe.total_memory <= stats.limit);
+            assert_eq!(probe.available_memory, stats.available);
+        }
+        let process = sys.process(Pid::from_u32(probe.process_id)).unwrap();
+        if let Some(limits) = process.cgroup_limits() {
+            assert!(probe.total_memory <= limits.total_memory);
         }
     }
 }

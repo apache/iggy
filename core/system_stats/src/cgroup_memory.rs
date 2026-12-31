@@ -46,17 +46,20 @@ pub struct CgroupMemoryStats {
     pub file: Option<u64>,
 }
 
-pub fn cgroup_memory_stats(host_total_memory: u64) -> Option<CgroupMemoryStats> {
+/// The smallest hard limit can belong to a different level than the least headroom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupMemory {
+    pub total: u64,
+    pub stats: CgroupMemoryStats,
+}
+
+pub fn cgroup_memory_stats(host_total_memory: u64) -> Option<CgroupMemory> {
     let cgroup = fs::read_to_string("/proc/self/cgroup").ok()?;
     let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
     memory_stats_for(&cgroup, &mounts, host_total_memory)
 }
 
-fn memory_stats_for(
-    cgroup: &str,
-    mounts: &str,
-    host_total_memory: u64,
-) -> Option<CgroupMemoryStats> {
+fn memory_stats_for(cgroup: &str, mounts: &str, host_total_memory: u64) -> Option<CgroupMemory> {
     // Match sysinfo's controller selection on hybrid hosts. A container may
     // mount only a subtree, so the membership path is relative to its root.
     let v1 = v1_cgroup_path(cgroup);
@@ -126,7 +129,8 @@ fn available_memory_within(
     root: &Path,
     files: &CgroupMemoryFiles,
     host_total_memory: u64,
-) -> Option<CgroupMemoryStats> {
+) -> Option<CgroupMemory> {
+    let mut total = host_total_memory;
     let mut tightest: Option<CgroupMemoryStats> = None;
 
     for level in base.ancestors() {
@@ -135,6 +139,7 @@ fn available_memory_within(
         if let Some(limit) =
             read_u64(&level.join(files.limit)).filter(|limit| *limit <= host_total_memory)
         {
+            total = total.min(limit);
             let current = read_u64(&level.join(files.usage))?;
             let stat = fs::read_to_string(level.join("memory.stat")).ok()?;
             let reclaimable = files
@@ -159,7 +164,7 @@ fn available_memory_within(
         }
     }
 
-    tightest
+    tightest.map(|stats| CgroupMemory { total, stats })
 }
 
 fn v2_cgroup_path(cgroup: &str) -> Option<&Path> {
@@ -228,7 +233,7 @@ mod tests {
         let available = available_memory_within(&leaf, root.path(), &CGROUP_V2, HOST_TOTAL);
 
         // limit - current would report 100; 500 of the 900 is reclaimable cache.
-        assert_eq!(available.unwrap().available, 600);
+        assert_eq!(available.unwrap().stats.available, 600);
     }
 
     #[test]
@@ -256,7 +261,7 @@ mod tests {
         let available = available_memory_within(&leaf, root.path(), &CGROUP_V2, HOST_TOTAL);
 
         assert_eq!(
-            available,
+            available.map(|memory| memory.stats),
             Some(CgroupMemoryStats {
                 limit: 500,
                 current: 450,
@@ -265,6 +270,40 @@ mod tests {
                 anon_thp: Some(200),
                 file: Some(100),
             })
+        );
+    }
+
+    #[test]
+    fn given_a_v2_leaf_without_memory_files_when_sampling_should_use_the_capped_ancestors() {
+        let root = tempdir().unwrap();
+        let parent = root.path().join("parent");
+        create_dir_all(parent.join("leaf")).unwrap();
+        write(root.path().join("memory.max"), "1000").unwrap();
+        write(root.path().join("memory.current"), "950").unwrap();
+        write(
+            root.path().join("memory.stat"),
+            "anon 700\nanon_thp 200\nfile 250\ninactive_file 50\n",
+        )
+        .unwrap();
+        write(parent.join("memory.max"), "500").unwrap();
+        write(parent.join("memory.current"), "100").unwrap();
+        write(parent.join("memory.stat"), "anon 100\n").unwrap();
+        let mounts = format!(
+            "31 27 0:25 / {} rw - cgroup2 cgroup rw",
+            root.path().display()
+        );
+        let memory = memory_stats_for("0::/parent/leaf", &mounts, HOST_TOTAL).unwrap();
+        assert_eq!(memory.total, 500);
+        assert_eq!(
+            memory.stats,
+            CgroupMemoryStats {
+                limit: 1000,
+                current: 950,
+                available: 100,
+                anon: Some(700),
+                anon_thp: Some(200),
+                file: Some(250),
+            }
         );
     }
 
@@ -280,7 +319,7 @@ mod tests {
 
         let available = available_memory_within(&leaf, root.path(), &CGROUP_V2, HOST_TOTAL);
 
-        let stats = available.unwrap();
+        let stats = available.unwrap().stats;
         assert_eq!(stats.available, 500);
         assert_eq!(stats.anon_thp, None);
     }
@@ -337,7 +376,7 @@ mod tests {
 
         let available = available_memory_within(&leaf, root.path(), &CGROUP_V1, HOST_TOTAL);
 
-        assert_eq!(available.unwrap().available, 500);
+        assert_eq!(available.unwrap().stats.available, 500);
     }
 
     #[test]
@@ -369,7 +408,9 @@ mod tests {
              32 27 0:25 /pod\\040a {}/memory\\040controller rw shared:2 - cgroup2 cgroup rw",
             root.path().display()
         );
-        let stats = memory_stats_for("0::/pod a/iggy", &mounts, HOST_TOTAL).unwrap();
+        let stats = memory_stats_for("0::/pod a/iggy", &mounts, HOST_TOTAL)
+            .unwrap()
+            .stats;
         assert_eq!(stats.limit, 400);
         assert_eq!(stats.available, 100);
         assert_eq!(
@@ -390,8 +431,9 @@ mod tests {
              33 27 0:27 /pod {} rw - cgroup cgroup rw,memory,cpuacct",
             root.path().display()
         );
-        let stats =
-            memory_stats_for("0::/pod\n7:cpuacct,memory:/pod", &mounts, HOST_TOTAL).unwrap();
+        let stats = memory_stats_for("0::/pod\n7:cpuacct,memory:/pod", &mounts, HOST_TOTAL)
+            .unwrap()
+            .stats;
         assert_eq!(stats.limit, 400);
         assert_eq!(stats.anon, Some(270));
         assert_eq!(stats.available, 100);
