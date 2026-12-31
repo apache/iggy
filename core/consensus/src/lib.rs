@@ -65,6 +65,11 @@ pub trait Pipeline {
     /// `op` alone can pop a live entry belonging to a later one.
     fn remove_tail(&mut self, op: u64, checksum: u128) -> Option<Self::Entry>;
 
+    /// Drop every prepare at or above `from_op` from the tail of the prepare
+    /// queue, preserving the consecutive-op invariant, and return how many
+    /// entries were removed.
+    fn truncate_prepares_from(&mut self, from_op: u64) -> usize;
+
     /// Drop both queues, at the end of a view change.
     fn clear(&mut self);
 

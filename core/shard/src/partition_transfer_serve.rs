@@ -261,7 +261,7 @@ where
             return;
         }
         if let TransferPeer::Learner(node) = requester {
-            partition.retain_staged(|staged| staged != node);
+            self.invalidate_staged_learner(namespace, partition, node);
         }
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends

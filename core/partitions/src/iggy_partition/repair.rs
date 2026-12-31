@@ -618,8 +618,12 @@ where
         }
     }
 
+    fn proof_walk_active(&self) -> bool {
+        self.consensus.view_log_unproven() || self.view_fenced()
+    }
+
     pub(super) fn refresh_proof_walk_memory(&mut self) {
-        if !self.consensus.view_log_unproven() || self.proof_walk.0 != self.consensus.commit_min() {
+        if !self.proof_walk_active() || self.proof_walk.0 != self.consensus.commit_min() {
             self.reset_proof_walk_memory();
         }
     }
@@ -643,7 +647,7 @@ where
     /// count, so the bound errs toward transfer. The node's allocation budget
     /// also applies without a WAL and never admits the body that exceeds it.
     fn proof_walk_over_budget(&self) -> bool {
-        self.consensus().view_log_unproven()
+        self.proof_walk_active()
             && (self
                 .proof_walk_memory
                 .as_ref()
@@ -839,7 +843,7 @@ where
         if self.proof_walk_over_budget() {
             return RepairIngest::Handled;
         }
-        let charge = if self.consensus.view_log_unproven() {
+        let charge = if self.proof_walk_active() {
             message.retained_allocation_size().unwrap_or(usize::MAX)
         } else {
             0
@@ -848,6 +852,13 @@ where
             && !memory.try_add(charge)
         {
             return RepairIngest::Handled;
+        }
+        if self.consensus.with_pipeline(|pipeline| {
+            pipeline
+                .message_by_op(header.op)
+                .is_some_and(|entry| entry.header.checksum != header.checksum)
+        }) {
+            let _: usize = self.consensus.truncate_pipeline_prepares_from(header.op);
         }
         let applied = if header.operation == Operation::SendMessages {
             self.append_repaired_send_messages(message).await
@@ -872,7 +883,7 @@ where
         // its peer serves it again every round, and a refund per serve would
         // pin the session to that peer.
         self.restart_repair_budget();
-        if self.consensus().view_log_unproven() {
+        if self.proof_walk_active() {
             self.proof_walk = (
                 self.consensus().commit_min(),
                 self.proof_walk_bytes() + u64::from(header.size),

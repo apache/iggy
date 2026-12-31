@@ -842,13 +842,10 @@ where
         // tail still finds its headers here (no wedge). Pipeline-first keeps a
         // freshly promoted primary (rebuilt pipeline) draining there, avoiding a
         // double-count against `advance_commit_min`.
-        // A fenced pipeline holds unproven entries: only the journal walk, capped
-        // at the recovered commit point, may take ops.
-        let mut drained = if self.view_fenced() {
-            Vec::new()
-        } else {
-            self.select_persistable_commits(config)
-        };
+        // A fenced pipeline holds unproven entries: `select_persistable_commits`
+        // returns empty while fenced so only the journal walk, capped at the
+        // recovered commit point, may take ops.
+        let mut drained = self.select_persistable_commits(config);
         let send_client_replies = !drained.is_empty() && self.consensus.is_primary();
         if drained.is_empty() {
             drained = self.collect_committable_from_journal(COMMIT_WALK_OPS_MAX, config);
@@ -874,7 +871,7 @@ where
         &self,
         config: &PartitionsConfig,
     ) -> Vec<PrepareHeader> {
-        if self.transition.is_some() || self.io_active.is_retiring() {
+        if self.view_fenced() || self.transition.is_some() || self.io_active.is_retiring() {
             return Vec::new();
         }
 

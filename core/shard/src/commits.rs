@@ -565,7 +565,8 @@ where
             if !partition.persist_superblock_if_needed().await {
                 return;
             }
-            (consensus, partition.replication_progress(), Some(partition))
+            let (progress, probed) = partition_probe_progress(partition);
+            (consensus, progress, probed)
         };
         if header.kind != PrepareProgressHeader::PROBE
             || header.nonce == 0
@@ -994,5 +995,19 @@ where
         let partition = planes.1.0.get_by_ns(&IggyNamespace::from_raw(group))?;
         (!partition.read_history_is_changing() && !partition.consensus().needs_superblock_persist())
             .then(|| partition.consensus())
+    }
+}
+
+fn partition_probe_progress<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+) -> (Option<BackupPrefix>, Option<&IggyPartition<B, SB>>) {
+    if partition.consensus().is_learner() {
+        let prefix = partition.durable_applied_op().map(|op| BackupPrefix {
+            held_op: op,
+            received_op: op,
+        });
+        (prefix, None)
+    } else {
+        (partition.replication_progress(), Some(partition))
     }
 }

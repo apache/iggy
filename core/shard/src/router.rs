@@ -125,12 +125,20 @@ where
     /// `link_node`. The owning shard checks the frame against the role that
     /// node holds in the frame's group before any handler runs.
     pub fn dispatch_from_replica(&self, link_node: u8, message: Message<GenericHeader>) {
+        let link = self
+            .bus
+            .replica_link_epoch(link_node)
+            .map(|epoch| ReplicaLinkId {
+                replica: link_node,
+                link: 0,
+                epoch,
+            });
         self.route_message(
             message,
             Some(FrameOrigin {
                 link_node,
                 queued_at: configuration_installs(),
-                link: None,
+                link,
             }),
         );
     }

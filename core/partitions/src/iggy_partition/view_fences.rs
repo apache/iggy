@@ -20,7 +20,7 @@ use crate::log::JournalInfo;
 use crate::types::FatalCommit;
 use crate::view_fence::{ViewFence, ViewWindowVerdict, view_window_verdict};
 use consensus::{Consensus, Sequencer};
-use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_binary_protocol::{CHECKSUM_UNSEALED, Operation, PrepareHeader};
 use iggy_common::IggyError;
 use journal::Journal;
 use journal::superblock::SuperblockStore;
@@ -46,6 +46,7 @@ where
     pub fn fence_view_window(&mut self, through: u64, anchor: Option<PrepareHeader>) {
         if through <= self.fence_floor() {
             self.view_fence = None;
+            self.refresh_proof_walk_memory();
             return;
         }
         let view = self.consensus.view();
@@ -56,6 +57,7 @@ where
             .filter(|fence| fence.view == view && fence.through == through);
         let anchor = anchor
             .filter(PrepareHeader::anchors_chain)
+            .map(|header| header.parent)
             .or_else(|| previous.and_then(|fence| fence.anchor));
         if previous.is_none() {
             debug!(
@@ -77,6 +79,43 @@ where
             hole: previous.and_then(|fence| fence.hole),
             unanchored_ticks: previous.map_or(0, |fence| fence.unanchored_ticks),
         }));
+    }
+
+    /// Hold `(fence_floor, cut_op]` back from commit and acknowledgement until
+    /// [`Self::prove_view_window`] links every entry into `cut_checksum`, the
+    /// checksum metadata recorded for the cut at `cut_op`.
+    pub(crate) fn fence_cut_window(&mut self, cut_op: u64, cut_checksum: u128) {
+        if cut_op <= self.fence_floor() || cut_checksum == CHECKSUM_UNSEALED {
+            return;
+        }
+        let view = self.consensus.view();
+        if let Some(existing) = self.view_fence.as_deref()
+            && existing.anchor.is_some()
+            && (existing.through > cut_op
+                || (existing.view == view
+                    && existing.through == cut_op
+                    && existing.anchor == Some(cut_checksum)))
+        {
+            return;
+        }
+        self.view_fence = Some(Box::new(ViewFence {
+            view,
+            through: cut_op,
+            anchor: Some(cut_checksum),
+            hole: None,
+            unanchored_ticks: 0,
+        }));
+    }
+
+    /// Whether an active fence already proves `(fence_floor, cut_op]` against
+    /// `cut_checksum` in the current view.
+    #[must_use]
+    pub(crate) fn has_cut_fence(&self, cut_op: u64, cut_checksum: u128) -> bool {
+        self.view_fence.as_deref().is_some_and(|fence| {
+            fence.view == self.consensus.view()
+                && fence.through == cut_op
+                && fence.anchor == Some(cut_checksum)
+        })
     }
 
     /// Highest op through which this replica holds every entry above its commit
@@ -280,10 +319,10 @@ where
         if let Some(fence) = self.view_fence.as_mut()
             && fence.anchor.is_none()
             && fence.view == header.view
-            && header.op == fence.through + 1
+            && matches!(fence.through.checked_add(1), Some(op) if op == header.op)
             && header.anchors_chain()
         {
-            fence.anchor = Some(*header);
+            fence.anchor = Some(header.parent);
             fence.hole = None;
             return true;
         }
@@ -322,6 +361,7 @@ where
         let floor = self.fence_floor();
         if window.through <= floor {
             self.view_fence = None;
+            self.refresh_proof_walk_memory();
             self.persist_repaired_prefix();
             return Some(ViewWindowVerdict::Proven);
         }
@@ -334,7 +374,7 @@ where
             return Some(ViewWindowVerdict::Hole { op: hole });
         }
         let journal = &self.log.journal().inner;
-        let verdict = view_window_verdict(floor, window.through, anchor.parent, |op| {
+        let verdict = view_window_verdict(floor, window.through, anchor, |op| {
             journal.repair_header(op)
         });
         match verdict {
@@ -360,6 +400,7 @@ where
                     "the adopted view's log proves the held partition entries"
                 );
                 self.view_fence = None;
+                self.refresh_proof_walk_memory();
                 // A Break earlier in this fence left it naming a dropped entry.
                 let head = self.consensus.sequencer().current_sequence();
                 if let Some(header) = self.log.journal().inner.repair_header(head) {
@@ -449,7 +490,10 @@ where
     fn queue_acks_withheld_by_fence(&self, through: u64, head: u64) {
         let view = self.consensus.view();
         let mut pending = self.pending_persisted_acks.borrow_mut();
-        for op in through + 1..=head {
+        let Some(start) = through.checked_add(1) else {
+            return;
+        };
+        for op in start..=head {
             if let Some(header) = self.log.journal().inner.repair_header(op)
                 && header.view == view
             {
@@ -608,6 +652,7 @@ where
                 self.offset_space.committed_seeded = false;
             }
         }
+        let _: usize = self.consensus.truncate_pipeline_prepares_from(*ops.start());
         self.consensus.note_journal_mutation();
         if *ops.start() <= self.recovered_commit {
             let lowered = ops.start().saturating_sub(1);

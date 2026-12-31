@@ -20,15 +20,17 @@
 
 use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader};
 
-/// An unproven window `(floor, through]` installed in `view` and, once known, that
-/// view's header at `through + 1`, whose `parent` the window must chain into. The
-/// floor is `IggyPartition::fence_floor`: the higher of `commit_min` and the
-/// commit point recovered from the WAL, which the fenced walk may still reach.
+/// An unproven window `(floor, through]` installed in `view` and, once known,
+/// the checksum that the entry at `through` must carry: for a view-change anchor
+/// at `through + 1` this is `anchor.parent`; for a cut-anchored fence at
+/// `through = cut_op` this is `cut_checksum`. The floor is
+/// `IggyPartition::fence_floor`: the higher of `commit_min` and the commit point
+/// recovered from the WAL, which the fenced walk may still reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewFence {
     pub view: u32,
     pub through: u64,
-    pub anchor: Option<PrepareHeader>,
+    pub anchor: Option<u128>,
     /// The op the last proof stopped at for lack of an entry. Until it arrives
     /// nothing below it can change, so a proof does not rescan the window.
     pub hole: Option<u64>,

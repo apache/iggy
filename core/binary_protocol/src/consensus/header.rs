@@ -1972,7 +1972,9 @@ impl PrepareProgressHeader {
     /// [`Self::kind`] of a replication progress probe, from the primary.
     pub const PROBE: u8 = 0;
     /// A backup's answer to a [`Self::PROBE`] or a partition learner's
-    /// unsolicited confirmation of its durable applied prefix (`replica = 255`).
+    /// staging readiness report (`replica = 255`): `ready = 1` confirms its
+    /// durable applied prefix, while `ready = 0` with zeroed `held_op` and
+    /// `received_op` withdraws readiness.
     pub const REPLY: u8 = 1;
     /// [`Self::kind`] of a storage recovery probe, which carries a 128-bit challenge.
     pub const RECOVERY_PROBE: u8 = 2;

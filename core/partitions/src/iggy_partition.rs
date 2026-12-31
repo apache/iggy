@@ -421,7 +421,7 @@ where
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
     )]
-    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, u64>>>>,
+    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, crate::handover::StagedLearner>>>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].

@@ -59,7 +59,8 @@ pub enum TransferCancel {
     NotCurrent,
     /// The link to the target went down.
     TargetDown,
-    /// The partition drains for a replica move, or the cut of one is open.
+    /// The partition drains for a replica move, holds an open cut, or awaits
+    /// confirmation of its target epoch without an open cut.
     MoveDrain,
     /// The I/O work of the partition failed.
     IoFailure,
@@ -429,6 +430,7 @@ where
             || self
                 .handover()
                 .is_some_and(|handover| handover.open_cut().is_some())
+            || self.awaiting_epoch_confirmation()
         {
             return Some(TransferCancel::MoveDrain);
         }

@@ -822,6 +822,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         popped
     }
 
+    /// Drop every in-flight prepare at or above `from_op` and resync the
+    /// prepare timeout when any entry is removed.
+    pub fn truncate_pipeline_prepares_from(&self, from_op: u64) -> usize {
+        let removed = self.pipeline.borrow_mut().truncate_prepares_from(from_op);
+        if removed > 0 {
+            self.sync_prepare_timeout();
+        }
+        removed
+    }
+
     /// Drop every in-flight prepare and parked request, and disarm the prepare
     /// timeout with them (a view change re-prepares from the new primary; there
     /// is nothing left here to retransmit).
