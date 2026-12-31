@@ -41,6 +41,7 @@ pub mod import;
 pub mod login_error;
 pub mod metadata_changes;
 pub mod migration;
+pub mod node_racks;
 pub mod partition;
 pub mod reads;
 mod segment_delete;

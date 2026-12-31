@@ -90,6 +90,8 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `IggyBlockingClient::FromConnectionString()` accepts these strings. `IggyBlockingClient::Builder().Build()` instead selects TCP at `127.0.0.1:8090` without automatic login. Use `WithServerAddress()` to change that address. Binary clients authenticate from their connection string during `Connect()`. HTTP requires an explicit `Login()` or `LoginWithPersonalAccessToken()` call. See [connection strings](/docs/sdk/connection-strings) for the supported options and credential syntax.
 
+`IggyBlockingClient::Builder::WithClientRack("eu-west-1a")`, or `client_rack=eu-west-1a` in a connection string, names the rack of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The builder refuses an empty or whitespace-only rack.
+
 `Ping()` contacts the server to check connectivity. `HeartbeatInterval()` reads the configured heartbeat interval locally and returns it as `std::chrono::microseconds` without contacting the server.
 
 ## Helper types

@@ -459,15 +459,25 @@ internal sealed class MockNode : IDisposable
     }
 
     /// <summary>Sends the reply of a request that the handler left unanswered, on the link that carried it.</summary>
-    public Task AnswerParkedAsync(MockRequest request, byte[] reply)
+    public async Task AnswerParkedAsync(MockRequest request, byte[] reply)
     {
-        if (!_parked.TryRemove((request.ClientId, request.RequestId), out var send))
+        // Exchange parks a request only after the handler returns null, so a caller that raced a signal the
+        // handler raised waits for the park to land before it treats the request as one that was never parked.
+        var key = (request.ClientId, request.RequestId);
+        var deadline = Environment.TickCount64 + 5_000;
+        Func<byte[], Task>? send;
+        while (!_parked.TryRemove(key, out send))
         {
-            throw new InvalidOperationException($"Request {request.RequestId} is not parked.");
+            if (Environment.TickCount64 >= deadline)
+            {
+                throw new InvalidOperationException($"Request {request.RequestId} is not parked.");
+            }
+
+            await Task.Delay(1);
         }
 
         CorrelateReply(request, reply);
-        return send(reply);
+        await send(reply);
     }
 
     public void Kill()
