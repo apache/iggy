@@ -118,14 +118,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 }
                 Ok(None) if cancelled => {
                     match self
-                        .settle_doubtful_open(intent, revision, &mut uncertain)
+                        .settle_doubtful_open(intent, revision, deadline, &mut uncertain)
                         .await?
                     {
                         OpenProgress::Settled => return Ok(()),
                         OpenProgress::Retry(failure) => failure,
                     }
                 }
-                Ok(None) => match self.dispatch_open(intent, revision, &mut uncertain).await? {
+                Ok(None) => match self
+                    .dispatch_open(intent, revision, deadline, &mut uncertain)
+                    .await?
+                {
                     OpenProgress::Settled => return Ok(()),
                     OpenProgress::Retry(failure) => failure,
                 },
@@ -154,6 +157,7 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
         &mut self,
         intent: &StepIntent,
         revision: MembershipRevision,
+        deadline: Instant,
         uncertain: &mut bool,
     ) -> Result<OpenProgress, RollingError> {
         let current = match self.cluster.members().await {
@@ -161,7 +165,9 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
             Err(error) => return Ok(OpenProgress::Retry(error.to_string())),
         };
         if current == revision {
-            return self.dispatch_open(intent, revision, uncertain).await;
+            return self
+                .dispatch_open(intent, revision, deadline, uncertain)
+                .await;
         }
         match self.cluster.operation_by_request(intent.request).await {
             Ok(None) => {
@@ -186,11 +192,14 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
     /// Dispatch the open once and classify its outcome. A refusal is final only
     /// while no earlier copy of this request and revision is uncertain, so an
     /// uncertain dispatch downgrades a later refusal to a retry rather than a
-    /// withheld outcome, leaving a late copy free to open the window.
+    /// withheld outcome, leaving a late copy free to open the window. A
+    /// refusal that clears by itself, another active operation or an origin
+    /// recovery, is asked again until `deadline` before it halts the plan.
     async fn dispatch_open(
         &mut self,
         intent: &StepIntent,
         revision: MembershipRevision,
+        deadline: Instant,
         uncertain: &mut bool,
     ) -> Result<OpenProgress, RollingError> {
         let slot = intent.target.slot;
@@ -223,18 +232,32 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 )?;
                 Ok(OpenProgress::Settled)
             }
-            Err(ControlError::OperationActive) => {
-                self.withhold(
-                    intent,
-                    WithheldReason::OperationActive,
-                    "another operation is active",
+            // The open gate saw no active operation, so a withheld step would
+            // reopen at once and spin for as long as the refusal lasts, a
+            // whole origin recovery included.
+            Err(error @ (ControlError::OperationActive | ControlError::OriginRecoveryPending))
+                if Instant::now() < deadline =>
+            {
+                Ok(OpenProgress::Retry(error.to_string()))
+            }
+            Err(
+                error @ (ControlError::OperationActive
+                | ControlError::OriginRecoveryPending
+                | ControlError::RequestMismatch
+                | ControlError::Refused(_)),
+            ) if !*uncertain => {
+                self.withhold(intent, WithheldReason::from(&error), &error.to_string())?;
+                self.halt(
+                    Some(slot),
+                    RecoveryCause::MaintenanceRefused,
+                    RecoveryChoice::ClearBlockerThenResume,
+                    error.to_string(),
                 )?;
                 Ok(OpenProgress::Settled)
             }
-            Err(error @ (ControlError::RequestMismatch | ControlError::Refused(_)))
-                if !*uncertain =>
-            {
-                self.withhold(intent, WithheldReason::Refused, &error.to_string())?;
+            // The uncertain copy can still open the window once the refusal
+            // clears, so the step stays outstanding for a resume to read back.
+            Err(error @ (ControlError::OperationActive | ControlError::OriginRecoveryPending)) => {
                 self.halt(
                     Some(slot),
                     RecoveryCause::MaintenanceRefused,

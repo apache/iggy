@@ -23,6 +23,7 @@
 
 mod endings;
 mod halts;
+mod writers;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

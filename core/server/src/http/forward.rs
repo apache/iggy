@@ -1793,6 +1793,7 @@ async fn partition_primary(
         | PartitionReadReply::End { .. }
         | PartitionReadReply::GroupOffsetState { .. }
         | PartitionReadReply::SegmentDeleteOffset { .. }
+        | PartitionReadReply::Uncommitted { .. }
         | PartitionReadReply::NotFound
         | PartitionReadReply::Ready { .. } => PrimaryOutcome::Pending,
     }

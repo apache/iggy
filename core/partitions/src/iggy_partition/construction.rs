@@ -141,6 +141,7 @@ where
             pending_retry_checkpoint: None,
             materialization_missing: false,
             recovered_log_view: None,
+            wal_view_bound: super::persistence_state::WalViewBound::Unbounded,
             pending_persisted_acks: RefCell::new(BTreeMap::new()),
             acknowledged_op: Cell::new(0),
             repair: None,
@@ -770,8 +771,8 @@ where
     /// and a stranded key gets no delete while the mark holds. A stranded key
     /// with no durable entry does not keep its group: the cleanup of a retired
     /// group deletes the offset once a primary that holds it leads. Until that
-    /// delete, a file that every boot fails to read, or fails to remove when
-    /// torn or corrupt, stays on disk with no row.
+    /// delete, a file that every boot fails to read, or finds torn or corrupt,
+    /// stays on disk with no row.
     #[must_use]
     pub fn retirement_kept_groups(&self, is_live: impl Fn(u64) -> bool) -> Option<Vec<u64>> {
         let capacity = self.consumer_offset_capacity_for(ConsumerKind::ConsumerGroup);

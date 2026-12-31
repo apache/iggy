@@ -18,7 +18,9 @@
 //! Planning and object-store upload helpers for geo consumer positions rounds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::poll_fn;
 use std::rc::Rc;
+use std::task::Poll;
 
 use futures::future::join_all;
 use iggy_object_store::{
@@ -33,6 +35,10 @@ use super::{
 };
 use crate::geo_link_positions::{LinkLog, LinkLogSnapshot};
 use crate::{LifecycleFrame, ShardFrame, TaggedSender};
+
+/// The objects that a round encodes and submits before it lets the other
+/// tasks of its shard run, such as the fresh uploads that producers wait for.
+pub(super) const PUTS_PER_YIELD: usize = 16;
 
 pub(super) type PlannedLogPut = (PositionsKey, (LogPositions, LogPositions), BTreeSet<u32>);
 
@@ -289,7 +295,8 @@ pub(super) fn objects_over(
 }
 
 /// Store the objects of a round whose positions changed and delete those of
-/// logs this cluster no longer holds, then hand the outcome to shard 0.
+/// logs this cluster no longer holds, then hand the outcome to the round
+/// shard.
 pub(super) async fn store_positions(
     objects: Rc<dyn TopicObjects>,
     sender: TaggedSender,
@@ -306,13 +313,23 @@ pub(super) async fn store_positions(
     };
     let mut keys = Vec::with_capacity(puts.len());
     let mut puts_in_flight = Vec::with_capacity(puts.len());
-    for PlannedPut {
-        object,
-        over,
-        led,
-        hosted,
-    } in puts
+    for (
+        index,
+        PlannedPut {
+            object,
+            over,
+            led,
+            hosted,
+        },
+    ) in puts.into_iter().enumerate()
     {
+        // The puts submitted so far go on meanwhile.
+        if index > 0 && index.is_multiple_of(PUTS_PER_YIELD) {
+            yield_now().await;
+        }
+        if token.is_cancelled() {
+            return;
+        }
         let key = object.key.clone();
         match PositionsPut::new(object, over) {
             Ok(put) => {
@@ -339,6 +356,9 @@ pub(super) async fn store_positions(
     // At once, not one after another: a commit waits for the object of its
     // log, whichever other logs the round stores.
     let outcomes = join_all(puts_in_flight).await;
+    if token.is_cancelled() {
+        return;
+    }
     for (key, outcome) in keys.into_iter().zip(outcomes) {
         match outcome {
             Ok(Ok(stored)) => finished.stored.push((key, stored)),
@@ -346,6 +366,9 @@ pub(super) async fn store_positions(
         }
     }
     for key in deletes {
+        if token.is_cancelled() {
+            return;
+        }
         if matches!(
             objects.delete_positions(key.clone(), token.clone()).await,
             Ok(Ok(()))
@@ -353,10 +376,29 @@ pub(super) async fn store_positions(
             finished.deleted.push(key);
         }
     }
-    // Shard 0 replaces a round that waited `ROUND_TIMEOUT` for its store.
+    if token.is_cancelled() {
+        return;
+    }
+    // The round shard replaces a round that waited `ROUND_TIMEOUT` for its
+    // store.
     let _: Option<()> = sender
         .try_send(ShardFrame::lifecycle(LifecycleFrame::GeoPositionsStored(
             Box::new(finished),
         )))
         .ok();
+}
+
+/// Let the other tasks of the shard run before the caller goes on.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|context| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
