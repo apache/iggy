@@ -69,6 +69,24 @@ await publisher.WaitUntilAllSendsAsync();
 | `SubscribeOnMessageBatchFailed(handler)` | Fires when a batch fails after all retries are exhausted, or at once without retrying when a send has an unknown outcome or a final refusal (only with background sending - direct sends throw to the caller instead) |
 | `WithLogger(loggerFactory)` | Logger factory for diagnostics |
 
+`IggyPublisherBuilder` has no rack method. When the publisher creates its own TCP client, set `ClientRack` in an `IggyPublisherConfig` with `CreateIggyClient = true`, so the client [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The typed builder takes `WithClientRack(rack)` instead (see [Typed publisher](#typed-publisher)). For an existing client, set `ClientRack` on its configurator (see [Client configuration](/docs/sdk/csharp/guide#client-configuration)).
+
+```csharp
+using Apache.Iggy.Enums;
+
+await using var publisher = IggyPublisherBuilder.Create(new IggyPublisherConfig
+{
+    CreateIggyClient = true,
+    Protocol = Protocol.Tcp,
+    Address = "127.0.0.1:8090",
+    Login = "iggy",
+    Password = "iggy",
+    StreamId = Identifier.String("my-stream"),
+    TopicId = Identifier.String("my-topic"),
+    ClientRack = "zone-a"
+}).Build();
+```
+
 **`WithRetry` parameters**
 
 | Parameter | Type | Default | Description |
@@ -173,6 +191,18 @@ await using var publisher = IggyPublisherBuilder<Order>.Create(
 ).Build();
 ```
 
+A typed builder that creates its own TCP client takes the rack of that client with `WithClientRack`. The inherited `With*` methods return the untyped builder, so call them on the typed variable and build from it:
+
+```csharp
+var builder = IggyPublisherBuilder<Order>.Create(
+    Identifier.String("orders-stream"),
+    Identifier.String("orders-topic"),
+    new SystemTextJsonSerializer<Order>()
+).WithClientRack("zone-a");
+builder.WithConnection(Protocol.Tcp, "127.0.0.1:8090", "iggy", "iggy");
+await using var publisher = builder.Build();
+```
+
 With background sending enabled, typed values are serialized at flush time. Keep them immutable or pass a snapshot until `WaitUntilAllSendsAsync` completes.
 
 There is **no built-in deserializer counterpart** - consumers implement `IDeserializer<T>` themselves (see [Typed consumer](#typed-consumer)).
@@ -216,7 +246,7 @@ If a handler (or a task started by it) calls `ShutdownAsync`, the call requests 
 
 ### Consumer builder options
 
-Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
+Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. Use `WithClientRack` to set the `ClientRack` of the client the builder creates (see [Client configuration](/docs/sdk/csharp/guide#client-configuration)). For an existing client, set `ClientRack` on its configurator instead. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
 
 A read error that stops a partition ends enumeration with `ReadException`. Inspect `StopsPartition`, `IsResumable` and `Skip` before selecting a new start with `SeekAsync`. Automatic retries do not discard an undecodable record without an application decision.
 

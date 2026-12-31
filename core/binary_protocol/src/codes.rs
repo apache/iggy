@@ -56,6 +56,9 @@ pub const GET_CLIENTS_CODE: u32 = 22;
 /// Empty request. The UTF-8 reply is `<server key>:<connection id in hex>`,
 /// or empty when the shared memory link is off.
 pub const GET_IPC_KEY_CODE: u32 = 23;
+/// The rack of each node that has one. Any signed-in client may read it, so
+/// that a client which names its own rack can read and send inside it.
+pub const GET_NODE_RACKS_CODE: u32 = 24;
 
 // -- Users --
 /// One user, by numeric id or by name.
@@ -114,6 +117,15 @@ pub const CANCEL_DEFERRED_REQUEST_CODE: u32 = 108;
 pub const FETCH_MESSAGES_CODE: u32 = 109;
 /// Reads a partition route with its configuration epoch.
 pub const GET_PARTITION_EPOCH_ROUTE_CODE: u32 = 110;
+/// `FetchMessages` (109) that a backup may answer up to the commit it applied.
+///
+/// It refuses with `InvalidCommand` a fetch of a consumer group, one with
+/// `auto_commit` and one with a `next` target, which need the group ownership
+/// or the stored offsets that only the primary holds. A target that the node
+/// cannot serve gets a `NotPrimary` section when the node is a backup, or a
+/// `TransientNotAccepted` one when the partition is not in a normal state,
+/// and the client reads it from the primary.
+pub const FETCH_MESSAGES_FROM_REPLICA_CODE: u32 = 111;
 
 // -- Consumer Offsets --
 /// The stored offset of a consumer or consumer group in one partition.
@@ -161,6 +173,9 @@ pub const GET_PARTITIONS_CODE: u32 = 404;
 /// Where a cluster holds the linked shadow of one partition of a peer's
 /// `geo_link` topic, which the peer reads over its link when it recovers.
 pub const GET_SHADOW_PARTITION_CODE: u32 = 405;
+/// Where the log of one partition ends, also when it holds no message, which
+/// a peer cluster reads over its link.
+pub const GET_PARTITION_END_CODE: u32 = 406;
 
 // -- Segments --
 /// Deletes the oldest sealed segments of a partition, never the active one. Replicated.
@@ -226,6 +241,7 @@ mod tests {
         GET_CLIENT_CODE,
         GET_CLIENTS_CODE,
         GET_IPC_KEY_CODE,
+        GET_NODE_RACKS_CODE,
         GET_USER_CODE,
         GET_USERS_CODE,
         CREATE_USER_CODE,
@@ -246,6 +262,7 @@ mod tests {
         CANCEL_DEFERRED_REQUEST_CODE,
         FETCH_MESSAGES_CODE,
         GET_PARTITION_EPOCH_ROUTE_CODE,
+        FETCH_MESSAGES_FROM_REPLICA_CODE,
         SEND_MESSAGES_CODE,
         GET_CONSUMER_OFFSET_CODE,
         STORE_CONSUMER_OFFSET_CODE,
@@ -263,6 +280,7 @@ mod tests {
         DELETE_PARTITIONS_CODE,
         GET_PARTITIONS_CODE,
         GET_SHADOW_PARTITION_CODE,
+        GET_PARTITION_END_CODE,
         DELETE_SEGMENTS_CODE,
         GET_CONSUMER_GROUP_CODE,
         GET_CONSUMER_GROUPS_CODE,
