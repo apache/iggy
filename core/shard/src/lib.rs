@@ -818,6 +818,15 @@ pub enum PartitionRead {
         /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
+    /// Whether the replica is unsettled for origin recovery: not a settled
+    /// acting primary, holds a batch of messages it prepared and has not
+    /// committed yet, has one queued or parked for handover, or has committed
+    /// ops outside its pipeline that it has not applied yet. A backup or
+    /// recovering replica answers `pending: true` so a view change before the
+    /// follow-up read cannot mistake it for settled. The owner answers at
+    /// once, and one that holds no built copy of the partition answers
+    /// `NotFound`.
+    Uncommitted,
 }
 
 /// The group whose external offset an [`PartitionRead::ExternalGroupOffsetOnPrimary`] returns.
@@ -958,6 +967,15 @@ pub enum PartitionReadReply {
         up_to_offset: Option<u64>,
         /// Whether the answer is transient, see above.
         lagging: bool,
+        /// The incarnation that answered.
+        created_revision: u64,
+    },
+    /// Reply to [`PartitionRead::Uncommitted`].
+    Uncommitted {
+        /// Whether the primary holds a batch of messages that it prepared
+        /// and has not committed, or one queued for its pipeline, or
+        /// committed ops outside its pipeline that it has not applied.
+        pending: bool,
         /// The incarnation that answered.
         created_revision: u64,
     },

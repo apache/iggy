@@ -78,7 +78,8 @@ impl PartitionRead {
             | Self::ExternalGroupOffsetOnPrimary { .. }
             | Self::EndOnPrimary { .. }
             | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => None,
+            | Self::ResolveSegmentDeleteOffset { .. }
+            | Self::Uncommitted => None,
         }
     }
 
@@ -100,7 +101,8 @@ impl PartitionRead {
             | Self::SessionsRetired { .. }
             | Self::RetirementDebt { .. }
             | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => false,
+            | Self::ResolveSegmentDeleteOffset { .. }
+            | Self::Uncommitted => false,
         }
     }
 }
@@ -561,6 +563,7 @@ where
                     PartitionRead::Primary
                         | PartitionRead::PrimaryNow
                         | PartitionRead::SessionsRetired { .. }
+                        | PartitionRead::Uncommitted
                 )
                 .then(|| self.partition_shards.shard_for(&namespace))
             })
@@ -867,6 +870,7 @@ where
                 | PartitionReadReply::End { .. }
                 | PartitionReadReply::GroupOffsetState { .. }
                 | PartitionReadReply::SegmentDeleteOffset { .. }
+                | PartitionReadReply::Uncommitted { .. }
                 | PartitionReadReply::NotFound => {
                     return Err(IggyError::ShardCommunicationError);
                 }
