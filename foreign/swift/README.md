@@ -444,6 +444,8 @@ The partitions that a read served go last in the next read of their group, so a 
 
   If the server stored messages that the reader did not deliver, a seek to `.next` stores the last delivered offset. For example, after delivery through 5, the reader stores 5 and resumes at 6. If it delivered nothing, it restores the offset before the start or deletes the stored offset for a start at zero. With nothing to restore, `.next` stores nothing. A seek to `.last` or to a timestamp without a matching message also stores nothing.
 
+  If the reader finds before the write that another group member advanced the stored offset, a seek to `.next` continues after that offset and stores nothing. It keeps the messages that the server stored for this reader before that progress, and `next()` returns them first. If the reader finds this during a seek to another position, the seek throws `consumerGroupPartitionNotOwned` and moves nothing. The caller can then seek again.
+
   A partition that a lost read of another caller on the same client blocks reports `partitionLaneBlocked` once and reads again after that operation was abandoned.
 
 - `.auto(AutoCommit(interval:every:after:))`: the reader counts a batch when `next()` returns it (`.delivery`), when the next one is asked for or the reader closes (`.processing`), or when the application calls `mark(_:)` (`.marked`), and stores the latest counted position of each partition at the interval, on the event of `every` (`.message`, `.messages(n)` counted per partition, `.batch`), before a rebalance takes a partition away, and in `close()`.
@@ -458,7 +460,9 @@ A read refused with `consumerGroupPartitionNotOwned` triggers an assignment sync
 
 A partition can leave a member and return between syncs. After a session change or an ownership refusal, the reader compares the stored offset with its starting point, confirmed stores and possible results of unresolved operations. If another member advanced the offset, the reader discards stale checkpoints and resumes from that progress. An offset alone cannot distinguish another member's store from a lost read that could have stored the same offset.
 
-A store or delete refused as not owned can retry once. The reader first checks the assignment, reads the installed owner without a commit and checks the stored offset. It retries only when the assignment, history and offset still match. If another member made progress, the reader discards obsolete automatic stores and close rewinds. A refused explicit write can return the ownership error.
+A store or delete refused as not owned can retry once. The reader first checks the assignment, reads the installed owner without a commit and checks the stored offset. It retries only when the assignment, history and offset still match. If another member made progress, the reader discards obsolete automatic stores and close rewinds.
+
+An explicit `commit` of a checkpoint from before that progress throws `consumerGroupPartitionNotOwned`. If a new session starts during that check, the `commit` throws the same error, and the caller can commit the checkpoint again. A refused explicit write can return the ownership error.
 
 Once a read identifies the installed owner, writes carry that generation so a later move makes the server refuse them. Until then, a verified write after a session change can name owner generation zero with the latest metadata operation.
 

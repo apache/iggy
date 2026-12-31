@@ -137,6 +137,8 @@ A direct producer splits a batch when its timestamps span more than `UInt32.max`
 
 Under `.onRead`, a seek to `.next` restores the stored offset when the server counted messages the caller did not receive. Reading resumes after the last delivered message or at the original start if none arrived. A start at zero clears the stored offset.
 
+If the reader finds before the write that another group member advanced the stored offset, a seek to `.next` resumes after that offset. The reader first returns the messages that the server stored for it before that progress. If the reader finds this during a seek to another position, the seek throws `consumerGroupPartitionNotOwned` and moves nothing.
+
 `IggyConsumer.shutdown()` waits for running handlers within `offsetDrainTimeout`. Under `.processing`,
 a handler must return successfully before the final flush for its message to count. A handler that calls
 shutdown from the handler task or tasks it creates (not detached tasks) does not wait for itself, so its
@@ -144,6 +146,6 @@ message can replay. Once the drain ends, `commit` and `mark` fail with `invalidC
 `IggyGeoConsumer.shutdown()` bounds its wait for an in-flight `next()` hand-over and its log consumer
 drains within a shared `offsetDrainTimeout`.
 
-For a consumer group, an explicit `commit` under both `.manual` and `.auto` throws `consumerGroupPartitionNotOwned` if another group member already advanced the partition's stored offset.
+For a consumer group, an explicit `commit` under both `.manual` and `.auto` throws `consumerGroupPartitionNotOwned` if another group member already advanced the partition's stored offset. It throws the same error if a new session starts during the commit. The caller can then commit the checkpoint again.
 
 If a committing read loses its reply, `fetchProgressUncertain` carries an operation ID. Affected progress calls fail with `partitionLaneBlocked` until `abandonOperation` releases them. Abandonment does not undo a committed offset. A `ReadError` can stop a partition until `seek` selects a new position.
