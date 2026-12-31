@@ -28,16 +28,8 @@
 
 #include <gtest/gtest.h>
 
+#include "src/send_staging_test.hpp"
 #include "tests/e2e/test_helpers.hpp"
-
-namespace iggy::detail {
-struct SendStagingCapacities {
-    std::size_t metas_bytes;
-    std::size_t headers_bytes;
-    std::size_t header_bytes_capacity;
-};
-SendStagingCapacities ThreadSendStagingCapacities() noexcept;
-}  // namespace iggy::detail
 
 class E2E_Message : public E2ETestFixture {};
 

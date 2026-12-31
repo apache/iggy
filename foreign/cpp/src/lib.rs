@@ -41,10 +41,9 @@ mod producer;
 mod reader;
 mod type_conversion;
 
-use batch::{
-    SendPayloadBuffer, max_payload_size, new_send_payload_buffer, send_payload_buffer_allocations,
-    validate_payload_size,
-};
+#[cfg(feature = "test-util")]
+use batch::send_payload_buffer_allocations;
+use batch::{SendPayloadBuffer, max_payload_size, new_send_payload_buffer, validate_payload_size};
 use client::{
     Client, decode_metadata_change_record, decode_metadata_changes, decode_metadata_current_item,
     delete_connection as delete_client, encode_metadata_changes_query, encryption_key_fingerprint,
@@ -2048,6 +2047,7 @@ mod ffi {
         ) -> Result<SendMessagesResponse>;
         fn max_payload_size() -> usize;
         fn validate_payload_size(len: usize) -> Result<()>;
+        #[cfg(feature = "test-util")]
         fn send_payload_buffer_allocations() -> u64;
         fn new_send_payload_buffer(total_payload_bytes: usize) -> Box<SendPayloadBuffer>;
         fn as_mut_slice(self: &mut SendPayloadBuffer) -> &mut [u8];

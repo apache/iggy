@@ -440,6 +440,12 @@ impl PartitionReader {
         }
     }
 
+    /// With `OnRead`: clears read demand without cancelling already-parked committing reads.
+    /// Used when a geo consumer yields an item from one log and pauses the others.
+    pub(crate) fn pause_demand(&self) -> bool {
+        self.shared.pause_demand(self.config.on_read())
+    }
+
     /// For language bindings: nobody waits for a batch any more, so with `OnRead` no new read
     /// starts until the next poll and any committing read parked on the server is cancelled.
     /// Returns whether a poll had asked for one.
@@ -1074,6 +1080,10 @@ impl Shared {
         if let Some(membership) = &self.membership {
             membership.close();
         }
+    }
+
+    pub(super) fn pause_demand(&self, on_read: bool) -> bool {
+        on_read && self.demand.swap(false, ORDERING)
     }
 
     pub(super) fn end_wait(&self, on_read: bool) -> bool {

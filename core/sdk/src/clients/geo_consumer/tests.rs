@@ -1756,6 +1756,11 @@ impl LogConsumer for FakeLog {
         self.handle.counted.fetch_add(1, Ordering::SeqCst);
     }
 
+    fn pause_demand(&self) -> bool {
+        self.handle.on_read.load(Ordering::SeqCst)
+            && self.handle.waiting.swap(false, Ordering::SeqCst)
+    }
+
     fn end_wait(&self) -> bool {
         self.handle.on_read.load(Ordering::SeqCst)
             && self.handle.waiting.swap(false, Ordering::SeqCst)

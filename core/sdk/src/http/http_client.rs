@@ -32,8 +32,9 @@ use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
     ConnectionString, ConnectionStringUtils, ConsumerGroupClientState, DecodeError,
     DeferredPollOptions, DiagnosticEvent, HttpConnectionStringOptions, HttpMethod, Identifier,
-    IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind,
-    SendMessagesResponse, TransportProtocol, UndecodedRecord, validate_api_url,
+    IdentityInfo, MIN_DEFERRED_POLL_REPLY_MARGIN_US, PartitionContext, PollMessages,
+    PolledMessages, PollingKind, SendMessagesResponse, TransportProtocol, UndecodedRecord,
+    validate_api_url,
 };
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
@@ -53,6 +54,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::time::{Instant, sleep, timeout_at};
+
+#[derive(Clone, Copy)]
+enum DeadlineMode {
+    /// Only stops refusal retries at the deadline; leaves the reqwest middleware intact.
+    RefusalRetriesOnly,
+    /// Enforces any active caller deadline across the HTTP request, retries, and response handling.
+    BoundRequest,
+}
 
 #[derive(Clone, Copy, Default)]
 enum WriteState {
@@ -428,7 +437,7 @@ impl HttpClient {
             }
             let Some(budget_left) = deadline
                 .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
+                .filter(|remaining| *remaining >= Duration::from_micros(1))
             else {
                 return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
             };
@@ -438,12 +447,10 @@ impl HttpClient {
                     .remaining(started.elapsed())
                     .map_err(DecodeError::without_record)?;
                 let clamped_timeout = remaining.request_timeout.get_duration().min(budget_left);
+                let max_wait_cap = clamped_timeout
+                    .saturating_sub(Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US));
                 remaining.request_timeout = clamped_timeout.into();
-                remaining.max_wait = remaining
-                    .max_wait
-                    .get_duration()
-                    .min(clamped_timeout)
-                    .into();
+                remaining.max_wait = remaining.max_wait.get_duration().min(max_wait_cap).into();
                 // Deferred auto-commits cannot replay an ambiguous transport failure. A proxy may
                 // send a GET again, so a poll that stores its offset is a POST.
                 let request = if poll.auto_commit {
@@ -795,6 +802,68 @@ impl HttpClient {
             decorate,
             Self::handle_response,
             refusal_retry_deadline(),
+            DeadlineMode::RefusalRetriesOnly,
+        )
+        .await
+    }
+
+    /// HTTP PUT for consumer-offset writes bounded by any active caller deadline.
+    pub(super) async fn put_bounded<T: Serialize + Sync + ?Sized>(
+        &self,
+        path: &str,
+        payload: &T,
+    ) -> Result<Response, IggyError> {
+        let body = json_body(payload)?;
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::PUT,
+            url,
+            true,
+            |request| with_json_body(request, body.clone()),
+            Self::handle_response,
+            refusal_retry_deadline(),
+            DeadlineMode::BoundRequest,
+        )
+        .await
+    }
+
+    /// HTTP GET with query for consumer-offset reads bounded by any active caller deadline.
+    pub(super) async fn get_with_query_bounded<T: Serialize + Sync + ?Sized>(
+        &self,
+        path: &str,
+        query: &T,
+    ) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::GET,
+            url,
+            false,
+            |request| request.query(query),
+            Self::handle_response,
+            refusal_retry_deadline(),
+            DeadlineMode::BoundRequest,
+        )
+        .await
+    }
+
+    /// HTTP DELETE with query for consumer-offset deletes bounded by any active caller deadline.
+    pub(super) async fn delete_with_query_bounded<T: Serialize + Sync + ?Sized>(
+        &self,
+        path: &str,
+        query: &T,
+    ) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::DELETE,
+            url,
+            true,
+            |request| request.query(query),
+            Self::handle_response,
+            refusal_retry_deadline(),
+            DeadlineMode::BoundRequest,
         )
         .await
     }
@@ -818,6 +887,7 @@ impl HttpClient {
             |request| with_json_body(request, body.clone()),
             Self::handle_response,
             deadline,
+            DeadlineMode::RefusalRetriesOnly,
         )
         .await
     }
@@ -834,12 +904,18 @@ impl HttpClient {
             |request| request,
             Self::handle_session_response,
             refusal_retry_deadline(),
+            DeadlineMode::RefusalRetriesOnly,
         )
         .await
     }
 
     /// [`Self::execute`] with `handle` mapping each response, and no retry of a refusal past
-    /// `deadline`. The resends of the middleware follow the retry count instead.
+    /// `deadline`. The resends of the middleware follow the retry count instead unless
+    /// `deadline_mode` is [`DeadlineMode::BoundRequest`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper consolidating request decoration, handling, deadline and bound mode"
+    )]
     async fn execute_with<F, H, R>(
         &self,
         method: Method,
@@ -848,6 +924,7 @@ impl HttpClient {
         decorate: F,
         handle: H,
         deadline: Instant,
+        deadline_mode: DeadlineMode,
     ) -> Result<Response, IggyError>
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
@@ -861,12 +938,14 @@ impl HttpClient {
             .then(|| HTTP_WRITE.try_with(Arc::clone).ok())
             .flatten();
         // Tracked producer writes (`HTTP_WRITE`) manage their own outer deadline and
-        // `WriteState` (`Unsent` vs `InFlight`); bound all other caller-deadlined requests here.
-        let request_deadline = if in_flight.is_none() {
-            caller_limit.map(|_| deadline)
-        } else {
-            None
-        };
+        // `WriteState` (`Unsent` vs `InFlight`); only explicitly bounded operations (consumer
+        // offset reads/writes) enforce the caller deadline across the HTTP request itself.
+        let request_deadline =
+            if in_flight.is_none() && matches!(deadline_mode, DeadlineMode::BoundRequest) {
+                caller_limit.map(|_| deadline)
+            } else {
+                None
+            };
         let client = if in_flight.is_some() || request_deadline.is_some() {
             ClientBuilder::new(self.client.clone())
                 .with(TracingMiddleware::<SpanBackendWithUrl>::new())
@@ -1474,6 +1553,79 @@ mod tests {
             requests
                 .iter()
                 .all(|request| request.line == "GET /ping HTTP/1.1")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_non_offset_http_call_under_binary_deadline_should_not_abort_in_flight_request()
+    {
+        let server = ScriptedServer::start(vec![Reply::stall()]).await;
+        let client = IggyClient::new(ClientWrapper::Http(server.client()));
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let stream = stream_id();
+        let call = iggy_common::with_binary_deadline(deadline, client.delete_stream(&stream));
+        let timed_out = tokio::time::timeout(Duration::from_millis(200), call).await;
+        assert!(
+            timed_out.is_err(),
+            "non-offset HTTP calls must not be aborted by the binary operation deadline"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_short_caller_deadline_when_sending_deferred_http_poll_should_preserve_reply_margin()
+     {
+        let body = serde_json::to_string(&PolledMessages::empty()).unwrap();
+        let server = ScriptedServer::start(vec![Reply::text(200, &body)]).await;
+        let http = server.client();
+        let poll = PollMessages {
+            stream_id: Identifier::numeric(1).unwrap(),
+            topic_id: Identifier::numeric(1).unwrap(),
+            partition_id: Some(0),
+            consumer: iggy_common::Consumer::default(),
+            strategy: iggy_common::PollingStrategy::offset(0),
+            count: 10,
+            auto_commit: false,
+        };
+        let options = DeferredPollOptions {
+            max_wait: Duration::from_secs(5).into(),
+            request_timeout: Duration::from_secs(10).into(),
+            ..DeferredPollOptions::default()
+        };
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let _polled = iggy_common::with_binary_deadline(
+            deadline,
+            http.get_deferred_poll("streams/1/topics/1/messages/deferred", &poll, options),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let line = &requests[0].line;
+        let query = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|path| path.split_once('?'))
+            .map(|(_, q)| q)
+            .unwrap();
+        let mut wait_us = None;
+        let mut request_timeout_us = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "wait_us" {
+                    wait_us = Some(v.parse::<u64>().unwrap());
+                } else if k == "request_timeout_us" {
+                    request_timeout_us = Some(v.parse::<u64>().unwrap());
+                }
+            }
+        }
+        let wait_us = wait_us.unwrap();
+        let request_timeout_us = request_timeout_us.unwrap();
+        assert!(
+            wait_us == 0
+                || request_timeout_us >= wait_us.saturating_add(MIN_DEFERRED_POLL_REPLY_MARGIN_US),
+            "HTTP deferred poll must preserve reply margin: wait_us={wait_us}, request_timeout_us={request_timeout_us}"
         );
     }
 

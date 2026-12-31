@@ -45,6 +45,8 @@ use tracing::{debug, error, info, warn};
 
 type WaitLogEntry = (u64, PartitionReaderState, Arc<LogWake>);
 type WaitLogs = Arc<Mutex<Vec<WaitLogEntry>>>;
+
+/// How often the consumer lists the streams for shadow topics unless its builder sets another
 /// interval.
 pub(crate) const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -1084,7 +1086,8 @@ impl IggyGeoConsumer {
     }
 
     /// Queues each log whose reads commit and wait for a poll, because the next poll has to ask
-    /// for them again.
+    /// for them again. Only clears demand so idle logs keep their parked committing reads across
+    /// ready items from a busy log.
     fn pause_logs(&self) {
         if !self.demanded.swap(false, Ordering::SeqCst) {
             return;
@@ -1092,7 +1095,7 @@ impl IggyGeoConsumer {
         // Queued at once, every idle log would ask for messages again after each message of a
         // busy one.
         for log in &self.logs {
-            if log.consumer.end_wait() {
+            if log.consumer.pause_demand() {
                 log.wake.pause();
             }
         }
@@ -1122,11 +1125,17 @@ impl IggyGeoConsumer {
     }
 
     /// For the language bindings: the caller stopped waiting without a result. With
-    /// `CommitPolicy::OnRead`, no log starts another read until the next poll, as after a
-    /// message. A read would commit messages that nobody waits for.
+    /// `CommitPolicy::OnRead`, no log starts another read until the next poll and any parked
+    /// committing reads are cancelled.
     #[doc(hidden)]
     pub fn end_wait(&self) {
-        self.pause_logs();
+        if self.demanded.swap(false, Ordering::SeqCst) {
+            for log in &self.logs {
+                if log.consumer.end_wait() {
+                    log.wake.pause();
+                }
+            }
+        }
         // Another waiter can have polled since.
         self.ready.task.wake();
     }
@@ -1427,6 +1436,8 @@ pub(crate) trait LogConsumer:
         start: PollingStrategy,
     ) -> BoxFuture<'_, Result<(), IggyError>>;
     fn count_uncounted(&mut self);
+    /// Clears `OnRead` demand without cancelling already-parked committing reads.
+    fn pause_demand(&self) -> bool;
     /// As [`IggyConsumer::end_wait`].
     fn end_wait(&self) -> bool;
     /// Lock-free reader state handle for [`GeoWaitHandle::end_wait`].
@@ -1517,6 +1528,10 @@ impl LogConsumer for IggyConsumer {
 
     fn count_uncounted(&mut self) {
         Self::count_uncounted(self);
+    }
+
+    fn pause_demand(&self) -> bool {
+        Self::pause_demand(self)
     }
 
     fn end_wait(&self) -> bool {

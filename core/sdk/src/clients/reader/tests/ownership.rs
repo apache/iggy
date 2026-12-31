@@ -1459,3 +1459,92 @@ async fn given_an_uncertain_reader_commit_vs_raw_client_store_should_abandon_onl
     assert_ne!(operation_id, 0);
     raw_client.abandon_operation(operation_id).await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn given_an_in_flight_seek_write_when_second_seek_hits_caller_deadline_in_take_turn_should_return_transient_not_accepted()
+ {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+
+    let progress_first = Arc::clone(&fed.reader.shared.progress);
+    let first = tokio::spawn(async move {
+        let hold = progress_first.hold(PARTITION).await?;
+        hold.finish(async {
+            // Keep the seek hold active while the second seek waits in take_turn.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        })
+        .await
+    });
+    eventually("first seek holds the partition", || {
+        fed.progress().held().contains(&PARTITION)
+    })
+    .await;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let second =
+        iggy_common::with_binary_deadline(deadline, fed.reader.shared.progress.hold(PARTITION))
+            .await;
+
+    assert_eq!(second.err(), Some(IggyError::TransientNotAccepted));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(2),
+        "second seek waiting in take_turn must expire at the caller deadline"
+    );
+
+    cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    first.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_attached_worker_when_seek_hits_caller_deadline_in_quiet_should_return_transient_not_accepted()
+ {
+    let (client, _cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    // Attach without answering holds so `hold()` passes `take_turn` and waits in `quiet`.
+    fed.progress().attach();
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let result =
+        iggy_common::with_binary_deadline(deadline, fed.reader.shared.progress.hold(PARTITION))
+            .await;
+
+    assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(2),
+        "seek waiting in quiet must expire at the caller deadline"
+    );
+    assert!(
+        !fed.progress().held().contains(&PARTITION),
+        "dropped SeekHold after quiet timeout must release the partition hold"
+    );
+    fed.progress().detach();
+}
+
+#[tokio::test]
+async fn given_on_read_reader_when_pause_demand_runs_should_clear_demand_without_cancelling_idle_reads()
+ {
+    let (client, _cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    fed.reader.shared.demand.store(true, ORDERING);
+
+    assert!(fed.reader.pause_demand());
+    assert!(!fed.reader.shared.demand.load(ORDERING));
+    assert!(
+        !fed.reader.shared.cancel_idle.load(ORDERING),
+        "demand-only pause_logs must not cancel parked committing reads on idle logs"
+    );
+
+    fed.reader.shared.demand.store(true, ORDERING);
+    assert!(fed.reader.end_wait());
+    assert!(!fed.reader.shared.demand.load(ORDERING));
+    assert!(
+        fed.reader.shared.cancel_idle.load(ORDERING),
+        "binding timeout end_wait must request cancellation of parked committing reads"
+    );
+}

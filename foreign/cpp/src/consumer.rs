@@ -30,10 +30,18 @@ use tokio::time::Instant;
 use crate::{
     RUNTIME, ffi,
     messages::{Checkpoint, Continuation, ReceivedMessageHandle},
-    reader::{NextOutcome, NotifyingMutex, WRITE_TIMEOUT, read_lock_with_deadline, wait_next},
+    reader::{
+        NextOutcome, NotifyingMutex, TimeoutAction, WRITE_TIMEOUT, read_lock_with_deadline,
+        wait_next,
+    },
 };
 
 const CLOSED: &str = "the consumer is closed";
+
+enum WaitState {
+    Open(Option<PartitionReaderState>),
+    Closed,
+}
 
 /// The C++ handle of a consumer.
 ///
@@ -42,11 +50,6 @@ const CLOSED: &str = "the consumer is closed";
 /// releases `inner` while waiting and ends `OnRead` demand on timeout via `wait_handle`, and
 /// `close` takes a write lock on `state` to drain admitted commits and marks and drop every
 /// retained handle on exit.
-enum WaitState {
-    Open(Option<PartitionReaderState>),
-    Closed,
-}
-
 pub struct IggyConsumer {
     state: RwLock<Option<IggyConsumerState>>,
     wait_handle: StdMutex<WaitState>,
@@ -102,7 +105,7 @@ impl IggyConsumer {
                     Poll::Ready(None) => Poll::Ready(NextOutcome::Closed),
                     Poll::Pending => Poll::Pending,
                 },
-                || {
+                |action| {
                     let reader_state = {
                         let guard = self
                             .wait_handle
@@ -116,7 +119,9 @@ impl IggyConsumer {
                     let Some(reader_state) = reader_state else {
                         return false;
                     };
-                    if let Some(reader_state) = reader_state {
+                    if action == TimeoutAction::EndWait
+                        && let Some(reader_state) = reader_state
+                    {
                         let _demanded = reader_state.end_wait();
                     }
                     true

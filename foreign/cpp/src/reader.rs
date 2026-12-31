@@ -136,20 +136,31 @@ pub enum NextOutcome<T, E> {
     Closed,
 }
 
+/// What a timed-out [`wait_next`] should do with `CommitPolicy::OnRead` demand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutAction {
+    /// Zero-timeout non-blocking poll: check whether the handle is open without clearing demand.
+    KeepDemand,
+    /// Positive timeout expired: stop demand and cancel any parked committing reads.
+    EndWait,
+}
+
 /// Shared read loop for [`PartitionReader`], [`crate::consumer::IggyConsumer`], and
 /// [`crate::geo_consumer::GeoConsumer`]. Releases `inner` while waiting so `seek` and `close`
 /// proceed without waiting for `timeout_micros`, wakes reliably whenever any `NotifyingGuard`
-/// drops, and ends `OnRead` demand on timeout via `end_wait` without reacquiring `inner`.
-pub async fn wait_next<Inner, Item, Err, PollFn, EndWaitFn>(
+/// drops, and on a positive timeout ends `OnRead` demand via `on_timeout` without reacquiring
+/// `inner`. A zero timeout keeps `OnRead` demand so a read started by `poll_next` can arrive on a
+/// later call.
+pub async fn wait_next<Inner, Item, Err, PollFn, OnTimeoutFn>(
     read_turn: &Mutex<()>,
     inner: &NotifyingMutex<Option<Inner>>,
     timeout_micros: u64,
     mut poll_item: PollFn,
-    end_wait: EndWaitFn,
+    on_timeout: OnTimeoutFn,
 ) -> Result<Option<Item>, NextOutcome<Item, Err>>
 where
     PollFn: FnMut(&mut Inner, &mut Context<'_>) -> Poll<NextOutcome<Item, Err>>,
-    EndWaitFn: FnOnce() -> bool,
+    OnTimeoutFn: FnOnce(TimeoutAction) -> bool,
 {
     let deadline = Instant::now() + Duration::from_micros(timeout_micros);
     let Ok(_turn) = timeout_at(deadline, read_turn.lock()).await else {
@@ -188,7 +199,12 @@ where
         Ok(NextOutcome::ReadError(error)) => Err(NextOutcome::ReadError(error)),
         Ok(NextOutcome::Closed) => Err(NextOutcome::Closed),
         Err(_) => {
-            if end_wait() {
+            let action = if timeout_micros == 0 {
+                TimeoutAction::KeepDemand
+            } else {
+                TimeoutAction::EndWait
+            };
+            if on_timeout(action) {
                 Ok(None)
             } else {
                 Err(NextOutcome::Closed)
@@ -258,7 +274,7 @@ impl PartitionReader {
                 Poll::Ready(Err(error)) => Poll::Ready(NextOutcome::ReadError(error)),
                 Poll::Pending => Poll::Pending,
             },
-            || {
+            |action| {
                 let handle = self
                     .wait_handle
                     .lock()
@@ -267,7 +283,9 @@ impl PartitionReader {
                 let Some(handle) = handle else {
                     return false;
                 };
-                let _demanded = handle.end_wait();
+                if action == TimeoutAction::EndWait {
+                    let _demanded = handle.end_wait();
+                }
                 true
             },
         ));
@@ -755,8 +773,7 @@ mod tests {
         assert_eq!(handle.join().unwrap(), Ok(()));
     }
 
-    /// Minimal scripted HTTP/1.1 server for deterministic gated bridge tests covering C1, C2,
-    /// C4, C6, C7, C10, C11, and C12.
+    /// Minimal scripted HTTP/1.1 server for deterministic gated bridge tests.
     #[expect(
         clippy::significant_drop_tightening,
         reason = "tests intentionally hold locks across threads to synchronize interleavings"
@@ -1020,7 +1037,7 @@ mod tests {
         }
 
         #[test]
-        fn c1_close_waits_for_admitted_manual_commit_before_returning() {
+        fn given_an_admitted_manual_commit_when_close_runs_should_wait_before_returning() {
             let (arrived_tx, arrived_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
             let server = MockHttp::start(vec![
@@ -1077,9 +1094,66 @@ mod tests {
         }
 
         #[test]
-        fn c2_close_waits_for_admitted_mark_and_includes_it_in_final_flush() {
+        fn given_a_racing_mark_and_close_when_mark_is_admitted_should_include_it_in_final_flush() {
+            for _ in 0..24 {
+                let server = MockHttp::start(vec![
+                    ScriptedReply::ok_json(batch_json(0, &[0])),
+                    ScriptedReply::no_content(),
+                ]);
+                let client = server.client();
+                let auto = iggy::prelude::AutoCommit {
+                    after: CommitAfter::Marked,
+                    ..Default::default()
+                };
+                let reader = Arc::new(build_http_reader(&client, CommitPolicy::Auto(auto)));
+                let mut read_err = ffi::ReadErrorInfo::default();
+                let batch = reader.next(5_000_000, &mut read_err).unwrap();
+                let checkpoint = batch.checkpoint().unwrap();
+
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let reader_mark = Arc::clone(&reader);
+                let barrier_mark = Arc::clone(&barrier);
+                let mark_thread = thread::spawn(move || {
+                    let mut err = ffi::ErrorInfo::default();
+                    let _: std::sync::BarrierWaitResult = barrier_mark.wait();
+                    reader_mark.mark(&checkpoint, &mut err)
+                });
+                let reader_close = Arc::clone(&reader);
+                let barrier_close = Arc::clone(&barrier);
+                let close_thread = thread::spawn(move || {
+                    let mut err = ffi::ErrorInfo::default();
+                    let _: std::sync::BarrierWaitResult = barrier_close.wait();
+                    reader_close.close(&mut err)
+                });
+
+                let mark_res = mark_thread.join().unwrap();
+                assert_eq!(close_thread.join().unwrap(), Ok(()));
+                let puts: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|(line, _)| line.starts_with("PUT "))
+                    .collect();
+                if mark_res.is_ok() {
+                    assert_eq!(
+                        puts.len(),
+                        1,
+                        "final flush must persist every admitted mark(): {puts:?}"
+                    );
+                    assert!(puts[0].1.contains("\"offset\":0"), "{:?}", puts[0]);
+                } else {
+                    assert!(
+                        puts.is_empty(),
+                        "rejected mark after close must not be flushed: {puts:?}"
+                    );
+                }
+            }
+            // Also verify that mark() queues behind a close() waiting on another admitted read
+            // guard (an in-flight commit) and sees Closed instead of slipping past close().
+            let (arrived_tx, arrived_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
             let server = MockHttp::start(vec![
-                ScriptedReply::ok_json(batch_json(0, &[0])),
+                ScriptedReply::ok_json(batch_json(0, &[0, 1])),
+                ScriptedReply::gated_no_content(arrived_tx, release_rx),
                 ScriptedReply::no_content(),
             ]);
             let client = server.client();
@@ -1090,45 +1164,42 @@ mod tests {
             let reader = Arc::new(build_http_reader(&client, CommitPolicy::Auto(auto)));
             let mut read_err = ffi::ReadErrorInfo::default();
             let batch = reader.next(5_000_000, &mut read_err).unwrap();
-            let checkpoint = batch.checkpoint().unwrap();
+            let cp = batch.checkpoint().unwrap();
 
-            // Hold the state read lock as mark() does while admitted, then start close().
-            let state_guard = RUNTIME.block_on(reader.state.read());
+            let reader_commit = Arc::clone(&reader);
+            let cp_commit = batch.checkpoint().unwrap();
+            let commit_thread = thread::spawn(move || {
+                let mut err = ffi::ErrorInfo::default();
+                reader_commit.commit(&cp_commit, &mut err)
+            });
+            let arrived = RUNTIME.block_on(arrived_rx).unwrap();
+            assert!(arrived.starts_with("PUT "), "{arrived}");
+
             let reader_close = Arc::clone(&reader);
-            let close_done = Arc::new(AtomicBool::new(false));
-            let close_done_t = Arc::clone(&close_done);
             let close_thread = thread::spawn(move || {
                 let mut err = ffi::ErrorInfo::default();
-                let res = reader_close.close(&mut err);
-                close_done_t.store(true, Ordering::SeqCst);
-                res
+                reader_close.close(&mut err)
             });
-            thread::sleep(Duration::from_millis(80));
-            assert!(
-                !close_done.load(Ordering::SeqCst),
-                "close must wait for an admitted mark before flushing"
-            );
+            thread::sleep(Duration::from_millis(40));
 
-            // Record the mark while holding the read guard, then release so close() flushes it.
-            state_guard.as_ref().unwrap().mark(checkpoint.0).unwrap();
-            drop(state_guard);
+            let reader_mark = Arc::clone(&reader);
+            let mark_thread = thread::spawn(move || {
+                let mut err = ffi::ErrorInfo::default();
+                reader_mark.mark(&cp, &mut err)
+            });
+            thread::sleep(Duration::from_millis(40));
+            assert!(release_tx.send(()).is_ok());
 
+            assert_eq!(commit_thread.join().unwrap(), Ok(()));
             assert_eq!(close_thread.join().unwrap(), Ok(()));
-            let puts: Vec<_> = server
-                .requests()
-                .into_iter()
-                .filter(|(line, _)| line.starts_with("PUT "))
-                .collect();
-            assert_eq!(
-                puts.len(),
-                1,
-                "final flush must persist the offset marked before close: {puts:?}"
+            assert!(
+                mark_thread.join().unwrap().is_err(),
+                "mark() queued behind close() must observe the closed reader"
             );
-            assert!(puts[0].1.contains("\"offset\":0"), "{:?}", puts[0]);
         }
 
         #[test]
-        fn c4_delayed_http_on_read_poll_keeps_committed_batch_when_cancelled() {
+        fn given_a_delayed_http_on_read_poll_when_cancelled_should_keep_committed_batch() {
             let (arrived_tx, arrived_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
             let server = MockHttp::start(vec![ScriptedReply::gated_json(
@@ -1182,7 +1253,8 @@ mod tests {
         }
 
         #[test]
-        fn c6_wait_next_delivers_immediately_after_mutex_holder_drops_without_missed_wakeup() {
+        fn given_a_released_notifying_mutex_when_wait_next_parks_should_wake_without_missed_notification()
+         {
             let read_turn = Arc::new(Mutex::new(()));
             let inner = Arc::new(NotifyingMutex::new(Some(42_u32)));
             let guard = RUNTIME.block_on(inner.lock());
@@ -1196,7 +1268,7 @@ mod tests {
                     &inner_t,
                     5_000_000,
                     |val, _cx| Poll::Ready(NextOutcome::Item(*val)),
-                    || true,
+                    |_| true,
                 ));
                 (res, started.elapsed())
             });
@@ -1213,33 +1285,83 @@ mod tests {
         }
 
         #[test]
-        fn c7_next_timeout_ends_demand_promptly_while_inner_is_held_by_seek() {
-            let server = MockHttp::start(vec![]);
+        fn given_an_on_read_next_that_set_demand_when_timed_out_while_inner_is_held_should_end_demand_promptly()
+         {
+            let (arrived_tx, arrived_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let server = MockHttp::start(vec![
+                ScriptedReply::ok_json(batch_json(0, &[0])),
+                ScriptedReply::gated_json(batch_json(0, &[]), arrived_tx, release_rx),
+            ]);
             let client = server.client();
             let reader = Arc::new(build_http_reader(&client, CommitPolicy::OnRead));
 
-            // Simulate a slow Seek() holding `inner` for 500ms while a short 50ms Next() runs.
-            let inner_guard = RUNTIME.block_on(reader.inner.lock());
             let reader_next = Arc::clone(&reader);
             let started = std::time::Instant::now();
             let next_thread = thread::spawn(move || {
                 let mut err = ffi::ReadErrorInfo::default();
-                let res = reader_next.next(50_000, &mut err);
+                let res = reader_next.next(150_000, &mut err);
                 (res, started.elapsed())
             });
-            let (res, elapsed) = next_thread.join().unwrap();
-            drop(inner_guard);
+            // Wait until next() has run poll_next(), set OnRead demand, released `inner`, and the
+            // worker has dispatched its first committing POST.
+            let arrived = RUNTIME.block_on(arrived_rx).unwrap();
+            assert!(arrived.starts_with("POST "), "{arrived}");
 
+            // Simulate a slow Seek() holding `inner` while Next() times out.
+            let inner_guard = RUNTIME.block_on(reader.inner.lock());
+            let (res, elapsed) = next_thread.join().unwrap();
             let batch = res.expect("timed-out Next() must return empty batch");
             assert!(!batch.is_present());
             assert!(
-                elapsed < Duration::from_millis(250),
+                elapsed < Duration::from_millis(500),
                 "Next() timeout waited behind held inner lock: {elapsed:?}"
+            );
+
+            // Release the first empty reply and inner lock; because end_wait() cleared demand, no
+            // second committing POST may be sent after the timeout.
+            assert!(release_tx.send(()).is_ok());
+            drop(inner_guard);
+            thread::sleep(Duration::from_millis(120));
+            let posts: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|(line, _)| line.starts_with("POST "))
+                .collect();
+            assert_eq!(
+                posts.len(),
+                1,
+                "no committing POST may follow a timed-out OnRead Next(): {posts:?}"
             );
         }
 
         #[test]
-        fn c11_and_c12_gated_concurrent_close_waits_even_on_error_and_drops_retained_state() {
+        fn given_an_on_read_reader_when_next_zero_times_out_should_keep_demand_for_next_call() {
+            let (arrived_tx, arrived_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let server = MockHttp::start(vec![
+                ScriptedReply::ok_json(batch_json(0, &[0])),
+                ScriptedReply::gated_json(batch_json(0, &[0]), arrived_tx, release_rx),
+            ]);
+            let client = server.client();
+            let reader = build_http_reader(&client, CommitPolicy::OnRead);
+
+            let mut err = ffi::ReadErrorInfo::default();
+            let first = reader.next(0, &mut err).unwrap();
+            assert!(!first.is_present());
+
+            // Demand stayed set across Next(0), so the worker starts the committing POST.
+            let arrived = RUNTIME.block_on(arrived_rx).unwrap();
+            assert!(arrived.starts_with("POST "), "{arrived}");
+            assert!(release_tx.send(()).is_ok());
+
+            let second = reader.next(5_000_000, &mut err).unwrap();
+            assert!(second.is_present());
+            assert_eq!(second.len(), 1);
+        }
+
+        #[test]
+        fn given_concurrent_close_calls_when_first_fails_should_wait_and_drop_retained_state() {
             let (arrived_tx, arrived_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
             let server = MockHttp::start(vec![
@@ -1294,7 +1416,7 @@ mod tests {
                 "second close must return Ok(()) after waiting for the failed first close"
             );
 
-            // C12: even after an error exit, all retained handles are dropped while `reader` lives.
+            // Even after an error exit, all retained handles are dropped while `reader` lives.
             assert!(RUNTIME.block_on(reader.state.read()).is_none());
             assert!(reader.wait_handle.lock().unwrap().is_none());
             assert!(RUNTIME.block_on(reader.inner.lock()).is_none());

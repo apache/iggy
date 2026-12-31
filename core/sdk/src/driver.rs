@@ -22,8 +22,9 @@
 
 pub use crate::links::{DEFERRED_CONSUMER_CAPACITY, DeferredLease};
 use crate::links::{
-    Frame, LateReply, Link, ReplicaLinks, Reply, Target, committing_cancel_requested,
-    committing_cancelled, lost_link, mark_committing_cancelled, pause_before_retry, read_reply,
+    Frame, LateReply, Link, PreDispatchCancel, ReplicaLinks, Reply, Target,
+    committing_cancel_requested, committing_cancelled, lost_link, mark_committing_cancelled,
+    pause_before_retry, read_reply,
 };
 use crate::session_owner::{
     FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner, SignOut,
@@ -873,27 +874,31 @@ impl OperationDriver {
                 {
                     return Err(call.expire().into());
                 }
-                // The reader of the call cancelled it before dispatch, so its refusal is the answer.
+                // The caller cancelled an unsent committing call before dispatch.
                 Next::Pause | Next::AwaitLink(_) | Next::Again
                     if call.committing() && !call.uncertain && committing_cancel_requested() =>
                 {
                     mark_committing_cancelled();
-                    return Err(call.expire().into());
+                    return Err(call.end(IggyError::TransientNotAccepted).into());
                 }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
                 Next::Again => {
                     return Err(call.expire().into());
                 }
-                Next::Pause => {
-                    if !call.pause(pending()).await {
-                        return Err(call.expire().into());
+                Next::Pause => match call.pause(pending()).await {
+                    PauseOutcome::Continue => {}
+                    PauseOutcome::Expired => return Err(call.expire().into()),
+                    PauseOutcome::Cancelled => {
+                        return Err(call.end(IggyError::TransientNotAccepted).into());
                     }
-                }
-                Next::AwaitLink(ready_links) => {
-                    if !call.pause(link_ready(ready_links)).await {
-                        return Err(call.expire().into());
+                },
+                Next::AwaitLink(ready_links) => match call.pause(link_ready(ready_links)).await {
+                    PauseOutcome::Continue => {}
+                    PauseOutcome::Expired => return Err(call.expire().into()),
+                    PauseOutcome::Cancelled => {
+                        return Err(call.end(IggyError::TransientNotAccepted).into());
                     }
-                }
+                },
                 Next::Fail(error) => {
                     return Err(CallFailure {
                         cause: Some(Box::new(error.clone())),
@@ -1024,10 +1029,20 @@ impl OperationDriver {
             .then(|| ticket.settlement(Arc::downgrade(&hop.link)))
             .flatten()
             .map(|settlement| late_settlement(settlement, &request, fetch, Arc::clone(&hop.link)));
+        let pre_dispatch_cancel = if cancel_unsent {
+            PreDispatchCancel::Allow
+        } else {
+            PreDispatchCancel::Skip
+        };
         let answered = self
             .reply_or_move(
-                hop.link
-                    .send_settled(frame, deadline, ticket.sent_flag(), late),
+                hop.link.send_settled(
+                    frame,
+                    deadline,
+                    ticket.sent_flag(),
+                    late,
+                    pre_dispatch_cancel,
+                ),
                 watched,
                 started.lineage,
                 deadline,
@@ -2507,6 +2522,13 @@ enum Next {
     Committed(IggyError),
 }
 
+/// How a retry pause ended.
+enum PauseOutcome {
+    Continue,
+    Expired,
+    Cancelled,
+}
+
 /// How an attempt failed before a definitive outcome.
 enum Failure {
     /// Refused with `TransientNotAccepted` in the view the reply named.
@@ -2797,10 +2819,10 @@ impl Call {
         }
     }
 
-    /// Sleeps before the next attempt, or less once `wake` resolves. Returns
-    /// false instead if the attempt cannot start before the deadline, or if
-    /// the reader of a committing call cancels it.
-    async fn pause(&mut self, wake: impl Future<Output = ()>) -> bool {
+    /// Sleeps before the next attempt, or less once `wake` resolves. Ends the
+    /// pause if the attempt cannot start before the deadline, or if the caller
+    /// of an unsent committing call cancels it.
+    async fn pause(&mut self, wake: impl Future<Output = ()>) -> PauseOutcome {
         let retry = self.retries;
         self.retries = retry.saturating_add(1);
         let deadline = self.attempt_deadline();
@@ -2808,15 +2830,26 @@ impl Call {
         let is_store = self.code == STORE_CONSUMER_OFFSET_CODE;
         tokio::select! {
             biased;
-            // The refusal of a cancelled call is its answer. The cancel is
-            // first, so no attempt starts after it.
+            // Cancel is checked first so no attempt starts after it.
             () = committing_cancelled(), if cancel_unsent => {
                 mark_committing_cancelled();
-                false
+                PauseOutcome::Cancelled
             }
-            () = OperationDriver::store_deadline_reached(), if is_store => false,
-            resumed = pause_before_retry(retry, deadline, rand::random()) => resumed,
-            () = wake => Instant::now() < deadline,
+            () = OperationDriver::store_deadline_reached(), if is_store => PauseOutcome::Expired,
+            resumed = pause_before_retry(retry, deadline, rand::random()) => {
+                if resumed {
+                    PauseOutcome::Continue
+                } else {
+                    PauseOutcome::Expired
+                }
+            }
+            () = wake => {
+                if Instant::now() < deadline {
+                    PauseOutcome::Continue
+                } else {
+                    PauseOutcome::Expired
+                }
+            }
         }
     }
 

@@ -22,6 +22,9 @@
 #include <cstring>
 
 #include "iggy.hpp"
+#ifdef IGGY_CPP_TEST_UTIL
+#include "send_staging_test.hpp"
+#endif
 
 namespace iggy {
 
@@ -832,12 +835,6 @@ struct SendStaging {
     std::vector<std::uint8_t> header_bytes;
 };
 
-struct SendStagingCapacities {
-    std::size_t metas_bytes;
-    std::size_t headers_bytes;
-    std::size_t header_bytes_capacity;
-};
-
 constexpr std::size_t kMaxRetainedSendStagingBytes = 4 * 1024 * 1024;
 thread_local SendStaging tls_send_staging;
 
@@ -858,6 +855,7 @@ struct SendStagingGuard {
     }
 };
 
+#ifdef IGGY_CPP_TEST_UTIL
 SendStagingCapacities ThreadSendStagingCapacities() noexcept {
     return SendStagingCapacities{
         tls_send_staging.metas.capacity() * sizeof(ffi::FlatMessageMeta),
@@ -865,6 +863,7 @@ SendStagingCapacities ThreadSendStagingCapacities() noexcept {
         tls_send_staging.header_bytes.capacity(),
     };
 }
+#endif
 }  // namespace detail
 
 SendMessagesResponse IggyBlockingClient::SendMessages(const Identifier &stream,

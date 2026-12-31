@@ -145,6 +145,12 @@ const SESSION_CONTROL_CODES: [u32; 5] = [
 /// A [`connect()`] and a [`disconnect()`] that race on different tasks end in no defined
 /// order. A caller that needs a defined end state makes both calls from one task.
 ///
+/// The background heartbeat task is shared with every [`PartitionReader`](crate::prelude::PartitionReader),
+/// [`IggyConsumer`], [`IggyGeoConsumer`](crate::prelude::IggyGeoConsumer) and [`IggyProducer`]
+/// built from this client. Dropping `IggyClient` leaves the heartbeat running while any of those
+/// handles remains alive; it stops on binary [`disconnect()`], on [`shutdown()`] for any
+/// transport including HTTP, or when the last handle drops.
+///
 /// # Examples
 ///
 /// Build a client from a connection string, connect, publish through a
@@ -258,8 +264,8 @@ pub struct IggyClient {
 
 /// Shared owner of the heartbeat task. `IggyClient` and every reader, consumer and producer
 /// it builds hold a clone, so the heartbeat keeps recovering links until the last of them drops
-/// or an explicit `disconnect()` / `shutdown()` stops it. The heartbeat task itself never holds
-/// this guard.
+/// or an explicit binary `disconnect()` or `shutdown()` stops it. The heartbeat task itself never
+/// holds this guard.
 #[derive(Debug, Default)]
 pub(crate) struct HeartbeatOwner {
     state: Mutex<Heartbeat>,
@@ -2307,6 +2313,17 @@ mod tests {
         sleep(interval * 2).await;
         let dials_after_recovery = cluster.dials_to(&stopped).len();
         assert!(dials_after_recovery > dials_while_down);
+
+        // Take replica 1 down again and drop its connection so a still-running heartbeat would
+        // dial it after `drop(reader)`.
+        assert!(cluster.down.lock().unwrap().insert(stopped.clone()));
+        cluster.drop_connections(&stopped);
+        sleep(interval * 2).await;
+        let dials_while_down_again = cluster.dials_to(&stopped).len();
+        assert!(
+            dials_while_down_again > dials_after_recovery,
+            "heartbeat must keep dialling the down replica while reader survives"
+        );
 
         drop(reader);
         let dials_at_drop = cluster.dials_to(&stopped).len();

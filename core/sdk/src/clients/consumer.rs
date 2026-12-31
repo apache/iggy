@@ -457,6 +457,13 @@ impl IggyConsumer {
         self.reader.as_ref().map(PartitionReader::state)
     }
 
+    /// Clears `OnRead` demand without cancelling already-parked committing reads.
+    pub(crate) fn pause_demand(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(PartitionReader::pause_demand)
+    }
+
     /// For language bindings: the caller stopped waiting without a result. With
     /// `CommitPolicy::OnRead`, no read starts until the next poll.
     #[doc(hidden)]

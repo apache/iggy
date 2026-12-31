@@ -1720,13 +1720,31 @@ class IggyMessagePolled final {
     [[nodiscard]] std::uint64_t Reserved() const noexcept { return reserved_; }
 
     /**
-     * @brief Returns a zero-copy view of the binary message payload.
+     * @brief Returns a non-owning zero-copy view of the binary message payload.
+     *
+     * Each IggyMessagePolled (and consumer ReceivedMessage) retains shared
+     * ownership of the entire backing poll batch reply (and over IPC, its
+     * iceoryx2 chunk). Applications that retain individual messages should copy
+     * the payload with PayloadCopy() rather than keeping the message alive.
+     *
+     * Avoid binding `auto p = ...Messages()[0].Payload();` on a temporary
+     * PolledMessages, because the returned span does not extend the message's
+     * lifetime. Use PayloadCopy() when you need an owning vector.
+     *
      * @return Span viewing payload bytes owned by the backing batch or message
      *         handle. Valid for as long as this IggyMessagePolled (or any copy
-     *         of it) remains alive, even after its PolledMessages is destroyed
-     *         or this object is moved from.
+     *         or moved-from instance of it) remains alive, even after its
+     *         PolledMessages is destroyed.
      */
     [[nodiscard]] std::span<const std::uint8_t> Payload() const noexcept { return payload_; }
+
+    /**
+     * @brief Returns an owned copy of the binary message payload.
+     *
+     * Use this when retaining payload bytes past the message's lifetime or
+     * without holding the entire backing poll batch reply (and any IPC chunk).
+     */
+    [[nodiscard]] std::vector<std::uint8_t> PayloadCopy() const { return {payload_.begin(), payload_.end()}; }
 
     /**
      * @brief Returns the decoded typed user headers.
@@ -8335,11 +8353,14 @@ class PartitionReader final {
     /**
      * @brief Waits up to `timeout` for the next batch of one partition.
      * @return The batch, or `std::nullopt` when the time ran out. With
-     *         CommitPolicy::OnRead, a timeout stops new reads until the next
-     *         call and, on binary transports, cancels parked committing reads on
-     *         the server. Over HTTP there is no server-side cancel frame, so a
-     *         parked OnRead request already sent can still advance the stored
-     *         offset and deliver its late batch on a later read.
+     *         CommitPolicy::OnRead, a zero timeout checks for a ready batch
+     *         without clearing demand so a read it starts can arrive on a later
+     *         call; a positive timeout stops new reads until the next call and,
+     *         on binary transports, cancels parked committing reads on the
+     *         server (very short positive timeouts may expire before the worker
+     *         starts a read). Over HTTP there is no server-side cancel frame,
+     *         so a parked OnRead request already sent can still advance the
+     *         stored offset and deliver its late batch on a later read.
      * @throws ReadException for a failed read, IggyException after Close().
      */
     std::optional<PolledMessages> Next(std::chrono::microseconds timeout);
@@ -8348,8 +8369,10 @@ class PartitionReader final {
      * @brief Stores the offset of a checkpoint that this reader delivered.
      *
      * C++ cannot cancel the call, so it ends at a deadline 10 s after its
-     * start, counting any wait on an in-flight Close(). If the store outcome is
-     * unknown, the reader abandons the operation on the client and throws
+     * start, counting any wait on an in-flight Close(): after a refusal for an
+     * earlier owner (5009), the read of the new owner retries only until then,
+     * and the call throws the refusal. If the store outcome is unknown, the
+     * reader abandons the operation on the client and throws
      * `transient_not_committed` (without an operation ID), so a later Commit()
      * settles the offset.
      * @throws IggyException with CommitPolicy::OnRead, for a checkpoint this
@@ -8534,6 +8557,11 @@ class IggyConsumer final {
      * @brief Waits up to `timeout` for the next message.
      *
      * Under CommitAfter::Processing it counts the message handed over before.
+     * With CommitPolicy::OnRead, a zero timeout keeps demand so a read it
+     * starts can arrive on a later call, while a positive timeout stops new
+     * reads and (on binary transports) cancels parked committing reads when it
+     * expires (very short positive timeouts may expire before the worker starts
+     * a read).
      *
      * @return The message, or `std::nullopt` when the time ran out.
      * @throws ReadException for a failed read, IggyException after Close().
@@ -8760,6 +8788,13 @@ class IggyGeoConsumer final {
 
     /**
      * @brief Waits up to `timeout` for the next message of any topic, as IggyConsumer::Next() does.
+     *
+     * With CommitPolicy::OnRead, a zero timeout keeps demand across logs so a
+     * read it starts can arrive on a later call, while a positive timeout stops
+     * new reads and (on binary transports) cancels parked committing reads when
+     * it expires (very short positive timeouts may expire before the worker
+     * starts a read).
+     *
      * @return The message, or `std::nullopt` when the time ran out.
      * @throws GeoReadException for a failed read of one topic or a failed search for shadow topics, and after Close().
      */

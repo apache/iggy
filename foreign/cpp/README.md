@@ -148,7 +148,15 @@ Over HTTP it is the URL of the API.
 
 `PolledMessages::Checkpoint()` and `CheckpointAt(index)` name the position after a delivered message. Pass one to `StoreConsumerPosition` to store it, or to `DeleteConsumerPosition` to delete the stored offset of its partition. Only a polled batch or a read error makes a `Checkpoint` or a `Continuation`, so a caller cannot change the partition context that they keep.
 
-`IggyMessagePolled::Payload()` returns a zero-copy `std::span<const std::uint8_t>` whose backing batch stays alive for as long as the `IggyMessagePolled` (or any copy of it) remains alive.
+**Breaking change:** `IggyMessagePolled::Payload()` now returns a non-owning zero-copy
+`std::span<const std::uint8_t>` instead of `const std::vector<std::uint8_t> &`. Callers that bind
+it to a `std::vector`, compare with `==`, or call `.at()` must update, and
+`auto p = client.PollMessages(...).Messages()[0].Payload();` now yields a dangling span where
+`auto` previously copied the vector. Use `IggyMessagePolled::PayloadCopy()` when you need an owned
+`std::vector<std::uint8_t>`. Because each `IggyMessagePolled` (and consumer `ReceivedMessage`)
+holds shared ownership of the entire backing poll batch reply (and over IPC, its iceoryx2 chunk),
+applications that retain individual messages should copy payloads with `PayloadCopy()` instead of
+keeping the message object alive.
 
 `PollOptions::SetCommit` says when offsets are stored: `CommitPolicy::Manual` (the default) stores nothing, `CommitPolicy::OnRead` makes the server store the offset of each read, and `CommitPolicy::Auto` makes a reader store the latest counted position as its `AutoCommit` says. `SetAutoCommit` sets `Auto` with an interval, a `CommitEvery` event and a `CommitAfter` point. A default `AutoCommit` stores every 10,000 messages or every 5 s, after processing. A one-shot poll refuses `Auto`.
 
@@ -167,10 +175,12 @@ reader.Close();
 `IggyBlockingClient::Reader` builds a `PartitionReader` with routing and prefetch:
 
 - `Next` waits up to its timeout and returns `std::nullopt` when the time runs out. Under
-  `CommitPolicy::OnRead`, a timeout stops new reads until the next call and, on binary transports,
-  cancels parked committing reads on the server. Over HTTP there is no server-side cancel frame,
-  so a parked `OnRead` request already sent can still advance the stored offset and deliver its
-  late batch on a later read.
+  `CommitPolicy::OnRead`, a zero timeout checks for a ready batch without clearing demand so a
+  read it starts can arrive on a later call; a positive timeout stops new reads until the next
+  call and, on binary transports, cancels parked committing reads on the server (very short
+  positive timeouts may expire before the worker starts a read). Over HTTP there is no
+  server-side cancel frame, so a parked `OnRead` request already sent can still advance the
+  stored offset and deliver its late batch on a later read.
 - `Commit` stores a checkpoint that the reader delivered, without waiting behind `Next` or `Seek`. If a store ends with an unknown outcome, the reader abandons the operation on the client and throws `transient_not_committed` without an operation ID so a later `Commit` can settle the offset. Under `CommitPolicy::Auto`, `Mark` counts a checkpoint for the policy to store.
 - `Seek` moves a partition to a `PollingStrategy`, or to a `Continuation` of that partition.
 - C++ cannot cancel `Commit` and `Seek`, so each one ends at a deadline 10 s after its start, including any lock or hold wait. `Next` releases its handle lock while waiting, so `Seek`, `Partitions` and `Close` do not wait for `Next`'s timeout. The `Commit` and `Seek` of an `IggyConsumer` do the same.
@@ -213,12 +223,6 @@ already finished or whose committing reply was in flight stays available to one 
 (or is delivered to a concurrent `Wait`). Destroying a `PendingPoll` aborts it without blocking and
 discards any unread batch. A parked poll holds its connection, so start it on a client that sends
 nothing else meanwhile.
-
-`IggyMessagePolled::Payload()` returns a zero-copy `std::span<const std::uint8_t>` backed by shared
-ownership of the underlying Rust batch or message handle. The span stays valid while that
-`IggyMessagePolled` (or any copy or moved-from instance of it) remains alive, even after the
-enclosing `PolledMessages` is destroyed. Copy the span into a `std::vector<std::uint8_t>` or
-`std::string` if you need independent storage past the message's lifetime.
 
 The generated bridge offers the same reads as `Client::poll_messages` and `Client::reader`, with `default_poll_options()` and a `ReadErrorInfo` for the errors of `next`.
 

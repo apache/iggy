@@ -19,6 +19,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(feature = "test-util")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
@@ -33,6 +34,7 @@ use iggy_common::{
 use crate::ffi;
 use crate::type_conversion::{convert_legacy_message, decode_field_slice};
 
+#[cfg(feature = "test-util")]
 /// Counts allocations made by [`new_send_payload_buffer`] so tests can assert early rejection
 /// of oversized payloads performs zero buffer allocations.
 static SEND_PAYLOAD_BUFFER_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -126,6 +128,7 @@ pub fn validate_payload_size(len: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "test-util")]
 /// Returns how many times [`new_send_payload_buffer`] has been called in this process.
 pub fn send_payload_buffer_allocations() -> u64 {
     SEND_PAYLOAD_BUFFER_ALLOCATIONS.load(Ordering::Relaxed)
@@ -134,7 +137,10 @@ pub fn send_payload_buffer_allocations() -> u64 {
 /// Allocates a contiguous payload buffer of `total_payload_bytes` owned by Rust so C++ can write
 /// message payloads directly into it without an intermediate C++ staging copy.
 pub fn new_send_payload_buffer(total_payload_bytes: usize) -> Box<SendPayloadBuffer> {
-    let _: u64 = SEND_PAYLOAD_BUFFER_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "test-util")]
+    {
+        let _: u64 = SEND_PAYLOAD_BUFFER_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
     Box::new(SendPayloadBuffer {
         bytes: vec![0u8; total_payload_bytes],
     })

@@ -86,6 +86,15 @@ pub fn tls_crypto_provider() -> Result<Arc<CryptoProvider>, IggyError> {
 /// Takes the one reply of a cancelled committing request, or the error that ended its link.
 pub type LateReply = Box<dyn FnOnce(Result<Reply, IggyError>) + Send>;
 
+/// Whether the link may abort a committing deferred request before dispatch when the
+/// committing-cancel signal fires. Uncertain replays skip pre-dispatch cancellation so the
+/// driver does not mistake them for a fresh refusal and mark a healthy route stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreDispatchCancel {
+    Allow,
+    Skip,
+}
+
 tokio::task_local! {
     /// Turns true when the reader cancels the committing read of this task: at its close, or
     /// for the seek or the offset store of one of its partitions. A committing deferred request
@@ -260,7 +269,7 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Reply, IggyError> {
-        self.send_settled(frame, deadline, sent, None)
+        self.send_settled(frame, deadline, sent, None, PreDispatchCancel::Skip)
             .await
             .map_err(|error| {
                 if matches!(error, IggyError::StaleClient) {
@@ -281,13 +290,20 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
         late: Option<LateReply>,
+        pre_dispatch_cancel: PreDispatchCancel,
     ) -> Result<Reply, IggyError> {
         if Instant::now() >= deadline {
             return Err(IggyError::NotConnected);
         }
         match self {
-            Self::Mux(link) => link.send(frame, deadline, sent, late).await,
-            Self::Quic(link) => link.send(frame, deadline, sent, late).await,
+            Self::Mux(link) => {
+                link.send(frame, deadline, sent, late, pre_dispatch_cancel)
+                    .await
+            }
+            Self::Quic(link) => {
+                link.send(frame, deadline, sent, late, pre_dispatch_cancel)
+                    .await
+            }
         }
     }
 
@@ -497,6 +513,23 @@ pub mod test_support {
     /// A QUIC server on a free local port, and the certificate it presents.
     pub fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
         quic_server_on(LOCALHOST)
+    }
+
+    /// A [`quic_server`] limiting concurrent bidirectional streams to `max_bidi`.
+    pub fn quic_server_with_max_bidi(max_bidi: u32) -> (quinn::Endpoint, CertificateDer<'static>) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let mut config =
+            quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+        let mut transport = quinn::TransportConfig::default();
+        let _ = transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(max_bidi));
+        let _ = config.transport_config(std::sync::Arc::new(transport));
+        (
+            quinn::Endpoint::server(config, LOCALHOST).unwrap(),
+            certificate,
+        )
     }
 
     /// A [`quic_server`] on `address`.

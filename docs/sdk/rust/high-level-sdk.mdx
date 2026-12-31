@@ -60,6 +60,8 @@ Unless you need client-side encryption, a custom `Partitioner`, or other setting
 
 The `IggyClient` internally wraps its transport in an `IggyRwLock`, but the client itself does not implement `Clone`. Share an `Arc<IggyClient>` across tasks. Cloning the `Arc` keeps the same client and connection. Typically, it's a good idea to create a separate connection for producing and consuming, but it's not a requirement.
 
+The client's heartbeat task is shared with every `PartitionReader`, `IggyConsumer`, `IggyGeoConsumer`, and `IggyProducer` built from it. Dropping `IggyClient` leaves the heartbeat running while any of those handles survives, until binary `disconnect()`, `shutdown()` (including over HTTP), or the last handle drops.
+
 ## Producer
 
 The producer is a high-level abstraction that allows you to send messages to the topic. It's quite simple to use and doesn't require you to handle the offsets, partitions or any other low-level details. To begin with, you can simply invoke `client.producer()` to get the `IggyProducerBuilder` allowing you to configure the producer. Let's take a look at the basic example:

@@ -30,7 +30,10 @@ use tokio::time::Instant;
 use crate::{
     RUNTIME, ffi,
     messages::{Checkpoint, Continuation, GeoReceivedMessageHandle},
-    reader::{NextOutcome, NotifyingMutex, WRITE_TIMEOUT, read_lock_with_deadline, wait_next},
+    reader::{
+        NextOutcome, NotifyingMutex, TimeoutAction, WRITE_TIMEOUT, read_lock_with_deadline,
+        wait_next,
+    },
 };
 
 const CLOSED: &str = "the geo consumer is closed";
@@ -104,7 +107,7 @@ impl GeoConsumer {
                 Poll::Ready(None) => Poll::Ready(NextOutcome::Closed),
                 Poll::Pending => Poll::Pending,
             },
-            || {
+            |action| {
                 let handle = self
                     .wait_handle
                     .lock()
@@ -113,7 +116,9 @@ impl GeoConsumer {
                 let Some(handle) = handle else {
                     return false;
                 };
-                handle.end_wait();
+                if action == TimeoutAction::EndWait {
+                    handle.end_wait();
+                }
                 true
             },
         ));
