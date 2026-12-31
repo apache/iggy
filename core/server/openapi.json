@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Apache Iggy HTTP API",
-    "version": "0.10.1-edge.18",
+    "version": "0.10.1-edge.19",
     "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name parses that way, such as `42`, `007` or `+42`, can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` and the internal node-to-node route `GET /cluster/metadata-floor` are not described here.",
     "license": {
       "name": "Apache-2.0",

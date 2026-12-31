@@ -1270,14 +1270,15 @@ async fn load_partition(
 }
 
 /// The position limit for a shadow, including the peer floor recorded before
-/// it became visible. The floor can be ahead of the commit hints in the WAL
-/// and protects consumer positions while the manifest waits for replay.
+/// it became visible and the end of its peer log before a rewind lowered it.
+/// The floor can be ahead of the commit hints in the WAL and protects
+/// consumer positions while the manifest waits for replay.
 ///
 /// # Errors
 /// The committed manifest does not match the partition incarnation.
 pub fn recovered_peer_end<S: DurableStorage>(
     prefix: Option<ObjectPrefix>,
-    checkpoint: Option<&iggy_object_store::PartitionManifest>,
+    checkpoint: Option<&partitions::peer_manifests::PeerManifests>,
     wal: &PartitionPersistence<S>,
     prepares: &[server_common::Message<iggy_binary_protocol::PrepareHeader>],
     replicas: u8,
@@ -1728,6 +1729,7 @@ pub fn committed_checkpoint_frontier<S: DurableStorage>(
         return peer_checkpoint_frontier(
             prefix,
             receipt_frontier.peer_manifest(),
+            receipt_frontier.peer_rewound_end(),
             receipt,
             persistence.segment_checkpoint(),
             materialized_end,
@@ -1802,14 +1804,17 @@ pub fn committed_checkpoint_frontier<S: DurableStorage>(
 fn peer_checkpoint_frontier(
     prefix: ObjectPrefix,
     manifest: Option<(ObjectPrefix, u64)>,
+    rewound_end: Option<u64>,
     receipt: Option<u64>,
     cursor: Option<SegmentPosition>,
     materialized_end: Option<u64>,
     has_sends: bool,
 ) -> std::io::Result<Option<u64>> {
     // Local message bodies and a peer log cannot coexist. A transfer may
-    // plant an empty local cursor at a prior frontier of the peer.
+    // plant an empty local cursor at a prior frontier of the peer, which a
+    // later rewind of the peer log leaves above its end.
     let end = manifest.map_or(0, |(_, end)| end);
+    let planted_end = end.max(rewound_end.unwrap_or(0));
     if manifest.is_some_and(|(recorded, _)| recorded != prefix) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1817,7 +1822,7 @@ fn peer_checkpoint_frontier(
         ));
     }
     if materialized_end.is_some()
-        || cursor.is_some_and(|cursor| cursor.length != 0 || cursor.next_offset > end)
+        || cursor.is_some_and(|cursor| cursor.length != 0 || cursor.next_offset > planted_end)
         || has_sends
     {
         return Err(std::io::Error::new(

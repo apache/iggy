@@ -24,7 +24,7 @@ Helm pulls the latest stable chart by default. To pin a release, add `--version 
 | Component image | Server image | Client protocol |
 | --- | --- | --- |
 | Kafka gateway `0.2.0` | `0.10.0` | `0.12.2` |
-| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.18` from the same checkout | `0.12.8` |
+| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.19` from the same checkout | `0.12.8` |
 | Connectors `0.7.0-edge.1` | `0.10.1-edge.4` with support for protocol `0.12.4` | `0.12.4` |
 
 Development images can change under the same tag. Check the protocol of the exact build before combining images. Server `0.10.0` cannot run the cluster examples below.
@@ -583,6 +583,10 @@ Follow the [revision 32 backup and storage preflight procedure](/docs/server/upg
 ## Upgrade a cluster to replica wire revision 33
 
 [Revision 33](/docs/server/upgrading#upgrade-from-replica-wire-revision-32-to-33) refuses replica links from revisions 17 through 32. Verify that the target image reports server `0.10.1-edge.18` and replica wire revision `33` with `iggy-server --build-identity`. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 33 image.
+
+## Upgrade a cluster to replica wire revision 34
+
+[Revision 34](/docs/server/upgrading#upgrade-from-replica-wire-revision-33-to-34) refuses replica links from revisions 17 through 33. Verify that the target image reports server `0.10.1-edge.19` and replica wire revision `34` with `iggy-server --build-identity`. With the revision 34 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
 
 ## Kafka gateway
 

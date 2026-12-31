@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use partitions::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use partitions::segment_chain::ObjectPrefix;
 use partitions::state_transfer::ReceiptFrontier;
 use std::io;
@@ -250,7 +251,7 @@ impl LocalPartitionBoot<'_> {
             })?;
         let peer_end = recovered_peer_end(
             self.peer_prefix,
-            partition.committed_peer_manifest(),
+            partition.state_machine::<PeerManifests>(PEER_MANIFEST_MACHINE),
             wal,
             &recovered.persistence.1,
             partition.consensus().replica_count(),

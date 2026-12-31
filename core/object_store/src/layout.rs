@@ -428,6 +428,19 @@ impl KeyLayout {
         format!("{}/{META}/{PROBES}/{replica:02x}", self.root)
     }
 
+    /// The probe key that a recovery by `successor_cluster_uid` uses, see
+    /// [`crate::check_conditional_writes_for_recovery`]. Every successor of a
+    /// lost cluster probes as its own replica 0, so the key names the
+    /// successor as well, and two successors never race on one key. The
+    /// 32-digit cluster uid keeps it apart from the two-digit replica keys.
+    #[must_use]
+    pub fn recovery_probe_key(&self, successor_cluster_uid: u128, replica: u8) -> String {
+        format!(
+            "{}/{META}/{PROBES}/{successor_cluster_uid:032x}-{replica:02x}",
+            self.root
+        )
+    }
+
     /// The key of the fresh object `object_id`: an object that holds the
     /// messages of batches whose partitions commit where they sit in it.
     ///
@@ -658,6 +671,20 @@ impl KeyLayout {
             "{}{attempt:0width$x}.tail-{page:08x}",
             self.recovered_prefix(successor_cluster_uid),
             width = FRESH_ID_DIGITS
+        )
+    }
+
+    /// The key of the summary that the recovery by `successor_cluster_uid`
+    /// stores before its record, under its own prefix, so a cluster that
+    /// loses the record race never replaces the winner's copy, and a retry of
+    /// the winner can publish its copy again under
+    /// [`Self::recovery_report_key`]. No plan key is `report.json`, since
+    /// plan keys join four hex ids with `-`.
+    #[must_use]
+    pub fn recovery_staged_report_key(&self, successor_cluster_uid: u128) -> String {
+        format!(
+            "{}{RECOVERY_REPORT}",
+            self.recovered_prefix(successor_cluster_uid)
         )
     }
 
@@ -1261,6 +1288,20 @@ mod tests {
     }
 
     #[test]
+    fn given_recovery_probe_keys_when_built_should_be_meta_keys_distinct_per_successor() {
+        let layout = layout();
+        let one = layout.recovery_probe_key(0x0b0b, 0);
+        let two = layout.recovery_probe_key(0x0c0c, 0);
+
+        assert!(validate_key(&one).is_ok(), "{one}");
+        assert!(layout.is_meta_key(&one));
+        assert_eq!(layout.parse_manifest_key(&one), None);
+        // Each successor and the replica-only probe key stand apart.
+        assert_ne!(one, two);
+        assert_ne!(one, layout.probe_key(0));
+    }
+
+    #[test]
     fn given_built_keys_when_parsing_should_round_trip() {
         for start_offset in [0, 1, 1_000, u64::MAX] {
             for object in SegmentObject::ALL {
@@ -1432,7 +1473,7 @@ mod tests {
         root
     }
 
-    fn widest_keys(layout: &KeyLayout) -> [String; 6] {
+    fn widest_keys(layout: &KeyLayout) -> [String; 7] {
         let index = layout.long_term_key(&LongTermKey {
             prefix: WIDEST,
             start_offset: u64::MAX,
@@ -1451,6 +1492,7 @@ mod tests {
             layout.recovery_plan_key(u128::MAX, &WIDEST),
             layout.recovery_tail_key(u128::MAX, u128::MAX, u32::MAX as usize),
             layout.recovery_report_key(u128::MAX),
+            layout.recovery_staged_report_key(u128::MAX),
         ]
     }
 

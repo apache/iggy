@@ -584,9 +584,7 @@ impl Preflight<'_> {
         let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
         let peer_end = recovered_peer_end(
             copy.peer_prefix,
-            machines
-                .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
-                .and_then(PeerManifests::applied),
+            machines.machine::<PeerManifests>(PEER_MANIFEST_MACHINE),
             &persistence,
             &prepares,
             replicas,

@@ -554,7 +554,9 @@ fn seed_recovered_offset<B: MessageBus, SB: SuperblockStore>(
 ///
 /// A partition that awaits a state transfer keeps every offset. Its boot skipped the WAL
 /// replay, so its counters read below the data it holds. The install replaces the offset
-/// table, and until then a stored offset refuses an offer that holds nothing.
+/// table, and until then a stored offset refuses an offer that holds nothing. A shadow
+/// partition keeps the offsets below the end of its committed peer manifest, or below the
+/// end before a rewind lowered it, since its consumers committed those on every replica.
 ///
 /// # Errors
 /// Returns [`PartitionRecoveryError::ConsumerOffsetClamp`] if an offset file cannot be
@@ -635,9 +637,12 @@ async fn clamp_offsets<S: DurableStorage, B: MessageBus, SB: SuperblockStore>(
     // instead walks a committed consumer position BACKWARD across the restart,
     // which is the silent re-read the reservation exists to prevent.
     // Both frontiers are one past an offset and read 0 while the partition has
-    // minted nothing, which leaves no valid stored offset, 0 included.
+    // minted nothing, which leaves no valid stored offset, 0 included. A rewind
+    // of a shadow's peer log to an origin recovery's successor lowers its end
+    // on every replica and keeps the offsets committed above it on each, so
+    // they stay up to the end before the rewind.
     let offset_frontier = peer_end.unwrap_or_else(|| {
-        partition.offset_frontier_with_peer_manifest().max(
+        partition.offset_space_with_peer_manifest().max(
             partition
                 .import_fence()
                 .map_or(0, |fence| fence.target.next_offset),

@@ -202,7 +202,17 @@ where
             .as_ref()
             .and_then(ImportFence::from_snapshot)
             .and_then(ImportFence::next_offset);
-        let committed_end = offsets_wire.next_offset.max(fence.unwrap_or(0));
+        // A rewind of a shadow partition's peer log lowers its frontier and
+        // keeps the offsets its consumers committed above it, on every
+        // replica that applies it, so the transfer keeps them too.
+        let peer_end = offsets_wire
+            .machines
+            .as_ref()
+            .and_then(crate::peer_manifests::PeerManifests::offset_space_end_of);
+        let committed_end = offsets_wire
+            .next_offset
+            .max(fence.unwrap_or(0))
+            .max(peer_end.unwrap_or(0));
         let offset_space_end = offsets_wire.append_start().max(committed_end);
         let imports_open = self.migration_import && fence.is_none();
         let sections = offsets_wire.offset_sections();

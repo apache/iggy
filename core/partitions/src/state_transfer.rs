@@ -1741,6 +1741,8 @@ pub enum PartitionInstallError {
     },
     /// The offer would rewind a committed message frontier, including a shadow's
     /// durable peer frontier while the matching manifest is still being replayed.
+    /// A shadow partition takes a lower frontier that a rewind of its peer log
+    /// explains, see `IggyPartition::proves_peer_rewind`.
     OfferRewindsDurableData {
         /// The next offset that the offer holds.
         offer_next_offset: u64,
@@ -2426,6 +2428,10 @@ struct TransferProofs {
     local_expiry: Option<LocalExpiry>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "an isolated retry, the planted empty tail, the log sweep and a peer rewind are independent flags"
+)]
 pub(crate) struct PendingInstall {
     floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
@@ -2451,6 +2457,10 @@ pub(crate) struct PendingInstall {
     emptied_at: u64,
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
+    /// Whether the offer ends below this replica's frontier, as a rewind of
+    /// the peer log that the replica missed leaves it. The final frontier
+    /// write then lowers the durable frontier to the installed one.
+    rewinds_peer: bool,
     phase: InstallPhase,
     /// The previous history may have log files outside the live segment list.
     sweep_untracked_logs: bool,
