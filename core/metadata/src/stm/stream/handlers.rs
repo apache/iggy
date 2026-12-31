@@ -1354,10 +1354,7 @@ fn resolved_partitions(
         }
         resolved.push(resolved_id_usize);
     }
-    let incarnation = topic
-        .shares_one_incarnation()
-        .then(|| topic.partitions.first().map(|first| first.created_revision))
-        .flatten();
+    let incarnation = topic.incarnation();
     ControlFlow::Continue((resolved, members, incarnation))
 }
 

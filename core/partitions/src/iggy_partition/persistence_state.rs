@@ -1009,7 +1009,7 @@ where
 
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
-        self.maintenance.retention = super::RetentionCutoffs::default();
+        self.maintenance.clear_retention();
         self.stop_eviction();
         self.maintenance.flush_after_checkpoint = None;
     }
