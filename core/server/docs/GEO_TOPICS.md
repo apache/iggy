@@ -450,7 +450,7 @@ The account of the link needs these permissions in the peer:
   `manage_topics` or `manage_streams`, the grant that deletes the topic's segments. A read grant
   is not enough, because a group under `__link_` holds the peer's retention, see
   [The position of the link](#the-position-of-the-link-and-the-retention-of-the-origin).
-  Without it the link pulls, logs that it could not create the group or store its position, and
+  Without it the link pulls, warns that it could not create the group or store its position, and
   holds nothing on the peer, see [How the link pulls](#how-the-link-pulls). The group also holds
   nothing while the peer does not name this cluster in its own `[[geo.peers]]`, see
   [The position of the link and the retention of the origin](#the-position-of-the-link-and-the-retention-of-the-origin).
@@ -1016,8 +1016,10 @@ Its consumer positions move over the link instead, see
 
 A cluster pulls the `geo_link` topics of each peer that has link settings, and needs a
 `[geo] origin` of its own to do so. Each shard pulls the partitions of the linked shadow topics
-whose log this node leads, as the primary of the partition. It looks for them every 500 ms, so a
-new primary starts to pull within that time after a view change.
+whose log this node leads, as the primary of the partition that serves its view and applied the
+log the view started with. A node that restarts does not pull until its partition rejoins the
+current view. The shard looks for these partitions every 500 ms, so a new primary starts to pull
+within that time after it applied its view.
 
 1. For each such partition, the shard reads the origin's partition with `FetchMessages`
    (code 109), from the shadow's next offset. One read names up to
@@ -1056,16 +1058,22 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).
 - `waiting_for_link`: the link, or the origin's partition, does not answer. The shadow keeps
   serving what it holds, and the link reads again after the wait above.
-- `origin_lost_tail`: the origin's partition ends below the shadow's end, so the origin lost
-  offsets that the shadow holds. The origin answers a read past its end like a read at its end,
-  with nothing, so the link finds a lost tail by reading the shadow's last offset whenever a
-  read that waited out `link_read_wait` brought nothing. The shadow is never truncated: it pulls
-  nothing, logs it, and checks again after a pause of one second. Each check is a waiting read
-  and then that read of the last offset. It pulls again once the origin's log passes the
-  shadow's end. The offsets in between keep what the shadow pulled before, which can differ from
-  what the origin wrote at them again. A batch of the origin that starts below the shadow's end
-  and reaches past it is skipped, because a partition appends whole batches only, and its
-  offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
+- `origin_lost_tail`: the origin's partition ends below the shadow's end, so the origin lost offsets
+  that the shadow holds. The origin answers a read past its end like a read at its end, with
+  nothing, so the link finds a lost tail by reading the shadow's last offset whenever a read that
+  waited out `link_read_wait` brought nothing, and after the link failed or the origin fenced a
+  read whenever the next read brought nothing, also when it returned early with the messages of
+  another partition. A partition that holds no message reports its last offset as 0, the same as
+  one whose only message, offset 0, retention removed. So when that read of offset 0 finds nothing,
+  the link asks the origin where its log ends with `GetPartitionEnd` (406). An origin older than
+  that command refuses it, and against such an origin a shadow that holds only offset 0 does not
+  report the loss. The shadow is never truncated: it pulls nothing, logs it, and checks again after
+  a pause of one second. Each check is a waiting read and then that read of the last offset. It
+  pulls again once the origin's log passes the shadow's end. The offsets in between keep what the
+  shadow pulled before, which can differ from what the origin wrote at them again. A batch of the
+  origin that starts below the shadow's end and reaches past it is skipped, because a partition
+  appends whole batches only, and its offsets above the shadow's end count in
+  `geo_link_skipped_offsets_total`.
 - `fenced`: the origin fenced the last read, because its partition is another incarnation than
   the one the read named. Either the topic was deleted and created again, and the listing of
   the peer then detaches the old shadow topic and adopts the new one, as
@@ -1076,19 +1084,23 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   another incarnation while another node may name the shadow's. A read of the old incarnation
   stays fenced, so the shadow never pulls messages of another history.
 
-An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
-a topic whose retention already removed its first messages starts above zero. When the origin
-removes messages that the shadow did not pull yet, the shadow skips them: it continues at the
-first offset that the origin holds. The node that leads the shadow logs the range once the
-origin proves it gone, and counts the offsets in `geo_link_skipped_offsets_total` once the first
-batch there commits, once however often the link reads them again. A view change that loses
-the reply of that commit leaves the offsets uncounted: the batch commits, the node that proposed
-it does not learn it, and the next primary reads on past the skip. Only the log then names the
-range. Those offsets never hold a message in the shadow. The first
-batch after the skip starts a new segment and records, under its checksum, the offset where the
-skip starts. A restart, a state transfer and a rebuild of the segment chain take the skip only
-from a segment that ends just below that offset, so a lost segment or a segment that lost its
-last messages stops the partition from loading instead of passing as a skip.
+An empty shadow partition starts at the first offset that the origin held when the link first
+read it, so a shadow of a topic whose retention already removed its first messages starts above
+zero. While the origin's partition holds no message, that first read brings nothing, and the link
+reads offset 0 alone to learn where the origin's log ends, which is where the shadow starts. When
+the origin removes messages that the shadow did not pull yet, also after that first read while the
+shadow is still empty, the shadow skips them: it continues at the first offset that the origin
+holds. The node that leads the shadow logs the range once the origin proves it gone, and counts
+the offsets in `geo_link_skipped_offsets_total` once the first batch there commits, once however
+often the link reads them again. A view change that loses the reply of that commit leaves the
+offsets uncounted: the batch commits, the node that proposed it does not learn it, and the next
+primary reads on past the skip. Only the log then names the range. Those offsets never hold a
+message in the shadow. The first batch after the skip starts a new segment and records, under its
+checksum, the offset where the skip starts. A restart, a state transfer and a rebuild of the
+segment chain take the skip only from a segment that ends just below that offset, so a lost
+segment or a segment that lost its last messages stops the partition from loading instead of
+passing as a skip. A replica that takes over the pull of a shadow partition that is still empty
+starts where its own first read finds the origin's log.
 
 ##### Catch up from the origin's bucket
 
@@ -1136,9 +1148,54 @@ not in the `geo_link_pulled_*` counters.
 Every `[geo] link_position_interval` at most, the link stores on the origin how far each shadow
 partition committed, as the offset of the external group `__link_<origin>` of the origin's
 topic, with the `[geo] origin` of the pulling cluster. It creates the group when it is missing.
+To an origin node that negotiated client protocol 0.12.8 or later, the request names the
+incarnation of the topic that the link pulls, and such a node creates no group on a topic that
+took the id of a deleted one in between. It refuses the request with `HistoryUnavailable`, as it
+fences the reads of the link on that topic, and the link takes it for a refusal as described
+below. An older node would commit the incarnation unchecked, so it gets the request without it
+and creates the group on the topic that has the id.
+A position that did not move is stored again every 30 s, or every `link_position_interval` when
+that is longer, so a store that reached the origin late cannot keep the group below the shadow's
+position.
+
+Each store names a link generation: the incarnation of the shadow partition, then the view in
+which the storing replica leads it. The header of the store holds 32 bits of the incarnation,
+and a recovered shadow partition takes one in microseconds, so the store ends with the full
+incarnation as well and the origin orders stores by it. The link names the generation only to an
+origin node that negotiated client protocol 0.12.8 or later with it. An older node refuses a
+store that names a generation, so it gets each store without one or the incarnation after it,
+and keeps none. The origin keeps the highest generation with the offset, the incarnation and the
+view in the offset file, across restarts and in state transfers. An offset file written before
+it held the full incarnation reads as the 32 bits that the header held. It refuses a store that
+names a lower one, so a shadow primary that a view change deposed cannot move the position back
+with a store it decided before. Such a store that a newer one overtook in the origin's log
+commits without effect. A shadow topic adopted again later has a newer incarnation and stores as
+before. A shadow whose partitions come back with an older incarnation or lower views, such as
+one restored from a backup, is refused until the position is reset, and so is a shadow rolled
+back to a build on client protocol 0.12.7 or earlier, whose stores name no generation: delete
+the offsets of `__link_<origin of the peer>` on the topic, or the group, as a user that may
+manage the topic. The next store of the peer then starts the position over.
+
+The origin refuses a store for other reasons too: when the partition holds as many external group
+offsets as `[partition] consumer_offsets_max` allows, when the link's user may not manage the
+topic, see [Link to a peer](#link-to-a-peer), or when its partition is another incarnation than
+the one that the link pulls. The error says which. For every refusal but a missing group, which
+the link creates, the shadow logs a warning with the group and the error when the first store of a
+partition is refused and at most every five minutes after, counts each refused store in
+`geo_link_refused_position_stores_total`, and doubles the wait between its stores with each
+refusal in a row, up to 30 s or `link_position_interval`, whichever is longer. The pulls go on,
+but the origin's retention does not wait for the peer on that partition until it takes a store.
+A refusal for another incarnation is the exception: the origin fences the reads of the link on
+that topic too, and the pull of the old topic stops once the listing of the peer detaches it,
+see `fenced` in [How the link pulls](#how-the-link-pulls).
+
 The origin's retention never removes a message above the lowest offset that such a group
 stored, so a peer that lags or is down holds the origin's retention, beside the consumers of the
-origin itself. A group holds nothing until its first store. Every group whose name starts with
+origin itself. A group holds nothing until its first store. A shadow partition that holds nothing
+yet stores the offset 18446744073709551615, the largest 64-bit value, which stands one below offset
+0, from the first store after it is adopted: it holds every message of the origin's partition, so
+a link that drops before the first pull commits loses nothing within the cap below. Its first
+commit replaces it with the last offset it pulled. Every group whose name starts with
 `__link_` counts as one of these, and the positions that move over the link never carry them. A
 client that joins such a group, or commits through it, stores consumer group offsets, which are
 kept apart from the external offsets and hold nothing.
@@ -1151,7 +1208,8 @@ On a `geo_link` topic the prefix is reserved: creating or deleting a group whose
 segments, `manage_topic` on the topic or a manage grant that covers it. A user that may only read
 the topic can neither pin its retention with a group of its own nor release the hold of a peer.
 
-A hold is capped by two settings of the origin, which only the primary of each partition reads:
+A hold is capped by two settings of the origin. Every node reads them, so give them the same values
+on every node:
 
 - `[geo] link_hold_max_age`, 7 days by default: the hold keeps a segment at most this long past
   the topic's `message_expiry`. It does not bound a topic that never expires.
@@ -1168,10 +1226,28 @@ returns, counting the missing offsets in `geo_link_skipped_offsets_total`, see
 [How the link pulls](#how-the-link-pulls). The gauge `geo_link_hold_bytes` shows what each hold
 keeps past the topic's own retention.
 
+The primary judges the holds from its own copy of the partition, and a committed truncation does
+not say which view asked for it. A primary cut off from its backups, or one whose truncation was
+on its way when the peer stored its first position, can so commit a truncation past a hold. So a
+replica of a `geo_link` partition on a node that names peers removes nothing past a trim that the
+partition's own log commits, even before its copy of the metadata has a link group. On every pass
+that enforces a truncation, the primary of the current view commits how far it may go while the
+holds it applied stand, up to the cap judged with its own clock, and ends the trim at the last
+sealed segment that may leave. It sends no trim while another waits to commit, or while a store
+of a held position waits in its pipeline. The log orders that trim after every position the peers
+stored before it. No replica removes a held segment, whether it applied the hold yet or not, and
+a deposed primary commits no trim at all. When it removes the segments, each replica also keeps
+every segment that holds an offset above the holds that it applied, up to the same cap judged
+with its own clock, and stops at any position of a group newer than the link groups it knew when
+the removal started. A sealed segment that ends at a held position, or below it, can go, because
+the peer committed all of it. A client's `DeleteSegments` on the topic takes the same steps, so a
+hold within the cap keeps back the segments it names, as the origin's own consumers do. A
+truncation held back this way stays pending and goes ahead once the hold moves or passes the cap.
+
 While a peer is down:
 
-- The origin keeps every segment from the lowest held offset on, past `message_expiry` and past
-  `max_topic_size`, up to the cap.
+- The origin keeps every segment that holds an offset above the lowest held one, past
+  `message_expiry` and past `max_topic_size`, up to the cap.
 - With `tiered_storage` those segments are in the origin's bucket, and its local disk stays
   bounded: `local_retention_age` and `local_retention_size` still move the uploaded segments off.
 - Without `tiered_storage` they are on the local disk of each replica. Size the disks for what a
@@ -1423,9 +1499,10 @@ What differs:
 - The link pulls a new partition as it pulls the others, from the first offset that the origin
   still holds. The consumer positions of the new partition move over the link once both clusters
   hold it.
-- The group `__link_<origin>` holds the origin's retention of a new partition only from the
-  first position that the peer stores there, once the shadow partition committed what it pulled.
-  Until then the retention of the origin does not wait for that peer on the new partition.
+- The group `__link_<origin>` holds the origin's retention of a new partition from the first
+  position that the peer stores there, which it does once the shadow partition is adopted, before
+  it pulled anything. Until then the retention of the origin does not wait for that peer on the
+  new partition.
 
 ### What happens after a create
 
@@ -2555,16 +2632,17 @@ Each shard exports these for the linked shadow partitions it pulls, with the lab
 `stream_id`, `topic_id` and `partition_id` of the shadow partition in this cluster.
 `geo_link_pull_state` also has a `state` label.
 
-| Metric                           | Kind    | Meaning                                                                                                                                                                     |
-| -------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `geo_link_offset_lag`            | gauge   | Offsets that the origin committed, at its last answer, and the shadow partition does not hold yet.                                                                          |
-| `geo_link_time_lag_milliseconds` | gauge   | How long ago the origin stored the last batch that the shadow partition appended. 0 while it holds everything the origin committed.                                         |
-| `geo_link_pulled_bytes_total`    | counter | Bytes of the batches that the link pulled and appended.                                                                                                                     |
-| `geo_link_pulled_batches_total`  | counter | Batches that the link pulled and appended.                                                                                                                                  |
-| `geo_link_bucket_bytes_total`    | counter | Bytes of the batches that the shadow partition took from the origin's bucket, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).                   |
-| `geo_link_bucket_batches_total`  | counter | Batches that the shadow partition took from the origin's bucket.                                                                                                            |
-| `geo_link_skipped_offsets_total` | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                                     |
-| `geo_link_pull_state`            | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `catching_up`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls). |
+| Metric                                   | Kind    | Meaning                                                                                                                                                                                                    |
+| ---------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `geo_link_offset_lag`                    | gauge   | Offsets that the origin committed, at its last answer, and the shadow partition does not hold yet.                                                                                                         |
+| `geo_link_time_lag_milliseconds`         | gauge   | How long ago the origin stored the last batch that the shadow partition appended. 0 while it holds everything the origin committed.                                                                        |
+| `geo_link_pulled_bytes_total`            | counter | Bytes of the batches that the link pulled and appended.                                                                                                                                                    |
+| `geo_link_pulled_batches_total`          | counter | Batches that the link pulled and appended.                                                                                                                                                                 |
+| `geo_link_bucket_bytes_total`            | counter | Bytes of the batches that the shadow partition took from the origin's bucket, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).                                                  |
+| `geo_link_bucket_batches_total`          | counter | Batches that the shadow partition took from the origin's bucket.                                                                                                                                           |
+| `geo_link_skipped_offsets_total`         | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                                                                    |
+| `geo_link_refused_position_stores_total` | counter | Stores of the shadow partition's position that the origin refused, so its retention does not hold for the peer. See [The position of the link](#the-position-of-the-link-and-the-retention-of-the-origin). |
+| `geo_link_pull_state`                    | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `catching_up`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls).                                |
 
 A partition's series go when this node stops leading its log.
 
@@ -2602,6 +2680,8 @@ Alert on these first:
   and so does a `fenced` state that lasts.
 - `geo_link_skipped_offsets_total` that grows: a linked shadow topic lost messages that its
   origin removed before the link pulled them.
+- `geo_link_refused_position_stores_total` that grows: the origin does not hold its retention
+  for a linked shadow topic, so an outage of the link can lose messages that it did not pull yet.
 - `geo_link_hold_bytes` that keeps growing on the origin: a peer does not pull, and the origin's
   bucket keeps its backlog until `link_hold_max_age` or `link_hold_max_size` passes.
 - `geo_peer_manifests_refused_total` that grows: a peer published a manifest that this cluster

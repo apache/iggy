@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, DurableOffsetState, ExplicitOffsetStores,
 };
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage, RetainedBatchMeta};
 use crate::log::JournalInfo;
 use crate::log::SegmentedLog;
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
 use crate::object_delete::{RetiredSegment, RetiredSegments};
 use crate::persistence::PartitionPersistence;
 
@@ -731,6 +733,7 @@ enum Disposition {
         kind: ConsumerKind,
         consumer_id: u32,
         offset: Option<u64>,
+        link_revision: Option<u64>,
     },
 }
 
@@ -746,6 +749,9 @@ pub struct PendingConsumerOffsetCommit {
     /// client stores leave this `false` (a store may legitimately rewind).
     auto_commit: bool,
     owner_generation: u64,
+    /// The revision that a link's store of an external group's offset names
+    /// after its body, see [`LinkGeneration::of_store`].
+    link_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -829,9 +835,28 @@ struct ConsumerOffsetPlan {
 
 #[derive(Clone, Copy)]
 enum ConsumerOffsetAction {
-    Ready(ConsumerOffsetEffect),
-    Write { offset: u64, fold_max: bool },
+    /// No file changes, and the offset is left in this state. The plan's
+    /// `pending` completes the effect, so the commit phase that holds a plan
+    /// inline in the partition does not carry it twice.
+    Ready(Option<DurableOffsetState>),
+    Write {
+        offset: u64,
+        fold_max: bool,
+    },
     Delete,
+}
+
+impl ConsumerOffsetPlan {
+    /// The effect of a plan that changes no file.
+    const fn ready_effect(&self) -> Option<ConsumerOffsetEffect> {
+        match self.action {
+            ConsumerOffsetAction::Ready(state) => Some(ConsumerOffsetEffect {
+                pending: self.pending,
+                state,
+            }),
+            ConsumerOffsetAction::Write { .. } | ConsumerOffsetAction::Delete => None,
+        }
+    }
 }
 
 /// Selected headers and replies remain in their original owners until all
@@ -981,6 +1006,8 @@ struct PendingPartitionMaintenance {
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
     retention: RetentionCutoffs,
+    /// What the peers of a `geo_link` topic hold of the queued removal.
+    retention_hold: Option<QueuedHold>,
     removing: Option<PendingSegmentRemoval>,
     /// Outstanding sidecar cleanup, in retry order.
     removing_sidecars: VecDeque<PendingSidecarCleanup>,
@@ -993,6 +1020,17 @@ struct PendingPartitionMaintenance {
     install_offset_origin: Option<usize>,
     eviction: Option<u64>,
     tiering: Option<PendingTiering>,
+}
+
+/// The hold of a queued removal, with the end that the topic's limits
+/// widened by the cap give, judged once when the removal was queued, since
+/// judging it sums the sizes of every segment. A removal from the front
+/// leaves that end where it is and an append only moves it later, so the
+/// removal never passes it. The positions are read again before each
+/// segment leaves.
+struct QueuedHold {
+    hold: LinkHold,
+    capped_end: Option<u64>,
 }
 
 struct PendingSegmentRemoval {
@@ -1037,6 +1075,7 @@ impl PendingPartitionMaintenance {
             local: None,
             committed: None,
         },
+        retention_hold: None,
         removing: None,
         removing_sidecars: VecDeque::new(),
         sidecar_schedule: SidecarSchedule {
@@ -1052,6 +1091,7 @@ impl PendingPartitionMaintenance {
 
     fn is_idle(&self) -> bool {
         self.retention.through().is_none()
+            && self.retention_hold.is_none()
             && self.eviction.is_none()
             && self.removing.is_none()
             && self.removing_sidecars.is_empty()
@@ -1074,6 +1114,7 @@ impl PendingPartitionMaintenance {
             shutdown_drain,
             checkpoint,
             retention: _,
+            retention_hold: _,
             removing: _,
             removing_sidecars: _,
             sidecar_schedule: _,
@@ -1102,6 +1143,14 @@ impl PendingPartitionMaintenance {
 struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
 
 impl LazyMaintenance {
+    /// Drop the queued removal and its hold. An idle state stays unboxed.
+    fn clear_retention(&mut self) {
+        if let Some(maintenance) = self.0.as_deref_mut() {
+            maintenance.retention = RetentionCutoffs::default();
+            maintenance.retention_hold = None;
+        }
+    }
+
     fn release_if_idle(&mut self) {
         if self
             .0
@@ -1293,6 +1342,7 @@ impl PendingConsumerOffsetCommit {
             auto_commit: false,
             geo_effects: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1305,6 +1355,7 @@ impl PendingConsumerOffsetCommit {
             auto_commit: true,
             geo_effects: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1316,6 +1367,7 @@ impl PendingConsumerOffsetCommit {
             auto_commit: false,
             geo_effects: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1326,6 +1378,11 @@ impl PendingConsumerOffsetCommit {
             Some(offset) => Self::upsert(kind, consumer_id, offset),
             None => Self::delete(kind, consumer_id),
         }
+    }
+
+    /// The link generation that this mutation names.
+    const fn link_generation(self) -> LinkGeneration {
+        LinkGeneration::of_store(self.owner_generation, self.link_revision)
     }
 
     fn try_from_polling_consumer(
@@ -1611,6 +1668,7 @@ fn consumer_offset_effect(
     tracked: Option<DurableOffsetState>,
     persisted_high_water: u64,
 ) -> ConsumerOffsetEffect {
+    let generation = stored_link_generation(pending, tracked);
     let state = match pending.mutation {
         PendingConsumerOffsetMutation::Upsert(offset) if pending.auto_commit => {
             Some(DurableOffsetState {
@@ -1620,15 +1678,48 @@ fn consumer_offset_effect(
                 persisted_high_water: tracked.map_or(persisted_high_water, |state| {
                     state.persisted_high_water.max(persisted_high_water)
                 }),
+                generation,
             })
         }
         PendingConsumerOffsetMutation::Upsert(offset) => Some(DurableOffsetState {
             committed_offset: offset,
             persisted_high_water,
+            generation,
         }),
         PendingConsumerOffsetMutation::Delete => None,
     };
     ConsumerOffsetEffect { pending, state }
+}
+
+/// The link generation an external group's offset keeps after `pending`.
+/// Only a client's store names one: an auto-commit or an import keeps the
+/// generation that the offset had.
+fn stored_link_generation(
+    pending: PendingConsumerOffsetCommit,
+    tracked: Option<DurableOffsetState>,
+) -> LinkGeneration {
+    if pending.kind != ConsumerKind::ExternalGroup {
+        LinkGeneration::NONE
+    } else if pending.auto_commit || pending.owner_generation == IMPORTED_OFFSET_GENERATION {
+        tracked.map_or(LinkGeneration::NONE, |state| state.generation)
+    } else {
+        pending.link_generation()
+    }
+}
+
+/// Whether `pending` stores an external group's offset for a link generation
+/// older than the one that stored the offset it would replace. A shadow
+/// primary that a view change deposed can still have such a store on its way,
+/// and applied it would move the position of the link back.
+fn is_stale_link_store(
+    pending: PendingConsumerOffsetCommit,
+    tracked: Option<DurableOffsetState>,
+) -> bool {
+    matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
+        && pending.kind == ConsumerKind::ExternalGroup
+        && !pending.auto_commit
+        && pending.owner_generation != IMPORTED_OFFSET_GENERATION
+        && tracked.is_some_and(|state| pending.link_generation() < state.generation)
 }
 
 /// Match a retransmit against immutable, validated journal bytes. Only the view
@@ -2105,6 +2196,7 @@ mod checkpoint_policy;
 mod link_hold;
 mod primary_tenure;
 mod quiet;
+mod size_budget;
 #[cfg(test)]
 pub mod tests;
 
@@ -2114,5 +2206,6 @@ pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
-pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use link_hold::{HeldRetention, HoldEffect, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap};
 pub use replication::{ReplicatedOperation, checked_batch_last_offset};
+pub use size_budget::{PartitionSizeBudget, partition_size_budget};
