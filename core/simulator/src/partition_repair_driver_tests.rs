@@ -913,7 +913,8 @@ fn lose_copy_with_transfers_blocked(sim: &mut Simulator, namespace: IggyNamespac
         | Command::StateTransferTarget
         | Command::RequestStateChunk
         | Command::StateChunk;
-    for peer in 0..LAGGING {
+    let replicas = u8::try_from(sim.replicas.len()).expect("a small cluster");
+    for peer in (0..replicas).filter(|&peer| peer != LAGGING) {
         for (from, to) in [(peer, LAGGING), (LAGGING, peer)] {
             *sim.network
                 .link_filter_mut(ProcessId::Replica(from), ProcessId::Replica(to)) -= transfer;

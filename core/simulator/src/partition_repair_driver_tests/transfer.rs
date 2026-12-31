@@ -23,6 +23,7 @@ use iggy_binary_protocol::{
     AckLevel, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, RequestStateTransferHeader,
     StateChunkHeader, StateTransferTargetHeader,
 };
+use iggy_common::{IggyExpiry, IggyTimestamp};
 use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
 
 use super::*;
@@ -918,4 +919,181 @@ fn given_an_accepted_offer_when_its_donor_renews_it_behind_the_new_primary_shoul
         SETUP_TOTAL_STEPS
     ));
     assert_receiver_messages(&mut sim, namespace, &expected);
+}
+
+#[test]
+fn given_a_held_spill_when_the_donor_removes_its_oldest_segment_should_not_pull_another_offer() {
+    let mut pull = held_spill_of_two_segments(CLUSTER_REPLICAS);
+    let (sim, namespace, donor) = (&mut pull.sim, pull.namespace, pull.donor);
+    let segments = partition_copy(sim, donor, namespace).log.segments().len();
+    assert!(segments > 1, "the donor holds no sealed segment to remove");
+    assert!(
+        sim.replicas[usize::from(donor)]
+            .partition_shard(namespace)
+            .request_clean_partition(
+                namespace,
+                IggyTimestamp::from(0),
+                IggyExpiry::NeverExpire,
+                Some(0)
+            )
+    );
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_copy(sim, donor, namespace).log.segments().len() < segments
+        }),
+        "the donor kept its oldest segment"
+    );
+    renew_and_resume(sim);
+    let installed = wait_for_install(sim, namespace);
+    assert_eq!(
+        (installed.session, installed.donor),
+        (pull.nonce, donor),
+        "the receiver lost the pull it accepted, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    assert_receiver_messages(sim, namespace, &pull.expected);
+}
+
+#[test]
+fn given_a_held_spill_when_the_donor_restarts_and_leads_again_should_restart_the_pull_without_a_charge()
+ {
+    // Five, so the others keep a quorum while the donor recovers.
+    const REPLICAS: u8 = 5;
+    const OTHER: u8 = 1;
+    let mut pull = held_spill_of_two_segments(REPLICAS);
+    let (sim, namespace, donor) = (&mut pull.sim, pull.namespace, pull.donor);
+    // The receiver's renewals reach the restarted donor once it leads again.
+    let renewals = Command::RequestStateTransfer | Command::RequestStateChunk;
+    *sim.network
+        .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(donor)) -= renewals;
+    sim.replica_crash(donor);
+    sim.replica_restart(donor);
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(OTHER), namespace)
+                .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+                && partition_fresh(sim, donor)
+        }),
+        "the restarted donor never rejoined behind a new primary"
+    );
+    // The tail and the offsets table that the donor offers next outgrow the
+    // accepted ones.
+    pull.expected.push(send_one(
+        sim,
+        &pull.client,
+        namespace,
+        Bytes::from_static(b"later"),
+        None,
+    ));
+    for consumer in 1..=64 {
+        let request = pull.client.store_consumer_offset(
+            namespace,
+            KIND_CONSUMER,
+            consumer,
+            1,
+            AckLevel::Quorum,
+        );
+        let reply = tests::submit_and_wait_for_reply(sim, CLIENT_ID, OTHER, request);
+        assert_eq!(reply.header().status, 0, "the offset store must commit");
+    }
+    grant_primary(sim, namespace, donor);
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(donor), namespace)
+                .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+        }),
+        "the restarted donor never led again"
+    );
+    *sim.network
+        .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(donor)) |= renewals;
+    renew_and_resume(sim);
+    let installed = wait_for_install(sim, namespace);
+    let sessions = sim.transfer_history.partition(namespace, LAGGING);
+    assert_ne!(installed.session, pull.nonce, "the accepted offer is gone");
+    // A charged failure moves the next session to another peer.
+    assert!(
+        sessions.iter().all(|session| session.donor == donor),
+        "the receiver charged the donor for an offer it never accepted, sessions {sessions:?}"
+    );
+    assert_receiver_messages(sim, namespace, &pull.expected);
+}
+
+/// The receiver of a pull with two segments syncs the first one, which
+/// waits until [`renew_and_resume`].
+struct HeldSpill {
+    sim: Simulator,
+    client: SimClient,
+    namespace: IggyNamespace,
+    expected: Vec<Acknowledged>,
+    nonce: u128,
+    donor: u8,
+}
+
+fn held_spill_of_two_segments(replicas: u8) -> HeldSpill {
+    const SEGMENT_BYTES: usize = 320 * 1024;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (mut sim, client) = file_cluster(
+        0x5EED_0241,
+        replicas,
+        namespace,
+        false,
+        FileBackedConfig {
+            messages_required_to_save: 1,
+            segment_size: IggyByteSize::from(SEGMENT_BYTES as u64),
+            ..FileBackedConfig::default()
+        },
+    );
+    let mut expected = Vec::new();
+    for payload in [
+        Bytes::from(vec![b'a'; SEGMENT_BYTES / 2]),
+        Bytes::from(vec![b'b'; SEGMENT_BYTES / 2]),
+        Bytes::from_static(b"active-tail"),
+    ] {
+        expected.push(send_one(&mut sim, &client, namespace, payload, None));
+    }
+    let head = expected.last().unwrap().op;
+    assert!(step_until_committed(
+        &mut sim,
+        1,
+        namespace,
+        head,
+        SETUP_TOTAL_STEPS
+    ));
+    lose_copy_with_transfers_blocked(&mut sim, namespace);
+    assert_history_fenced(&mut sim, namespace);
+    deliver_in_send_order(&mut sim);
+    sim.storage_faults(LAGGING)
+        .pause_next(StorageOperation::FileSync, StoragePhase::BeforeCompletion);
+    sim.network.heal();
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.storage_faults(LAGGING).is_paused()
+        }),
+        "the receiver never synced a segment, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    let session = partition_copy(&sim, LAGGING, namespace).transfer().unwrap();
+    assert!(
+        session.target_accepted && session.spill.is_some(),
+        "the hold missed the spill"
+    );
+    let (nonce, donor) = (session.nonce, session.peer);
+    HeldSpill {
+        sim,
+        client,
+        namespace,
+        expected,
+        nonce,
+        donor,
+    }
+}
+
+/// Steps past a retry interval, so the receiver renews its offer while the
+/// segment syncs, then lets the sync land.
+fn renew_and_resume(sim: &mut Simulator) {
+    for _ in 0..2 * partitions::REPAIR_RETRY_TICKS {
+        sim.step();
+    }
+    assert!(sim.storage_faults(LAGGING).is_paused());
+    sim.storage_faults(LAGGING).resume();
 }

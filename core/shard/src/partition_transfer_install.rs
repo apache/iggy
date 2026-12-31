@@ -672,6 +672,8 @@ where
             // check: a repeat stamps the donor's progress now, which can trail
             // what a newer primary told this node, and the offer it repeats
             // passed that check when it was accepted.
+            self.on_repeated_partition_offer(partition, msg, &header)
+                .await;
             return;
         }
         if self
@@ -723,6 +725,43 @@ where
             consensus.set_state_transfer_stage(consensus::StateTransferStage::Fetching);
         }
         self.on_partition_transfer_progress(header.group).await;
+    }
+
+    /// A repeat of the offer that the session accepted. A donor that lost
+    /// that offer, to a restart or a removal of its segments, builds another
+    /// under the same nonce, and a chunk request names only a position in the
+    /// manifest. Pulling on would mix the bytes of both offers and charge the
+    /// donor for the failed checksum, so a repeat that names other artifacts
+    /// restarts the pull from the same donor without a charge.
+    async fn on_repeated_partition_offer(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        msg: &Message<StateTransferTargetHeader>,
+        header: &StateTransferTargetHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        let swapped = self
+            .decoded_partition_manifest(msg, header)
+            .is_some_and(|entries| {
+                partition
+                    .transfer()
+                    .is_some_and(|session| session.pulls_other_artifacts(&entries))
+            });
+        if !swapped {
+            return;
+        }
+        tracing::info!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = header.group,
+            peer = header.replica,
+            "the donor repeated an accepted partition offer with other artifacts; \
+             restarting the pull"
+        );
+        self.rearm_partition_transfer_after_refusal(partition, header.replica, false)
+            .await;
     }
 
     /// The peer refused the descriptor: schedule a re-arm. A transient refusal

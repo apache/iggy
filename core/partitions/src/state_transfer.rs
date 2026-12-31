@@ -58,7 +58,8 @@ use crate::types::OFFSETS_DIR;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
 use consensus::{
-    ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
+    ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifact, StateArtifactHasher,
+    state_artifact_checksum,
 };
 use futures::TryStreamExt;
 use iggy_binary_protocol::linked::LinkedStart;
@@ -243,6 +244,19 @@ pub struct PartitionTransferSession {
 }
 
 impl PartitionTransferSession {
+    /// Whether `entries`, the manifest of a repeated offer, names other bytes
+    /// than the accepted one for an artifact this session has not staged. A
+    /// chunk request names only a position in the manifest.
+    #[must_use]
+    pub fn pulls_other_artifacts(&self, entries: &[StateArtifact]) -> bool {
+        entries.len() != self.artifacts.len()
+            || self.artifacts.iter().zip(entries).any(|(artifact, entry)| {
+                artifact
+                    .pending()
+                    .is_some_and(|progress| progress.entry != *entry)
+            })
+    }
+
     /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
     #[must_use]
     pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
