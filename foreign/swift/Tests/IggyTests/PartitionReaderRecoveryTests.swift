@@ -173,8 +173,10 @@ struct PartitionReaderRecoveryTests {
         try await changeSession(of: client, topic, owner: 3)
         try await consumer.seek(partitionID: 1, to: .next)
         #expect(topic.stored[1] == 7)
-        #expect(try await read(consumer, 1) == [8])
+        // The server stored offset 3 for this consumer, so nobody else receives the messages up to it.
+        #expect(try await read(consumer, 4) == [1, 2, 3, 8])
         await consumer.shutdown()
+        #expect(topic.stored[1] == 8)
         await client.shutdown()
         await server.stop()
     }

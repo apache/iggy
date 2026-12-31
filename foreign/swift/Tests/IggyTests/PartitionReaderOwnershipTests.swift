@@ -37,6 +37,39 @@ private func failingFetchesAhead() -> @Sendable (FakeVSRServer.Request) async ->
     }
 }
 
+/// Holds the replies to offset lookups until the test releases them.
+private final class HeldLookups: Sendable {
+    private let holds = Locked<[(release: AsyncSemaphore, answersFirst: Bool)]>([])
+    private let held = AsyncSemaphore(permits: 0)
+
+    /// Holds the next lookup that no earlier call holds, until the semaphore
+    /// has a permit. With `answersFirst` its reply carries the offset from
+    /// before the hold.
+    func holdNext(answersFirst: Bool = false) -> AsyncSemaphore {
+        let release = AsyncSemaphore(permits: 0)
+        holds.withLock { $0.append((release, answersFirst)) }
+        return release
+    }
+
+    /// Waits until the server holds one more lookup.
+    func waitForNext() async throws {
+        try #require(await held.acquire(1, deadline: .now + .seconds(3)))
+    }
+
+    /// The script of the server for `topic`.
+    func reply(to request: FakeVSRServer.Request, from topic: FakeTopic) async -> FakeVSRServer.Reply? {
+        guard request.code == CommandCode.getConsumerOffset.rawValue,
+            let hold = holds.withLock({ $0.isEmpty ? nil : $0.removeFirst() })
+        else {
+            return nil
+        }
+        let reply = hold.answersFirst ? await topic.reply(to: request) : nil
+        held.release(1)
+        _ = try? await hold.release.acquire(1, deadline: .now + .seconds(3))
+        return reply
+    }
+}
+
 @Suite("Partition reader ownership, commits and seeks", .serialized, .timeLimit(.minutes(1)))
 struct PartitionReaderOwnershipTests {
     @Test func ownershipLookupStopsAtARecreatedPartition() async throws {
@@ -558,31 +591,19 @@ struct PartitionReaderOwnershipTests {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
         topic.installOwner(1)
-        let holds = Locked(false)
-        let lookups = Locked(0)
-        let started = AsyncSemaphore(permits: 0)
-        let releases = [AsyncSemaphore(permits: 0), AsyncSemaphore(permits: 0)]
-        await serve(server, topic: topic) { request in
-            guard request.code == CommandCode.getConsumerOffset.rawValue, holds.withLock({ $0 }) else { return nil }
-            let lookup = lookups.withLock { count in
-                defer { count += 1 }
-                return count
-            }
-            guard lookup < releases.count else { return nil }
-            started.release(1)
-            _ = try? await releases[lookup].acquire(1, deadline: .now + .seconds(3))
-            return nil
-        }
+        let lookups = HeldLookups()
+        await serve(server, topic: topic) { await lookups.reply(to: $0, from: topic) }
         let client = try await signedInClient(server)
         let reader = try await member(client, commit: .onRead)
         // Without a recorded delivery the seek has messages to restore, so it checks the ownership.
         #expect(try await reader.nextBatch()?.messages.map(\.offset) == [0, 1])
 
         topic.store(7, for: 1)
-        holds.withLock { $0 = true }
+        let background = lookups.holdNext()
+        let own = waitsForAnEarlierSeek ? nil : lookups.holdNext()
         try await changeSession(of: client, topic, owner: 3)
         let next = Task { try await reader.next() }
-        try #require(await started.acquire(1, deadline: .now + .seconds(3)))
+        try await lookups.waitForNext()
         var earlier: Task<Void, any Error>?
         if waitsForAnEarlierSeek {
             earlier = Task { try await reader.seek(partitionID: 1, to: .offset(5)) }
@@ -592,12 +613,11 @@ struct PartitionReaderOwnershipTests {
         if waitsForAnEarlierSeek {
             #expect(await eventually { await reader.storesWaiting[1] == 2 })
         } else {
-            try #require(await started.acquire(1, deadline: .now + .seconds(3)))
+            try await lookups.waitForNext()
         }
-        releases[0].release(1)
-        // The background check must end before the lookup of the seek does.
-        try await Task.sleep(for: .milliseconds(30))
-        releases[1].release(1)
+        background.release(1)
+        #expect(await eventually { await reader.overtakenBefore[1] != nil })
+        own?.release(1)
         try await seeking.value
         if let earlier {
             await expectCode(.consumerGroupPartitionNotOwned) { try await earlier.value }
@@ -617,25 +637,17 @@ struct PartitionReaderOwnershipTests {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
         topic.installOwner(1)
-        let holds = Locked(false)
-        let started = AsyncSemaphore(permits: 0)
-        let release = AsyncSemaphore(permits: 0)
-        await serve(server, topic: topic) { request in
-            if request.code == CommandCode.getConsumerOffset.rawValue, holds.exchange(false) {
-                started.release(1)
-                _ = try? await release.acquire(1, deadline: .now + .seconds(3))
-            }
-            return nil
-        }
+        let lookups = HeldLookups()
+        await serve(server, topic: topic) { await lookups.reply(to: $0, from: topic) }
         let client = try await signedInClient(server)
         let reader = try await member(client, commit: .onRead)
         #expect(try await batches(reader, 1) == [[0, 1]])
 
         topic.store(7, for: 1)
-        holds.withLock { $0 = true }
+        let release = lookups.holdNext()
         try await changeSession(of: client, topic, owner: 3)
         let next = Task { try await reader.next() }
-        try #require(await started.acquire(1, deadline: .now + .seconds(3)))
+        try await lookups.waitForNext()
         // A seek to `.last` stores nothing, so it waits only for an earlier seek.
         let earlier = Task { try await reader.seek(partitionID: 1, to: .offset(3)) }
         #expect(await eventually { await reader.storesWaiting[1] == 1 })
@@ -681,7 +693,8 @@ struct PartitionReaderOwnershipTests {
         #expect(await eventually { await reader.storesWaiting[1] == 1 })
         release.release(1)
         try await seeking.value
-        #expect(try await next.value?.messages.map(\.offset) == [8, 9])
+        #expect(try await next.value?.messages.map(\.offset) == [2, 3])
+        #expect(try await batches(reader, 1) == [[8, 9]])
         try await reader.close()
         #expect(topic.stored[1] == 9)
         await client.shutdown()
@@ -694,40 +707,75 @@ struct PartitionReaderOwnershipTests {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
         topic.installOwner(1)
-        let holds = Locked(false)
-        let lookups = Locked(0)
-        let started = AsyncSemaphore(permits: 0)
-        let releases = [AsyncSemaphore(permits: 0), AsyncSemaphore(permits: 0)]
-        await serve(server, topic: topic) { request in
-            guard request.code == CommandCode.getConsumerOffset.rawValue, holds.withLock({ $0 }) else { return nil }
-            let lookup = lookups.withLock { count in
-                defer { count += 1 }
-                return count
-            }
-            guard lookup < releases.count else { return nil }
-            // The lookup of the seek answers with the offset from before the progress.
-            let early = lookup == 0 ? await topic.reply(to: request) : nil
-            started.release(1)
-            _ = try? await releases[lookup].acquire(1, deadline: .now + .seconds(3))
-            return early
-        }
+        let lookups = HeldLookups()
+        await serve(server, topic: topic) { await lookups.reply(to: $0, from: topic) }
         let client = try await signedInClient(server)
         let reader = try await member(client, commit: .onRead)
         // Without a recorded delivery the seek has messages to restore, so it checks the ownership.
         #expect(try await reader.nextBatch()?.messages.map(\.offset) == [0, 1])
-        holds.withLock { $0 = true }
+        let own = lookups.holdNext(answersFirst: true)
+        let background = lookups.holdNext()
         try await changeSession(of: client, topic, owner: 3)
         let seeking = Task { try await reader.seek(partitionID: 1, to: .next) }
-        try #require(await started.acquire(1, deadline: .now + .seconds(3)))
+        try await lookups.waitForNext()
         let next = Task { try await reader.next() }
-        try #require(await started.acquire(1, deadline: .now + .seconds(3)))
+        try await lookups.waitForNext()
         topic.store(7, for: 1)
-        releases[0].release(1)
+        own.release(1)
         // The seek must wait for the lock before the background check ends.
         try await Task.sleep(for: .milliseconds(30))
-        releases[1].release(1)
+        background.release(1)
         try await seeking.value
         #expect(try await next.value?.messages.map(\.offset) == [8, 9])
+        try await reader.close()
+        #expect(topic.stored[1] == 9)
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A seek to `.next` cannot move the stored offset back behind the progress
+    /// of another member. So it must keep the batch that the server stored for
+    /// this reader before that progress, also when the background check ends
+    /// before the seek starts.
+    @Test(arguments: [false, true])
+    func anOnReadSeekToNextKeepsTheBatchStoredBeforeExternalProgress(startsAfterTheCheck: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        let heldOnce = Locked(false)
+        let held = AsyncSemaphore(permits: 0)
+        let release = AsyncSemaphore(permits: 0)
+        await serve(server, topic: topic) { request in
+            guard let fetch = try? request.fetch, fetch.autoCommit, topic.stored[1] == 1, !heldOnce.exchange(true) else { return nil }
+            let reply = await topic.reply(to: request)
+            held.release(1)
+            _ = try? await release.acquire(1, deadline: .now + .seconds(3))
+            return reply
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .onRead)
+        #expect(try await batches(reader, 1) == [[0, 1]])
+        let pending = Task { try? await reader.next() }
+        try #require(await held.acquire(1, deadline: .now + .seconds(3)))
+        #expect(topic.stored[1] == 3)
+        pending.cancel()
+        #expect(await pending.value == nil)
+
+        topic.store(7, for: 1)
+        try await changeSession(of: client, topic, owner: 3)
+        if startsAfterTheCheck {
+            release.release(1)
+            #expect(await eventually { await reader.overtakenBefore[1] != nil })
+            try await reader.seek(partitionID: 1, to: .next)
+        } else {
+            let seeking = Task { try await reader.seek(partitionID: 1, to: .next) }
+            #expect(await eventually { await reader.storesWaiting[1] == 1 })
+            release.release(1)
+            try await seeking.value
+        }
+
+        #expect(try await batches(reader, 1) == [[2, 3]], "the seek lost a batch that the server stored for this reader")
+        #expect(try await batches(reader, 1) == [[8, 9]])
         try await reader.close()
         #expect(topic.stored[1] == 9)
         await client.shutdown()
@@ -1353,26 +1401,18 @@ struct PartitionReaderOwnershipTests {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
         topic.installOwner(1)
-        let hold = Locked(false)
-        let held = AsyncSemaphore(permits: 0)
-        let release = AsyncSemaphore(permits: 0)
-        await serve(server, topic: topic) { request in
-            if request.code == CommandCode.getConsumerOffset.rawValue, hold.exchange(false) {
-                held.release(1)
-                _ = try? await release.acquire(1, deadline: .now + .seconds(3))
-            }
-            return nil
-        }
+        let lookups = HeldLookups()
+        await serve(server, topic: topic) { await lookups.reply(to: $0, from: topic) }
         let client = try await signedInClient(server)
         let reader = try await member(client, commit: .manual)
         let stale = try #require(try await reader.next()?.checkpoint)
         #expect(stale.offset == 1)
 
         topic.store(7, for: 1)
-        hold.withLock { $0 = true }
+        let release = lookups.holdNext()
         try await changeSession(of: client, topic, owner: 3)
         let next = Task { try await reader.next() }
-        try #require(await held.acquire(1, deadline: .now + .seconds(3)))
+        try await lookups.waitForNext()
         if waitsForTheCheck {
             let commit = Task { try await reader.commit(stale) }
             try await Task.sleep(for: .milliseconds(30))
@@ -1388,6 +1428,42 @@ struct PartitionReaderOwnershipTests {
         try await reader.commit(try #require(resumed.checkpoint))
         #expect(topic.stored[1] == 9)
 
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A new session during the ownership check of an explicit `commit()` ends
+    /// that check, so nothing is stored. The commit must throw although its
+    /// checkpoint is still current, and the caller can commit it again.
+    @Test func explicitCommitThrowsWhenTheSessionChangesDuringItsCheck() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 10])
+        topic.installOwner(1)
+        let lookups = HeldLookups()
+        let failing = failingFetchesAhead()
+        await serve(server, topic: topic) { request in
+            if let reply = await lookups.reply(to: request, from: topic) {
+                return reply
+            }
+            return await failing(request)
+        }
+        let client = try await signedInClient(server)
+        let reader = try await member(client, commit: .manual, retryInterval: unendingRetryInterval)
+        let checkpoint = try #require(try await reader.next()?.checkpoint)
+        await #expect(throws: ReadError.self) { try await reader.next() }
+
+        let release = lookups.holdNext()
+        try await changeSession(of: client, topic, owner: 2)
+        let commit = Task { try await reader.commit(checkpoint) }
+        try await lookups.waitForNext()
+        try await changeSession(of: client, topic, owner: 3)
+        release.release(1)
+        await expectCode(.consumerGroupPartitionNotOwned) { try await commit.value }
+        #expect(topic.stored[1] == nil)
+
+        try await reader.commit(checkpoint)
+        #expect(topic.stored[1] == checkpoint.offset)
         try await reader.close()
         await client.shutdown()
         await server.stop()

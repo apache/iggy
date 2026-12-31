@@ -326,7 +326,7 @@ public actor PartitionReader: AsyncSequence {
     /// The generation that an ownership check started when it last found the
     /// progress of another group member. An explicit commit of a checkpoint
     /// from before it throws.
-    private var overtakenBefore: [UInt32: UInt64] = [:]
+    private(set) var overtakenBefore: [UInt32: UInt64] = [:]
     /// The installed owner generation that a read of each partition named in
     /// a session, with the scope of that session. A new session installs the
     /// owner again under a higher generation.
@@ -1121,11 +1121,12 @@ public actor PartitionReader: AsyncSequence {
     /// or an earlier one of the reader found that another group member
     /// advanced the partition's stored offset, the stale checkpoint is dropped
     /// and ``IggyErrorCode/consumerGroupPartitionNotOwned`` is thrown under both
-    /// ``CommitPolicy/manual`` and ``CommitPolicy/auto(_:)``. A transient
-    /// refusal of the owner read goes again after ``ReaderConfiguration/retryInterval``
-    /// until the caller is cancelled or ``close()`` starts. After that end
-    /// the commit fails with the refusal and stores nothing again, also when
-    /// that read was in flight.
+    /// ``CommitPolicy/manual`` and ``CommitPolicy/auto(_:)``. A new session
+    /// during that check throws it too, and the caller can then commit the
+    /// checkpoint again. A transient refusal of the owner read goes again after
+    /// ``ReaderConfiguration/retryInterval`` until the caller is cancelled or
+    /// ``close()`` starts. After that end the commit fails with the refusal and
+    /// stores nothing again, also when that read was in flight.
     ///
     /// Throws ``IggyErrorCode/invalidCommand`` with ``CommitPolicy/onRead``
     /// and for a checkpoint that this reader did not deliver, and the errors
@@ -1143,6 +1144,13 @@ public actor PartitionReader: AsyncSequence {
         if let generation = checkpoint.stamp?.generation, generation < overtakenBefore[checkpoint.partitionID, default: 0] {
             throw overtakenError(of: checkpoint.partitionID)
         }
+        guard isCurrent(checkpoint), !committedCovers(checkpoint) else {
+            return
+        }
+        try Task.checkCancellation()
+        throw IggyError(
+            .consumerGroupPartitionNotOwned,
+            context: "the session changed before the offset of partition \(checkpoint.partitionID) was stored", partitionID: checkpoint.partitionID)
     }
 
     private func overtakenError(of partition: UInt32) -> IggyError {
@@ -1199,8 +1207,10 @@ public actor PartitionReader: AsyncSequence {
     /// messages. If none were delivered, it restores the offset before the
     /// start or clears the stored offset for a start at zero. If the reader
     /// finds before the write that another group member advanced the stored
-    /// offset, it continues after that offset and stores nothing. Otherwise it
-    /// stores nothing, as do seeks to `.last` or a timestamp without a match.
+    /// offset, it continues after that offset and stores nothing. It keeps the
+    /// batches that the server stored for this reader before that progress.
+    /// Otherwise it stores nothing, as do seeks to `.last` or a timestamp
+    /// without a match.
     /// The seeks of a partition move it in the order of their calls.
     /// Each seek waits for the writes of the seeks before it. A seek that
     /// stores nothing waits too.
@@ -1247,8 +1257,8 @@ public actor PartitionReader: AsyncSequence {
         if start.kind == .first {
             start = PollingStrategy(kind: .offset, value: 0, context: start.context, partitionID: start.partitionID)
         }
-        func moveToNextIfOvertaken() -> UInt64? {
-            seeksNext && isOvertaken() ? move(partitionID, to: .next, after: nil) : nil
+        func continueIfOvertaken() -> UInt64? {
+            seeksNext && isOvertaken() ? continueAtNext(of: partitionID, from: .next) : nil
         }
         guard configuration.options.commitsOnRead else {
             let soughtGen = move(partitionID, to: start, after: nil)
@@ -1280,7 +1290,7 @@ public actor PartitionReader: AsyncSequence {
         }
         // An earlier seek of the partition can still write in the background, and it moves when its write ends.
         try await waitForEnds { seeksInFlight[partitionID]?.first == seek }
-        if let soughtGen = moveToNextIfOvertaken() {
+        if let soughtGen = continueIfOvertaken() {
             return soughtGen
         }
         try ensureSameAssignment()
@@ -1288,7 +1298,7 @@ public actor PartitionReader: AsyncSequence {
             running.task.cancel()
         }
         try await waitForCurrentAssignmentReads(of: partitionID)
-        if let soughtGen = moveToNextIfOvertaken() {
+        if let soughtGen = continueIfOvertaken() {
             return soughtGen
         }
         try ensureSameAssignment()
@@ -1296,7 +1306,7 @@ public actor PartitionReader: AsyncSequence {
             let session = client.core.groupState.sessionScope
             if isGroup, verifiedSessions[partitionID] != session || needsOwnerVerify.contains(partitionID) {
                 let ownership = try await verifyOwnership(of: partitionID, installed: nil, session: session)
-                if let soughtGen = moveToNextIfOvertaken() {
+                if let soughtGen = continueIfOvertaken() {
                     return soughtGen
                 }
                 try ensureSameAssignment()
@@ -1307,7 +1317,7 @@ public actor PartitionReader: AsyncSequence {
             start = target
         }
         guard start.kind == .offset else {
-            return move(partitionID, to: start, after: nil)
+            return seeksNext ? continueAtNext(of: partitionID, from: start) : move(partitionID, to: start, after: nil)
         }
         let writes = offsetWrites(of: partitionID)
         try await writes.lock()
@@ -1317,7 +1327,7 @@ public actor PartitionReader: AsyncSequence {
                 writes.unlock()
             }
         }
-        if let soughtGen = moveToNextIfOvertaken() {
+        if let soughtGen = continueIfOvertaken() {
             return soughtGen
         }
         try ensureSameAssignment()
@@ -1445,6 +1455,20 @@ public actor PartitionReader: AsyncSequence {
             return current
         }
         return nil
+    }
+
+    /// Moves `partition` to `next` for a seek that restores nothing. If the
+    /// reader already continues after the progress of another member and read
+    /// nothing since, it stays there. The batches that wait then are from
+    /// before that progress. The server stored them for this reader, and no
+    /// seek can restore them, so they stay too. Returns the generation of the
+    /// last seek that dropped batches.
+    private func continueAtNext(of partition: UInt32, from next: PollingStrategy) -> UInt64 {
+        guard generations[partition] == overtakenBefore[partition], stored[partition] == nil else {
+            return move(partition, to: next, after: nil)
+        }
+        stopped.remove(partition)
+        return sought[partition, default: 0]
     }
 
     /// Starts the generation of a seek of `partition` at `start`. `before` is
