@@ -65,12 +65,12 @@ use partitions::segment_chain::{
 };
 use partitions::state_transfer::ReceiptFrontier;
 use partitions::{
-    ChainLoss, IggyPartition, IggyPartitions, LocalFront, MANIFEST_CROSS_CHECK_BYTES_MAX,
-    ManifestRead, PartitionPersistence, PartitionRecoveryError, PartitionRecoveryRefusal,
-    PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog, RevisionRecord, StoreView,
-    StoreViewRequest, UntrimmedFront, WalRecoveryEvidence, WalStorage, chain_loss,
-    clamp_consumer_offsets, copy_has_prior_life, create_partition_file_hierarchy,
-    ensure_initial_segment, ensure_initial_segment_with_storage,
+    ChainLoss, ConsumerBarrier, IggyPartition, IggyPartitions, LocalFront,
+    MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
+    PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
+    RevisionRecord, SkippedOffsets, StoreView, StoreViewRequest, UntrimmedFront,
+    WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
+    create_partition_file_hierarchy, ensure_initial_segment, ensure_initial_segment_with_storage,
     hydrate_partition_log_with_storage, load_wal_segments_with_storage, rebuild_front,
     recover_consumer_offsets, recover_consumer_offsets_with_storage, untrimmed_front,
 };
@@ -273,11 +273,21 @@ pub type LoadedPartition = (Option<IggyPartition<Rc<IggyMessageBus>>>, ChainReco
 /// What a load did about a segment chain it found gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainRecovery {
-    /// The chain was there, or the store holds nothing below the local log,
-    /// so a new chain starts.
+    /// The chain was there, or a state transfer replaces the files of the
+    /// copy.
     Kept,
+    /// The store holds nothing below the local log, so the partition starts
+    /// a new chain over its log.
+    Started {
+        /// What a consumer skips once the partition serves from its log on.
+        skipped: Option<SkippedOffsets>,
+    },
     /// The chain was rebuilt from the store, and the partition loaded over it.
-    Rebuilt,
+    Rebuilt {
+        /// What a consumer skips once the partition serves from the rebuilt
+        /// chain on.
+        skipped: Option<SkippedOffsets>,
+    },
     /// A range below the local log is not accounted for, so the partition
     /// was refused.
     Refused,
@@ -846,19 +856,21 @@ impl LoadScope<'_> {
             self.placement,
             Rc::clone(bus),
             store_view,
+            chain,
         ))
         .await
         {
             // Once, and without the view: the chain is on disk now, and recovery
             // checks it by the rules of any other chain.
             Err(ServerError::PartitionChainRebuilt { .. }) => {
-                *chain = ChainRecovery::Rebuilt;
+                *chain = ChainRecovery::Rebuilt { skipped: None };
                 Box::pin(load_partition(
                     self.load.clone(),
                     self.partitions.config(),
                     self.placement,
                     Rc::clone(bus),
                     None,
+                    chain,
                 ))
                 .await
             }
@@ -896,6 +908,7 @@ impl LoadScope<'_> {
                         add_revision_checksum(directory, created_revision).await;
                     }
                 }
+                report_skipped_offsets(&partition, namespace, chain);
                 Ok(Some(partition))
             }
             // ONE damaged local chain must not take the node down. The shapes
@@ -996,7 +1009,7 @@ impl LoadScope<'_> {
         let topic_id = namespace.topic_id();
         let replica_count = self.placement.replica_count();
         // A rebuilt chain that recovery refuses counts as a refusal too.
-        if *chain == ChainRecovery::Rebuilt
+        if matches!(*chain, ChainRecovery::Rebuilt { .. })
             || matches!(reason, PartitionRecoveryRefusal::ChainLost { .. })
         {
             *chain = ChainRecovery::Refused;
@@ -1174,6 +1187,7 @@ async fn load_partition(
     placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     store_view: Option<&StoreView>,
+    chain: &mut ChainRecovery,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
     let started = Instant::now();
     let config = load.config;
@@ -1225,7 +1239,7 @@ async fn load_partition(
         recovered_state.as_ref(),
         partition_dir.clone(),
     )?;
-    let (log_loaded, replayed) = boot
+    let recovered_copy = boot
         .recover_copy(
             &mut partition,
             &partition_dir,
@@ -1235,6 +1249,10 @@ async fn load_partition(
             store_view,
         )
         .await?;
+    if recovered_copy.chain_started {
+        *chain = ChainRecovery::Started { skipped: None };
+    }
+    let (log_loaded, replayed) = (recovered_copy.log_loaded, recovered_copy.replayed);
     record_partition_initialization(config, namespace, revision)
         .await
         .inspect_err(|_| partition.stats.zero_out_all())?;
@@ -1821,7 +1839,9 @@ fn peer_checkpoint_frontier(
 
 /// Refuse a loaded copy whose chain is lost, or rebuild the chain from the
 /// store and fail the load with [`ServerError::PartitionChainRebuilt`], so
-/// that the caller loads the copy again. See [`LostChain::decide`].
+/// that the caller loads the copy again. See [`chain_loss`], which also
+/// takes the consumer offsets the load recovered, with the stores that the
+/// WAL holds past its checkpoint.
 async fn settle_lost_chain<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     partition_dir: &str,
@@ -1831,7 +1851,7 @@ async fn settle_lost_chain<B: MessageBus, SB: SuperblockStore>(
     // The floor is known only now: advances the WAL holds past its
     // checkpoint count, as a replica may have evicted on them.
     let floor = partition.recovered_tiered_floor();
-    match lost.decide(floor) {
+    match chain_loss(&lost.local_front(floor, partition.staged_offset_barrier())) {
         ChainLoss::Fresh => Ok(()),
         ChainLoss::Refuse(refusal) => {
             partition.stats.zero_out_all();
@@ -1848,6 +1868,33 @@ async fn settle_lost_chain<B: MessageBus, SB: SuperblockStore>(
                 partition_id: lost.namespace.partition_id(),
             })
         }
+    }
+}
+
+/// Record in `chain` what a consumer of the loaded copy skips because the
+/// copy started or rebuilt its chain, and log it once.
+fn report_skipped_offsets(
+    partition: &IggyPartition<Rc<IggyMessageBus>>,
+    namespace: IggyNamespace,
+    chain: &mut ChainRecovery,
+) {
+    let (ChainRecovery::Started { skipped } | ChainRecovery::Rebuilt { skipped }) = chain else {
+        return;
+    };
+    *skipped = partition
+        .staged_offset_barrier()
+        .skipped_before(partition.first_retained_offset())
+        .map(|offsets| offsets.possibly(partition.stages_consumer_offset_stores()));
+    if let Some(skipped) = skipped {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            barrier = skipped.barrier,
+            resume = skipped.resume,
+            possible = skipped.possible,
+            "the partition lost its segment chain: {skipped}"
+        );
     }
 }
 
@@ -1875,19 +1922,16 @@ struct LostChain {
 }
 
 impl LostChain {
-    fn local_front(&self, floor: Option<u64>) -> LocalFront<'_> {
+    fn local_front(&self, floor: Option<u64>, consumer_barrier: ConsumerBarrier) -> LocalFront<'_> {
         LocalFront {
             front: self.front,
             watermark: self.watermark,
             floor,
+            consumer_barrier,
             stems_without_log: &self.stems_without_log,
             replica_count: self.replica_count,
             front_gap_start: self.front_gap_start,
         }
-    }
-
-    fn decide(&self, floor: Option<u64>) -> ChainLoss {
-        chain_loss(&self.local_front(floor))
     }
 }
 
@@ -1906,7 +1950,7 @@ async fn rebuild_lost_chain<B: MessageBus, SB: SuperblockStore>(
     store_view: Option<&StoreView>,
 ) -> Result<(), ServerError> {
     let namespace = lost.namespace;
-    let local = lost.local_front(floor);
+    let local = lost.local_front(floor, partition.staged_offset_barrier());
     let front = lost.front.unwrap_or_default();
     let local_sealed: Vec<(u64, u64)> = partition
         .log
@@ -2909,4 +2953,4 @@ async fn persist_partition_hierarchy(
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

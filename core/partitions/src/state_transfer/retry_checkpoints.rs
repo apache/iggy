@@ -25,6 +25,7 @@ use crate::release_activation::{PartitionReleaseFloor, release_part};
 use crate::state_machine::StateMachines;
 use crate::{IggyPartition, WalStorage};
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
@@ -33,6 +34,15 @@ use server_common::disk_io::DiskIo;
 use std::path::{Path, PathBuf};
 
 const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
+
+/// What a restart restores from a receipt checkpoint besides its machine state.
+#[derive(Debug, Default)]
+pub struct ReceiptCheckpoint {
+    /// The committed message frontier the receipt records.
+    pub frontier: ReceiptFrontier,
+    /// The consumer group retirement catalog, `None` without one.
+    pub owner_retirement: Option<RetireConsumerGroupOwnersRequest>,
+}
 
 /// The committed message frontier recorded in a receipt at a specific WAL op.
 /// Legacy local receipts omitted both fields, including after committing messages.
@@ -378,6 +388,35 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
     expected: Option<PartitionReleaseFloor>,
     machines: &mut StateMachines,
 ) -> std::io::Result<Option<ReceiptFrontier>> {
+    Ok(inspect_receipt_checkpoint(
+        storage,
+        wal_directory,
+        group,
+        created_revision,
+        through_op,
+        expected,
+        machines,
+    )
+    .await?
+    .map(|receipt| receipt.frontier))
+}
+
+/// Check a receipt checkpoint as [`inspect_retry_checkpoint`] does.
+///
+/// Returns the committed message frontier and the consumer group retirement
+/// catalog that a restart restores from it, `None` without a checkpoint.
+///
+/// # Errors
+/// The errors of [`inspect_retry_checkpoint`].
+pub async fn inspect_receipt_checkpoint<S: DurableStorage>(
+    storage: &S,
+    wal_directory: &Path,
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+    expected: Option<PartitionReleaseFloor>,
+    machines: &mut StateMachines,
+) -> std::io::Result<Option<ReceiptCheckpoint>> {
     let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let path = wal_directory.join(format!(
         "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
@@ -423,7 +462,10 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
     } else {
         None
     };
-    Ok(Some(ReceiptFrontier::from_wire(&wire, manifest)))
+    Ok(Some(ReceiptCheckpoint {
+        frontier: ReceiptFrontier::from_wire(&wire, manifest),
+        owner_retirement: wire.owner_retirement,
+    }))
 }
 
 fn decode_retry_checkpoint(

@@ -29,6 +29,7 @@ use crate::tiered_storage;
 use configs::server::ServerConfig;
 use configs::tiered_storage::TieredStorageBackend;
 use consensus::VsrState;
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_common::{IggyByteSize, TopicRuntimeOptions};
 use iggy_object_store::{FsStore, KeyLayout, ReadOnlyStore};
 use journal::durable_storage::DurableStorage;
@@ -38,15 +39,16 @@ use metadata::ReplicaIdentity;
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
-    builtin_state_machines, inspect_offsets, install_backup_path, prepared_data_end,
-    recovered_import_end, recovered_tiered_floor, unowned_commands, verify_remote_segments,
+    OffsetsInspection, builtin_state_machines, inspect_offsets, install_backup_path,
+    prepared_data_end, recovered_import_end, recovered_tiered_floor, staged_offset_floor,
+    unowned_commands, verify_remote_segments,
 };
 use partitions::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::{CHAIN_FILE, ChainRecord};
 use partitions::state_machine::StateMachines;
 use partitions::state_transfer::{
-    ReceiptFrontier, inspect_retry_checkpoint_frontier, materialization_is_missing,
+    ReceiptCheckpoint, ReceiptFrontier, inspect_receipt_checkpoint, materialization_is_missing,
 };
 use partitions::{
     CREATED_REVISION_FILE, ChainLoss, LocalFront, PartitionPathLayout, PartitionPersistence,
@@ -146,6 +148,12 @@ struct WalFacts {
     checkpoint_start: Option<u64>,
     committed_checkpoint_next_offset: Option<u64>,
     data_end: Option<u64>,
+    /// The consumer group retirement catalog that boot restores from the
+    /// receipt checkpoint.
+    owner_retirement: Option<RetireConsumerGroupOwnersRequest>,
+    /// The lowest offset that the consumer offset stores past the checkpoint
+    /// name, which boot counts in the consumer barrier of a lost chain.
+    staged_offset_floor: Option<u64>,
 }
 
 struct OwnedCopy {
@@ -488,6 +496,10 @@ impl Preflight<'_> {
     }
 
     /// Validate the WAL and plan segment recovery using one read-only view.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass over a single read-only view, whose WAL facts feed the segment plan"
+    )]
     async fn inspect_wal_and_segments(
         &self,
         copy: &OwnedCopy,
@@ -524,7 +536,7 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::PrepareWal)?;
-        let receipt_frontier =
+        let receipt =
             inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
         let checkpoint_op = persistence.checkpoint_op();
         inspect_wal_view(copy.metadata.created_view, recovered, &persistence)?;
@@ -550,7 +562,7 @@ impl Preflight<'_> {
             let mint = projected_singleton_mint(
                 &persistence,
                 recovered,
-                receipt_frontier,
+                receipt.frontier,
                 runtime.topic.geo_link_shadow,
             )
             .map_err(RefusalReason::PrepareWal)?;
@@ -576,7 +588,7 @@ impl Preflight<'_> {
         let committed_checkpoint_next_offset = committed_checkpoint_frontier(
             &persistence,
             recovered,
-            receipt_frontier,
+            receipt.frontier,
             &prepares,
             segments.next_offset,
             copy.peer_prefix,
@@ -593,6 +605,8 @@ impl Preflight<'_> {
                 .map(|checkpoint| checkpoint.start_offset),
             committed_checkpoint_next_offset: peer_end.or(committed_checkpoint_next_offset),
             data_end,
+            owner_retirement: receipt.owner_retirement,
+            staged_offset_floor: staged_offset_floor(&prepares, checkpoint_op),
         };
         Ok((wal, segments))
     }
@@ -619,7 +633,12 @@ impl Preflight<'_> {
         let runtime = &runtime.topic;
         let partitions_config = self.partitions_config(runtime);
         located.check_verified_logs(&segments).await?;
-        let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace)
+        let retired = |group_id| {
+            wal.owner_retirement
+                .as_ref()
+                .is_some_and(|catalog| catalog.retires(group_id))
+        };
+        let offsets = inspect_offsets(&located.storage, &partitions_config, *namespace, retired)
             .await
             .map_err(RefusalReason::Offsets)?;
         let frontier = [
@@ -660,8 +679,8 @@ impl Preflight<'_> {
         // the initialization record is gone.
         let history_published = initialized || wal.recovered_frontier;
         check_untrimmed_chain(copy, located, &segments, history_published, replica_count)?;
-        let rebuild = if history_published && segments.missing_chain {
-            self.check_missing_chain(copy, located, wal, &mut segments, replica_count)
+        let chain = if history_published && segments.missing_chain {
+            self.check_missing_chain(copy, located, wal, &offsets, &mut segments, replica_count)
                 .await?
         } else {
             None
@@ -686,8 +705,9 @@ impl Preflight<'_> {
             .iter()
             .map(ToString::to_string)
             .chain(segments.repairs.iter().map(ToString::to_string))
-            .chain(rebuild)
+            .chain(chain)
             .chain(clamps)
+            .chain(unloaded_offsets_hold(*runtime, &offsets))
             .collect();
         Ok(if changes.is_empty() {
             Verdict::Intact(figures)
@@ -736,29 +756,52 @@ impl Preflight<'_> {
         Ok(state)
     }
 
+    /// What boot changes about the missing chain of the copy: the chain it
+    /// rebuilds from the store, and the offsets a stored consumer skips once
+    /// the copy serves from the new or the rebuilt chain on.
     async fn check_missing_chain(
         &self,
         copy: &OwnedCopy,
         located: &LocatedCopy,
         wal: &WalFacts,
+        offsets: &OffsetsInspection,
         segments: &mut SegmentInspection,
         replica_count: u8,
     ) -> Result<Option<String>, RefusalReason> {
+        let barrier = offsets
+            .consumer_barrier()
+            .lowered_by(wal.staged_offset_floor);
+        // A store past the checkpoint can be discarded by a view change, or
+        // followed by one that moves the consumer on, so it may not apply.
+        let skipped_before = |resume| {
+            barrier
+                .skipped_before(resume)
+                .map(|skipped| skipped.possibly(wal.staged_offset_floor.is_some()))
+        };
         let local = LocalFront {
             front: segments.first_start,
             watermark: copy.metadata.delete_watermark(),
             floor: wal.tiered_floor,
+            consumer_barrier: barrier,
             stems_without_log: &segments.stems_without_log,
             replica_count,
             front_gap_start: segments.first_gap_start,
         };
         match chain_loss(&local) {
-            ChainLoss::Fresh => return Ok(None),
+            ChainLoss::Fresh => {
+                return Ok(local
+                    .front
+                    .and_then(skipped_before)
+                    .map(|skipped| format!("start a new remote.chain: {skipped}")));
+            }
             ChainLoss::Refuse(lost) => return Err(RefusalReason::ChainLost(lost.into())),
             ChainLoss::Rebuild => {}
         }
+        let least_skipped = skipped_before(local.first_kept());
         let Some((store, layout)) = &self.store else {
-            return Err(RefusalReason::StoreUnverified);
+            return Err(RefusalReason::StoreUnverified {
+                skipped: least_skipped,
+            });
         };
         let front = local.front.ok_or(RefusalReason::MissingChain)?;
         let created_revision = copy.metadata.created_revision;
@@ -777,7 +820,10 @@ impl Preflight<'_> {
         };
         let view = read_store_view(&**store, layout, request)
             .await
-            .map_err(RefusalReason::StoreRead)?;
+            .map_err(|source| RefusalReason::StoreRead {
+                source,
+                skipped: least_skipped,
+            })?;
         let anchors = read_anchors(
             &located.storage,
             &located.directory.to_string_lossy(),
@@ -798,19 +844,28 @@ impl Preflight<'_> {
         )
         .map_err(|error| match error {
             RebuildFailure::Lost(lost) => RefusalReason::ChainLost(lost.into()),
-            RebuildFailure::Unread { start, error } => {
-                RefusalReason::SegmentUnread { start, error }
-            }
+            RebuildFailure::Unread { start, error } => RefusalReason::SegmentUnread {
+                start,
+                error,
+                skipped: least_skipped,
+            },
         })?;
         for record in rebuilt.records {
             if let ChainRecord::Remote(segment) = record {
                 segments.remote_segments.push(segment);
             }
         }
-        Ok(Some(format!(
+        let summary = format!(
             "rebuild remote.chain with {} remote segments",
             rebuilt.remote_segments
-        )))
+        );
+        let resume = rebuilt
+            .trim_point
+            .map_or(0, |trim_point| trim_point.saturating_add(1));
+        Ok(Some(match skipped_before(resume) {
+            Some(skipped) => format!("{summary}: {skipped}"),
+            None => summary,
+        }))
     }
 
     /// How many remote segments verify against their records in the filesystem
@@ -862,6 +917,36 @@ impl Preflight<'_> {
             },
         }
     }
+}
+
+/// What boot keeps of a tiered copy that holds every delete of its stored
+/// segment objects: the offset files of consumers and consumer groups that
+/// do not load. `None` while every file loads, or the topic keeps no chain.
+/// The hold lasts whatever the chain is, so a copy with a valid one is not
+/// counted intact either.
+fn unloaded_offsets_hold(
+    runtime: TopicRuntimeOptions,
+    offsets: &OffsetsInspection,
+) -> Option<String> {
+    if !keeps_chain(runtime) {
+        return None;
+    }
+    let holders: Vec<String> = [
+        ("consumers", &offsets.unloaded_consumers),
+        ("consumer groups", &offsets.unloaded_groups),
+    ]
+    .into_iter()
+    .filter(|(_, ids)| !ids.is_empty())
+    .map(|(kind, ids)| format!("{kind} {ids:?}"))
+    .collect();
+    (!holders.is_empty()).then(|| {
+        format!(
+            "keep the offset files of {}, which do not load: the primary deletes no stored \
+             segment object of the partition and serves no state transfer of it until each of \
+             them stores or deletes its offset",
+            holders.join(" and ")
+        )
+    })
 }
 
 impl PartitionsReport {
@@ -1035,7 +1120,7 @@ async fn inspect_wal_checkpoint(
     machines: &mut StateMachines,
     persistence: &PartitionPersistence<ReadOnlyStorage>,
     missing: bool,
-) -> Result<ReceiptFrontier, RefusalReason> {
+) -> Result<ReceiptCheckpoint, RefusalReason> {
     if located.history_required && !persistence.recovered_frontier() {
         return Err(RefusalReason::MissingFrontier);
     }
@@ -1049,7 +1134,7 @@ async fn inspect_wal_checkpoint(
         });
     }
     let checkpoint_op = persistence.checkpoint_op();
-    let frontier = inspect_retry_checkpoint_frontier(
+    let receipt = inspect_receipt_checkpoint(
         &located.storage,
         &located.wal_directory,
         copy.namespace.inner(),
@@ -1066,7 +1151,7 @@ async fn inspect_wal_checkpoint(
     if missing {
         return Err(RefusalReason::MaterializationMissing);
     }
-    Ok(frontier.unwrap_or_default())
+    Ok(receipt.unwrap_or_default())
 }
 
 fn inspect_wal_view(
@@ -1173,8 +1258,8 @@ fn classify_history(
 ) -> Result<Verdict, RefusalReason> {
     let reason = match result {
         Err(
-            reason @ (RefusalReason::StoreUnverified
-            | RefusalReason::StoreRead(_)
+            reason @ (RefusalReason::StoreUnverified { .. }
+            | RefusalReason::StoreRead { .. }
             | RefusalReason::SegmentUnread { .. }),
         ) => return Ok(Verdict::ChainUnverified(reason)),
         Err(reason) if replicated => reason,
@@ -1287,12 +1372,18 @@ mod tests {
     };
     use crate::boot::topology::resolve_tcp_topology;
     use crate::partition_helpers::partition_initialization_path;
+    use crate::partition_helpers::tests::barrier_chains::{
+        BARRIER, CONSUMER, PASSED, consumer_offset_path, evict_the_kept_segments,
+        store_offset_past_the_checkpoint, write_the_segments,
+    };
+    use crate::partition_helpers::tests::{CLUSTER, solo_config};
     use crate::partition_helpers::{STORAGE_REVISION_PENDING, StorageDates};
     use configs::server::ServerConfig;
     use consensus::{RecordedConfiguration, ReplicaSet, VsrState};
     use iggy_binary_protocol::{Command, Operation, PrepareHeader};
     use iggy_common::StorageIncarnation;
     use iggy_common::{Durability, IggyTimestamp, TopicRuntimeOptions};
+    use iggy_object_store::{FsStore, KeyLayout, ReadOnlyStore};
     use journal::superblock::{PingPongSuperblock, SuperblockStore};
     use journal::{DurableAppend, PartitionPrepareJournal};
     use metadata::stm::stream::Partition;
@@ -1307,6 +1398,7 @@ mod tests {
     use std::io;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
+    use std::rc::Rc;
 
     #[compio::test]
     async fn given_a_foreign_chain_when_inspecting_should_refuse_without_modifying_disk() {
@@ -1724,10 +1816,11 @@ mod tests {
     fn given_a_store_read_failure_when_classifying_a_rebuild_should_keep_the_copy_unverified() {
         for replicated in [true, false] {
             for reason in [
-                RefusalReason::StoreUnverified,
+                RefusalReason::StoreUnverified { skipped: None },
                 RefusalReason::SegmentUnread {
                     start: 5,
                     error: "timeout".into(),
+                    skipped: None,
                 },
             ] {
                 assert!(matches!(
@@ -1737,7 +1830,10 @@ mod tests {
             }
         }
         let report = PartitionsReport {
-            unverified: vec![(IggyNamespace::new(1, 1, 0), RefusalReason::StoreUnverified)],
+            unverified: vec![(
+                IggyNamespace::new(1, 1, 0),
+                RefusalReason::StoreUnverified { skipped: None },
+            )],
             ..Default::default()
         }
         .to_string();
@@ -1938,7 +2034,7 @@ mod tests {
                     "preflight: {:?}, boot: {chain:?}",
                     result.err()
                 );
-                assert_eq!(chain, ChainRecovery::Kept);
+                assert_eq!(chain, ChainRecovery::Started { skipped: None });
                 let loaded = loaded.unwrap();
                 assert_eq!(loaded.offset_frontier(), 3);
                 assert_eq!(loaded.log.segments().len(), 1);
@@ -2022,6 +2118,193 @@ mod tests {
             Err(RefusalReason::SymbolicLink(_))
         ));
     }
+
+    /// The truncation covers every sealed segment of a sole copy that lost
+    /// its chain, so boot starts a new chain from offset 6, and the consumer
+    /// at 1 skips the offsets of the evicted segments 2 and 4.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_consumer_needs_evicted_offsets_when_its_chain_is_lost_should_report_the_skipped_offsets()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 5)).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("skips the offsets 2 to 5")),
+            "{changes:?}"
+        );
+    }
+
+    /// As above, with the offset file of the consumer at 5 and a store past
+    /// the checkpoint of the WAL that rewinds it to 1, which boot replays.
+    /// A view change can discard that store, and a later one can move the
+    /// consumer on, so the skip is only possible.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_a_possible_skip()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, PASSED)).await;
+        Box::pin(store_offset_past_the_checkpoint(&config, CONSUMER, BARRIER)).await;
+
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 5)).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.contains("may skip the offsets 2 to 5")),
+            "{changes:?}"
+        );
+    }
+
+    /// The chain of the sole copy is intact, and the offset file of a
+    /// consumer does not load. Boot keeps the file, and while it is there
+    /// the primary deletes no stored object of the partition.
+    #[compio::test]
+    async fn given_a_tiered_copy_with_its_chain_when_an_offset_file_does_not_load_should_report_the_hold()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(write_the_segments(&config, 1)).await;
+        create_chain(
+            &config.get_partition_path(1, 1, 0),
+            &object_prefix(IggyNamespace::new(1, 1, 0), 0),
+        )
+        .await
+        .unwrap();
+        let mut record = partitions::offset_storage::encode_offset_record(1);
+        record[0] ^= 1;
+        fs::write(consumer_offset_path(&config, 9), record).unwrap();
+
+        let changes = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 0)).await {
+            Ok(Verdict::Repairable(changes, _)) => changes,
+            Ok(Verdict::Intact(_)) => panic!("the copy was counted intact"),
+            Ok(_) => panic!("the copy was not inspected"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            changes.iter().any(|change| change
+                .contains("keep the offset files of consumers [9], which do not load")),
+            "{changes:?}"
+        );
+    }
+
+    /// Boot would rebuild the chain of the sole copy from offset 4 or later,
+    /// and preflight reads no store. The offset file of another consumer is
+    /// damaged, and the consumer at 1 still skips at least the offsets 2 and
+    /// 3.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_chain_rebuild_is_unverified_when_a_consumer_needs_evicted_offsets_should_name_the_least_it_skips()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+        let mut record = partitions::offset_storage::encode_offset_record(1);
+        record[0] ^= 1;
+        fs::write(consumer_offset_path(&config, 9), record).unwrap();
+
+        let reason = match Box::pin(inspect_sole_tiered_copy(&config, runtime, 3)).await {
+            Ok(Verdict::ChainUnverified(reason)) => reason,
+            Ok(_) => panic!("the copy was counted verified"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            reason.to_string().contains("skips the offsets 2 to 3"),
+            "{reason}"
+        );
+    }
+
+    /// As above, with a filesystem store whose root is missing, so that its
+    /// listing fails.
+    #[compio::test]
+    async fn given_a_sole_copy_whose_store_listing_fails_when_a_consumer_needs_evicted_offsets_should_name_the_least_it_skips()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let runtime = Box::pin(evict_the_kept_segments(&config, 1, BARRIER)).await;
+        let store = (
+            FsStore::foreign(root.path().join("missing-store")),
+            KeyLayout::new("iggy").unwrap(),
+        );
+
+        let reason = match Box::pin(inspect_tiered_copy_with_store(
+            &config,
+            runtime,
+            3,
+            Some(store),
+        ))
+        .await
+        {
+            Ok(Verdict::ChainUnverified(reason)) => reason,
+            Ok(_) => panic!("the copy was counted verified"),
+            Err(reason) => panic!("the copy was refused: {reason}"),
+        };
+        assert!(
+            matches!(reason, RefusalReason::StoreRead { .. }),
+            "{reason}"
+        );
+        assert!(
+            reason.to_string().contains("skips the offsets 2 to 3"),
+            "{reason}"
+        );
+    }
+
+    /// Inspect the sole copy of a tiered topic with `runtime` under `config`
+    /// as preflight does without a store, under the truncation `watermark`.
+    async fn inspect_sole_tiered_copy(
+        config: &ServerConfig,
+        runtime: TopicRuntimeOptions,
+        watermark: u64,
+    ) -> Result<Verdict, RefusalReason> {
+        inspect_tiered_copy_with_store(config, runtime, watermark, None).await
+    }
+
+    /// As [`inspect_sole_tiered_copy`], with `store` as the store preflight
+    /// reads.
+    async fn inspect_tiered_copy_with_store(
+        config: &ServerConfig,
+        runtime: TopicRuntimeOptions,
+        watermark: u64,
+        store: Option<(FsStore, KeyLayout)>,
+    ) -> Result<Verdict, RefusalReason> {
+        let mut topology = resolve_tcp_topology(config, None, None).unwrap();
+        topology.cluster_id = CLUSTER;
+        let preflight = Preflight {
+            config,
+            topology: &topology,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            store: store.map(|(store, layout)| (Rc::new(ReadOnlyStore::new(store)), layout)),
+        };
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let mut metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
+        metadata.deleted_up_to_offset = watermark;
+        metadata.first_offset_deleted = true;
+        metadata.members = Some(ReplicaSet::all(1));
+        let copy = OwnedCopy {
+            namespace,
+            metadata,
+            runtime: runtime.into(),
+            linked: false,
+            peer_prefix: None,
+            movement: None,
+            release_floor: None,
+        };
+        let mut machines = builtin_state_machines().unwrap();
+        preflight.inspect_copy(&copy, &mut machines).await
+    }
+
     #[test]
     fn given_a_damaged_receipt_when_assessing_history_should_require_a_peer_or_refuse_a_singleton()
     {

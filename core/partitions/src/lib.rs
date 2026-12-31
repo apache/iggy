@@ -30,10 +30,10 @@
 
 mod chain_rebuild;
 pub use chain_rebuild::{
-    ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
+    ChainLoss, ChainLost, ChainLostReason, ConsumerBarrier, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
-    StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, UntrimmedFront,
-    chain_loss, read_store_view, rebuild_front, untrimmed_front,
+    SkippedOffsets, StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog,
+    UntrimmedFront, chain_loss, read_store_view, rebuild_front, untrimmed_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
