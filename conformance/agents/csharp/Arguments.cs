@@ -373,7 +373,7 @@ internal sealed record NoArgs;
 
 internal sealed record Credentials(string Username, string Password);
 
-internal sealed record CreateClientArgs(string Transport, string Address, Credentials? Login = null);
+internal sealed record CreateClientArgs(string Transport, string Address, Credentials? Login = null, string? Rack = null);
 
 internal sealed record LoginUserArgs(string Username, string Password);
 

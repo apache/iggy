@@ -114,9 +114,121 @@ impl WireDecode for StoreConsumerOffsetRequest {
     }
 }
 
+/// The `StoreConsumerOffset` of a peer cluster's link, which stores the
+/// position of a shadow partition in the link group on the origin.
+///
+/// The link generation in `owner_generation` of the header holds at most 32
+/// bits of the revision that the shadow partition was created at, and a
+/// recovered shadow partition takes a revision in microseconds. So the store
+/// ends with the full revision. A server older than client protocol 0.12.8
+/// would read it as a [`StoreConsumerOffsetRequest`] and ignore the revision,
+/// and it refuses a store that names a generation, so a link sends it only
+/// to a node bound at 0.12.8 or later.
+///
+/// Wire format:
+/// ```text
+/// [consumer][stream_id][topic_id][partition_flag:1][partition_id:4 LE][offset:8 LE][ack:1]
+/// [created_revision:8 LE]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreLinkOffsetRequest {
+    /// The store of the position.
+    pub store: StoreConsumerOffsetRequest,
+    /// The `created_revision` of the shadow partition.
+    pub created_revision: u64,
+}
+
+impl StoreLinkOffsetRequest {
+    /// The revision that the `StoreConsumerOffset` body `body` names after
+    /// the request. A body that ends with fewer than 8 bytes after it names
+    /// none, as the body of a client does.
+    #[must_use]
+    pub fn revision_of(body: &[u8]) -> Option<u64> {
+        let (_, consumed) = StoreConsumerOffsetRequest::decode(body).ok()?;
+        read_u64_le(body, consumed).ok()
+    }
+}
+
+impl WireEncode for StoreLinkOffsetRequest {
+    fn encoded_size(&self) -> usize {
+        self.store.encoded_size() + size_of::<u64>()
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        self.store.encode(buf);
+        buf.put_u64_le(self.created_revision);
+    }
+}
+
+impl WireDecode for StoreLinkOffsetRequest {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let (store, store_size) = StoreConsumerOffsetRequest::decode(buf)?;
+        let created_revision = read_u64_le(buf, store_size)?;
+        Ok((
+            Self {
+                store,
+                created_revision,
+            },
+            store_size + size_of::<u64>(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn link_store() -> StoreLinkOffsetRequest {
+        StoreLinkOffsetRequest {
+            store: StoreConsumerOffsetRequest {
+                consumer: WireConsumer::external_group(WireIdentifier::numeric(3)),
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(2),
+                partition_id: Some(0),
+                offset: 39,
+                ack: AckLevel::Quorum,
+            },
+            created_revision: 0x0102_0304_0506_0708,
+        }
+    }
+
+    #[test]
+    fn given_a_link_store_when_encoded_should_append_the_revision_after_the_ack() {
+        let bytes = link_store().to_bytes();
+
+        assert_eq!(
+            &bytes[bytes.len() - 9..],
+            &[AckLevel::Quorum.as_u8(), 8, 7, 6, 5, 4, 3, 2, 1]
+        );
+        let (decoded, consumed) = StoreLinkOffsetRequest::decode(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded, link_store());
+    }
+
+    #[test]
+    fn given_a_link_store_when_an_older_server_decodes_it_should_read_the_store_alone() {
+        let bytes = link_store().to_bytes();
+
+        let (decoded, _) = StoreConsumerOffsetRequest::decode(&bytes).unwrap();
+
+        assert_eq!(decoded, link_store().store);
+    }
+
+    #[test]
+    fn given_a_store_body_when_reading_the_revision_should_name_one_only_after_eight_whole_bytes() {
+        let linked = link_store().to_bytes();
+        let plain = link_store().store.to_bytes();
+
+        assert_eq!(
+            StoreLinkOffsetRequest::revision_of(&linked),
+            Some(0x0102_0304_0506_0708)
+        );
+        assert_eq!(StoreLinkOffsetRequest::revision_of(&plain), None);
+        assert_eq!(
+            StoreLinkOffsetRequest::revision_of(&linked[..linked.len() - 1]),
+            None
+        );
+    }
 
     #[test]
     fn roundtrip_with_partition_quorum() {

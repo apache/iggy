@@ -1992,11 +1992,30 @@ where
         // if already trimmed past it. Each replica clamps it by its own
         // consumer barrier, which partition commits move at no order against
         // this one, so replicas can keep different segments. The primary's
-        // object deletes stop at its committed barrier for that reason.
+        // object deletes stop at its committed barrier for that reason. A
+        // `geo_link` partition that peers may hold goes no further than the
+        // trim its own log committed, which the primary sends on every pass
+        // until it reaches the watermark.
+        let mut link_hold = None;
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
             && partition.created_revision() == created_revision
         {
-            let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
+            // A later pass enforces the watermark once the metadata here
+            // names every group whose position the partition applied.
+            if self.link_holders_pending(namespace, partition) {
+                partition.cancel_queued_retention();
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    up_to_offset,
+                    "truncate-partition waits for the metadata of a group that stored a position"
+                );
+                return;
+            }
+            link_hold = self.link_hold(namespace, partition);
+            let removal = partition
+                .remove_truncated_segments(up_to_offset, link_hold.as_ref())
+                .await;
             if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
             }
@@ -2010,6 +2029,9 @@ where
                     "truncate-partition removed sealed segments"
                 );
             }
+        }
+        if let Some(hold) = link_hold {
+            self.propose_link_trim(namespace, up_to_offset, &hold).await;
         }
     }
 

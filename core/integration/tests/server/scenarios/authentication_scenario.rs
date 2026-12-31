@@ -41,7 +41,9 @@ use iggy_binary_protocol::requests::messages::{
     DeferredPollMessagesRequest, FetchMessagesRequest, FetchMessagesTarget,
     GetPartitionRouteRequest, PollMessagesRequest,
 };
-use iggy_binary_protocol::requests::partitions::GetShadowPartitionRequest;
+use iggy_binary_protocol::requests::partitions::{
+    GetPartitionEndRequest, GetShadowPartitionRequest,
+};
 use iggy_binary_protocol::requests::system::{BindSessionRequest, SessionIdentity};
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
 use iggy_binary_protocol::{ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireName};
@@ -288,7 +290,7 @@ async fn call_system_command(
             )
             .await
             .map(|_| ()),
-        GET_IPC_KEY_CODE => client
+        GET_IPC_KEY_CODE | GET_NODE_RACKS_CODE => client
             .send_binary_request(code, Bytes::new())
             .await
             .map(|_| ()),
@@ -409,6 +411,18 @@ async fn call_stream_command(
             )
             .await
             .map(|_| ()),
+        GET_PARTITION_END_CODE => client
+            .send_binary_request(
+                code,
+                GetPartitionEndRequest {
+                    stream_id: identifier_to_wire(&ctx.stream_id).unwrap(),
+                    topic_id: identifier_to_wire(&ctx.topic_id).unwrap(),
+                    partition_id: 0,
+                }
+                .to_bytes(),
+            )
+            .await
+            .map(|_| ()),
         GET_PARTITIONS_CODE => client
             .get_partitions_page(&ctx.stream_id, &ctx.topic_id, &PageQuery::default())
             .await
@@ -476,7 +490,7 @@ async fn call_message_command(
                 .await
                 .map(|_| ())
         }
-        FETCH_MESSAGES_CODE => {
+        FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
             let options = DeferredPollOptions::default();
             let poll = poll_request(ctx);
             let request = FetchMessagesRequest {

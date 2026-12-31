@@ -154,6 +154,24 @@ pub(super) fn primary_with_pending_view_write<B: MessageBus>(
     partition
 }
 
+/// Replica 1 of three as a normal backup of view 0, which still hears its
+/// primary.
+pub(super) fn normal_backup<B: MessageBus>(
+    bus: B,
+    namespace: IggyNamespace,
+    created_revision: u64,
+) -> IggyPartition<B> {
+    let consensus = VsrConsensus::new(1, 1, 3, namespace.inner(), bus, LocalPipeline::new());
+    consensus.init();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        partitions_config().segment_size,
+    );
+    partition.set_created_revision(created_revision);
+    partition
+}
+
 /// Append `payloads` as one batch from the fixture client and commit it.
 /// `request` numbers the batch among the client's requests, and
 /// `metadata_watermark` must reach the partition's metadata fences.

@@ -40,6 +40,7 @@ use iggy_common::{
     TopicPermissions,
 };
 use metadata::permissioner::Permissioner;
+use metadata::stm::consumer_group::CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest;
 use metadata::stm::snapshot::{FillSnapshot, MetadataSnapshot, RestoreSnapshotInPlace};
 use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::Partition;
@@ -372,10 +373,13 @@ fn committed_tree(partitions: u32) -> StreamsInner {
     );
     commit(
         &mut streams,
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new("group").unwrap(),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("group").unwrap(),
+            },
+            created_revision: None,
         },
     );
     streams
@@ -868,10 +872,13 @@ fn paged_streams() -> StreamsInner {
         (160, "g3"),
         (170, "g4"),
     ] {
-        let create_group = CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(1),
-            name: WireName::new(name).unwrap(),
+        let create_group = ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(1),
+                name: WireName::new(name).unwrap(),
+            },
+            created_revision: None,
         };
         apply_at(&create_group, &mut streams, micros);
     }
