@@ -431,23 +431,45 @@ pub async fn recover_consumer_offsets_with_storage<
         consumer_offsets,
         consumer_group_offsets,
     );
-    for (kind, path, stranded_ids) in [
-        (
-            ConsumerKind::Consumer,
-            &consumer_offsets_path,
-            recovered_consumers.stranded_ids,
-        ),
-        (
-            ConsumerKind::ConsumerGroup,
-            &consumer_group_offsets_path,
-            recovered_groups.stranded_ids,
-        ),
-        (
-            ConsumerKind::ExternalGroup,
-            &external_group_offsets_path,
-            recovered_external.stranded_ids,
-        ),
-    ] {
+    seed_stranded_offsets(
+        partition,
+        namespace,
+        [
+            (
+                ConsumerKind::Consumer,
+                consumer_offsets_path.as_str(),
+                recovered_consumers.stranded_ids,
+            ),
+            (
+                ConsumerKind::ConsumerGroup,
+                consumer_group_offsets_path.as_str(),
+                recovered_groups.stranded_ids,
+            ),
+            (
+                ConsumerKind::ExternalGroup,
+                external_group_offsets_path.as_str(),
+                recovered_external.stranded_ids,
+            ),
+        ],
+    );
+    restore_emptied_marker(storage, partition).await?;
+    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
+    Ok(())
+}
+
+/// Count each id whose offset file in the directory of its kind did not load
+/// against the capacity of that kind.
+fn seed_stranded_offsets<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    stranded: [(ConsumerKind, &str, Vec<u32>); ConsumerKind::COUNT],
+) {
+    let (stream_id, topic_id, partition_id) = (
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    for (kind, path, stranded_ids) in stranded {
         for consumer_id in stranded_ids {
             if partition.seed_stranded_consumer_offset(kind, consumer_id) {
                 warn!(stream_id, topic_id, partition_id, %kind, consumer_id, path = %path,
@@ -455,9 +477,6 @@ pub async fn recover_consumer_offsets_with_storage<
             }
         }
     }
-    restore_emptied_marker(storage, partition).await?;
-    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
-    Ok(())
 }
 
 fn warn_offsets_over_limit<B: MessageBus, SB: SuperblockStore>(
