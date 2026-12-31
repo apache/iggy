@@ -1294,6 +1294,29 @@ async fn replace_restored_checkpoint(
 }
 
 #[compio::test]
+async fn given_a_buffered_singleton_when_replacing_a_recovered_checkpoint_should_drop_the_old_body()
+{
+    let root = tempfile::tempdir().unwrap();
+    let (mut partition, _, config, parent) =
+        Box::pin(partition_with_committed_send(root.path(), Persisted, 1)).await;
+    assert_eq!(config.disk_io, DiskIo::Buffered);
+    let revision = partition.created_revision();
+    let wal = Rc::clone(partition.persistence.as_ref().unwrap());
+    wal.request_checkpoint();
+    Box::pin(run_checkpoint(&mut partition, &config)).await;
+    assert_eq!(wal.checkpoint_op(), 1);
+    let next = checksummed_segment_prepare(2, parent, 1, b"second");
+    wal.append(next.into_frozen(), true).unwrap();
+    assert!(wal.start());
+    wal.run().await;
+    drop(partition);
+
+    let mut restored = Box::pin(reboot(&config, revision, 1)).await;
+    assert!(restored.log.journal().inner.repair_entry(1).is_some());
+    Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
+}
+
+#[compio::test]
 async fn given_replayed_commands_when_checkpointing_before_mount_should_keep_only_the_commit_point()
 {
     for mode in [DiskIo::Buffered, DiskIo::Direct] {
