@@ -23,7 +23,7 @@
 //! CPU usage is the latest sampler delta (1 s), not the interval between logs.
 
 use crate::shell::ServerShard;
-use crate::sysinfo_probe::{SystemStats, probe_system_stats};
+use crate::sysinfo_probe::{SystemStats, probe_system_stats, sysinfo_logging_enabled};
 use consensus::MetadataHandle;
 use iggy_common::IggyByteSize;
 use metadata::impls::metadata::StreamsFrontend;
@@ -31,7 +31,6 @@ use shard::Receiver;
 use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
-use tracing::level_filters::LevelFilter;
 use tracing::{info, trace};
 
 /// Run the printer until `stop` fires, logging one line every `interval`.
@@ -47,14 +46,8 @@ pub async fn run_sysinfo_printer(shard: Rc<ServerShard>, stop: Receiver<()>, int
     trace!(shard = shard.id, "sysinfo printer exited");
 }
 
-pub fn enabled() -> bool {
-    // The global max level, not `tracing::enabled!`: the logger's idle
-    // OpenTelemetry layers veto every `enabled` query, so that is always false.
-    LevelFilter::current() >= LevelFilter::INFO
-}
-
 async fn print_sysinfo(shard: &Rc<ServerShard>) {
-    if !enabled() {
+    if !sysinfo_logging_enabled() {
         return;
     }
     let clients_count = shard.count_all_clients().await;

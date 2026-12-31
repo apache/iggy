@@ -32,6 +32,7 @@ use sysinfo::System as SysinfoSystem;
 use system_stats::{
     CgroupMemoryStats, SystemProbe, count_open_files, count_open_files_without_scan,
 };
+use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
 
 /// The last completed process-wide sample. CPU deltas cover the sampler interval.
@@ -168,6 +169,11 @@ pub fn transfer_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
     FREE_SPACE_RESERVE.get().cloned()
 }
 
+pub fn sysinfo_logging_enabled() -> bool {
+    // Idle OpenTelemetry layers veto tracing::enabled! queries even at INFO.
+    LevelFilter::current() >= LevelFilter::INFO
+}
+
 pub fn start_system_stats_sampler(sysinfo_print_interval: Duration) -> io::Result<()> {
     let scan_interval = if sysinfo_print_interval.is_zero() {
         OPEN_FILES_SCAN_INTERVAL
@@ -203,7 +209,7 @@ pub fn start_system_stats_sampler(sysinfo_print_interval: Duration) -> io::Resul
                 // and sample it only at the logging interval.
                 if sample_huge_pages
                     && last_rollup.elapsed() >= sysinfo_print_interval
-                    && crate::sysinfo_printer::enabled()
+                    && sysinfo_logging_enabled()
                 {
                     huge_pages = anon_huge_pages();
                     last_rollup = Instant::now();
