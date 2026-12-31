@@ -413,10 +413,17 @@ func (r *replicaLinks) runSlot(ctx context.Context, id uint8, slot *replicaSlot,
 			continue
 		}
 		link = newTCPLink(connection, slot.endpoint)
-		bindCtx, cancel := context.WithTimeout(ctx, responseReadTimeout)
 		r.client.mtx.Lock()
-		fence := r.client.sessionFence
+		fence, bound := r.client.sessionFence, r.client.session.Bound()
 		r.client.mtx.Unlock()
+		// Only a fence read with a bound session names a session to recover.
+		// A detached slot can read the fence of a sign-in in flight, which
+		// binds its session at that same fence.
+		if !bound || ctx.Err() != nil {
+			link.close(ierror.ErrClientShutdown)
+			return
+		}
+		bindCtx, cancel := context.WithTimeout(ctx, responseReadTimeout)
 		err = r.client.bindLink(bindCtx, link)
 		cancel()
 		if err != nil {

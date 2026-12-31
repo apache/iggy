@@ -136,7 +136,7 @@ use crate::http::state::{
     VIEW_HEADER,
 };
 use crate::http::wire::DeferredPollQuery;
-use crate::http::{HttpState, close_connection};
+use crate::http::{HttpState, NODE_METRICS_PATH, close_connection};
 use crate::namespace::PrimaryLookup;
 use crate::server_error::ServerError;
 
@@ -169,10 +169,6 @@ const PARTITION_PRIMARY_HEADER: HeaderName = HeaderName::from_static("iggy-parti
 /// Internal route on which the metadata primary answers its commit floor to
 /// another cluster node ([`metadata_floor`]).
 pub(in crate::http) const METADATA_FLOOR_PATH: &str = "/cluster/metadata-floor";
-
-/// The metrics of one node of the cluster, relayed when another node gets the
-/// request ([`relay_node_metrics`]).
-pub(in crate::http) const NODE_METRICS_PATH: &str = "/cluster/nodes/{replica_id}/metrics";
 
 /// The route a metadata floor request proves: it relays no partition request.
 const NO_PARTITION_ROUTE: HeaderValue = HeaderValue::from_static("");
@@ -388,7 +384,9 @@ pub(in crate::http) enum PartitionHop {
 enum HopRefusal {
     /// No valid proof, or no key on this node to check one with.
     Unproven(UnprovenRelay),
-    /// A route under a valid proof that does not parse.
+    /// A route under a valid proof that does not parse. A proof verifies but the
+    /// route carries another field count, which points to a relaying node of
+    /// another build, not to a client error, so the answer is retryable.
     MalformedRoute,
 }
 
@@ -396,7 +394,9 @@ impl IntoResponse for HopRefusal {
     fn into_response(self) -> Response {
         match self {
             Self::Unproven(unproven) => unproven_relay(unproven),
-            Self::MalformedRoute => CustomError::from(IggyError::InvalidCommand).into_response(),
+            Self::MalformedRoute => {
+                CustomError::from(IggyError::TransientNotAccepted).into_response()
+            }
         }
     }
 }
@@ -1701,8 +1701,8 @@ fn primary_authority(state: &HttpInner) -> Option<Rc<HttpPeer>> {
 /// Read the relay marker and the partition route of a request. Only a marked
 /// request carries a route, and only with a cluster node's proof, valid at
 /// `now`: a client can neither take a hop-target slot nor choose the metadata
-/// op a hold waits for. A malformed route under a valid proof is the caller's
-/// error.
+/// op a hold waits for. A malformed route under a valid proof is answered as
+/// retryable, because it points to a relaying node of another build.
 fn partition_hop(
     request: &Request,
     relay_key: Option<&RelayKey>,

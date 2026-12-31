@@ -449,6 +449,13 @@ impl IggyConsumer {
         self.state.progress.reader()
     }
 
+    /// For language bindings: the caller stopped waiting without a result. With
+    /// `CommitPolicy::OnRead`, no read starts until the next poll.
+    #[doc(hidden)]
+    pub fn end_wait(&self) -> bool {
+        self.reader.as_ref().is_some_and(PartitionReader::end_wait)
+    }
+
     /// For language bindings: yields the next already-buffered message synchronously without
     /// entering the async runtime or allocating a waker. Returns `None` when the current batch
     /// is empty, the consumer is not initialized, or shutdown has started.
@@ -578,12 +585,6 @@ impl IggyConsumer {
         if self.counts_after() == Some(CommitAfter::Processing) {
             self.count(checkpoint, ends_batch);
         }
-    }
-
-    /// As [`PartitionReader::end_wait`].
-    #[doc(hidden)]
-    pub fn end_wait(&self) -> bool {
-        self.reader.as_ref().is_some_and(PartitionReader::end_wait)
     }
 
     /// As [`Membership::check_rejoins`].

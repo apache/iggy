@@ -39,6 +39,7 @@ use iggy_binary_protocol::requests::messages::{
 };
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The key of a group in [`crate::ConsumerGroupClientState`].
 #[doc(hidden)]
@@ -310,13 +311,16 @@ pub async fn send_binary_messages<B: BinaryClient>(
                             partitioning.original,
                         )
                         .await?;
-                        Cow::Owned(Partitioning::partition_id(select_counted_partition(
-                            client,
-                            stream_id,
-                            topic_id,
-                            partitioning.original,
-                            count,
-                        )?))
+                        Cow::Owned(Partitioning::partition_id(
+                            select_counted_partition(
+                                client,
+                                stream_id,
+                                topic_id,
+                                partitioning.original,
+                                count,
+                            )
+                            .await?,
+                        ))
                     },
                 );
             }
@@ -350,7 +354,8 @@ pub async fn send_binary_messages<B: BinaryClient>(
                                 topic_id,
                                 partitioning.original,
                                 count,
-                            )?,
+                            )
+                            .await?,
                         )));
                     }
                     result => {
@@ -387,13 +392,13 @@ pub async fn select_send_partition<B: BinaryClient>(
     } else {
         send_partition_count(client, stream_id, topic_id, partitioning).await?
     };
-    select_counted_partition(client, stream_id, topic_id, partitioning, count)
+    select_counted_partition(client, stream_id, topic_id, partitioning, count).await
 }
 
 /// The partition of `count` that a send with a balanced or keyed `partitioning` goes to. A
-/// balanced pick moves the topic's cursor on.
+/// balanced pick moves the topic's cursor on, over the partitions that the client prefers.
 #[doc(hidden)]
-pub fn select_counted_partition<B: BinaryClient>(
+pub async fn select_counted_partition<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -407,13 +412,35 @@ pub fn select_counted_partition<B: BinaryClient>(
         ));
     }
     let partition = match partitioning.kind {
-        PartitioningKind::Balanced => client
-            .consumer_group_state()
-            .next_balanced_partition(stream_id, topic_id, count),
+        PartitioningKind::Balanced => {
+            let preferred = preferred_send_partitions(client, stream_id, topic_id, count).await;
+            client.consumer_group_state().next_balanced_partition_among(
+                stream_id,
+                topic_id,
+                count,
+                preferred.as_deref().unwrap_or(&[]),
+            )
+        }
         PartitioningKind::MessagesKey => calculate_32(&partitioning.value) % count,
         PartitioningKind::PartitionId => return Err(IggyError::InvalidCommand),
     };
     Ok(partition)
+}
+
+/// The partitions of a topic of `count` that a balanced send prefers, in id order, as
+/// [`BinaryClient::balanced_partitions`] names them, or `None` to spread over every partition.
+#[doc(hidden)]
+pub async fn preferred_send_partitions<B: BinaryClient>(
+    client: &B,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    count: u32,
+) -> Option<Arc<[u32]>> {
+    if client.prefers_rack() {
+        Some(client.balanced_partitions(stream_id, topic_id, count).await)
+    } else {
+        None
+    }
 }
 
 /// Read up to `count` messages from several partitions in one request to their primary, and

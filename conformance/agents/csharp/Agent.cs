@@ -147,7 +147,8 @@ internal sealed class Agent
         var client = IggyClientFactory.CreateClient(new IggyClientConfigurator
         {
             BaseAddress = args.Address,
-            Protocol = Protocol.Tcp
+            Protocol = Protocol.Tcp,
+            ClientRack = args.Rack
         });
         try
         {

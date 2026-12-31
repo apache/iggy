@@ -32,7 +32,10 @@ permissions:
 
 jobs:
   stale:
-    runs-on: ubuntu-slim
+    runs-on: ${{
+      github.repository == 'apache/iggy' && vars.ASF_INFRA_RUNNER != 'false' &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-slim'
+      }}
     timeout-minutes: 10
     steps:
       - uses: actions/stale@v11.0.0

@@ -70,10 +70,16 @@ namespace Iggy {
         /**
          * Constructs a new `IggyClient` from a TCP server address.
          *
+         * `$client_rack` names the rack, or zone, of the client. A partition reader and a consumer
+         * without a group then read from an in-sync replica in this rack, unless they store offsets
+         * on read or start from a stored one, and balanced sends prefer the partitions whose primary
+         * is in it. The rack needs the `read_topic` permission to list the in-sync replicas.
+         *
          * @param string|null $conn
          * @param mixed $pending_operations
+         * @param string|null $client_rack
          */
-        public function __construct(?string $conn = null, mixed $pending_operations = null) {}
+        public function __construct(?string $conn = null, mixed $pending_operations = null, ?string $client_rack = null) {}
 
         /**
          * Releases a retained operation without claiming whether it committed. If a definitive late

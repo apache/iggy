@@ -30,6 +30,7 @@ const PROTOCOL_VERSION = 1;
 const CAPABILITIES = [
     'reader', 'consumer', 'resolve_operation', 'abandon_operation', 'raw_command', 'raw_command_replica',
     'describe_options', 'metadata_changes', 'connection_info', 'cluster_metadata', 'cluster_scaling', 'wire_operation_ids',
+    'client_rack',
 ];
 
 const READ_BYTES = 65_536;
@@ -175,15 +176,21 @@ final class Agent
         };
     }
 
-    private function create(string $kind, string $name, string $transport, string $address, ?array $login): Reply
-    {
+    private function create(
+        string $kind,
+        string $name,
+        string $transport,
+        string $address,
+        ?array $login,
+        ?string $rack = null,
+    ): Reply {
         if ($kind !== 'client') {
             throw new Unsupported("creating a {$kind} with create");
         }
         if ($transport !== 'tcp') {
             throw new Unsupported("the {$transport} transport");
         }
-        $client = new Client($address);
+        $client = new Client($address, client_rack: $rack);
         // A reset also closes a client that cannot connect or sign in.
         $this->entities[$name] = $client;
         $client->connect();

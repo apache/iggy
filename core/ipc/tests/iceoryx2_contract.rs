@@ -32,6 +32,7 @@
 )]
 
 use compio::runtime::fd::PollFd;
+use iceoryx2::config::internal::suffix;
 use iceoryx2::identifiers::UniqueNodeId;
 use iceoryx2::node::{NodeState, NodeView};
 use iceoryx2::port::notifier::NotifierNotifyError;
@@ -338,7 +339,7 @@ fn reserve_refuses_a_second_file_that_matches_the_segment() {
         "{}planted_{}{}",
         link.config.global.prefix,
         link.publisher().id().value(),
-        link.config.global.service.data_segment_suffix
+        suffix::DATA_SEGMENT
     ));
     std::fs::File::create(&planted).unwrap().set_len(1).unwrap();
 

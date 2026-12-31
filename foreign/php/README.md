@@ -483,6 +483,10 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   TCP, QUIC and WebSocket connection strings accept `max_pending_operations` and
   `max_pending_operation_bytes`, for example
   `iggy+quic://iggy:iggy@localhost:8080?max_pending_operations=256&max_pending_operation_bytes=67108864`.
+- `new Iggy\Client($address, client_rack: 'eu-west-1a')` names the rack, or zone, of the
+  client, as `client_rack=eu-west-1a` does in a connection string. A partition reader and a
+  consumer without a group then read from an in-sync replica in this rack, and balanced sends
+  prefer the partitions whose primary is in it. A blank rack throws.
 - `Iggy\Exception\PendingOperationException` preserves the read-only `operation_id`
   decimal string and `kind` (`uncertain`, `lane_blocked`, `fetch_progress_uncertain`,
   or `not_retained`).
