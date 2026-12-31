@@ -340,7 +340,7 @@ export const translateErrorCode = (code: number): string => {
     case '15058': return "This cluster is closed for import";
     case '15059': return "Migration cannot preserve this cluster's idempotent producer state";
     case '15060': return "Migration attestation does not match the requested operation or challenge";
-    case '15061': return "Export requires supported streams and persisted three-copy topics with at most 1000 partitions";
+    case '15061': return "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit";
     case '15062': return "Import requires an empty destination with no previous migration";
     case '15063': return "Migration receipt or manifest differs from the frozen inventory";
     case '15064': return "Import signature does not verify the prepared destination and grant evidence";

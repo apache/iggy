@@ -290,7 +290,9 @@ pub struct ClusterConfig {
     /// Name of the cluster, not empty when the cluster is on.
     pub name: String,
     /// Interval between grid ticks, the only shard ticks on which heartbeats
-    /// join a Commit batch. Must be a whole multiple of the 10 ms shard tick.
+    /// join a Commit batch, except one that a partition primary sends at once
+    /// before it hands the partition to another node, so that its backups
+    /// answer sooner. Must be a whole multiple of the 10 ms shard tick.
     #[serde(default = "default_commit_heartbeat_grid")]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]

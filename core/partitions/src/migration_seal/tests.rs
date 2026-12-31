@@ -27,8 +27,10 @@ use crate::state_machine::tests::{commit_all, head, refusal};
 use crate::state_machine::{RegistrationError, StateMachineSnapshot};
 use crate::{Partition, PollingConsumer};
 use consensus::LocalPipeline;
+use iggy_binary_protocol::ReplyHeader;
 use iggy_common::IggyError;
 use message_bus::IggyMessageBus;
+use server_common::send_messages::{ChecksumMode, admitted_batch, convert_request_message};
 use std::time::Instant;
 
 const OPERATION: u64 = 40;
@@ -221,6 +223,38 @@ async fn given_a_committed_send_when_retried_during_coordination_should_replay_i
     replay(&mut partition).await;
 }
 
+/// The node's upload path asks for the answer to a copy before it stores the
+/// messages, so it must find what the partition itself would answer.
+#[compio::test]
+async fn given_a_committed_send_when_copied_during_coordination_should_answer_with_its_receipt() {
+    let mut partition = sealable_partition(1);
+    let send = send_request(&partition, 0, 1);
+    let (sender, receiver) = consensus::oneshot_channel();
+    Box::pin(partition.on_request(send.deep_copy(), Some(sender))).await;
+    commit_all(&mut partition).await;
+    let receipt = receiver.await.expect("original reply");
+    let send = admitted(&partition, send);
+    let fresh = admitted(&partition, send_request(&partition, 1, 2));
+    let answers = |primary: &IggyPartition<IggyMessageBus>| {
+        let copy = answer_to_copy(primary, &send).expect("answer to the copy");
+        assert_eq!(copy.as_slice(), receipt.as_slice());
+        assert!(answer_to_copy(primary, &fresh).is_none(), "not a copy");
+    };
+
+    partition.begin_handover_drain(Instant::now());
+    answers(&partition);
+    partition.end_handover_drain();
+
+    let target = partition_target(&partition);
+    let seal = partition
+        .command_request(MIGRATION_SEAL, &target.encode(), 1)
+        .expect("seal request");
+    Box::pin(partition.on_request(seal, None)).await;
+    commit_all(&mut partition).await;
+    assert!(partition.migration_seal().is_some());
+    answers(&partition);
+}
+
 #[compio::test]
 async fn given_a_sealed_partition_when_writing_should_refuse_until_unsealed() {
     let mut partition = sealable_partition(1);
@@ -367,6 +401,23 @@ fn send_request(
         header.client = client;
         *next = header;
     })
+}
+
+/// What the node's upload path gets from `partition` for `send`, in the
+/// admitted form, with the batch header it decoded.
+fn answer_to_copy(
+    partition: &IggyPartition<IggyMessageBus>,
+    send: &Message<RoutedRequestHeader>,
+) -> Option<Message<ReplyHeader>> {
+    partition.answer_to_copy(send, &admitted_batch(send).expect("one whole batch"))
+}
+
+/// `send` in the form in which the partition admits it.
+fn admitted(
+    partition: &IggyPartition<IggyMessageBus>,
+    send: Message<RoutedRequestHeader>,
+) -> Message<RoutedRequestHeader> {
+    convert_request_message(partition.namespace(), send, ChecksumMode::Skip).expect("admitted form")
 }
 
 async fn send(partition: &mut IggyPartition<IggyMessageBus>, offset: u64, client: u128) {
@@ -694,6 +745,10 @@ async fn given_an_in_flight_request_when_retrying_a_committed_receipt_should_ret
         .await
         .expect("receipt is not hidden by request 2");
     assert_eq!(cached.as_slice(), receipt.as_slice());
+
+    let copy = answer_to_copy(&partition, &admitted(&partition, first.deep_copy()))
+        .expect("the upload path finds the receipt too");
+    assert_eq!(copy.as_slice(), receipt.as_slice());
 
     let (retry_sender, retry_receiver) = consensus::oneshot_channel();
     Box::pin(partition.on_request(first, Some(retry_sender))).await;

@@ -18,6 +18,7 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
+use super::takers::{PASS_REFUSALS, PASS_VOTER_REFUSALS};
 use super::{
     ADMISSION_LAPSE_HANDOFF_AFTER, GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, HeartbeatTerm,
     PrimaryHandoff, STATUS_ENTRIES_PER_FRAME, heartbeat_answer_ticks, partition_kept_up,
@@ -87,11 +88,21 @@ impl ForcedHandoffs {
         let _: Option<PreparedPrimaryTransfer> = self.partitions.insert(namespace, request);
     }
 
+    /// Whether `request` is the handoff of `namespace` that the lapse asked
+    /// of a member that declines it.
+    pub(super) fn holds(
+        &self,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+    ) -> bool {
+        self.partitions.get(&namespace) == Some(request)
+    }
+
     /// The handoff `request` of `namespace` was cancelled before its view
     /// change. When it was the one that used the allowance of the
     /// partition, the lapse allows another.
     fn release(&mut self, namespace: IggyNamespace, request: &PreparedPrimaryTransfer) {
-        if self.partitions.get(&namespace) == Some(request) {
+        if self.holds(namespace, request) {
             let _: Option<PreparedPrimaryTransfer> = self.partitions.remove(&namespace);
         }
     }
@@ -174,7 +185,7 @@ where
         let overloaded = self.node_overloaded();
         let admission_lapsed = self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER);
         let sheds = overloaded || admission_lapsed;
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let now = self.bus.monotonic_now();
         let pass_due = match &mut *handoff {
             PrimaryHandoff::Off => sheds,
@@ -313,7 +324,7 @@ where
     /// limits on heartbeat votes pace the pass.
     pub(crate) fn tick_primary_handoff(&self) {
         self.begin_primary_transfer_tick();
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking {
             shedding,
             remaining,
@@ -377,17 +388,14 @@ where
             // A drained member takes no primary, but it still votes in the
             // view change.
             let eligible = candidates & !draining;
-            let takers = answers.takers(namespace);
+            let link = |node| self.bus.replica_link_epoch(node);
+            let takers = answers.takers(namespace, link, PASS_REFUSALS);
+            let answer_wait = heartbeat_answer_ticks(consensus.heartbeat_schedule());
             // A member that declines answered, but one may still take the
             // partition while none does.
-            if (waiting_for_answers
-                || answers.awaited(
-                    namespace,
-                    tick,
-                    heartbeat_answer_ticks(consensus.heartbeat_schedule()),
-                ))
+            if (waiting_for_answers || answers.awaited(namespace, tick, answer_wait))
                 && eligible != 0
-                && (candidates & !answers.answered(namespace) != 0 || eligible & takers == 0)
+                && (candidates & !answers.answered(namespace, link) != 0 || eligible & takers == 0)
             {
                 remaining.push_front(namespace);
                 continue;
@@ -449,15 +457,15 @@ where
         lapsed_since: Option<Instant>,
     ) -> Option<(u8, Option<Instant>)> {
         let consensus = partition.consensus();
+        let link = |node| self.bus.replica_link_epoch(node);
         // An overloaded primary can still commit with fewer voters than an
         // election needs. Only the target must take the partition.
-        let quorum = !shedding
-            || (candidates & answers.voters(namespace)).count_ones() as usize + 1
-                >= consensus.quorum_view_change();
-        if !quorum {
+        let voters = candidates & answers.takers(namespace, link, PASS_VOTER_REFUSALS);
+        if shedding && (voters.count_ones() as usize + 1) < consensus.quorum_view_change() {
             return None;
         }
-        if let Some(target) = least_given(consensus, eligible & answers.takers(namespace), given) {
+        let takers = eligible & answers.takers(namespace, link, PASS_REFUSALS);
+        if let Some(target) = least_given(consensus, takers, given) {
             return Some((target, None));
         }
         let lapse = lapsed_since?;
@@ -496,11 +504,9 @@ where
         // the partition; a silent peer still sits in `confirmed` until the
         // quorum window expires.
         let confirmed = consensus.confirmed_in_sync_nodes(consensus::MEMBER_LAG_MAX)?;
-        least_given(
-            consensus,
-            eligible & confirmed & answers.voters(namespace),
-            given,
-        )
+        let link = |node| self.bus.replica_link_epoch(node);
+        let voters = answers.takers(namespace, link, PASS_VOTER_REFUSALS);
+        least_given(consensus, eligible & confirmed & voters, given)
     }
 
     /// Note `request`, the handoff of `namespace` that started, when the
@@ -678,7 +684,7 @@ where
 
     /// The in-sync members of `consensus` that frames reach, except this node
     /// and the nodes of `leaving`.
-    fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
+    pub(super) fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
         let own = 1_u32
             .checked_shl(u32::from(consensus.node_id()))
             .unwrap_or(0);
