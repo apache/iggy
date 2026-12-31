@@ -1641,8 +1641,17 @@ where
             let journal_recovered = partition.transfer_rearm.is_some()
                 && !(partition.requires_state_transfer() || partition.needs_append_restage())
                 && partition.holds_known_commits();
+            // Only a settled primary serves, and the session would drop the
+            // repaired prepares that the view needs. The view starting stands
+            // the re-arm down, and a view lost lets it run as a backup.
+            let electing =
+                partition.consensus().is_primary_elect() && !partition.requires_state_transfer();
             match partition.transfer_rearm {
-                Some(pending) if pending.retry_at > self.ticks() && !journal_recovered => None,
+                Some(pending)
+                    if (pending.retry_at > self.ticks() || electing) && !journal_recovered =>
+                {
+                    None
+                }
                 Some(_)
                     if !journal_recovered
                         && partitions

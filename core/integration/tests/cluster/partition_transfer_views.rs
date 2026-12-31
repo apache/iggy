@@ -42,6 +42,10 @@ const LAGGING_NODE: usize = 2;
 /// transfer.
 const ISOLATED_SENDS: u32 = 100;
 const REARM_MARKER: &str = "partition transfer did not land; scheduling a re-arm";
+const FETCHING_MARKER: &str = "from=AwaitingTarget to=Fetching";
+const PRIMARY_ELECTED_MARKER: &str = "sim_event=\"PrimaryElected\" plane=\"partitions\"";
+/// The namespace of the only partition, as the shard logs it.
+const PARTITION_NAMESPACE: &str = "namespace_raw=0 ";
 const MARKER_POLL: Duration = Duration::from_millis(100);
 const SEND_POLL: Duration = Duration::from_millis(200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -106,6 +110,89 @@ async fn given_transfers_that_failed_against_a_dead_primary_when_a_new_primary_t
         "the first write after the failover took {elapsed:?}, over {FAILOVER_BUDGET:?}; node 2 \
          kept the backoff of its failed pulls: {rearm}"
     );
+}
+
+/// A replica elected while its transfer from the dead primary is still open
+/// must drop the transfer and start its view from the replica that holds the
+/// ops. Only a settled primary serves a transfer, and an open transfer drops
+/// every repaired prepare.
+///
+/// Node 0 keeps a repair ring of one entry, so node 1, cut off while 20 ops
+/// commit, converts its repair to a transfer from node 0. Every chunk is
+/// dropped, so the transfer stays open. Node 0 then dies, and node 1 is the
+/// primary-elect of view 1. Node 2 holds every op node 1 lacks in its ring.
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_an_open_transfer_from_a_dead_primary_when_the_lagging_replica_is_elected_should_start_its_view()
+ {
+    const ELECTED_NODE: usize = 1;
+    let chunks_held = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&chunks_held);
+    let mut harness = relayed_cluster(
+        &[
+            // The stall budget of the open transfer, six retry intervals,
+            // must outlast the election.
+            ("cluster.repair_retry_interval", "3s"),
+            ("cluster.commit_idle_heartbeat_timeout", "5s"),
+        ],
+        move |frame| !held.load(Ordering::Acquire) || frame[COMMAND] != Command::StateChunk as u8,
+    );
+    let short_ring = resolve_config_paths(&HashMap::from([(
+        "partition.evicted_ring_capacity".to_owned(),
+        "1".to_owned(),
+    )]))
+    .expect("valid server config paths");
+    for (key, value) in short_ring {
+        harness.node_mut(0).add_env(key, value);
+    }
+    harness.start().await.expect("start the cluster");
+    let client = harness
+        .root_client_for_node(0)
+        .await
+        .expect("connect a root client to node 0");
+    seed_topic(&client).await;
+    produce(&client, 0..10).await;
+
+    harness.isolate_node(ELECTED_NODE).expect("cut node 1 off");
+    produce(&client, 10..30).await;
+    chunks_held.store(true, Ordering::Release);
+    harness.heal_node(ELECTED_NODE).expect("heal node 1");
+    await_line(&harness, ELECTED_NODE, |line| {
+        line.contains(FETCHING_MARKER) && line.contains(PARTITION_NAMESPACE)
+    })
+    .await;
+
+    let elected_before =
+        [ELECTED_NODE, 2].map(|node| partition_primary_views(&harness, node).len());
+    harness.kill_node(0).expect("kill the primary");
+    drop(client);
+
+    let deadline = Instant::now() + SETUP_BUDGET;
+    let (node, view) = loop {
+        if let Some(elected) =
+            [ELECTED_NODE, 2]
+                .into_iter()
+                .zip(elected_before)
+                .find_map(|(node, before)| {
+                    partition_primary_views(&harness, node)
+                        .get(before)
+                        .map(|view| (node, *view))
+                })
+        {
+            break elected;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no survivor started a partition view within {SETUP_BUDGET:?}"
+        );
+        sleep(MARKER_POLL).await;
+    };
+    assert_eq!(
+        (node, view),
+        (ELECTED_NODE, 1),
+        "node {node} started view {view}: node 1, elected for view 1, did not start it"
+    );
+    first_acked_send(&harness, ELECTED_NODE, SETUP_BUDGET).await;
 }
 
 /// A three-node cluster with relayed replica links that forward only the
@@ -223,6 +310,28 @@ async fn first_acked_send(harness: &TestHarness, node: usize, budget: Duration) 
             "no send through node {node} was acknowledged within {budget:?}"
         );
         sleep(SEND_POLL).await;
+    }
+}
+
+/// The partition views that `node` started as primary, in log order.
+fn partition_primary_views(harness: &TestHarness, node: usize) -> Vec<u64> {
+    harness
+        .node(node)
+        .stdout_plain()
+        .lines()
+        .filter(|line| line.contains(PRIMARY_ELECTED_MARKER))
+        .map(|line| logged_number(line, "view"))
+        .collect()
+}
+
+async fn await_line(harness: &TestHarness, node: usize, matches: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + SETUP_BUDGET;
+    while !harness.node(node).stdout_plain().lines().any(&matches) {
+        assert!(
+            Instant::now() < deadline,
+            "node {node} did not log the awaited line within {SETUP_BUDGET:?}"
+        );
+        sleep(MARKER_POLL).await;
     }
 }
 
