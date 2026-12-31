@@ -221,7 +221,9 @@ where
     /// or the shedding pass that made it ended, or the grant expired. Another
     /// shard can clear the last overload, and shard 0 can renew the credit,
     /// before the next tick of this one ends its pass, so the overload and the
-    /// lapse are read here too.
+    /// lapse are read here too. Either keeps a handoff of the pass going, as
+    /// the pass sheds for either, but only the lapse keeps one that goes to a
+    /// member that declines.
     pub(super) fn transfer_takers(
         &self,
         consensus: &VsrConsensus<B>,
@@ -229,7 +231,7 @@ where
         request: &PreparedPrimaryTransfer,
     ) -> Option<u32> {
         match request.origin {
-            PrimaryTransferOrigin::Overload => {
+            PrimaryTransferOrigin::Overload | PrimaryTransferOrigin::AdmissionLapse => {
                 let PrimaryHandoff::Walking {
                     shedding: true,
                     handed_off,
@@ -240,23 +242,12 @@ where
                 else {
                     return None;
                 };
-                (self.node_overloaded() && handed_off.contains(&(namespace, *request)))
-                    .then(|| self.shed_takers(consensus, namespace, request, *leaving, answers))
-            }
-            PrimaryTransferOrigin::AdmissionLapse => {
-                let PrimaryHandoff::Walking {
-                    shedding: true,
-                    handed_off,
-                    leaving,
-                    answers,
-                    ..
-                } = &*self.primary_handoff.pass.borrow()
-                else {
-                    return None;
-                };
-                (self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER)
-                    && handed_off.contains(&(namespace, *request)))
-                .then(|| self.shed_takers(consensus, namespace, request, *leaving, answers))
+                let forced = self.forced_handoffs.borrow().holds(namespace, request);
+                let sheds = self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER)
+                    || (!forced && self.node_overloaded());
+                (sheds && handed_off.contains(&(namespace, *request))).then(|| {
+                    self.shed_takers(consensus, namespace, request, forced, *leaving, answers)
+                })
             }
             PrimaryTransferOrigin::Coordinator => {
                 let granted = self.primary_handoff.granted.borrow();
@@ -276,19 +267,21 @@ where
     /// The voters other than this node that the `answers` of a shedding pass
     /// show taking the handoff of `namespace` by `request` as the pass chose
     /// it, one bit per node. The target takes the partition, or only votes
-    /// when a lapse of the credit gave it the partition although it declines,
-    /// see `forced_handoff_target`. Every other member counts while its copy
-    /// votes in the view change, see [`PASS_VOTER_REFUSALS`].
+    /// when the handoff is `forced`: a lapse of the credit gave it the
+    /// partition although it declines, see `forced_handoff_target`. Every
+    /// other member counts while its copy votes in the view change, see
+    /// [`PASS_VOTER_REFUSALS`].
     fn shed_takers(
         &self,
         consensus: &VsrConsensus<B>,
         namespace: IggyNamespace,
         request: &PreparedPrimaryTransfer,
+        forced: bool,
         leaving: u32,
         answers: &HeartbeatAnswers,
     ) -> u32 {
         let link = |node| self.bus.replica_link_epoch(node);
-        let target_refusals = if self.forced_handoffs.borrow().holds(namespace, request) {
+        let target_refusals = if forced {
             PASS_VOTER_REFUSALS
         } else {
             PASS_REFUSALS

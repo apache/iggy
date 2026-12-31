@@ -1671,6 +1671,36 @@ async fn given_a_handoff_of_a_lapsed_credit_when_its_transfer_applies_should_mov
     }
 }
 
+/// The credit of an overloaded node can stay out while the pass walks, and
+/// the pass sheds on while it does. A handoff that the overload asked for
+/// still moves its partition once the overload cleared, and only a returned
+/// credit as well makes the node keep it.
+#[compio::test]
+async fn given_an_overload_handoff_when_the_overload_clears_during_a_lapse_should_still_move_the_partition()
+ {
+    for (lapsed, expected) in [(true, Status::ViewChange), (false, Status::Normal)] {
+        let (shard, _inbox) = owner();
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_led_partition(&shard, namespace);
+        set_overloaded(&shard, true);
+        if lapsed {
+            lapse_admission(&shard);
+        } else {
+            credit_admission(&shard);
+        }
+        shard.tick_primary_shedding();
+        let request = grant(&shard, namespace, SOURCE, true);
+        answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+        set_overloaded(&shard, false);
+
+        assert_eq!(
+            apply(&shard, namespace, request).await,
+            expected,
+            "lapsed {lapsed}"
+        );
+    }
+}
+
 /// A forced handoff must pick only a member that answered this pass with a
 /// healthy voting copy, never a silent peer that still sits in the consensus
 /// quorum window or an unavailable or drained peer.
