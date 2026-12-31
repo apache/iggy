@@ -17,18 +17,20 @@
 
 use super::ReconcilerCtx;
 use crate::partition_helpers::{
-    ChainRecovery, GroupPlacement, LoadedPartition, PartitionLoad, StorageDates,
-    load_partition_or_fence,
+    ChainRecovery, GroupPlacement, LoadedPartition, LocalPartitionBoot, PartitionLoad,
+    StorageDates, load_partition_or_fence,
 };
 use crate::server_error::ServerError;
 use crate::store_identity::own_cluster_uid;
 use ahash::AHashMap;
 use bytes::Bytes;
+use consensus::MetadataHandle;
 use futures::future::LocalBoxFuture;
 use iggy_common::PartitionStats;
 use iggy_object_store::{TierJobCancelled, TierScope};
 use journal::superblock::PingPongSuperblock;
 use message_bus::{IggyMessageBus, MessageBus};
+use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Partition;
 use partitions::{
     IggyPartition, IggyPartitions, LinkRecoveryPlan, StoreView, StoreViewOutcome, StoreViewRequest,
@@ -315,6 +317,11 @@ impl PriorLife<'_> {
                 namespace: self.ns,
                 partition_stats: Arc::clone(self.partition_stats),
                 partition_metadata: self.partition_metadata,
+                release_floor: LocalPartitionBoot::published_floor(
+                    ctx.shard.plane.metadata().mux_stm.streams(),
+                    self.ns,
+                    self.partition_metadata,
+                ),
                 topic_runtime: self.topic_runtime,
                 peer_prefix: self.peer_prefix,
                 cluster_id: ctx.cluster_id,

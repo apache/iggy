@@ -460,6 +460,7 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -721,6 +722,7 @@ async fn load_tiered_copy(
             .expect("storage dates"),
         namespace: namespace(),
         partition_stats: Arc::new(PartitionStats::default()),
+        release_floor: None,
         partition_metadata: &metadata,
         peer_prefix: None,
         topic_runtime: runtime.into(),

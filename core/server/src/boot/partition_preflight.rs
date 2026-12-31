@@ -1990,6 +1990,7 @@ mod tests {
             namespace: copy.namespace,
             partition_stats: std::sync::Arc::default(),
             partition_metadata: &copy.metadata,
+            release_floor: copy.release_floor,
             topic_runtime: copy.runtime,
             peer_prefix: copy.peer_prefix,
             cluster_id: preflight.topology.cluster_id,

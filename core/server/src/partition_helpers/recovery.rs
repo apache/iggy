@@ -16,6 +16,7 @@
 // under the License.
 
 use partitions::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
+use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_chain::ObjectPrefix;
 use partitions::state_transfer::ReceiptFrontier;
 use std::io;
@@ -29,7 +30,7 @@ use journal::PartitionPrepareJournal;
 use journal::durable_storage::DurableStorage;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use metadata::stm::stream::Partition;
+use metadata::stm::stream::{Partition, Streams};
 use partitions::{
     ChainLoss, ConsumerBarrier, IggyPartition, LocalFront, PartitionPersistence, PartitionsConfig,
     StoreView, WalRecoveryEvidence, WalStorage, chain_loss, clamp_consumer_offsets_with_storage,
@@ -61,6 +62,8 @@ pub struct LocalPartitionBoot<'a> {
     pub namespace: IggyNamespace,
     /// Committed creation revision and view, before any recovery side effects.
     pub metadata: &'a Partition,
+    /// Published level for this incarnation before its first local checkpoint.
+    pub release_floor: Option<PartitionReleaseFloor>,
     /// The local node in the committed placement.
     pub node: u8,
     /// Committed membership and any move that still needs a WAL certificate.
@@ -74,6 +77,23 @@ pub struct LocalPartitionBoot<'a> {
 }
 
 impl LocalPartitionBoot<'_> {
+    /// Read the published floor for the copy being loaded without holding
+    /// the metadata read guard across recovery I/O.
+    #[must_use]
+    pub fn published_floor(
+        streams: &Streams,
+        namespace: IggyNamespace,
+        metadata: &Partition,
+    ) -> Option<PartitionReleaseFloor> {
+        streams.read(|state| {
+            shard::published_partition_release_floor(
+                &state.cluster.activation,
+                namespace.inner(),
+                metadata.created_revision,
+            )
+        })
+    }
+
     /// Roll back an interrupted install before examining the live copy.
     /// With neither a marker nor a WAL the copy needs a fresh build.
     ///
@@ -300,6 +320,11 @@ impl LocalPartitionBoot<'_> {
         )
         .await?;
         if peer_end.is_none() && partition.consensus().replica_count() == 1 {
+            // Only a zero checkpoint can inherit a published level. Both paths
+            // below can write the first checkpoint before the mount check.
+            if let Some(floor @ PartitionReleaseFloor::Initialized(_)) = self.release_floor {
+                partition.enforce_release_floor(floor);
+            }
             if !partition.durability().is_persisted() {
                 partition
                     .reanchor_to_offset_frontier(self.config)

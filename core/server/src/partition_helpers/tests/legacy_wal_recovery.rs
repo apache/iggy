@@ -24,6 +24,7 @@ use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest
 use iggy_binary_protocol::{AckLevel, WireConsumer, WireIdentifier};
 use journal::PartitionPrepareJournal;
 use journal::partition_journal::{FRONTIER_FILE_NAME, SegmentBodies};
+use partitions::release_activation::InitializedReleaseFloor;
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
 use partitions::{SegmentInspectionError, SegmentRepair};
 use server_common::disk_io::{DiskIo, direct_test_supported};
@@ -47,7 +48,7 @@ async fn load_replicas(
     runtime: TopicRuntimeOptions,
     replicas: u8,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    load_with_stats(config, runtime, replicas, Arc::default()).await
+    load_with_stats(config, runtime, replicas, Arc::default(), None).await
 }
 
 async fn load_with_stats(
@@ -55,6 +56,7 @@ async fn load_with_stats(
     runtime: TopicRuntimeOptions,
     replicas: u8,
     partition_stats: Arc<PartitionStats>,
+    release_floor: Option<PartitionReleaseFloor>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
     let metadata = Partition::new(0, NAMESPACE.inner(), IggyTimestamp::now(), 0, 0);
     Box::pin(load_partition(
@@ -63,6 +65,7 @@ async fn load_with_stats(
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace: NAMESPACE,
             partition_stats,
+            release_floor,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: runtime.into(),
@@ -383,8 +386,25 @@ async fn check_recovered_tail(mode: DiskIo) {
     assert_eq!(journal.checkpoint_op(), 0);
     drop(journal);
 
+    let floor = PartitionReleaseFloor::Initialized(InitializedReleaseFloor {
+        generation: 1,
+        published_op: 2,
+        namespace: NAMESPACE.inner(),
+        incarnation: 0,
+        level: 2,
+    });
     for _ in 0..2 {
-        let partition = Box::pin(load_solo(&config, runtime)).await.unwrap();
+        let mut partition = Box::pin(load_with_stats(
+            &config,
+            runtime,
+            1,
+            Arc::default(),
+            Some(floor),
+        ))
+        .await
+        .unwrap();
+        partition.enforce_release_floor(floor);
+        assert!(!partition.requires_state_transfer(), "{mode:?}");
         assert_eq!(partition.consensus().commit_min(), 3);
         assert_eq!(partition.offset_frontier(), 3);
         assert_eq!(partition.log.segments().len(), 1);
@@ -428,7 +448,14 @@ async fn given_a_failed_recovery_checkpoint_when_retrying_should_count_the_parti
     let receipt = wal.join("receipts-1.checkpoint");
     std::fs::create_dir(&receipt).unwrap();
     let stats = Arc::new(PartitionStats::default());
-    let failed = Box::pin(load_with_stats(&config, runtime, 1, Arc::clone(&stats))).await;
+    let failed = Box::pin(load_with_stats(
+        &config,
+        runtime,
+        1,
+        Arc::clone(&stats),
+        None,
+    ))
+    .await;
     assert!(
         matches!(failed, Err(ServerError::Iggy(error)) if matches!(*error, IggyError::CannotSyncFile))
     );
@@ -437,9 +464,15 @@ async fn given_a_failed_recovery_checkpoint_when_retrying_should_count_the_parti
     assert_eq!(stats.size_bytes_inconsistent(), 0);
 
     std::fs::remove_dir(receipt).unwrap();
-    let loaded = Box::pin(load_with_stats(&config, runtime, 1, Arc::clone(&stats)))
-        .await
-        .unwrap();
+    let loaded = Box::pin(load_with_stats(
+        &config,
+        runtime,
+        1,
+        Arc::clone(&stats),
+        None,
+    ))
+    .await
+    .unwrap();
     assert_eq!(loaded.offset_frontier(), 1);
     assert_eq!(stats.segments_count_inconsistent(), 1);
     assert_eq!(stats.messages_count_inconsistent(), 1);
@@ -591,6 +624,7 @@ async fn inspect_sealed_checkpoint(
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace: NAMESPACE,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: runtime.into(),
@@ -1171,6 +1205,7 @@ async fn assert_rewindable_roll_is_fenced(
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace: NAMESPACE,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: fixture.runtime.into(),

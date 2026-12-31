@@ -125,16 +125,25 @@ where
         if self.fatal.is_some() {
             return Err(IggyError::CannotSyncFile);
         }
+        // No shard handles completions yet. A late cleanup after mount could
+        // remove the next checkpoint's receipt before its WAL is published.
+        self.log
+            .journal()
+            .inner
+            .checkpoint_durable(persistence.checkpoint_op());
+        self.finish_retry_checkpoint().await;
         if persistence.checkpoint_op() != persistence.head() {
             return Ok(false);
         }
-        // The shard cannot shed the direct I/O poll cache until boot finishes.
-        if self.disk_io() == DiskIo::Direct && self.consensus.replica_count() == 1 {
-            let _: RingShed = self
-                .log
-                .journal()
-                .inner
-                .release_ring_bodies(usize::MAX, None);
+        if self.consensus.replica_count() == 1 {
+            let _: (usize, bool) = self.release_commands_for(usize::MAX);
+            if self.disk_io() == DiskIo::Direct {
+                let _: RingShed = self
+                    .log
+                    .journal()
+                    .inner
+                    .release_ring_bodies(usize::MAX, None);
+            }
         }
         Ok(true)
     }

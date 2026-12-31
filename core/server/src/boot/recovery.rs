@@ -23,8 +23,8 @@ use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
 use crate::join::JoinError;
 use crate::partition_helpers::{
-    ChainRecovery, LoadedPartition, PartitionLoad, STORAGE_REVISION_PENDING, StorageDates,
-    load_partition_or_fence,
+    ChainRecovery, LoadedPartition, LocalPartitionBoot, PartitionLoad, STORAGE_REVISION_PENDING,
+    StorageDates, load_partition_or_fence,
 };
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
@@ -514,6 +514,11 @@ async fn load_owned_partitions(
                 namespace,
                 partition_stats,
                 partition_metadata: &partition_metadata,
+                release_floor: LocalPartitionBoot::published_floor(
+                    streams,
+                    namespace,
+                    &partition_metadata,
+                ),
                 topic_runtime,
                 peer_prefix: peer_log.as_ref().map(|(_, prefix)| *prefix),
                 cluster_id: topology.cluster_id,
