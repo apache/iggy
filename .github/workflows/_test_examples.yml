@@ -51,7 +51,7 @@ jobs:
         if: matrix.task == 'examples-node'
         uses: ./.github/actions/utils/setup-node
         with:
-          node-version: "24"
+          node-version: "26"
           workspace: examples/node
 
       - name: Install PHP build dependencies

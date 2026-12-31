@@ -39,7 +39,9 @@ use upgrade::assessment::{
 use upgrade::catalog::{
     CANDIDATE_SERVER_RELEASE, candidate_identity, compiled_matrix, historical_identities,
 };
-use upgrade::cluster_control::{ClusterControl, ControlError, ControlFailure, SdkClusterControl};
+use upgrade::cluster_control::{
+    ClusterControl, ControlError, ControlFailure, ReleaseState, SdkClusterControl,
+};
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{
@@ -47,7 +49,7 @@ use upgrade::journal::{
 };
 use upgrade::matrix::StepMode;
 use upgrade::migrate::{self, Action, MigrationError};
-use upgrade::release::ReleaseKey;
+use upgrade::release::{ActivationLevel, ReleaseKey};
 use upgrade::restart::{
     AssessmentInputs, BackupSettings, COORDINATED_JOURNAL, Canary, CoordinatedKind,
     CoordinatedPlan, CoordinatedRestart, IdentityProof, LocalRestartExecutor, PinnedBuild,
@@ -56,7 +58,7 @@ use upgrade::restart::{
 };
 use upgrade::rolling::{
     RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
-    cancel_marker, deployment_observation, rolling_plan, survey,
+    cancel_marker, deployment_observation, holds_window, rolling_plan, survey,
 };
 use upgrade::selection::{self, FileSelectors, SelectionError};
 use upgrade::staging::{self, StagingError, StagingRequest};
@@ -1086,6 +1088,9 @@ fn restart_guidance(plan: &PlanState<CoordinatedPlan>, choice: RecoveryChoice) -
         RecoveryChoice::ReconcileSelectionThenResume => {
             "Repair the selector conflict, run select, then run restart --resume.".to_owned()
         }
+        RecoveryChoice::CancelThenReassess => {
+            "Run restart --cancel, then assess again before a new restart.".to_owned()
+        }
         RecoveryChoice::RestoreNodeThenResume
         | RecoveryChoice::RemoveForeignProcessThenResume
         | RecoveryChoice::ReattachDiskThenResume
@@ -1175,7 +1180,24 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     {
         controller.request_cancel()?;
     }
-    report(controller.drive(false).await?, true)
+    let progress = controller.drive(false).await?;
+    let halted = matches!(progress, RollProgress::Halted(_));
+    let code = report(progress, true)?;
+    if halted {
+        print(
+            if controller
+                .journal()
+                .state()
+                .open_plan()
+                .is_some_and(holds_window)
+            {
+                "Cancellation was recorded. Take the recovery action, then run resume to apply it."
+            } else {
+                "Cancellation was recorded. No maintenance window is open, so run resume to apply it."
+            },
+        )?;
+    }
+    Ok(code)
 }
 
 fn controller(
@@ -1389,6 +1411,16 @@ fn coordinated_report(
                     report.verified.additional_messages
                 ))?;
             }
+            let assessed = controller
+                .journal()
+                .state()
+                .latest_plan()
+                .filter(|plan| plan.generation == report.generation)
+                .and_then(|plan| plan.plan.assessment.as_ref())
+                .map(|inputs| inputs.observation.activation_level);
+            for line in activation_report(report.verified.release, assessed) {
+                print(&line)?;
+            }
             if report.kind == CoordinatedKind::Restore {
                 if !report.later_known {
                     let cause = report
@@ -1465,6 +1497,30 @@ fn coordinated_report(
     }
 }
 
+/// The activation the started set reports, and whether it moved since `assessed`.
+fn activation_report(
+    release: Option<ReleaseState>,
+    assessed: Option<ActivationLevel>,
+) -> Vec<String> {
+    let Some(release) = release else {
+        return Vec::new();
+    };
+    let level = release.activation_level.0;
+    let mut lines = vec![format!("The cluster publishes activation level {level}.")];
+    if let Some(pending) = release.pending_activation {
+        lines.push(format!("An activation to level {} is pending.", pending.0));
+    }
+    if let Some(assessed) = assessed
+        && assessed != release.activation_level
+    {
+        lines.push(format!(
+            "The activation level changed from {} to {level} after the plan was assessed. Assess the deployment again before another upgrade.",
+            assessed.0
+        ));
+    }
+    lines
+}
+
 fn evidence_blocker(slot: NodeSlot, error: &ControlError) -> Blocker {
     let (kind, next_action) = if matches!(
         error,
@@ -1498,11 +1554,6 @@ fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandE
         }
         RollProgress::Halted(recovery) => {
             print(&format!("The plan halted. {recovery}"))?;
-            if cancelling {
-                print(
-                    "Cancellation was recorded. Take the recovery action, then run resume to apply it.",
-                )?;
-            }
             Ok(ExitCode::from(HALTED))
         }
     }
@@ -1852,6 +1903,7 @@ password={{source="environment",variable="TEST_MIGRATION"}}"#,
 mod restart_tests {
     use super::*;
     use tempfile::tempdir;
+
     #[test]
     fn given_selector_results_when_formatting_should_show_nodes_without_debug_wrappers() {
         assert_eq!(slot_list(&[]), "no nodes");
@@ -1999,6 +2051,28 @@ mod restart_tests {
         };
         let (_, backup, rehearsal) = arguments.paths().unwrap();
         assert!(backup.is_absolute() && rehearsal.is_absolute());
+    }
+
+    #[test]
+    fn given_a_level_published_during_a_restart_when_reporting_should_name_both_levels() {
+        let state = |level, pending: Option<u32>| ReleaseState {
+            activation_level: ActivationLevel(level),
+            pending_activation: pending.map(ActivationLevel),
+            replica_auth: false,
+        };
+        let assessed = Some(ActivationLevel(1));
+        assert_eq!(
+            activation_report(Some(state(1, None)), assessed),
+            ["The cluster publishes activation level 1."]
+        );
+
+        let lines = activation_report(Some(state(2, Some(3))), assessed);
+
+        assert_eq!(lines[0], "The cluster publishes activation level 2.");
+        assert_eq!(lines[1], "An activation to level 3 is pending.");
+        assert!(lines[2].contains("changed from 1 to 2"), "{lines:?}");
+        assert_eq!(activation_report(Some(state(2, None)), None).len(), 1);
+        assert_eq!(activation_report(None, assessed), Vec::<String>::new());
     }
 }
 

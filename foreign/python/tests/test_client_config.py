@@ -361,7 +361,7 @@ class TestClientConstruction:
         client = IggyClient()
 
         with pytest.raises(ValueError, match="zero"):
-            client.consumer_group(
+            _ = client.consumer_group(
                 name="group",
                 stream="stream",
                 topic="topic",
@@ -377,7 +377,7 @@ class TestClientConstruction:
         client = IggyClient()
 
         with pytest.raises(TypeError, match="positional arguments"):
-            client.consumer_group(
+            _ = client.consumer_group(
                 "group",
                 "stream",
                 "topic",
