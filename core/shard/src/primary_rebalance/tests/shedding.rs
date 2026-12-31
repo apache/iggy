@@ -260,17 +260,21 @@ async fn given_a_grant_when_a_voter_falls_before_it_applies_should_keep_the_part
 }
 
 /// While its pass walks, an overloaded primary rechecks the voters the pass
-/// counts on: those whose latest heartbeat answer takes the partition. Voters
-/// that turned it down since, or a target that did, make it keep the partition.
+/// counts on: the target must still take the partition, and enough other
+/// members must still vote in its view change, whether they take the
+/// partition or not. Voters that lost their copy since, or a target that
+/// turned it down, make it keep the partition.
 #[compio::test]
 async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_grant_applies_should_keep_the_partition()
  {
     const VOTERS: u8 = 4;
     const LAST: u8 = VOTERS - 1;
-    for (refusing, hands_off) in [
-        (&[][..], true),
-        (&[TARGET, LAST][..], false),
-        (&[SOURCE][..], false),
+    const LOST_COPY: u8 = CommitReplyEntry::COPY_UNAVAILABLE | CommitReplyEntry::LEAVING;
+    for (refusing, flags, hands_off) in [
+        (&[][..], 0, true),
+        (&[TARGET, LAST][..], CommitReplyEntry::LEAVING, true),
+        (&[TARGET, LAST][..], LOST_COPY, false),
+        (&[SOURCE][..], CommitReplyEntry::LEAVING, false),
     ] {
         let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, 0);
         let namespace = IggyNamespace::new(1, 1, 0);
@@ -279,7 +283,7 @@ async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_gran
         shard.tick_primary_shedding();
         let request = grant(&shard, namespace, SOURCE, true);
         answer_heartbeats(&shard, &[SOURCE, TARGET, LAST], 0);
-        answer_heartbeats(&shard, refusing, CommitReplyEntry::LEAVING);
+        answer_heartbeats(&shard, refusing, flags);
 
         let status = apply(&shard, namespace, request).await;
 
@@ -288,7 +292,7 @@ async fn given_a_shedding_pass_when_voters_turn_the_handoff_down_before_the_gran
         } else {
             Status::Normal
         };
-        assert_eq!(status, expected, "refusing {refusing:?}");
+        assert_eq!(status, expected, "refusing {refusing:?} with {flags:#04x}");
     }
 }
 

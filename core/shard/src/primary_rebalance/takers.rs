@@ -212,11 +212,10 @@ where
     /// `namespace` by `request` now, one bit per node: the members that
     /// [`Self::handoff_candidates`] names whose latest answer to a heartbeat
     /// sent over their current link takes this partition. A shedding pass
-    /// reads the answers of its heartbeats by [`PASS_REFUSALS`], and a grant
-    /// of the coordinator those since the capture of its move, or since it
-    /// arrived without one, as [`Self::grant_takers`] does. A handoff of a
-    /// node whose credit stayed out reads them as its pass chose the target,
-    /// see [`Self::shed_takers`].
+    /// reads the answers of its heartbeats as it chose the target, see
+    /// [`Self::shed_takers`], and a grant of the coordinator those since the
+    /// capture of its move, or since it arrived without one, as
+    /// [`Self::grant_takers`] does.
     ///
     /// `None` once the handoff that made `request` ended: the node recovered,
     /// or the shedding pass that made it ended, or the grant expired. Another
@@ -241,11 +240,8 @@ where
                 else {
                     return None;
                 };
-                (self.node_overloaded() && handed_off.contains(&(namespace, *request))).then(|| {
-                    let link = |node| self.bus.replica_link_epoch(node);
-                    self.handoff_candidates(consensus, *leaving)
-                        & answers.takers(namespace, link, PASS_REFUSALS)
-                })
+                (self.node_overloaded() && handed_off.contains(&(namespace, *request)))
+                    .then(|| self.shed_takers(consensus, namespace, request, *leaving, answers))
             }
             PrimaryTransferOrigin::AdmissionLapse => {
                 let PrimaryHandoff::Walking {
