@@ -1372,6 +1372,38 @@ fn given_a_refused_copy_on_a_ready_node_when_assessing_a_stop_of_another_member_
 }
 
 #[test]
+fn given_a_report_from_before_a_copy_rebooted_when_assessing_a_stop_should_not_count_the_copy() {
+    let inner = movable();
+    let directory = inner.stats_registry.directory();
+    let received = Instant::now();
+    let reports = || [status(&inner, 0, &[0, 1, 2]), status(&inner, 1, &[0, 1, 2])];
+    directory.record(reports(), received);
+    let ready = context(0b1111);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        None
+    );
+
+    directory.record_boot(1, received + Duration::from_millis(600));
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        Some(blocked(
+            WireClusterBlocker::UnavailableVoter,
+            Some(namespace(0)),
+            Some(1),
+        )),
+        "a report from before the boot says nothing of the copy that boot recovers"
+    );
+
+    directory.record(reports(), received + Duration::from_secs(1));
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        None,
+        "a report from after the boot counts the copy again"
+    );
+}
+
+#[test]
 fn given_equal_layouts_when_one_group_has_a_refused_copy_should_assess_each_group() {
     let inner = movable();
     report_in_sync(&inner, 0, &[0, 1, 2]);

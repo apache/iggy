@@ -578,3 +578,9 @@ async fn given_cancelled_convergence_when_a_stale_offer_arrives_should_report_th
     ))
     .await;
 }
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_an_undeletable_convergence_anchor_should_not_plant_at_its_name() {
+    Box::pin(install_with_blocked_sidecars(true, true)).await;
+}

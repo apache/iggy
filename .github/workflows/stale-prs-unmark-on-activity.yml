@@ -73,7 +73,12 @@ concurrency:
 jobs:
   unmark:
     if: github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-slim
+    runs-on: ${{
+      github.repository == 'apache/iggy' && vars.ASF_INFRA_RUNNER != 'false' &&
+      (github.event.workflow_run.event == 'issue_comment' ||
+       github.event.workflow_run.pull_requests[0].head.repo.id == github.event.repository.id) &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-slim'
+      }}
     timeout-minutes: 2
     steps:
       - name: Download triage event artifact
@@ -82,7 +87,7 @@ jobs:
           name: triage-event
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: payload/
+          path: ${{ runner.temp }}/payload
 
       - name: Resolve PR number from the API
         id: resolve
@@ -120,7 +125,7 @@ jobs:
           # A fixed path, not a glob: the fork chooses its artifact's file
           # names, and jq prints the file name in an error, where it can run
           # as a workflow command.
-          f=payload/event.json
+          f="$RUNNER_TEMP/payload/event.json"
           if [[ ! -f "$f" ]]; then
             echo "triage payload ${f} not found" >&2
             exit 1
@@ -243,22 +248,21 @@ jobs:
           echo "pr_number=$pr" >> "$GITHUB_OUTPUT"
 
       - name: Remove stale label if present
+        id: unmark
         if: steps.resolve.outputs.skip != 'true'
+        uses: actions/github-script@v9
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
-          REPO: ${{ github.repository }}
-        # Pre-check via REST so we only invoke the GraphQL edit when the
-        # label is actually on the PR. Saves an API write on every drive-by
-        # comment that is far more common than a comment on a stale PR.
-        # The edit itself is idempotent (GraphQL removeLabelsFromLabelable
-        # succeeds whether or not the label is set), so the gate is purely
-        # a cost optimization.
-        run: |
-          set -euo pipefail
-          if gh api "repos/$REPO/issues/$PR_NUMBER/labels" \
-               --jq '.[].name' | grep -qx S-stale; then
-            gh pr edit "$PR_NUMBER" --repo "$REPO" --remove-label S-stale
-          else
-            echo "PR #$PR_NUMBER has no S-stale label, skipping"
-          fi
+        with:
+          script: |
+            // The Infra image's gh pr edit queries the retired projectCards field.
+            const target = { ...context.repo, issue_number: Number(process.env.PR_NUMBER) };
+            const name = 'S-stale';
+            const labels = await github.paginate(github.rest.issues.listLabelsOnIssue, target);
+            if (!labels.some(label => label.name === name)) return;
+            try {
+              await github.rest.issues.removeLabel({ ...target, name });
+            } catch (error) {
+              // Reconciliation can remove the label between the two calls.
+              if (error.status !== 404) throw error;
+            }

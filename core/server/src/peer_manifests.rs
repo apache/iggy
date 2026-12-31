@@ -292,7 +292,7 @@ impl CopySelection {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.peers.is_empty()
     }
 

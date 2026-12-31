@@ -169,13 +169,13 @@ impl AbsentCopies {
 
     #[cfg(test)]
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.since.len()
     }
 
     #[cfg(test)]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.since.is_empty()
     }
 }

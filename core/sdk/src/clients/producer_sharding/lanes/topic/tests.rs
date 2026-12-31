@@ -18,7 +18,7 @@
 use super::{Numbered, Start, TopicLanes};
 use crate::clients::producer::SendTarget;
 use crate::clients::producer_sharding::{ShardMessage, ShardMessageWithPermit};
-use iggy_common::Identifier;
+use iggy_common::{Identifier, IggyError};
 use std::sync::Arc;
 
 /// Where the model of a [`TopicLanes`] has a batch.
@@ -262,6 +262,75 @@ fn given_a_keyed_batch_that_waits_for_an_older_count_when_a_balanced_batch_comes
     let writes = [started(&mut lanes, 1), started(&mut lanes, 0)];
     drop(lanes);
     assert_eq!(writes, [[KEYED], [2]]);
+}
+
+#[test]
+fn given_preferred_partitions_when_the_picked_one_is_busy_should_write_balanced_batches_only_to_preferred_ones()
+ {
+    let mut lanes = TopicLanes::default();
+    lanes.prefer(Arc::from([0, 3]));
+
+    assert_eq!(route(&mut lanes, 0, picked(0)), [Start::Partition(0)]);
+    assert_eq!(started(&mut lanes, 0), [0]);
+    // Partition 1 is free as well, but the backend does not prefer it.
+    assert_eq!(route(&mut lanes, 1, picked(0)), [Start::Partition(3)]);
+    assert_eq!(started(&mut lanes, 3), [1]);
+    assert_eq!(
+        route(&mut lanes, 2, SendTarget::Partition(1)),
+        [Start::Partition(1)]
+    );
+    assert_eq!(started(&mut lanes, 1), [2]);
+
+    // Every preferred partition is busy, so the batch waits for one of them
+    // and leaves partition 2 and the end of the write of partition 1 alone.
+    assert_eq!(route(&mut lanes, 3, picked(3)), []);
+    lanes.finish(Start::Partition(1));
+    assert_eq!(lanes.take_ready(), []);
+    lanes.finish(Start::Partition(0));
+    assert_eq!(lanes.take_ready(), [Start::Partition(0)]);
+    assert_eq!(started(&mut lanes, 0), [3]);
+}
+
+#[test]
+fn given_a_waiting_balanced_batch_when_the_preferred_partitions_change_should_write_it_to_a_newly_preferred_one()
+ {
+    let mut lanes = TopicLanes::default();
+    lanes.prefer(Arc::from([0]));
+    assert_eq!(route(&mut lanes, 0, picked(0)), [Start::Partition(0)]);
+    assert_eq!(started(&mut lanes, 0), [0]);
+    assert_eq!(route(&mut lanes, 1, picked(0)), []);
+
+    lanes.prefer(Arc::from([0, 3]));
+
+    assert_eq!(lanes.take_ready(), [Start::Partition(3)]);
+    assert_eq!(started(&mut lanes, 3), [1]);
+}
+
+#[test]
+fn given_preferred_partitions_that_all_refuse_when_a_balanced_batch_comes_should_write_it_to_another_one()
+ {
+    let mut lanes = TopicLanes::default();
+    lanes.prefer(Arc::from([0, 2]));
+    let topic = Identifier::numeric(1).unwrap();
+    for partition_id in [0, 2] {
+        lanes.refuse(
+            partition_id,
+            IggyError::PartitionNotFound(partition_id as usize, topic.clone(), topic.clone()),
+        );
+    }
+
+    let started = route(&mut lanes, 0, picked(2));
+    drop(lanes);
+
+    assert_eq!(started, [Start::Partition(3)]);
+}
+
+/// A balanced batch that the backend picked `partition_id` for, out of four.
+const fn picked(partition_id: u32) -> SendTarget {
+    SendTarget::Picked {
+        partition_id,
+        partitions_count: 4,
+    }
 }
 
 /// The writes that can start once batch `seq` goes to `target`.

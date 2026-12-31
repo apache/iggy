@@ -23,6 +23,7 @@
 //! `NonReplicatedResponse` dispatch shim.
 
 use crate::cluster_meta::ClusterRoster;
+use crate::dispatch::node_racks::node_racks_from_shard;
 use crate::namespace::{ensure_topic_exists, resolve_topic, stream_not_found};
 use crate::reply_frame::{build_empty_reply, build_reply_from_bytes};
 use crate::session_manager::SessionManager;
@@ -35,9 +36,10 @@ use consensus::{Consensus, MetadataHandle};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
-    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE, GET_STATS_CODE, GET_STREAM_CODE,
-    GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_NODE_RACKS_CODE,
+    GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SHADOW_PARTITION_CODE,
+    GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE,
+    GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::primitives::page::{WirePageCursor, WirePageQuery};
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -392,6 +394,9 @@ where
         GET_CLUSTER_METADATA_CODE => Ok(NonReplicatedResponse::Bytes(
             build_cluster_metadata_response(roster, shard, caller.ip, extras.discovery)
                 .to_bytes_for_protocol(caller.protocol_version),
+        )),
+        GET_NODE_RACKS_CODE => Ok(NonReplicatedResponse::Bytes(
+            node_racks_from_shard(shard, roster).to_bytes(),
         )),
         GET_CLUSTER_IDENTITY_CODE => {
             let identity = ClusterIdentityResponse::from(roster.identity(own_cluster_uid(shard)));
