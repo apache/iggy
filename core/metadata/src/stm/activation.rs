@@ -338,6 +338,7 @@ impl ActivationOperation {
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }

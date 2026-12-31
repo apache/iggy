@@ -117,7 +117,7 @@ jobs:
         if: hashFiles('web/package.json') != ''
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           package-manager-cache: false
 
       - name: Build Svelte Web UI static files

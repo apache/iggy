@@ -179,6 +179,7 @@ class TestQuicConfig:
         assert config.keep_alive_interval == timedelta(milliseconds=5000)
         assert config.max_idle_timeout == timedelta(milliseconds=10_000)
         assert config.validate_certificate is False
+        assert config.client_rack is None
 
     def test_every_field_round_trips(self):
         """Test that each configured field is readable back unchanged."""
@@ -198,6 +199,7 @@ class TestQuicConfig:
             keep_alive_interval=timedelta(seconds=2),
             max_idle_timeout=timedelta(seconds=20),
             validate_certificate=True,
+            client_rack="zone-a",
         )
 
         assert config.server_address == "127.0.0.1:8081"
@@ -215,6 +217,13 @@ class TestQuicConfig:
         assert config.keep_alive_interval == timedelta(seconds=2)
         assert config.max_idle_timeout == timedelta(seconds=20)
         assert config.validate_certificate is True
+        assert config.client_rack == "zone-a"
+
+    @pytest.mark.parametrize("client_rack", ["", " ", "\t\n"])
+    def test_blank_client_rack_is_refused(self, client_rack):
+        """Test that a blank rack fails as it does in a connection string."""
+        with pytest.raises(ValueError, match="client_rack"):
+            QuicConfig(client_rack=client_rack)
 
     def test_arguments_are_keyword_only(self):
         """Test that the address cannot be passed positionally."""
@@ -242,6 +251,7 @@ class TestQuicConfig:
             keep_alive_interval=timedelta(seconds=2),
             max_idle_timeout=timedelta(seconds=20),
             validate_certificate=True,
+            client_rack="zone-a",
         )
 
         printed = repr(config)
@@ -250,6 +260,7 @@ class TestQuicConfig:
         assert 'client_address="127.0.0.1:9000"' in printed
         assert 'server_name="example.com"' in printed
         assert "validate_certificate=True" in printed
+        assert 'client_rack="zone-a"' in printed
         assert "heartbeat_interval=datetime.timedelta(seconds=15)" in printed
         assert "keep_alive_interval=datetime.timedelta(seconds=2)" in printed
         assert "max_idle_timeout=datetime.timedelta(seconds=20)" in printed

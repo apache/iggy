@@ -30,8 +30,8 @@ use crate::state_transfer::{
     ExpiryReservation, LOCAL_EXPIRY_FILE, LocalExpiry, STAGING_SUFFIX, fsync_dir,
 };
 use crate::{
-    CapturedPartitionIo, IggyPartition, Partition, PartitionIoContinuation, PartitionIoJob,
-    PartitionIoResult, PartitionIoStep, PollingConsumer, Segment, SegmentRemoval,
+    CapturedPartitionIo, IggyPartition, LinkHold, LinkHoldCap, Partition, PartitionIoContinuation,
+    PartitionIoJob, PartitionIoResult, PartitionIoStep, PollingConsumer, Segment, SegmentRemoval,
     iggy_partition::{
         SEGMENT_REMOVAL_BUDGET_PER_PASS, leading_expired_end, leading_oversized_end,
         nth_oldest_sealed_end,
@@ -735,6 +735,37 @@ async fn removal_spends_the_per_pass_budget_and_resumes_on_the_next_pass() {
 }
 
 #[compio::test]
+async fn given_a_link_hold_on_the_oldest_segment_when_removing_inline_should_not_ask_to_restage() {
+    const LINK_GROUP: u32 = 7;
+    let mut partition = partition_with_sealed_run(2);
+    partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ExternalGroup,
+        LINK_GROUP,
+        0,
+        0,
+    );
+    let hold = LinkHold {
+        now: IggyTimestamp::from(0),
+        message_expiry: IggyExpiry::NeverExpire,
+        max_bytes: None,
+        holders: vec![LINK_GROUP],
+        group_ids_end: u64::from(LINK_GROUP) + 1,
+        cap: LinkHoldCap::default(),
+    };
+
+    let removal = partition
+        .remove_held_segments_up_to(2 * MESSAGES_PER_SEGMENT - 1, hold)
+        .await;
+
+    assert_eq!(
+        removal,
+        SegmentRemoval::default(),
+        "a pass that the hold stops has nothing to re-stage"
+    );
+    assert_eq!(partition.log.segments().len(), 3);
+}
+
+#[compio::test]
 async fn given_a_deferred_trim_when_sealing_should_discard_the_removal() {
     let mut partition = partition_with_sealed_run(2);
     partition.register_builtin_state_machines().unwrap();
@@ -793,6 +824,102 @@ async fn given_two_matching_replicas_when_only_one_trims_should_refuse_the_missi
         assert_eq!(copy.migration_end_offset(), 20);
         assert_eq!(copy.migration_coverage(21), None);
     }
+}
+
+#[compio::test]
+async fn given_three_voters_trimmed_the_same_prefix_when_covering_should_pass_at_the_committed_minimum_floor()
+ {
+    let mut copies = (0..3)
+        .map(|_| partition_with_sealed_run(2))
+        .collect::<Vec<_>>();
+    for copy in &mut copies {
+        copy.offset.store(19, std::sync::atomic::Ordering::Release);
+        copy.dirty_offset
+            .store(19, std::sync::atomic::Ordering::Relaxed);
+        copy.set_offset_space_used(true);
+        assert_eq!(
+            (copy.migration_start_offset(), copy.migration_end_offset()),
+            (0, 20)
+        );
+    }
+    // Retention trims the same leading segment on every voter, so each reports
+    // the same first retained offset.
+    for copy in &mut copies {
+        let removal = copy
+            .clean_expired_segments(
+                IggyTimestamp::now(),
+                IggyExpiry::NeverExpire,
+                Some(BYTES_PER_SEGMENT),
+            )
+            .await;
+        assert_eq!(removal.segments, 1);
+    }
+    // The committed floor is the lowest start every voter reports, which they
+    // all share. Coverage passes there, so the migration proceeds, while the
+    // unraised floor of 0 or any offset below the common start is still
+    // refused, as it is for a source only one voter trimmed.
+    let common_start = 10;
+    for copy in &copies {
+        assert_eq!(copy.migration_start_offset(), common_start);
+        assert_eq!(copy.migration_coverage(common_start), Some(common_start));
+        assert_eq!(copy.migration_coverage(common_start - 1), None);
+        assert_eq!(copy.migration_coverage(0), None);
+    }
+}
+
+#[compio::test]
+async fn given_a_voter_whose_first_segment_can_still_move_when_reading_its_retention_start_should_report_none()
+ {
+    let mut partition = partition_with_sealed_run(2);
+    partition.offset.store(
+        2 * MESSAGES_PER_SEGMENT - 1,
+        std::sync::atomic::Ordering::Release,
+    );
+    partition.dirty_offset.store(
+        2 * MESSAGES_PER_SEGMENT - 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    partition.set_offset_space_used(true);
+    let removal = partition
+        .clean_expired_segments(
+            IggyTimestamp::now(),
+            IggyExpiry::NeverExpire,
+            Some(BYTES_PER_SEGMENT),
+        )
+        .await;
+    assert_eq!(removal.segments, 1);
+    assert_eq!(
+        partition.reportable_retention_start(),
+        Some(MESSAGES_PER_SEGMENT)
+    );
+
+    partition.maintenance.retention.local = Some(2 * MESSAGES_PER_SEGMENT - 1);
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "the I/O lane has not finished a removal"
+    );
+    partition.maintenance.retention.local = None;
+
+    partition.materialization_missing = true;
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "only a state transfer restores the history"
+    );
+    partition.materialization_missing = false;
+
+    partition.fence_flush_failure();
+    assert_eq!(
+        partition.reportable_retention_start(),
+        None,
+        "a fenced log can list a segment whose file is gone"
+    );
+    partition.fatal = None;
+    assert_eq!(
+        partition.reportable_retention_start(),
+        Some(MESSAGES_PER_SEGMENT)
+    );
 }
 
 /// A singleton whose WAL starts at the empty tail, after two sealed segments.

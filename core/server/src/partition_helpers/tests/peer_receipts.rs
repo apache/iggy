@@ -141,6 +141,7 @@ async fn reopen_transferred_peer(offer: &partitions::state_transfer::PartitionSt
         ReplicaSet::all(1),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -168,7 +169,8 @@ async fn refuse_as_local(load: &PartitionLoad<'_>, paths: &PartitionsConfig) {
             paths,
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
-            None
+            None,
+            &mut ChainRecovery::Kept,
         ))
         .await
         .is_err()
@@ -217,6 +219,7 @@ async fn peer_receipts_restore_the_committed_manifest_without_claiming_local_mes
         ReplicaSet::all(1),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -243,7 +246,8 @@ async fn peer_receipts_restore_the_committed_manifest_without_claiming_local_mes
                 &paths,
                 ReplicaSet::all(1),
                 Rc::new(IggyMessageBus::new(0)),
-                None
+                None,
+                &mut ChainRecovery::Kept,
             ))
             .await
             .is_err()
@@ -271,7 +275,8 @@ async fn peer_receipts_restore_the_committed_manifest_without_claiming_local_mes
             &paths,
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
-            None
+            None,
+            &mut ChainRecovery::Kept,
         ))
         .await
         .is_err()
@@ -392,6 +397,7 @@ async fn given_the_first_manifest_after_the_checkpoint_when_restarting_should_at
             ReplicaSet::all(1),
             Rc::new(IggyMessageBus::new(0)),
             None,
+            &mut ChainRecovery::Kept,
         ))
         .await
         .unwrap(),
@@ -420,14 +426,23 @@ fn peer_receipts_check_the_recorded_frontier_and_local_wal_independently() {
     let empty = SegmentPosition::default();
     for recorded in [None, Some(30)] {
         assert_eq!(
-            peer_checkpoint_frontier(PEER, manifest, recorded, Some(empty), None, false).unwrap(),
+            peer_checkpoint_frontier(PEER, manifest, None, recorded, Some(empty), None, false)
+                .unwrap(),
             Some(30)
         );
     }
     for recorded in [0, 29, 31] {
         assert!(
-            peer_checkpoint_frontier(PEER, manifest, Some(recorded), Some(empty), None, false)
-                .is_err()
+            peer_checkpoint_frontier(
+                PEER,
+                manifest,
+                None,
+                Some(recorded),
+                Some(empty),
+                None,
+                false
+            )
+            .is_err()
         );
     }
     let installed = SegmentPosition {
@@ -436,7 +451,8 @@ fn peer_receipts_check_the_recorded_frontier_and_local_wal_independently() {
         ..empty
     };
     assert_eq!(
-        peer_checkpoint_frontier(PEER, manifest, Some(30), Some(installed), None, false).unwrap(),
+        peer_checkpoint_frontier(PEER, manifest, None, Some(30), Some(installed), None, false)
+            .unwrap(),
         Some(30)
     );
     let ahead = SegmentPosition {
@@ -444,13 +460,68 @@ fn peer_receipts_check_the_recorded_frontier_and_local_wal_independently() {
         next_offset: 31,
         ..empty
     };
-    assert!(peer_checkpoint_frontier(PEER, manifest, Some(30), Some(ahead), None, false).is_err());
+    assert!(
+        peer_checkpoint_frontier(PEER, manifest, None, Some(30), Some(ahead), None, false).is_err()
+    );
     let populated = SegmentPosition { length: 1, ..empty };
     assert!(
-        peer_checkpoint_frontier(PEER, manifest, Some(30), Some(populated), None, false).is_err()
+        peer_checkpoint_frontier(PEER, manifest, None, Some(30), Some(populated), None, false)
+            .is_err()
     );
     assert!(
-        peer_checkpoint_frontier(PEER, manifest, Some(30), Some(empty), Some(1), false).is_err()
+        peer_checkpoint_frontier(PEER, manifest, None, Some(30), Some(empty), Some(1), false)
+            .is_err()
+    );
+}
+
+/// A transfer planted the cursor at 30, and a rewind then lowered the peer
+/// log to 20. The cursor stays where the transfer left it, below the end
+/// before the rewind, while the receipt records the lowered end.
+#[test]
+fn given_a_cursor_planted_before_a_rewind_when_checking_a_peer_receipt_should_accept_it() {
+    let manifest = Some((PEER, 20));
+    let planted = SegmentPosition {
+        start_offset: 30,
+        next_offset: 30,
+        ..SegmentPosition::default()
+    };
+    assert_eq!(
+        peer_checkpoint_frontier(
+            PEER,
+            manifest,
+            Some(30),
+            Some(20),
+            Some(planted),
+            None,
+            false
+        )
+        .unwrap(),
+        Some(20)
+    );
+    assert!(
+        peer_checkpoint_frontier(PEER, manifest, None, Some(20), Some(planted), None, false)
+            .is_err()
+    );
+    let ahead = SegmentPosition {
+        start_offset: 31,
+        next_offset: 31,
+        ..planted
+    };
+    assert!(
+        peer_checkpoint_frontier(PEER, manifest, Some(30), Some(20), Some(ahead), None, false)
+            .is_err()
+    );
+    assert!(
+        peer_checkpoint_frontier(
+            PEER,
+            manifest,
+            Some(30),
+            Some(30),
+            Some(planted),
+            None,
+            false
+        )
+        .is_err()
     );
 }
 
@@ -489,6 +560,7 @@ async fn given_a_refused_peer_command_when_reopening_an_ordinary_partition_shoul
         ReplicaSet::all(1),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -555,6 +627,7 @@ async fn given_only_a_peer_prepare_when_reopening_a_replica_should_leave_it_unap
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();
@@ -631,6 +704,7 @@ async fn given_a_durable_peer_floor_ahead_of_the_wal_commit_hint_should_keep_its
         ReplicaSet::all(REPLICAS),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
     .unwrap();

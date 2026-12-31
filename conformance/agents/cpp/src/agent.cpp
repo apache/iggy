@@ -262,6 +262,7 @@ Json Agent::CreateClient(const Json &request, const Scope &scope) {
     const auto transport = Text(args.Required("transport"), "transport");
     const auto address   = Text(args.Required("address"), "address");
     const auto *login    = args.Optional("login");
+    const auto *rack     = args.Optional("rack");
     args.Finish();
     if (transport != "tcp") {
         throw Unsupported("the " + transport + " transport");
@@ -278,6 +279,9 @@ Json Agent::CreateClient(const Json &request, const Scope &scope) {
     ffi::IggyClientConfig config{};
     config.server_address  = address;
     config.auto_login_kind = ffi::AutoLoginKind::Disabled;
+    if (rack != nullptr) {
+        config.client_rack = Text(*rack, "rack");
+    }
     const auto client =
         std::make_shared<ClientEntity>(Sdk([&](ffi::ErrorInfo &) { return ffi::new_connection(std::move(config)); }));
     Sdk([&](ffi::ErrorInfo &info) { client->Handle().connect(info); });
@@ -400,7 +404,9 @@ void Agent::KeepReader(const std::string &entity,
     Keep(readers_, entity, std::make_shared<ReaderEntity>(std::move(reader)), cancelled);
 }
 
-void Agent::KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled) {
+void Agent::KeepConsumer(const std::string &entity,
+                         rust::Box<ffi::IggyConsumer> consumer,
+                         const Cancellation &cancelled) {
     Keep(consumers_, entity, std::make_shared<ConsumerEntity>(std::move(consumer)), cancelled);
 }
 

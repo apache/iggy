@@ -411,6 +411,197 @@ fn given_another_disk_under_a_slot_when_reconciling_or_starting_should_refuse() 
     );
 }
 
+fn assert_no_mutations(io: &FaultyIo) {
+    assert!(
+        io.mutations.is_empty(),
+        "inspect wrote selectors: {:?}",
+        io.mutations
+    );
+}
+
+#[test]
+fn given_a_selector_without_a_record_or_a_moved_directory_when_inspecting_should_report_without_writing()
+ {
+    // A selector exists but the journal records no selection.
+    let orphan = Fixture::new();
+    let recorded = orphan.selection(1, Digest::of(b"source"));
+    let _: Reconciliation =
+        reconcile(Some(&recorded), &orphan.directories(), &mut FileSelectors).expect("write");
+    let mut orphan_io = FaultyIo::healthy();
+    let without_record = inspect(None, &orphan.directories(), &mut orphan_io);
+    assert!(
+        matches!(
+            without_record,
+            Err(SelectionError::Contradiction(
+                Contradiction::SelectorWithoutRecord {
+                    slot: NodeSlot(0),
+                    ..
+                }
+            ))
+        ),
+        "{without_record:?}"
+    );
+    assert_no_mutations(&orphan_io);
+
+    // No selectors and no record inspects clean.
+    let empty = Fixture::new();
+    let mut empty_io = FaultyIo::healthy();
+    inspect(None, &empty.directories(), &mut empty_io).expect("no selectors, no record");
+    assert_no_mutations(&empty_io);
+
+    // A relocated data directory.
+    let moved = Fixture::new();
+    let selection = moved.selection(2, Digest::of(b"target"));
+    let mut directories = moved.directories();
+    directories
+        .get_mut(&NodeSlot(2))
+        .expect("slot")
+        .push("other");
+    let mut moved_io = FaultyIo::healthy();
+    let deployment = inspect(Some(&selection), &directories, &mut moved_io);
+    assert!(
+        matches!(
+            deployment,
+            Err(SelectionError::Contradiction(
+                Contradiction::DeploymentChanged
+            ))
+        ),
+        "{deployment:?}"
+    );
+    assert_no_mutations(&moved_io);
+}
+
+#[test]
+fn given_a_changed_disk_or_newer_or_conflicting_selector_when_inspecting_should_report_without_writing()
+ {
+    // A disk under a slot reports another identity.
+    let disk = Fixture::new();
+    let disk_selection = disk.selection(2, Digest::of(b"target"));
+    write_identity(&disk.directory(NodeSlot(1)), 1, 0xbad);
+    let mut disk_io = FaultyIo::healthy();
+    let root = inspect(Some(&disk_selection), &disk.directories(), &mut disk_io);
+    assert!(
+        matches!(
+            &root,
+            Err(SelectionError::Contradiction(Contradiction::RootChanged {
+                slot: NodeSlot(1),
+                found,
+                ..
+            })) if found.disk == DiskIncarnation(0xbad)
+        ),
+        "{root:?}"
+    );
+    assert_no_mutations(&disk_io);
+
+    // A selector of a newer epoch than the inspected selection.
+    let newer_fixture = Fixture::new();
+    let newer = newer_fixture.selection(3, Digest::of(b"target"));
+    let older = newer_fixture.selection(2, Digest::of(b"source"));
+    let _: Reconciliation = reconcile(
+        Some(&newer),
+        &newer_fixture.directories(),
+        &mut FileSelectors,
+    )
+    .expect("newer");
+    let mut newer_io = FaultyIo::healthy();
+    let behind = inspect(Some(&older), &newer_fixture.directories(), &mut newer_io);
+    assert!(
+        matches!(
+            behind,
+            Err(SelectionError::Contradiction(
+                Contradiction::NewerSelector {
+                    found: 3,
+                    recorded: 2,
+                    ..
+                }
+            ))
+        ),
+        "{behind:?}"
+    );
+    assert_no_mutations(&newer_io);
+
+    // A selector of the same epoch naming another selection.
+    let conflict_fixture = Fixture::new();
+    let first = conflict_fixture.selection(2, Digest::of(b"first"));
+    let second = conflict_fixture.selection(2, Digest::of(b"second"));
+    let _: Reconciliation = reconcile(
+        Some(&first),
+        &conflict_fixture.directories(),
+        &mut FileSelectors,
+    )
+    .expect("first");
+    let mut conflict_io = FaultyIo::healthy();
+    let conflict = inspect(
+        Some(&second),
+        &conflict_fixture.directories(),
+        &mut conflict_io,
+    );
+    assert!(
+        matches!(
+            conflict,
+            Err(SelectionError::Contradiction(
+                Contradiction::ConflictingSelector { epoch: 2, .. }
+            ))
+        ),
+        "{conflict:?}"
+    );
+    assert_no_mutations(&conflict_io);
+}
+
+#[test]
+fn given_torn_older_matching_or_damaged_state_when_inspecting_should_pass_or_report_the_disk() {
+    let fixture = Fixture::new();
+    let older = fixture.selection(1, Digest::of(b"source"));
+    let selection = fixture.selection(2, Digest::of(b"target"));
+    let _: Reconciliation =
+        reconcile(Some(&older), &fixture.directories(), &mut FileSelectors).expect("older");
+
+    // A matching selector inspects clean.
+    let mut matched_io = FaultyIo::healthy();
+    inspect(Some(&older), &fixture.directories(), &mut matched_io).expect("matching");
+    assert_no_mutations(&matched_io);
+
+    // An older selector is replaceable, not a contradiction.
+    let mut older_io = FaultyIo::healthy();
+    inspect(Some(&selection), &fixture.directories(), &mut older_io).expect("older selector");
+    assert_no_mutations(&older_io);
+
+    // A torn selector reads as absent and is left untouched.
+    let torn = selector_path(&fixture.directory(NodeSlot(0)));
+    let bytes = b"torn-selector-bytes";
+    fs::write(&torn, bytes).expect("tear");
+    let mut torn_io = FaultyIo::healthy();
+    inspect(Some(&selection), &fixture.directories(), &mut torn_io).expect("torn selector");
+    assert_no_mutations(&torn_io);
+    assert_eq!(fs::read(&torn).expect("torn bytes"), bytes);
+
+    // A corrupt identity under a slot reports the disk fault.
+    let mut corrupt = identity_bytes(1, 2);
+    corrupt[30] ^= 1;
+    fs::write(
+        fixture.directory(NodeSlot(1)).join(STORAGE_IDENTITY_FILE),
+        corrupt,
+    )
+    .expect("corrupt");
+    let mut corrupt_io = FaultyIo::healthy();
+    let damaged = inspect(Some(&selection), &fixture.directories(), &mut corrupt_io);
+    assert!(
+        matches!(damaged, Err(SelectionError::CorruptIdentity(_))),
+        "{damaged:?}"
+    );
+    assert_no_mutations(&corrupt_io);
+
+    // A missing identity reports the disk fault.
+    fs::remove_file(fixture.directory(NodeSlot(1)).join(STORAGE_IDENTITY_FILE)).expect("remove");
+    let mut missing_io = FaultyIo::healthy();
+    let missing = inspect(Some(&selection), &fixture.directories(), &mut missing_io);
+    assert!(
+        matches!(missing, Err(SelectionError::MissingIdentity(_))),
+        "{missing:?}"
+    );
+    assert_no_mutations(&missing_io);
+}
+
 struct Fixture {
     root: TempDir,
 }

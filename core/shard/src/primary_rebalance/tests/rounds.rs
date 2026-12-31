@@ -23,12 +23,19 @@ pub(super) fn coordinator_with_primaries_on_source(
     partitions: usize,
 ) -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = owner();
-    arm(&shard, MovePhase::Capture);
+    observe_primaries_on_source(&shard, partitions, PARTITION_VIEW);
+    (shard, inbox)
+}
+
+/// Arm `shard` as a coordinator that planned no move yet, and let it observe
+/// `partitions` partitions in `view`, which `SOURCE` leads.
+fn observe_primaries_on_source(shard: &TestShard, partitions: usize, view: u32) {
+    arm(shard, MovePhase::Capture);
     shard.primary_rebalance.borrow_mut().pending.clear();
     let metadata = shard.plane.metadata();
     let streams = metadata.mux_stm.streams();
     let last = IggyNamespace::new(1, 1, partitions - 1);
-    streams.seed_namespace(last, last.inner(), PARTITION_VIEW);
+    streams.seed_namespace(last, last.inner(), view);
     let views: Vec<_> = (0..partitions)
         .map(|partition| {
             let namespace = IggyNamespace::new(1, 1, partition);
@@ -36,12 +43,11 @@ pub(super) fn coordinator_with_primaries_on_source(
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
                 configuration_epoch: 0,
-                view: PARTITION_VIEW,
+                view,
             }
         })
         .collect();
     metadata.observe_partition_views(&views);
-    (shard, inbox)
 }
 
 /// Learners at `nodes` next to the voters of [`owner`].
@@ -499,6 +505,63 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
         (planned_to(&shard, TARGET), planned_to(&shard, 0)),
         (1, to_other)
     );
+}
+
+/// A node out of its move allowance takes no primary, but it is still a ready
+/// voter, so it still gives the primaries it leads away.
+#[compio::test]
+async fn given_a_backed_off_source_when_planning_a_round_should_still_move_its_primaries_away() {
+    const PARTITIONS: usize = 12;
+    const MOVES: usize = PARTITIONS - PARTITIONS / REPLICAS as usize;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(SOURCE)] = TargetBackoff {
+        until: Some(planned_at + MOVE_HOLD_INTERVAL),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+
+    tick_with_ready_peers(&shard, planned_at).await;
+
+    assert_eq!(
+        (
+            planned_to(&shard, 0),
+            planned_to(&shard, SOURCE),
+            planned_to(&shard, TARGET)
+        ),
+        (MOVES / 2, 0, MOVES / 2),
+        "moves planned to each node"
+    );
+}
+
+/// Two of four voters out of their move allowance still count toward the
+/// quorum a move needs, so the round moves primaries to the one node left
+/// that may take them.
+#[compio::test]
+async fn given_four_voters_when_two_are_out_of_their_move_allowance_should_still_count_them_toward_the_quorum()
+ {
+    const VOTERS: u8 = 4;
+    const PARTITIONS: usize = 8;
+    const BACKED_OFF: [u8; 2] = [TARGET, 3];
+    // Node 0 leads the metadata in view `VOTERS`, and `SOURCE` the partitions
+    // in the view after it.
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, VOTERS, u32::from(VOTERS));
+    observe_primaries_on_source(&shard, PARTITIONS, u32::from(VOTERS) + 1);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    for node in BACKED_OFF {
+        shard.primary_rebalance.borrow_mut().backoffs[usize::from(node)] = TargetBackoff {
+            until: Some(planned_at + MOVE_HOLD_INTERVAL),
+            wait: MOVE_HOLD_INTERVAL,
+            ..TargetBackoff::default()
+        };
+    }
+
+    tick_with_ready_peers(&shard, planned_at).await;
+
+    assert_eq!(planned_to(&shard, 0), PARTITIONS / 2);
+    for node in BACKED_OFF {
+        assert_eq!(planned_to(&shard, node), 0, "node {node}");
+    }
 }
 
 /// A backed-off target that holds what it got proves more with each move, so
@@ -1160,7 +1223,8 @@ async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_t
         if restarted {
             consensus.fence_entry();
         }
-        let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, consensus, None);
+        let (learner, _learner_inbox) =
+            owner_of::<PingPongSuperblock>(bus, consensus, None, MuxStateMachine::default());
         learner.bus.links_down.set(links_down);
         learner.on_primary_rebalance(probe, Vec::new()).await;
         let reply = learner.bus.sent.borrow().last().unwrap().1;
@@ -1211,7 +1275,8 @@ async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_n
     .unwrap();
     group.set_view(METADATA_VIEW);
     group.fence_entry();
-    let (learner, _learner_inbox) = owner_of::<PingPongSuperblock>(bus, group, None);
+    let (learner, _learner_inbox) =
+        owner_of::<PingPongSuperblock>(bus, group, None, MuxStateMachine::default());
     for (caught_up, expected) in [(false, 0b00011), (true, 0b01111)] {
         let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1, 2, 3, 4]));
         assert_eq!(futures::poll!(&mut round), Poll::Pending);
@@ -1316,6 +1381,66 @@ async fn given_a_missed_round_of_an_old_life_when_the_new_life_misses_its_first_
         suspected(&shard) & (1 << SOURCE),
         0,
         "two missed rounds of the new life are a sustained loss"
+    );
+}
+
+#[compio::test]
+async fn given_a_voter_that_rebooted_when_the_coordinator_follows_its_new_life_should_drop_it_from_older_reports()
+ {
+    const OWN_LIFE: u128 = 70;
+    const OLD_LIFE: u128 = 71;
+    const NEW_LIFE: u128 = 72;
+    const ALL_COPIES: u32 = 0b111;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    consensus.set_incarnation(OWN_LIFE);
+    confirm_life(&shard, SOURCE, OLD_LIFE);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+    let report = PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        commit: COMMITTED,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: ALL_COPIES,
+    };
+    let start = shard.bus.monotonic_now();
+    streams.record_local_partition_statuses(&[report], start);
+    // The probes would carry the report, which the bus does not take.
+    shard.bus.disconnected.set(true);
+    // Readiness narrows the reads too, and these peers never answer.
+    let in_sync = || {
+        streams.set_partition_directory_ready_nodes(u32::MAX);
+        streams.read(|inner| {
+            inner.stats_registry.directory().progress_after(None, 1).0[0]
+                .report
+                .in_sync_nodes
+        })
+    };
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "the first life a coordinator learns is no reboot"
+    );
+
+    confirm_life(&shard, SOURCE, NEW_LIFE);
+    let rebooted = start + Duration::from_millis(600);
+    shard.bus.now.set(Some(rebooted));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(in_sync(), ALL_COPIES & !(1 << SOURCE));
+
+    streams.record_local_partition_statuses(&[report], rebooted + Duration::from_millis(1));
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "a report from after the boot counts its copy"
     );
 }
 

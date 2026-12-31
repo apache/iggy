@@ -23,7 +23,8 @@ use crate::stm::stream::PlacementIndex;
 use consensus::ReplicaSet;
 use iggy_binary_protocol::primitives::cluster::WireReachability;
 use iggy_binary_protocol::requests::cluster::{
-    WireClusterAction, WireImportCatalog, WireImportStep, WireImportTopic,
+    ReportClusterTransitionRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+    WireImportTopic,
 };
 use message_bus::{IggyMessageBus, MessageBusConfig};
 
@@ -308,6 +309,81 @@ fn given_a_partition_cap_when_importing_should_count_pending_topics_and_allow_re
     assert_eq!(metadata.pending_partitions().unwrap(), 2);
     assert!(matches!(
         import(2, "second", 1),
+        Err(IggyError::TransientNotAccepted)
+    ));
+}
+
+/// A retention start changes no member of the cluster, so a create admitted
+/// while one waits in the pipeline is placed at once. The deletion floor
+/// still waits for it, since the report can retract a start the floor reads.
+#[test]
+fn given_a_pending_retention_start_when_admitting_a_create_should_place_it() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let report = ReportClusterTransitionRequest::RetentionStart {
+        namespace: 1,
+        incarnation: 1,
+        configuration_epoch: 0,
+        node: 1,
+        start_offset: 20,
+        metadata_op: 0,
+    };
+
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never(),
+        None,
+        "the report waits for its commit"
+    );
+    assert_eq!(consensus.pipeline_len(), 1);
+
+    assert!(
+        metadata
+            .prepare_request(placement_request(1, "created", 1))
+            .is_ok()
+    );
+    assert!(metadata.placement_change_pending());
+}
+
+/// A retention start changes no member of a partition, and the apply refuses
+/// one that a committed move made stale, so a move admitted while one waits
+/// goes ahead. A pending create still holds it back, and the deletion floor
+/// still waits for the report.
+#[test]
+fn given_a_pending_retention_start_when_admitting_a_move_should_not_wait_for_it() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    let report = ReportClusterTransitionRequest::RetentionStart {
+        namespace: 1,
+        incarnation: 1,
+        configuration_epoch: 0,
+        node: 1,
+        start_offset: 20,
+        metadata_op: 0,
+    };
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never(),
+        None,
+        "the report waits for its commit"
+    );
+
+    assert!(metadata.check_pending_placement_changes().is_ok());
+    assert!(metadata.placement_change_pending());
+
+    let create = metadata
+        .prepare_request(placement_request(1, "created", 1))
+        .unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &create);
+
+    assert!(matches!(
+        metadata.check_pending_placement_changes(),
         Err(IggyError::TransientNotAccepted)
     ));
 }

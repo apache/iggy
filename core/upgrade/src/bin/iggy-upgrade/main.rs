@@ -39,7 +39,9 @@ use upgrade::assessment::{
 use upgrade::catalog::{
     CANDIDATE_SERVER_RELEASE, candidate_identity, compiled_matrix, historical_identities,
 };
-use upgrade::cluster_control::{ClusterControl, ControlError, ControlFailure, SdkClusterControl};
+use upgrade::cluster_control::{
+    ClusterControl, ControlError, ControlFailure, ReleaseState, SdkClusterControl,
+};
 use upgrade::deployment::{Deployment, DeploymentError};
 use upgrade::ids::{NodeSlot, PlanGeneration};
 use upgrade::journal::{
@@ -47,7 +49,7 @@ use upgrade::journal::{
 };
 use upgrade::matrix::StepMode;
 use upgrade::migrate::{self, Action, MigrationError};
-use upgrade::release::ReleaseKey;
+use upgrade::release::{ActivationLevel, ReleaseKey};
 use upgrade::restart::{
     AssessmentInputs, BackupSettings, COORDINATED_JOURNAL, Canary, CoordinatedKind,
     CoordinatedPlan, CoordinatedRestart, IdentityProof, LocalRestartExecutor, PinnedBuild,
@@ -56,7 +58,7 @@ use upgrade::restart::{
 };
 use upgrade::rolling::{
     RollProgress, RollingController, RollingError, RollingPlan, RollingPolicy, Survey,
-    cancel_marker, deployment_observation, rolling_plan, survey,
+    cancel_marker, deployment_observation, holds_window, rolling_plan, survey,
 };
 use upgrade::selection::{self, FileSelectors, SelectionError};
 use upgrade::staging::{self, StagingError, StagingRequest};
@@ -132,7 +134,7 @@ struct MigrateArguments {
     /// Retain the source before a grant, even when the destination is unavailable.
     #[arg(long, conflicts_with = "discard_revocation")]
     abort: bool,
-    /// Discard an undeliverable pending destination revocation after the destination was wiped or rebuilt.
+    /// Discard a pending destination revocation that can never be delivered: the destination was wiped or rebuilt, or it has no record of the close.
     #[arg(long)]
     discard_revocation: bool,
 }
@@ -362,17 +364,22 @@ impl CommandError {
         if let Self::Migration(error) = self {
             return match error.as_ref() {
                 MigrationError::Pending
+                | MigrationError::CloseMissing
+                | MigrationError::CaptureHeld(_)
                 | MigrationError::CopyLagging { .. }
                 | MigrationError::PauseBudget { .. } => ExitCode::from(HALTED),
                 MigrationError::Window { .. }
                 | MigrationError::Deadline(_)
                 | MigrationError::CaptureRejected(_)
+                | MigrationError::SourceMigrated
                 | MigrationError::GrantRequested
                 | MigrationError::Reserved
                 | MigrationError::GuardHeld { .. }
                 | MigrationError::Occupied
                 | MigrationError::InputChanged(_)
                 | MigrationError::SourceGranted(_)
+                | MigrationError::GrantRecorded { .. }
+                | MigrationError::RevocationPending { .. }
                 | MigrationError::PlanOpen { .. }
                 | MigrationError::Configuration { .. }
                 | MigrationError::InvalidProfile(_)
@@ -381,6 +388,7 @@ impl CommandError {
                 | MigrationError::Tiered { .. }
                 | MigrationError::Retention { .. }
                 | MigrationError::UnsupportedTopic { .. }
+                | MigrationError::MappedUserMissing { .. }
                 | MigrationError::Encrypted(_)
                 | MigrationError::ChecksumValidation(_)
                 | MigrationError::Missing
@@ -467,6 +475,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
             discard_revocation,
             ..
         }) => {
+            let start = config.is_some();
             let action = config.map_or(
                 if discard_revocation {
                     Action::DiscardRevocation
@@ -475,22 +484,32 @@ async fn run(cli: Cli) -> Result<ExitCode, CommandError> {
                 },
                 Action::Start,
             );
-            let _outcome = migrate::execute(&cli.deployment, action).await?;
-            status(&deployment, &StatusArguments::default())
+            let outcome = migrate::execute(&cli.deployment, action).await?;
+            let reported = status(&deployment, &StatusArguments::default())?;
+            Ok(migrate_exit(start, outcome, reported))
         }
         Command::Retire => {
             let _outcome = migrate::execute(&cli.deployment, Action::Retire).await?;
             status(&deployment, &StatusArguments::default())
         }
-        Command::Resume if migrate::pending(&deployment)? => {
-            let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
-            let _reported = status(&deployment, &StatusArguments::default())?;
-            Ok(migration_exit(outcome))
+        Command::Resume => {
+            let pending = migrate::pending(&deployment)?;
+            if resume_reconciles_migration(
+                pending,
+                migrate::stale_signing_key(&deployment)?,
+                plans_open(&deployment)?,
+            ) {
+                let outcome = migrate::execute(&cli.deployment, Action::Resume).await?;
+                if !resume_continues_roll(pending, roll_completed(&deployment)?) {
+                    let _reported = status(&deployment, &StatusArguments::default())?;
+                    return Ok(migration_exit(outcome));
+                }
+            }
+            resume(&deployment).await
         }
         Command::Assess(arguments) => assess_target(&deployment, &arguments).await,
         Command::Roll(arguments) => roll(&deployment, arguments).await,
         Command::Status(arguments) => status(&deployment, &arguments),
-        Command::Resume => resume(&deployment).await,
         Command::Cancel { orphan: None } => cancel(&deployment).await,
         Command::Cancel {
             orphan: Some(fingerprint),
@@ -986,6 +1005,18 @@ fn migration_exit(outcome: Terminal) -> ExitCode {
     }
 }
 
+/// The exit of `migrate`. A started transfer that ends cancelled was aborted by
+/// the supervisor and exits refused. Every other run, including an abort or a
+/// discarded revocation that ends cancelled as requested, exits with the status
+/// report's code, so journal damage still refuses a completed transfer.
+fn migrate_exit(start: bool, outcome: Terminal, reported: ExitCode) -> ExitCode {
+    if start && outcome == Terminal::Cancelled {
+        ExitCode::from(REFUSED)
+    } else {
+        reported
+    }
+}
+
 fn status(deployment: &Deployment, arguments: &StatusArguments) -> Result<ExitCode, CommandError> {
     if !arguments.json && arguments.json_version.is_none() {
         print(&format!("Journal {}", deployment.journal.display()))?;
@@ -1086,6 +1117,9 @@ fn restart_guidance(plan: &PlanState<CoordinatedPlan>, choice: RecoveryChoice) -
         RecoveryChoice::ReconcileSelectionThenResume => {
             "Repair the selector conflict, run select, then run restart --resume.".to_owned()
         }
+        RecoveryChoice::CancelThenReassess => {
+            "Run restart --cancel, then assess again before a new restart.".to_owned()
+        }
         RecoveryChoice::RestoreNodeThenResume
         | RecoveryChoice::RemoveForeignProcessThenResume
         | RecoveryChoice::ReattachDiskThenResume
@@ -1117,7 +1151,11 @@ async fn resume(deployment: &Deployment) -> Result<ExitCode, CommandError> {
 async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     let held = match migrate::ensure_available(deployment) {
         Ok(()) => false,
-        Err(error @ MigrationError::SourceGranted(_)) => {
+        Err(
+            error @ (MigrationError::SourceGranted(_)
+            | MigrationError::GrantRecorded { .. }
+            | MigrationError::RevocationPending { .. }),
+        ) => {
             print(&error.to_string())?;
             return Ok(ExitCode::from(REFUSED));
         }
@@ -1175,7 +1213,24 @@ async fn cancel(deployment: &Deployment) -> Result<ExitCode, CommandError> {
     {
         controller.request_cancel()?;
     }
-    report(controller.drive(false).await?, true)
+    let progress = controller.drive(false).await?;
+    let halted = matches!(progress, RollProgress::Halted(_));
+    let code = report(progress, true)?;
+    if halted {
+        print(
+            if controller
+                .journal()
+                .state()
+                .open_plan()
+                .is_some_and(holds_window)
+            {
+                "Cancellation was recorded. Take the recovery action, then run resume to apply it."
+            } else {
+                "Cancellation was recorded. No maintenance window is open, so run resume to apply it."
+            },
+        )?;
+    }
+    Ok(code)
 }
 
 fn controller(
@@ -1299,6 +1354,46 @@ fn coordinated_journal(deployment: &Deployment) -> PathBuf {
     deployment.journal.join(COORDINATED_JOURNAL)
 }
 
+/// Whether a resume reconciles the migration journal rather than a rolling or
+/// coordinated plan. A pending migration always reconciles. A cancelled
+/// migration's leftover signing key diverts the resume only when no rolling or
+/// coordinated plan is open, because locking the migration journal fails
+/// against an open plan and would strand that plan's own resume.
+const fn resume_reconciles_migration(
+    pending: bool,
+    stale_signing_key: bool,
+    plan_open: bool,
+) -> bool {
+    pending || (stale_signing_key && !plan_open)
+}
+
+/// Whether a resume that only removed a cancelled migration's leftover signing
+/// key goes on with the normal resume, so a completed roll that did not record
+/// its selection yet still records it.
+const fn resume_continues_roll(pending: bool, roll_completed: bool) -> bool {
+    !pending && roll_completed
+}
+
+/// Whether the latest rolling plan of this deployment completed.
+fn roll_completed(deployment: &Deployment) -> Result<bool, CommandError> {
+    Ok(ControlJournal::<RollingPlan>::inspect(&deployment.journal)?
+        .latest_plan()
+        .is_some_and(|plan| plan.terminal == Some(Terminal::Completed)))
+}
+
+/// Whether a rolling or coordinated plan is open on this deployment.
+fn plans_open(deployment: &Deployment) -> Result<bool, CommandError> {
+    if ControlJournal::<CoordinatedPlan>::inspect(&coordinated_journal(deployment))?
+        .open_plan()
+        .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(ControlJournal::<RollingPlan>::inspect(&deployment.journal)?
+        .open_plan()
+        .is_some())
+}
+
 /// The one executable every slot runs.
 fn source_executable(deployment: &Deployment) -> Result<PathBuf, CommandError> {
     let mut executables = deployment.slots.iter().map(|slot| &slot.executable);
@@ -1389,6 +1484,16 @@ fn coordinated_report(
                     report.verified.additional_messages
                 ))?;
             }
+            let assessed = controller
+                .journal()
+                .state()
+                .latest_plan()
+                .filter(|plan| plan.generation == report.generation)
+                .and_then(|plan| plan.plan.assessment.as_ref())
+                .map(|inputs| inputs.observation.activation_level);
+            for line in activation_report(report.verified.release, assessed) {
+                print(&line)?;
+            }
             if report.kind == CoordinatedKind::Restore {
                 if !report.later_known {
                     let cause = report
@@ -1465,6 +1570,30 @@ fn coordinated_report(
     }
 }
 
+/// The activation the started set reports, and whether it moved since `assessed`.
+fn activation_report(
+    release: Option<ReleaseState>,
+    assessed: Option<ActivationLevel>,
+) -> Vec<String> {
+    let Some(release) = release else {
+        return Vec::new();
+    };
+    let level = release.activation_level.0;
+    let mut lines = vec![format!("The cluster publishes activation level {level}.")];
+    if let Some(pending) = release.pending_activation {
+        lines.push(format!("An activation to level {} is pending.", pending.0));
+    }
+    if let Some(assessed) = assessed
+        && assessed != release.activation_level
+    {
+        lines.push(format!(
+            "The activation level changed from {} to {level} after the plan was assessed. Assess the deployment again before another upgrade.",
+            assessed.0
+        ));
+    }
+    lines
+}
+
 fn evidence_blocker(slot: NodeSlot, error: &ControlError) -> Blocker {
     let (kind, next_action) = if matches!(
         error,
@@ -1498,11 +1627,6 @@ fn report(progress: RollProgress, cancelling: bool) -> Result<ExitCode, CommandE
         }
         RollProgress::Halted(recovery) => {
             print(&format!("The plan halted. {recovery}"))?;
-            if cancelling {
-                print(
-                    "Cancellation was recorded. Take the recovery action, then run resume to apply it.",
-                )?;
-            }
             Ok(ExitCode::from(HALTED))
         }
     }
@@ -1545,7 +1669,7 @@ fn print(text: &str) -> Result<(), CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy::prelude::IggyError;
+    use iggy::prelude::{IggyError, MigrationId};
     use std::collections::BTreeSet;
     use tempfile::tempdir;
     use upgrade::cluster_control::{ReleaseState, RequestKey};
@@ -1629,6 +1753,50 @@ http="http://127.0.0.1:3000"
     }
 
     #[test]
+    fn given_a_cancelled_migration_when_exiting_should_refuse_only_a_started_transfer() {
+        let refused = ExitCode::from(REFUSED);
+        assert_eq!(
+            migrate_exit(true, Terminal::Cancelled, ExitCode::SUCCESS),
+            refused
+        );
+        assert_eq!(
+            migrate_exit(true, Terminal::Completed, ExitCode::SUCCESS),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(migrate_exit(true, Terminal::Completed, refused), refused);
+        assert_eq!(
+            migrate_exit(false, Terminal::Cancelled, ExitCode::SUCCESS),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(migrate_exit(false, Terminal::Cancelled, refused), refused);
+    }
+
+    #[test]
+    fn given_a_stale_signing_key_when_a_plan_is_open_resume_should_not_reconcile_the_migration() {
+        // A pending migration reconciles the migration journal regardless.
+        assert!(resume_reconciles_migration(true, false, false));
+        assert!(resume_reconciles_migration(true, true, true));
+        // A leftover signing key reconciles only while no plan is open.
+        assert!(resume_reconciles_migration(false, true, false));
+        assert!(!resume_reconciles_migration(false, true, true));
+        // Nothing left to reconcile: a resume handles the open plan instead.
+        assert!(!resume_reconciles_migration(false, false, false));
+        assert!(!resume_reconciles_migration(false, false, true));
+    }
+
+    #[test]
+    fn given_a_leftover_signing_key_when_the_latest_roll_completed_resume_should_continue_the_roll()
+    {
+        // After the key cleanup, a completed roll still records its selection.
+        assert!(resume_continues_roll(false, true));
+        // A cleanup without a completed roll reports the migration alone.
+        assert!(!resume_continues_roll(false, false));
+        // A pending migration is the whole resume, whatever the roll did.
+        assert!(!resume_continues_roll(true, true));
+        assert!(!resume_continues_roll(true, false));
+    }
+
+    #[test]
     fn given_a_status_query_when_requesting_migration_json_should_require_version_two() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(
@@ -1659,6 +1827,7 @@ http="http://127.0.0.1:3000"
     fn given_migration_errors_when_exiting_should_distinguish_halt_refusal_and_failure() {
         for (error, code) in [
             (MigrationError::Pending, HALTED),
+            (MigrationError::CloseMissing, HALTED),
             (
                 MigrationError::Window {
                     remaining_seconds: 1,
@@ -1669,7 +1838,26 @@ http="http://127.0.0.1:3000"
                 MigrationError::CaptureRejected(IggyError::ClusterRevisionChanged),
                 REFUSED,
             ),
+            (MigrationError::SourceMigrated, REFUSED),
+            (
+                MigrationError::CaptureHeld(IggyError::ClusterMigrationUnsupportedProfile),
+                HALTED,
+            ),
             (MigrationError::GrantRequested, REFUSED),
+            (
+                MigrationError::GrantRecorded {
+                    id: MigrationId::try_from(1).expect("migration id"),
+                    marker: PathBuf::from("data.migration-granted"),
+                },
+                REFUSED,
+            ),
+            (
+                MigrationError::RevocationPending {
+                    journal: PathBuf::from("migration"),
+                    id: MigrationId::try_from(1).expect("migration id"),
+                },
+                REFUSED,
+            ),
             (MigrationError::Occupied, REFUSED),
             (
                 MigrationError::Certificate {
@@ -1852,6 +2040,7 @@ password={{source="environment",variable="TEST_MIGRATION"}}"#,
 mod restart_tests {
     use super::*;
     use tempfile::tempdir;
+
     #[test]
     fn given_selector_results_when_formatting_should_show_nodes_without_debug_wrappers() {
         assert_eq!(slot_list(&[]), "no nodes");
@@ -1999,6 +2188,28 @@ mod restart_tests {
         };
         let (_, backup, rehearsal) = arguments.paths().unwrap();
         assert!(backup.is_absolute() && rehearsal.is_absolute());
+    }
+
+    #[test]
+    fn given_a_level_published_during_a_restart_when_reporting_should_name_both_levels() {
+        let state = |level, pending: Option<u32>| ReleaseState {
+            activation_level: ActivationLevel(level),
+            pending_activation: pending.map(ActivationLevel),
+            replica_auth: false,
+        };
+        let assessed = Some(ActivationLevel(1));
+        assert_eq!(
+            activation_report(Some(state(1, None)), assessed),
+            ["The cluster publishes activation level 1."]
+        );
+
+        let lines = activation_report(Some(state(2, Some(3))), assessed);
+
+        assert_eq!(lines[0], "The cluster publishes activation level 2.");
+        assert_eq!(lines[1], "An activation to level 3 is pending.");
+        assert!(lines[2].contains("changed from 1 to 2"), "{lines:?}");
+        assert_eq!(activation_report(Some(state(2, None)), None).len(), 1);
+        assert_eq!(activation_report(None, assessed), Vec::<String>::new());
     }
 }
 

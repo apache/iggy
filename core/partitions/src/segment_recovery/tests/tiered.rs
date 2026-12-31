@@ -28,7 +28,7 @@ use crate::segment_chain::{
     HEADER_SIZE, HashSource, RECORD_SIZE, append_record, chain_path, create_chain,
 };
 use crate::state_transfer::LocalExpiry;
-use crate::{ChainLoss, LocalFront, PartitionPersistence, chain_loss};
+use crate::{ChainLoss, ConsumerBarrier, LocalFront, PartitionPersistence, chain_loss};
 use consensus::{LocalPipeline, VsrConsensus};
 use iggy_binary_protocol::{Command, Operation, PrepareHeader};
 use iggy_common::TopicRuntimeOptions;
@@ -1967,12 +1967,14 @@ impl Fixture {
     }
 }
 
-/// What a sole copy with no floor and no truncation knows of its front.
+/// What a sole copy with no floor, no truncation and no stored consumer
+/// offset knows of its front.
 fn singleton_front(inspected: &SegmentInspection) -> LocalFront<'_> {
     LocalFront {
         front: inspected.first_start,
         floor: None,
         watermark: None,
+        consumer_barrier: ConsumerBarrier::None,
         stems_without_log: &inspected.stems_without_log,
         replica_count: 1,
         front_gap_start: inspected.first_gap_start,

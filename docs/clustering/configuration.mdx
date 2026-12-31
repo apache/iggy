@@ -71,7 +71,7 @@ Each shard therefore measures how late the 10ms consensus ticks of its message p
 - It stays a backup of every partition it stores, so durability does not change.
 - It keeps the metadata primary, if it holds it, and `GET /ready` still answers 200.
 
-The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
+While the node stays in the cluster, a handoff that its overload started and that still drains when the node recovers ends without moving the partition. A move that the rebalancer granted, and the handoff of a node that starts to leave, still go ahead. The node takes primaries again once it recovered, and the rebalancer moves them back: one first, then about twice as many every 30 seconds while the node holds them all. The `pump_overloaded` gauge is 1 on each overloaded shard, and `pump_tick_lateness_seconds` shows how late the ticks run.
 
 These settings live under `[cluster.overload]`.
 
@@ -193,6 +193,10 @@ Rules and caveats:
 - Every `address` must be routable from inside its own `client_cidr`: leader-aware clients redial whatever address metadata advertises, and a selector pointing at an unreachable host strands them mid-redirect.
 - Prefer literal IPs over hostnames. Some SDKs resolve an advertised hostname and compare its addresses with the address their connection reached. Others compare only the spelling. A mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.
+
+### `rack`
+
+Failure domain of the node, such as a rack or an availability zone, for example `rack = "eu-west-1a"`. Placement puts the copies of a partition in as many racks as it can. Set it on every node or on none. Keep it at most 255 bytes of UTF-8: [GetNodeRacks](/docs/binary-protocol/commands#system) leaves out a node with a longer rack, so clients never read from that node in their rack. A client that names the same rack with `client_rack` [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack).
 
 ## Joining a running cluster
 

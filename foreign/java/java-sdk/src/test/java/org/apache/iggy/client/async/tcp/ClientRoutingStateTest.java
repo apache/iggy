@@ -93,6 +93,20 @@ class ClientRoutingStateTest {
         void shouldFallBackToZeroWithoutPartitions() {
             assertThat(state.nextBalancedPartition(topic("s", "t"), 0)).isEqualTo(0);
         }
+
+        @Test
+        void shouldCyclePreferredPartitionsOnTheSharedCursor() {
+            // pinned to the Rust SDK: preferred [1, 4] of 6 give 1, 4, 1, 4, then partition 4 of all six
+            var topic = topic("s", "t");
+
+            assertThat(List.of(
+                            state.nextBalancedPartition(topic, 6, List.of(1L, 4L)),
+                            state.nextBalancedPartition(topic, 6, List.of(1L, 4L)),
+                            state.nextBalancedPartition(topic, 6, List.of(1L, 4L)),
+                            state.nextBalancedPartition(topic, 6, List.of(1L, 4L))))
+                    .containsExactly(1L, 4L, 1L, 4L);
+            assertThat(state.nextBalancedPartition(topic, 6, List.of())).isEqualTo(4);
+        }
     }
 
     @Nested

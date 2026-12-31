@@ -167,7 +167,7 @@ it('explains migration refusals', () => {
   assert.equal(translateErrorCode(15058), 'This cluster is closed for import');
   assert.equal(translateErrorCode(15059), "Migration cannot preserve this cluster's idempotent producer state");
   assert.equal(translateErrorCode(15060), 'Migration attestation does not match the requested operation or challenge');
-  assert.equal(translateErrorCode(15061), 'Export requires supported streams and persisted three-copy topics with at most 1000 partitions');
+  assert.equal(translateErrorCode(15061), 'Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit');
   assert.equal(translateErrorCode(15062), 'Import requires an empty destination with no previous migration');
   assert.equal(translateErrorCode(15063), 'Migration receipt or manifest differs from the frozen inventory');
   assert.equal(translateErrorCode(15064), 'Import signature does not verify the prepared destination and grant evidence');
