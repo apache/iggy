@@ -123,6 +123,7 @@ const PARTITION_REPLICATION_CHUNK: usize = 1024;
 
 mod answers;
 mod authority;
+mod declines;
 mod grants;
 mod losses;
 mod metadata_target;
@@ -134,7 +135,9 @@ mod takers;
 #[cfg(test)]
 pub mod tests;
 
-use answers::HeartbeatAnswers;
+use answers::{HeartbeatAnswers, HeartbeatTerm};
+use declines::ADMISSION_LAPSE_HANDOFF_AFTER;
+pub use declines::PrimaryDeclines;
 use grants::{CededView, GrantLog};
 #[cfg(test)]
 use losses::on_probation;
@@ -144,6 +147,7 @@ use pacing::MEMBER_MOVES_PER_SHARD_MAX;
 #[cfg(test)]
 use pacing::VOLUNTARY_VIEW_CHANGES_INFLIGHT_MAX;
 pub use pacing::ViewMoves;
+pub use shedding::ForcedHandoffs;
 pub use shedding::NodeHandoffState;
 pub use shedding::SHED_PASS_INTERVAL;
 #[cfg(test)]
@@ -202,6 +206,10 @@ pub struct PrimaryRebalance {
     /// credit yet: the `StartView` of the view has not reached it, or it has
     /// not applied the probe's commit. Its credit waits for both.
     held_probe: Option<HeldProbe>,
+    /// This backup reopened partition admission after a credit lapse long
+    /// enough to hand off primaries, and has not sent a not-ready metadata
+    /// reply to the coordinator since.
+    lapse_handoff_unreported: bool,
     /// When this coordinator first held quorum evidence under this authority,
     /// or its partition admission last opened. A probe sent before then
     /// carried no evidence that its peer could credit.
@@ -310,9 +318,10 @@ pub enum PrimaryHandoff {
     /// One pass over the partitions the shard held when the node began to
     /// leave, or that it led when an overload began.
     Walking {
-        /// The pass gives up partitions because the node is overloaded. It
-        /// ends when the node recovers, and a later pass hands off what the
-        /// shard took since.
+        /// The pass gives up partitions because the node is overloaded, or
+        /// serves no partition request since its quorum credit stayed out.
+        /// It ends when the node recovers, and a later pass hands off what
+        /// the shard took since.
         shedding: bool,
         /// A partition still awaiting heartbeat answers goes to the back, and
         /// so does one that a node that leaves cannot hand off before its
@@ -783,6 +792,7 @@ impl PrimaryRebalance {
             installed_at: self.installed_at,
             received_probe: self.received_probe,
             held_probe: self.held_probe,
+            lapse_handoff_unreported: self.lapse_handoff_unreported,
             early_probe: self.early_probe.take(),
             ..Self::default()
         };
@@ -989,6 +999,7 @@ impl Default for PrimaryRebalance {
             pending: BTreeMap::new(),
             received_probe: None,
             held_probe: None,
+            lapse_handoff_unreported: false,
             admission_opened: None,
             early_probe: None,
             moves: BTreeMap::new(),
@@ -1036,11 +1047,11 @@ where
         *handoff = PrimaryHandoff::Walking {
             shedding: false,
             answers_due_at: self.heartbeat_answers_due_at(&remaining),
+            answers: self.seeded_heartbeat_answers(&remaining),
             remaining: remaining.into(),
             handed_off,
             given: Box::new([0; HANDOFF_NODES]),
             leaving: 0,
-            answers: HeartbeatAnswers::default(),
             moves_wait_until: self.bus.monotonic_now() + shedding::SHED_GRANT_TIMEOUT,
         };
         drop(handoff);
@@ -1081,6 +1092,22 @@ where
             .max()
             .unwrap_or(0);
         partitions.tick_clock().now().saturating_add(wait)
+    }
+
+    /// Seed a pass's heartbeat answers with the term each led partition ran
+    /// when the pass began.
+    pub(super) fn seeded_heartbeat_answers(
+        &self,
+        namespaces: &[IggyNamespace],
+    ) -> HeartbeatAnswers {
+        let partitions = self.plane.partitions();
+        let mut answers = HeartbeatAnswers::default();
+        for &namespace in namespaces {
+            if let Some(partition) = partitions.peek_by_ns(&namespace) {
+                answers.seed(namespace, HeartbeatTerm::from(partition.consensus()));
+            }
+        }
+        answers
     }
 
     /// Whether the handoff still has a partition to visit or a view change of
@@ -2007,7 +2034,7 @@ where
             self.plane
                 .metadata()
                 .applied_frontier()
-                .clear_partition_freshness();
+                .clear_partition_freshness(self.bus.monotonic_now());
         }
     }
 
@@ -2205,10 +2232,19 @@ where
             );
             return;
         }
-        if header.kind == PrimaryRebalanceKind::MetadataProbe {
+        // The shards of a node whose credit stayed out hand their partitions
+        // off, and the coordinator counts a loss as asked for only after an
+        // answer as not ready. Reopening credit out of a lapse latches
+        // `lapse_handoff_unreported` until a not-ready reply actually leaves,
+        // covering credit granted by a held probe or a dropped reply too.
+        let handing_off = if header.kind == PrimaryRebalanceKind::MetadataProbe {
             self.credit_backup_freshness(consensus, &header, now);
             self.record_partition_statuses(probe_statuses);
-        }
+            self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER)
+                || self.primary_rebalance.borrow().lapse_handoff_unreported
+        } else {
+            false
+        };
         let mut reply = header;
         if header.kind == PrimaryRebalanceKind::MetadataProbe {
             reply.commit = 0;
@@ -2227,7 +2263,8 @@ where
         reply.ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
                 && self.metadata_ready()
-                && self.accepts_primary_placement(),
+                && self.accepts_primary_placement()
+                && !handing_off,
         );
         reply.tiered_storage_ready = u8::from(
             header.kind == PrimaryRebalanceKind::MetadataProbe
@@ -2244,7 +2281,11 @@ where
                 now,
             );
             let (statuses, unsent) = self.next_reported_statuses();
-            if !self.send_rebalance(header.replica, reply, &statuses).await {
+            if self.send_rebalance(header.replica, reply, &statuses).await {
+                if handing_off && !self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER) {
+                    self.primary_rebalance.borrow_mut().lapse_handoff_unreported = false;
+                }
+            } else {
                 self.partition_status_outbox
                     .forget_unsent(&statuses, unsent);
             }
@@ -2425,7 +2466,7 @@ where
         match self.applied_probe_commit(consensus, header.view, header.commit) {
             Some(true) => {
                 self.primary_rebalance.borrow_mut().held_probe = None;
-                let _: bool = self.credit_partition_admission(consensus, now, evidence_age);
+                self.credit_backup_admission(consensus, now, evidence_age);
             }
             Some(false) => {
                 let freshness_window = self
@@ -2501,8 +2542,19 @@ where
         }
         self.primary_rebalance.borrow_mut().held_probe = None;
         if applied == Some(true) && !expired {
-            let _: bool =
-                self.credit_partition_admission(consensus, now, probe.evidence_age_at(now));
+            self.credit_backup_admission(consensus, now, probe.evidence_age_at(now));
+        }
+    }
+
+    fn credit_backup_admission(
+        &self,
+        consensus: &VsrConsensus<B>,
+        now: Instant,
+        evidence_age: Duration,
+    ) {
+        let lapsed = self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER);
+        if self.credit_partition_admission(consensus, now, evidence_age) && lapsed {
+            self.primary_rebalance.borrow_mut().lapse_handoff_unreported = true;
         }
     }
 

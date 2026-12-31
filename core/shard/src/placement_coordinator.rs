@@ -815,7 +815,7 @@ mod tests {
         }
         assert_eq!(proposed_floors(&inbox), []);
 
-        frontier.finish_storage_verification();
+        frontier.finish_storage_verification(shard.bus.monotonic_now());
         shard.tick_placement_coordinator();
         confirm_floors(&shard, &[(namespace, incarnation)], 0..REPLICAS);
         assert_eq!(proposed_floors(&inbox), [(namespace, incarnation)]);

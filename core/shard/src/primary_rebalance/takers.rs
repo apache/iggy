@@ -24,7 +24,9 @@
 //! that the target and a view change quorum take it, see
 //! [`HeartbeatAnswers`].
 
-use super::{HeartbeatAnswers, PROBE_TIMEOUT, PrimaryHandoff};
+use super::{
+    ADMISSION_LAPSE_HANDOFF_AFTER, HeartbeatAnswers, HeartbeatTerm, PROBE_TIMEOUT, PrimaryHandoff,
+};
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable, commit_batch};
 use consensus::{PartitionsHandle, VsrConsensus};
 use iggy_binary_protocol::{CommitReplyEntry, PrepareHeader};
@@ -45,6 +47,11 @@ pub(super) const PASS_REFUSALS: u8 = CommitReplyEntry::STORAGE_RECOVERING
     | CommitReplyEntry::ACKS_FENCED
     | CommitReplyEntry::LEAVING
     | CommitReplyEntry::COPY_UNAVAILABLE;
+
+/// The reply flags by which a node no longer votes in the view change of a
+/// partition that a pass of its primary gives away. A node that declines to
+/// lead, by `LEAVING` alone, still votes.
+pub(super) const PASS_VOTER_REFUSALS: u8 = PASS_REFUSALS & !CommitReplyEntry::LEAVING;
 
 /// The reply flags by which the target of a grant of the coordinator turns it
 /// down. Its probe judged its vote by the view it will lead, and
@@ -123,7 +130,11 @@ where
     pub(crate) fn note_heartbeats_sent(&self, node: u8, queue: &[commit_batch::QueuedCommit]) {
         let mut pass = self.primary_handoff.pass.borrow_mut();
         let mut pass_answers = match &mut *pass {
-            PrimaryHandoff::Walking { answers, .. } => Some(answers),
+            PrimaryHandoff::Walking {
+                answers,
+                answers_due_at,
+                ..
+            } => Some((answers, *answers_due_at)),
             PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. } => None,
         };
         let mut granted = self.primary_handoff.granted.borrow_mut();
@@ -135,16 +146,19 @@ where
         let Some(link) = self.bus.replica_link_epoch(node) else {
             return;
         };
+        let now = self.plane.partitions().tick_clock().now();
         // The `Commit` of a learner is no heartbeat of the group.
         for queued in queue.iter().filter(|queued| queued.member != u8::MAX) {
             let entry = &queued.entry;
             let namespace = IggyNamespace::from_raw(entry.group);
+            let term = HeartbeatTerm::from(entry);
             let heartbeat = entry.timestamp_monotonic;
-            if let Some(pass_answers) = pass_answers.as_mut() {
-                pass_answers.note_sent(namespace, entry.view, heartbeat, node, link);
+            if let Some((pass_answers, answers_due_at)) = pass_answers.as_mut() {
+                pass_answers.wait_for_answers(namespace, term, now, *answers_due_at);
+                pass_answers.note_sent(namespace, term, heartbeat, node, link);
             }
             if grants.contains_key(&namespace) {
-                answers.note_sent(namespace, entry.view, heartbeat, node, link);
+                answers.note_sent(namespace, term, heartbeat, node, link);
             }
         }
     }
@@ -156,17 +170,18 @@ where
             return;
         };
         let namespace = IggyNamespace::from_raw(entry.group);
+        let term = HeartbeatTerm::from(entry);
         let heartbeat = entry.timestamp_monotonic;
         if let PrimaryHandoff::Walking { answers, .. } =
             &mut *self.primary_handoff.pass.borrow_mut()
         {
-            answers.note_answer(namespace, node, entry.view, heartbeat, link, entry.flags);
+            answers.note_answer(namespace, node, term, heartbeat, link, entry.flags);
         }
         self.primary_handoff
             .granted
             .borrow_mut()
             .answers
-            .note_answer(namespace, node, entry.view, heartbeat, link, entry.flags);
+            .note_answer(namespace, node, term, heartbeat, link, entry.flags);
     }
 
     /// The partition `namespace` registered another life of `node`.
@@ -197,14 +212,18 @@ where
     /// `namespace` by `request` now, one bit per node: the members that
     /// [`Self::handoff_candidates`] names whose latest answer to a heartbeat
     /// sent over their current link takes this partition. A shedding pass
-    /// reads the answers of its heartbeats by [`PASS_REFUSALS`], and a grant
-    /// of the coordinator those since the capture of its move, or since it
-    /// arrived without one, as [`Self::grant_takers`] does.
+    /// reads the answers of its heartbeats as it chose the target, see
+    /// [`Self::shed_takers`], and a grant of the coordinator those since the
+    /// capture of its move, or since it arrived without one, as
+    /// [`Self::grant_takers`] does.
     ///
     /// `None` once the handoff that made `request` ended: the node recovered,
     /// or the shedding pass that made it ended, or the grant expired. Another
-    /// shard can clear the last overload before the next tick of this one
-    /// ends its pass, so the overload is read here too.
+    /// shard can clear the last overload, and shard 0 can renew the credit,
+    /// before the next tick of this one ends its pass, so the overload and the
+    /// lapse are read here too. Either keeps a handoff of the pass going, as
+    /// the pass sheds for either, but only the lapse keeps one that goes to a
+    /// member that declines.
     pub(super) fn transfer_takers(
         &self,
         consensus: &VsrConsensus<B>,
@@ -212,7 +231,7 @@ where
         request: &PreparedPrimaryTransfer,
     ) -> Option<u32> {
         match request.origin {
-            PrimaryTransferOrigin::Overload => {
+            PrimaryTransferOrigin::Overload | PrimaryTransferOrigin::AdmissionLapse => {
                 let PrimaryHandoff::Walking {
                     shedding: true,
                     handed_off,
@@ -223,10 +242,11 @@ where
                 else {
                     return None;
                 };
-                (self.node_overloaded() && handed_off.contains(&(namespace, *request))).then(|| {
-                    let link = |node| self.bus.replica_link_epoch(node);
-                    self.handoff_candidates(consensus, *leaving)
-                        & answers.takers(namespace, link, PASS_REFUSALS)
+                let forced = self.forced_handoffs.borrow().holds(namespace, request);
+                let sheds = self.partition_admission_lapsed(ADMISSION_LAPSE_HANDOFF_AFTER)
+                    || (!forced && self.node_overloaded());
+                (sheds && handed_off.contains(&(namespace, *request))).then(|| {
+                    self.shed_takers(consensus, namespace, request, forced, *leaving, answers)
                 })
             }
             PrimaryTransferOrigin::Coordinator => {
@@ -242,6 +262,34 @@ where
             // it gives the partition away without this check.
             PrimaryTransferOrigin::Shutdown => None,
         }
+    }
+
+    /// The voters other than this node that the `answers` of a shedding pass
+    /// show taking the handoff of `namespace` by `request` as the pass chose
+    /// it, one bit per node. The target takes the partition, or only votes
+    /// when the handoff is `forced`: a lapse of the credit gave it the
+    /// partition although it declines, see `forced_handoff_target`. Every
+    /// other member counts while its copy votes in the view change, see
+    /// [`PASS_VOTER_REFUSALS`].
+    fn shed_takers(
+        &self,
+        consensus: &VsrConsensus<B>,
+        namespace: IggyNamespace,
+        request: &PreparedPrimaryTransfer,
+        forced: bool,
+        leaving: u32,
+        answers: &HeartbeatAnswers,
+    ) -> u32 {
+        let link = |node| self.bus.replica_link_epoch(node);
+        let target_refusals = if forced {
+            PASS_VOTER_REFUSALS
+        } else {
+            PASS_REFUSALS
+        };
+        let target = 1_u32.checked_shl(u32::from(request.target)).unwrap_or(0);
+        let takers = (answers.takers(namespace, link, target_refusals) & target)
+            | (answers.takers(namespace, link, PASS_VOTER_REFUSALS) & !target);
+        self.handoff_candidates(consensus, leaving) & takers
     }
 
     /// The coordinator captured the commit point of the partition of

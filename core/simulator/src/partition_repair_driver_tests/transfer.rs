@@ -26,6 +26,7 @@ use iggy_binary_protocol::{
 use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
 
 use super::*;
+use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::storage::StoragePhase;
 
 const OFFSETS: [(u8, u64); 3] = [
@@ -191,6 +192,14 @@ fn reboot_and_lead(
     );
     wait_for_primary(sim, namespace, 0, head);
     assert_receiver_history(sim, namespace, expected);
+    // A node declines new primaries while its quorum credit is out, and the
+    // coordinator grants a move only to a target that its probe found ready.
+    if !partition_fresh(sim, LAGGING) {
+        assert!(
+            step_until_true(sim, SETUP_TOTAL_STEPS, |sim| partition_fresh(sim, LAGGING)),
+            "the restarted receiver never regained its quorum credit"
+        );
+    }
     grant_primary(sim, namespace, LAGGING);
     wait_for_primary(sim, namespace, LAGGING, head);
 

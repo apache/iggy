@@ -287,7 +287,8 @@ impl ClusterState {
     }
 
     /// Nodes in maintenance, leaving placement, or departing the metadata voter set take no new copies or primary duties.
-    pub(crate) fn draining_nodes(&self) -> u32 {
+    #[must_use]
+    pub fn draining_nodes(&self) -> u32 {
         self.outgoing_nodes() | self.maintained_nodes()
     }
 
