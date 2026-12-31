@@ -1667,6 +1667,10 @@ where
                     .repair_header(op)
                     .is_some_and(|held| consensus.adopted_view_committed(&held)))
     };
+    // The vote of this view marked every journaled op outside the unproven
+    // range present, fence or not, so its candidate is owed the body. The
+    // merge chose the header and checks the body against it.
+    let offered = |op| repairing_view && !consensus.view_log_unproven_range().contains(&op);
     let mut from_op = header.from_op;
     if !can_serve(from_op) {
         return None;
@@ -1702,7 +1706,7 @@ where
             },
         };
         if !fenced_serve_admits(fence_floor, op, || {
-            partition.consensus().adopted_view_vouches_for(&held)
+            offered(op) || partition.consensus().adopted_view_vouches_for(&held)
         }) {
             break;
         }
@@ -1710,11 +1714,7 @@ where
         if response_bytes > 0 && response_bytes + size > REPAIR_BYTES_MAX {
             break;
         }
-        if live
-            && !partition
-                .consensus()
-                .replication_window_takes(target, response_bytes, size)
-        {
+        if live && !consensus.replication_window_takes(target, response_bytes, size) {
             break;
         }
         response_bytes += size;

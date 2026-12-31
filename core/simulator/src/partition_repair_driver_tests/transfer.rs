@@ -738,3 +738,156 @@ fn given_a_spill_waiting_for_sync_when_the_view_changes_should_drop_the_stale_co
     assert!(installed.view > old.view);
     assert_eq!(installed.donor, NEW_PRIMARY);
 }
+
+/// The candidate of a view must get every op that a vote for that view marks
+/// as present.
+///
+/// Replica 2 loses power and with it ops 4 to 7, consumer offsets that
+/// replicas 0 and 1 then checkpoint. It returns fenced into view 0, takes op 8
+/// above its gap and asks for a state transfer. Replicas 0 and 1 lose power
+/// before op 8 is on their disks. Every vote of the next view is untrusted,
+/// and replica 2 offers op 8 in its own. Ordered links, as TCP delivers, and
+/// one tick is 10 ms.
+#[test]
+fn given_a_fenced_copy_that_offers_an_op_in_its_vote_when_the_candidate_repairs_should_send_it() {
+    /// From the restart of replica 2 to the send that only it keeps: after it
+    /// returns to view 0 and before its transfer request.
+    const RESTART_TO_SEND_TICKS: usize = 104;
+    const SETTLE_TICKS: usize = 2_500;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (mut sim, client) = replicated_checkpointing_cluster(0x5EED_1632, namespace);
+    for index in 0..3 {
+        send_one(
+            &mut sim,
+            &client,
+            namespace,
+            Bytes::from(format!("synced-{index}")),
+            None,
+        );
+    }
+    step_ticks(&mut sim, 20);
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
+    for consumer in 0..4 {
+        let request =
+            client.store_consumer_offset(namespace, KIND_CONSUMER, consumer, 0, AckLevel::Quorum);
+        let reply = tests::submit_and_wait_for_reply(&mut sim, CLIENT_ID, 0, request);
+        assert_eq!(
+            reply.header().status,
+            0,
+            "consumer offset {consumer} must commit"
+        );
+    }
+    step_ticks(&mut sim, 90);
+    sim.replica_crash(LAGGING);
+    step_ticks(&mut sim, 80);
+    sim.replica_restart(LAGGING);
+    step_ticks(&mut sim, RESTART_TO_SEND_TICKS);
+    let acked = send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"kept-by-one"),
+        None,
+    );
+    assert!(
+        sim.partition_journaled_header(usize::from(LAGGING), namespace, acked.op)
+            .is_some(),
+        "replica 2 never took op {} above its gap",
+        acked.op
+    );
+
+    for holder in [0, 1] {
+        sim.replica_crash(holder);
+    }
+    step_ticks(&mut sim, 20);
+    sim.replica_restart(0);
+    step_ticks(&mut sim, 60);
+    sim.replica_restart(1);
+    step_ticks(&mut sim, SETTLE_TICKS);
+    let primary = (0..CLUSTER_REPLICAS).find(|&replica| {
+        sim.partition_consensus_state(usize::from(replica), namespace)
+            .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+    });
+    let Some(primary) = primary else {
+        panic!(
+            "no replica leads the partition: {:?}",
+            (0..CLUSTER_REPLICAS)
+                .map(|replica| group_state(&sim, replica, namespace))
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(
+        payload_at(&mut sim, primary, namespace, acked.offset).as_deref(),
+        Some(acked.payload.as_ref())
+    );
+    send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"after-the-view"),
+        None,
+    );
+}
+
+/// Three replicas on ordered links with one file-backed `replicated`
+/// partition, one evicted ring entry and a checkpoint after one idle second.
+fn replicated_checkpointing_cluster(seed: u64, namespace: IggyNamespace) -> (Simulator, SimClient) {
+    let mut config = FileBackedConfig {
+        messages_required_to_save: 1,
+        ..FileBackedConfig::default()
+    };
+    config.partition.evicted_ring_capacity = 1;
+    config.partition.checkpoint_idle_delay = IggyDuration::new(Duration::from_secs(1));
+    let mut options = cluster_network(seed, CLUSTER_REPLICAS);
+    options.ordered = true;
+    let mut sim = Simulator::with_file_backed_partitions(
+        usize::from(CLUSTER_REPLICAS),
+        1,
+        std::iter::once(CLIENT_ID),
+        options,
+        false,
+        config,
+    );
+    sim.set_partition_durability(namespace, iggy_common::Durability::Replicated);
+    sim.init_partition(namespace);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            (0..CLUSTER_REPLICAS)
+                .all(|replica| sim.offsets(usize::from(replica), namespace).is_some())
+        }),
+        "not every replica opened its partition"
+    );
+    let client = SimClient::new(CLIENT_ID);
+    sim.register_client_with_primary(&client);
+    (sim, client)
+}
+
+/// The payload of the message at `offset` that `replica` serves.
+fn payload_at(
+    sim: &mut Simulator,
+    replica: u8,
+    namespace: IggyNamespace,
+    offset: u64,
+) -> Option<Bytes> {
+    let args = PollingArgs::new(PollingStrategy::offset(offset), 1, false);
+    let poll = sim.poll_messages(
+        usize::from(replica),
+        namespace,
+        PollingConsumer::Consumer(0, 0),
+        &args,
+    );
+    let fragments = tests::complete_now(sim, poll).expect("the replica serves the poll");
+    let batch = decode_batch_slice(fragments.first()?.as_slice()).ok()?;
+    batch
+        .iter()
+        .next()
+        .map(|message| Bytes::copy_from_slice(message.payload))
+}
+
+fn step_ticks(sim: &mut Simulator, ticks: usize) {
+    for _ in 0..ticks {
+        sim.step();
+    }
+}
