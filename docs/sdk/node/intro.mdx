@@ -235,6 +235,8 @@ const offset = await client.offset.get({
 > `client.client.getMe()` and `client.client.get({ clientId })` return the consumer groups of the client in `consumerGroups`, in group id order, each with its `streamId`, `topicId` and `groupId`. `client.client.get({ clientId })` returns `null` for an id that no connected client has. The `userId` of a client info is `null` for a client that has not signed in. `0.11.0` returns no consumer groups and gives a client that has not signed in the user id 4294967295.
 >
 > `client.user.updatePermissions({ userId })` without `permissions` removes every permission of the user, as the Rust SDK does for `None`. `0.11.0` requires `permissions`.
+>
+> `client.segment.delete()` rejects a `partitionId` that is not an integer between 0 and 4294967295, with a `RangeError` naming the argument. `0.11.0` truncates a fractional id and sends `0` for `NaN`, so it deletes the segments of another partition.
 
 See the [foreign/node README](https://github.com/apache/iggy/tree/server-0.10.0/foreign/node) for the full API walkthrough.
 

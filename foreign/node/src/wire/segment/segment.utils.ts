@@ -23,6 +23,11 @@ export const serializeSegmentsParams = (
   streamId: Id, topicId: Id, partitionId: number, segmentsCount: number,
 ) => {
 
+  // `writeUInt32LE` truncates a fractional value and writes 0 for NaN, so
+  // without this the server deletes segments of a partition no caller named.
+  if (!Number.isInteger(partitionId) || partitionId < 0 || partitionId > MAX_U32)
+    throw new RangeError(`partitionId must be an integer between 0 and ${MAX_U32}`);
+
   if (!Number.isInteger(segmentsCount) || segmentsCount < 0 || segmentsCount > MAX_U32)
     throw new RangeError(`segmentsCount must be an integer between 0 and ${MAX_U32}`);
 
