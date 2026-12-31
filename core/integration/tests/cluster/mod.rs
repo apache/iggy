@@ -55,6 +55,7 @@ mod partition_primary_routing;
 mod partition_release_recovery;
 mod partition_shard_ownership;
 mod partition_state_transfer;
+mod partition_transfer_views;
 mod placement_admin;
 mod placement_operations;
 mod rack_aware_clients;

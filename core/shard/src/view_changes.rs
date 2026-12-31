@@ -437,6 +437,8 @@ where
             return;
         }
         let adopted = !actions.is_empty();
+        // Ahead of the proof below, which returns while a re-arm waits.
+        wake_transfer_rearm(partition, prior_log_view, header.replica, self.ticks());
         let transferring = partition.consensus().is_transferring();
         // Consumed only by an adoption that fences, so a transfer that aborts still
         // leaves the recovered suffix to the next one.
@@ -552,6 +554,33 @@ where
         }
         let _: bool = self.maybe_request_partition_repair(partition, peer).await;
         partition.notify_io();
+    }
+}
+
+/// Point a scheduled transfer re-arm at `primary` and make it due at `now`
+/// once the replica adopted a view newer than `prior_log_view`.
+///
+/// The backoff charged the failures of an older view's primary. The failure
+/// count stays, so a local fault such as a full disk backs off again after one
+/// attempt per view. A repeated `StartView` of the same view keeps the wait.
+fn wake_transfer_rearm<B, SB>(
+    partition: &mut IggyPartition<B, SB>,
+    prior_log_view: u32,
+    primary: u8,
+    now: u64,
+) where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    if partition.consensus().log_view() <= prior_log_view {
+        return;
+    }
+    if let Some(rearm) = &mut partition.transfer_rearm {
+        if rearm.peer != primary {
+            rearm.peer = primary;
+            rearm.priority = false;
+        }
+        rearm.retry_at = rearm.retry_at.min(now);
     }
 }
 
