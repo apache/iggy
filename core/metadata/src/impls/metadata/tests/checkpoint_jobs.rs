@@ -123,7 +123,8 @@ async fn given_unverified_storage_when_the_wal_fills_should_publish_no_checkpoin
     ));
 
     consensus.settle_view_log_proof();
-    md.applied_frontier().finish_storage_verification();
+    md.applied_frontier()
+        .finish_storage_verification(std::time::Instant::now());
     commit_on_primary(&md, JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2).await;
     await_jobs(&jobs).await;
     let checkpoint_op = coordinator.superblock_checkpoint_op.get();

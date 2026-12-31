@@ -32,6 +32,7 @@ use tempfile::TempDir;
 
 mod activation;
 mod cancel_after_stop;
+mod maintenance_refusal;
 mod maintenance_window;
 
 const SOURCE: Digest = TARGET;

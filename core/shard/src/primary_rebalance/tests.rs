@@ -31,7 +31,7 @@ use crate::{
 };
 use consensus::{
     BootstrapPhase, ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
-    PlaneKind, ReplicaSet, Sequencer as _, StateTransferStage, TimeoutManager,
+    PlaneKind, ReplicaSet, Sequencer as _, StateTransferStage, Status, TimeoutManager,
 };
 use iggy_binary_protocol::{
     CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, Operation,
@@ -90,6 +90,17 @@ pub struct RecordingBus {
     disconnected: Cell<bool>,
     /// A mask of the nodes whose link is down.
     links_down: Cell<u32>,
+    /// The epoch of the link to each node, see [`Self::restart_link`].
+    link_epochs: RefCell<[u32; 32]>,
+}
+
+impl RecordingBus {
+    /// The link to `node` closes and comes back as the next epoch, with no
+    /// look at it while it was down, as when the node restarts between two
+    /// ticks.
+    pub fn restart_link(&self, node: u8) {
+        self.link_epochs.borrow_mut()[usize::from(node)] += 1;
+    }
 }
 
 #[expect(
@@ -133,6 +144,11 @@ impl MessageBus for RecordingBus {
 
     fn replica_is_up(&self, replica: u8) -> bool {
         self.links_down.get() & (1 << replica) == 0
+    }
+
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.replica_is_up(replica)
+            .then(|| self.link_epochs.borrow()[usize::from(replica)])
     }
 }
 
@@ -246,6 +262,16 @@ fn owner_of<SB: SuperblockStore>(
     let (senders, mut inboxes, _reply_inboxes) = shard_mesh_channels(1, 1, 1);
     shard.attach_senders(senders);
     (shard, inboxes[0].take().unwrap())
+}
+
+/// A fresh quorum of the metadata group credits the partition admission of
+/// `shard` now, so that its partitions serve requests and take primaries.
+pub fn credit_admission<SB: SuperblockStore>(shard: &TestShard<SB>) {
+    let _: bool = shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .credit_partition_freshness(shard.bus.monotonic_now(), Duration::ZERO);
 }
 
 /// The coordinator hears that the partition of `plan` is in `view`.

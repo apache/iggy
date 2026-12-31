@@ -32,6 +32,8 @@ use crate::state_machine::{CommandKind, MachineCommand};
 type Published = BTreeMap<PositionHolder, GeoPosition>;
 
 const CONSUMER: u32 = 900_000;
+/// Above every group id here, so the metadata proves each missing group deleted.
+const NEXT_GROUP_ID: u64 = 8;
 const DELETED_GROUP: GeoPosition = GeoPosition {
     reset: 1,
     value: PositionValue::Deleted,
@@ -91,7 +93,7 @@ impl Table {
     }
 
     fn fold(&mut self) {
-        let notes = self.partition.geo_notes(&[]);
+        let notes = self.partition.geo_notes(&[], NEXT_GROUP_ID);
         self.note(&notes);
     }
 
@@ -162,7 +164,7 @@ fn given_a_table_full_of_deleted_offsets_when_a_new_consumer_stores_should_make_
     assert_eq!(table.holders(), GEO_POSITIONS_PER_KIND_MAX);
     table.commit(CONSUMER, Some(3));
     assert_eq!(
-        table.partition.geo_notes(&[]),
+        table.partition.geo_notes(&[], NEXT_GROUP_ID),
         [],
         "a full table takes no fold of a new holder"
     );
@@ -276,7 +278,7 @@ fn given_a_dropped_consumer_when_it_stores_again_should_win_over_the_end_that_a_
     // Before adopting the peer's ended position into `forgotten`, a returning
     // consumer waits for `geo_returns` to commit the peer's reset first.
     table.commit(CONSUMER, Some(5));
-    let mut notes = table.partition.geo_notes(&[]);
+    let mut notes = table.partition.geo_notes(&[], NEXT_GROUP_ID);
 
     let returns = table.partition.geo_returns(&mut notes, &[&view]);
 
@@ -353,7 +355,7 @@ fn given_a_consumer_dropped_since_the_peer_was_heard_when_it_stores_again_should
     // While the local forgotten record still holds reset 1, the returning
     // consumer lifts directly from it without waiting for a peer reset.
     table.commit(CONSUMER, Some(5));
-    let mut notes = table.partition.geo_notes(&[]);
+    let mut notes = table.partition.geo_notes(&[], NEXT_GROUP_ID);
     let returns = table.partition.geo_returns(&mut notes, &[&view]);
     assert_eq!(returns, []);
     assert_eq!(notes.len(), 1);
@@ -369,7 +371,7 @@ fn given_a_consumer_dropped_since_the_peer_was_heard_when_it_stores_again_should
         },
     );
     let higher_view = table.view(&peer_higher);
-    let mut notes_higher = table.partition.geo_notes(&[]);
+    let mut notes_higher = table.partition.geo_notes(&[], NEXT_GROUP_ID);
     let returns_higher = table
         .partition
         .geo_returns(&mut notes_higher, &[&higher_view]);
@@ -433,7 +435,7 @@ fn given_a_returning_consumer_whose_reset_was_adopted_when_making_room_should_no
     let mut peer = table.published();
     let _: Option<GeoPosition> = peer.insert(returning.clone(), DELETED_OFFSET);
     table.commit(0, Some(5));
-    let mut notes = table.partition.geo_notes(&[]);
+    let mut notes = table.partition.geo_notes(&[], NEXT_GROUP_ID);
     let returns = table
         .partition
         .geo_returns(&mut notes, &[&table.view(&peer)]);
@@ -587,7 +589,7 @@ fn given_full_forgotten_records_when_a_consumer_returns_should_take_the_peer_res
     let holder = PositionHolder::Consumer(CONSUMER);
     let view = table.view(&Published::from([(holder.clone(), DELETED_OFFSET)]));
     table.commit(CONSUMER, Some(5));
-    let mut notes = table.partition.geo_notes(&[]);
+    let mut notes = table.partition.geo_notes(&[], NEXT_GROUP_ID);
     let returns = table.partition.geo_returns(&mut notes, &[&view]);
     table.apply(ADOPT_GEO_POSITIONS, &encode_returns(&returns));
     table.fold();

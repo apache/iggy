@@ -318,6 +318,7 @@ impl TryFrom<&WireClusterAction> for ExpectedChange {
             },
             WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }

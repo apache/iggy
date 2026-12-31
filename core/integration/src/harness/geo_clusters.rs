@@ -1192,6 +1192,7 @@ pub struct BucketMirror {
     stop: Arc<AtomicBool>,
     passes: Arc<AtomicUsize>,
     copies: Arc<Mutex<Vec<MirrorCopy>>>,
+    held: Arc<Mutex<Vec<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1216,10 +1217,12 @@ impl BucketMirror {
         })?;
         let stop = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(Mutex::new(Vec::new()));
+        let held = Arc::new(Mutex::new(Vec::new()));
         let mut mirror_step = MirrorStep {
             bucket: bucket.to_owned(),
             mirror: path.to_owned(),
             copies: Arc::clone(&copies),
+            held: Arc::clone(&held),
             seen: HashMap::new(),
             directories: HashSet::new(),
         };
@@ -1241,8 +1244,29 @@ impl BucketMirror {
             stop,
             passes,
             copies,
+            held,
             thread: Some(thread),
         })
+    }
+
+    /// Stop taking the changes of each file whose path under the bucket
+    /// contains `part`, from the next pass on: the mirror keeps the copy it
+    /// holds of the file, or holds none, until [`Self::release`] names
+    /// `part`.
+    pub fn hold(&self, part: impl Into<String>) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(part.into());
+    }
+
+    /// Take the changes of the files that [`Self::hold`] held with `part`
+    /// again, unless another part holds them.
+    pub fn release(&self, part: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|held| held != part);
     }
 
     /// The directory the reading cluster takes for its peer's bucket.
@@ -1303,6 +1327,8 @@ struct MirrorStep {
     bucket: PathBuf,
     mirror: PathBuf,
     copies: Arc<Mutex<Vec<MirrorCopy>>>,
+    /// See [`BucketMirror::hold`].
+    held: Arc<Mutex<Vec<String>>>,
     /// Each file copied, by its path under the bucket, with the inode, the
     /// length and the modification time it had.
     seen: HashMap<PathBuf, (u64, u64, SystemTime)>,
@@ -1314,6 +1340,11 @@ impl MirrorStep {
     /// Copy what changed and remove what left. A file that changes or goes
     /// while it is copied is taken again by the next pass.
     fn run(&mut self) {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut present = HashSet::new();
         let mut pending = vec![PathBuf::new()];
         while let Some(directory) = pending.pop() {
@@ -1329,15 +1360,18 @@ impl MirrorStep {
                     Ok(kind) if kind.is_dir() => pending.push(relative),
                     Ok(kind) if kind.is_file() => {
                         present.insert(relative.clone());
-                        self.copy_if_changed(&relative);
+                        if !is_held(&held, &relative) {
+                            self.copy_if_changed(&relative);
+                        }
                     }
                     _ => {}
                 }
             }
         }
+        // A held copy stays as it is, also once its file left the bucket.
         let mirror = &self.mirror;
         self.seen.retain(|relative, _| {
-            present.contains(relative) || {
+            present.contains(relative) || is_held(&held, relative) || {
                 let _ = fs::remove_file(mirror.join(relative));
                 false
             }
@@ -1386,6 +1420,13 @@ impl MirrorStep {
                 path: target,
             });
     }
+}
+
+/// Whether one of the parts of `held`, see [`BucketMirror::hold`], holds the
+/// file at `relative` under the bucket.
+fn is_held(held: &[String], relative: &Path) -> bool {
+    let path = relative.to_string_lossy();
+    held.iter().any(|part| path.contains(part.as_str()))
 }
 
 fn lock(events: &Mutex<Vec<BucketEvent>>) -> MutexGuard<'_, Vec<BucketEvent>> {
@@ -1483,6 +1524,44 @@ mod tests {
             .put(KEY, PutBody::from_bytes(body), &PutOptions::default())
             .await
             .expect("put the object");
+    }
+
+    #[test]
+    fn given_a_held_file_when_it_leaves_the_bucket_should_keep_its_copy_until_released() {
+        let bucket = tempfile::tempdir().expect("a directory for the bucket");
+        let mirror = tempfile::tempdir().expect("a directory for the mirror");
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let mut step = MirrorStep {
+            bucket: bucket.path().to_owned(),
+            mirror: mirror.path().to_owned(),
+            copies: Arc::new(Mutex::new(Vec::new())),
+            held: Arc::clone(&held),
+            seen: HashMap::new(),
+            directories: HashSet::new(),
+        };
+        let source = bucket.path().join("meta/7/manifest.bin");
+        let copy = mirror.path().join("meta/7/manifest.bin");
+        fs::create_dir_all(source.parent().expect("a parent")).expect("create the directory");
+        fs::write(&source, b"frozen").expect("write the file");
+        step.run();
+        assert_eq!(fs::read(&copy).expect("the copy"), b"frozen");
+
+        held.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push("meta/7/".to_owned());
+        fs::remove_file(&source).expect("remove the file");
+        step.run();
+
+        assert_eq!(
+            fs::read(&copy).expect("the held copy stays"),
+            b"frozen",
+            "the mirror keeps the state that the test froze"
+        );
+
+        held.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        step.run();
+
+        assert!(!copy.exists(), "a released copy follows the bucket again");
     }
 
     #[test]

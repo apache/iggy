@@ -568,7 +568,7 @@ impl ClusterState {
 
     /// The metadata group committed its cut and its target has not confirmed,
     /// so no other membership change applies.
-    fn metadata_sealed(&self) -> bool {
+    pub(crate) fn metadata_sealed(&self) -> bool {
         self.metadata_transition()
             .is_some_and(|record| matches!(record.phase, BootstrapPhase::Cut { .. }))
     }
@@ -613,6 +613,7 @@ impl ClusterState {
         let applied = match &request.action {
             WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -766,6 +767,7 @@ impl ClusterState {
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -1532,6 +1534,7 @@ impl ClusterState {
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -1540,6 +1543,27 @@ impl ClusterState {
             | WireClusterAction::OpenImport { .. }
             | WireClusterAction::ImportCatalog(_)
             | WireClusterAction::ActivateRelease { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Refuse a maintenance window on a voter of the next group of the open
+    /// metadata voter change. The cut probe counts no node in a window, but a
+    /// window opened after that probe lets a voter stop that the next group
+    /// needs, and once the cut commits the change cannot be cancelled.
+    pub(crate) fn admit_maintenance(
+        &self,
+        request: &ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        let WireClusterAction::MaintainNode { node } = request.action else {
+            return Ok(());
+        };
+        let next_group = self.metadata_transition().map(|open| &open.target.members);
+        if request.expected_revision == self.revision
+            && !self.has_request(request.request_id)
+            && next_group.is_some_and(|members| members.contains(&node))
+        {
+            return Err(IggyError::ClusterOperationActive);
         }
         Ok(())
     }
@@ -2187,6 +2211,12 @@ impl MetadataTransitionRecord {
         node_mask(&self.target.members) & !node_mask(&self.source.members)
     }
 
+    /// Bit `n` for each node the source holds and the target does not.
+    #[must_use]
+    pub fn removed_nodes(&self) -> u32 {
+        node_mask(&self.source.members) & !node_mask(&self.target.members)
+    }
+
     /// The disk the target binds to `node`.
     #[must_use]
     pub fn target_incarnation(&self, node: u8) -> Option<StorageIncarnation> {
@@ -2635,6 +2665,20 @@ impl StateHandler for ReportClusterTransitionRequest {
                     .cluster
                     .expire_migration(self, &context, timestamp.as_micros())
             }
+            Self::RetentionStart {
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+                ..
+            } => state.record_retention_start(
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+            ),
             Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
             | Self::MigrationProducerState { .. } => {

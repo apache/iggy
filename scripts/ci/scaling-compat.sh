@@ -650,12 +650,16 @@ for edge in 4 11 12 13 14 15 16; do
   fi
   select_build NEW candidate
   restart=$(catalog_test "EDGE_${edge}_CANDIDATE_RESTART_EVIDENCE")
-  candidate_case "Edge.$edge to wire 33 edge.18 stopped restart" "$restart" ignored evidence
+  candidate_case "Edge.$edge to wire 35 edge.20 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
 use_pair edge10 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
+use_pair edge9 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 candidate
+candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 select_build OLD edge16 22
 select_build NEW 28
 candidate_case 'Edge.16 wire 22 to edge.17 wire 28 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
@@ -671,8 +675,8 @@ build_rolling_pair
 candidate_case 'Isolated two-build rolling restart and rollback' 'cluster::rolling::given_two_compatible_test_builds_when_rolling_every_order_should_preserve_each_ledger' ignored evidence
 wait_for_cases
 
-if [[ $evidence_cases != 27 ]]; then
-  echo "Incomplete upgrade evidence: $evidence_cases of 27 cases passed" >&2
+if [[ $evidence_cases != 29 ]]; then
+  echo "Incomplete upgrade evidence: $evidence_cases of 29 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (27 exact test executions including ten stopped builds restarting on wire 23, published edge.16 restarting on wire 28, seven restarting on the candidate and separate release chains to wire 23 and the candidate).'
+report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, published edge.16 restarting on wire 28, nine restarting on the candidate and separate release chains to wire 23 and the candidate).'

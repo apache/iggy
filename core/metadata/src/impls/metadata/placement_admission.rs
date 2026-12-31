@@ -15,8 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{IggyMetadata, StreamsFrontend, resolve_acting_user_id, validate_partitions_limit};
-use crate::impls::placement::PlacementCounts;
+use super::{
+    IggyMetadata, StreamsFrontend, resolve_acting_user_id, static_roster_mask,
+    validate_partitions_limit,
+};
+use crate::impls::placement::{PlacementCounts, PlacementState};
 use crate::placement_plan::PlacementContext;
 use crate::stm::StateMachine;
 use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
@@ -27,6 +30,7 @@ use consensus::{
 };
 use iggy_binary_protocol::primitives::cluster::{CLUSTER_NODE_SLOTS, WireReachability};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
 use iggy_binary_protocol::{
@@ -117,16 +121,161 @@ where
             Error = iggy_common::IggyError,
         >,
 {
+    /// Refuses a move or a placement change while the pipeline may hold an
+    /// uncommitted op that changes a partition's members. A retention start
+    /// changes none, and the apply refuses one that a committed move made
+    /// stale, so it holds back no move.
     pub(super) fn check_pending_placement_changes(&self) -> Result<(), IggyError> {
         let consensus = self
             .consensus
             .as_ref()
             .ok_or(IggyError::TransientNotAccepted)?;
-        if has_pending(consensus, changes_placement)? {
+        let placement = self.placement.borrow();
+        if has_pending(consensus, |header| {
+            changes_placement(header) && !is_retention_start(header, &placement)
+        })? {
             Err(IggyError::TransientNotAccepted)
         } else {
             Ok(())
         }
+    }
+
+    pub(super) fn check_pending_membership_changes(&self) -> Result<(), IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        if has_pending(consensus, changes_membership)? {
+            Err(IggyError::TransientNotAccepted)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether a cluster change waits in the metadata pipeline uncommitted,
+    /// or this primary cannot tell. Such a change may have been admitted
+    /// before `refuse_during_origin_recovery` began to refuse it.
+    #[must_use]
+    pub fn has_pending_cluster_change(&self) -> bool {
+        self.consensus.as_ref().is_some_and(|consensus| {
+            has_pending(consensus, |header| {
+                matches!(
+                    header.operation,
+                    Operation::ManageClusterResolved | Operation::ReportClusterTransition
+                )
+            })
+            .unwrap_or(true)
+        })
+    }
+
+    /// Name in a cancel of a placement the metadata voter change that the
+    /// placement started, so that both stop in one step, see
+    /// [`crate::stm::cluster::ClusterState::placement_voter_change_to_cancel`].
+    /// A first cancel waits while a cluster transition report is uncommitted:
+    /// the step that starts the change or confirms it would commit right
+    /// before the cancel, which was decided on the state before that step.
+    pub(super) fn redirect_placement_cancel(
+        &self,
+        request: &mut ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        let (redirect, races) = self.mux_stm.streams().read(|inner| {
+            (
+                inner.cluster.placement_voter_change_to_cancel(request),
+                inner.cluster.placement_cancel_races_voter_change(request),
+            )
+        });
+        if races {
+            let consensus = self
+                .consensus
+                .as_ref()
+                .ok_or(IggyError::TransientNotAccepted)?;
+            if has_pending(consensus, |header| {
+                header.operation == Operation::ReportClusterTransition
+            })? {
+                return Err(IggyError::TransientNotAccepted);
+            }
+        }
+        if let Some(operation_id) = redirect {
+            request.action = WireClusterAction::CancelOperation { operation_id };
+        }
+        Ok(())
+    }
+
+    /// Whether `request` would be refused by
+    /// [`Self::refuse_during_origin_recovery`], without emitting a warning.
+    #[must_use]
+    pub fn is_refused_during_origin_recovery(&self, request: &ManageClusterRequest) -> bool {
+        let changes_cluster = matches!(
+            request.action,
+            WireClusterAction::EvacuateNode { .. }
+                | WireClusterAction::RedistributeNodes { .. }
+                | WireClusterAction::ReplaceNode { .. }
+                | WireClusterAction::MaintainNode { .. }
+                | WireClusterAction::PromoteMetadataVoters(_)
+                | WireClusterAction::RemoveMetadataVoter { .. }
+        );
+        if !changes_cluster || !self.applied_frontier.origin_recovery_pending() {
+            return false;
+        }
+        let own = self.consensus.as_ref().map(|consensus| {
+            let roster = self
+                .static_roster
+                .get()
+                .unwrap_or_else(|| consensus.replica_count());
+            (consensus.node_id(), static_roster_mask(roster))
+        });
+        let admitted = self.mux_stm.streams().read(|inner| {
+            inner.cluster.has_request(request.request_id)
+                || own.is_some_and(|(own, static_roster)| {
+                    inner.cluster.admits_during_origin_recovery(
+                        &request.action,
+                        own,
+                        static_roster,
+                        inner,
+                    )
+                })
+        });
+        !admitted
+    }
+
+    /// Refuse a new placement operation or metadata voter change while the
+    /// geo topics of a lost cluster wait for their recovery, as
+    /// [`crate::AppliedFrontier::origin_recovery_pending`] records it. Only the
+    /// store claimer runs that recovery, and only while it leads the
+    /// metadata, so such a change can stop it for good, or leave a restored
+    /// topic too few nodes to place it on. A primary that is not the claimer
+    /// still admits what
+    /// [`crate::stm::cluster::ClusterState::admits_during_origin_recovery`]
+    /// lets through, so a lost claimer can be replaced and the lead can move
+    /// to the claimer.
+    ///
+    /// # Errors
+    /// [`IggyError::ClusterOriginRecoveryPending`] for a refused change.
+    pub fn refuse_during_origin_recovery(
+        &self,
+        request: &ManageClusterRequest,
+    ) -> Result<(), IggyError> {
+        if !self.is_refused_during_origin_recovery(request) {
+            return Ok(());
+        }
+        warn!(
+            request_id = request.request_id,
+            "Refusing cluster change {} while geo topics of a lost cluster wait for their recovery from the store",
+            request.request_id
+        );
+        Err(IggyError::ClusterOriginRecoveryPending)
+    }
+
+    /// Whether the pipeline may hold an uncommitted op that changes a
+    /// partition's members or a cluster transition report, such as a
+    /// retention start that retracts a voter's report. A proposal that
+    /// depends on the applied state of those must wait, since those ops
+    /// apply before it. `true` also when the pipeline cannot be read.
+    #[must_use]
+    pub fn placement_change_pending(&self) -> bool {
+        self.consensus
+            .as_ref()
+            .is_none_or(|consensus| has_pending(consensus, changes_placement).unwrap_or(true))
     }
 
     /// Merge locally published normal views without treating missing reports as
@@ -219,6 +368,7 @@ where
         eligible: &[bool],
         after: Option<IggyNamespace>,
         inflight: &MovesInflight,
+        receivable: Option<&[bool]>,
     ) -> Option<PartitionPrimaryTransfer> {
         self.placement.borrow_mut().primary_rebalance_candidate(
             self.mux_stm.streams(),
@@ -226,6 +376,7 @@ where
             eligible,
             after,
             inflight,
+            receivable,
         )
     }
 
@@ -662,8 +813,9 @@ where
                         | Operation::ShadowTopic
                 )
         })?;
-        // An imported topic reserves partitions under ManageClusterResolved. Other
-        // cluster changes still block placement until the roster is committed.
+        // An imported topic reserves partitions under ManageClusterResolved, and
+        // a retention start reserves none. Other cluster changes still block
+        // placement until the roster is committed.
         if headers
             .iter()
             .any(|header| changes_membership(header) && !self.placement.borrow().contains(header))
@@ -688,6 +840,12 @@ pub(super) const fn changes_placement(header: &PrepareHeader) -> bool {
                 | Operation::DeleteTopic
                 | Operation::DeletePartitions
         )
+}
+
+/// Whether `header` is a retention start: the only cluster transition report
+/// the primary takes a placement reservation for.
+fn is_retention_start(header: &PrepareHeader, placement: &PlacementState) -> bool {
+    header.operation == Operation::ReportClusterTransition && placement.contains(header)
 }
 
 const fn changes_membership(header: &PrepareHeader) -> bool {
