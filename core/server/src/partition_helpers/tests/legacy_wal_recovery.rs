@@ -979,6 +979,60 @@ pub(super) fn store_offset_body() -> Vec<u8> {
 }
 
 #[compio::test]
+async fn given_a_superblock_ahead_of_the_wal_when_replaying_an_offset_should_survive_two_restarts()
+{
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Persisted,
+        preallocate_segments: Some(false),
+        ..Default::default()
+    };
+    let wal = Box::pin(fresh_wal(&config, 1, runtime)).await;
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let send = send_prepare(&config, 1, 0, 0);
+    let offset = control_prepare(
+        &config,
+        2,
+        Operation::StoreConsumerOffset,
+        send.header().checksum,
+        &store_offset_body(),
+    );
+    journal.append(send.into_frozen()).await.unwrap();
+    write_receipt_checkpoint(&wal, &config, NAMESPACE, 1, 1);
+    journal.checkpoint(1).await.unwrap();
+    journal.append(offset.into_frozen()).await.unwrap();
+    assert_eq!(journal.segment_tail().unwrap().next_offset, 1);
+    drop(journal);
+
+    let directory = config.get_partition_path(1, 1, 0);
+    let (store, _) = open_partition_superblock(&directory, solo_identity(), 0)
+        .await
+        .unwrap();
+    let state = VsrState {
+        offset_frontier: 2,
+        ..reserved_solo_state(2)
+    };
+    store.write(&state.to_bytes()).await.unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let loaded = Box::pin(load_solo(&config, runtime)).await.unwrap();
+        assert_eq!(loaded.offset_frontier(), 2);
+        assert_eq!(loaded.consensus().commit_min(), 2);
+        assert!(loaded.consumer_offsets.borrow().contains_key(&1));
+        assert!(!loaded.needs_persistence_checkpoint());
+    }
+    let journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(journal.head(), 2);
+}
+
+#[compio::test]
 async fn given_a_full_checkpoint_with_a_retained_offset_when_reopening_should_keep_the_wal() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);

@@ -736,7 +736,7 @@ where
                 || !self.materialization_overtook_checkpoint(through_op))
             && !self.checkpoint_waits_for_advances()
             && persistence.needs_checkpoint()
-            && through_op > persistence.checkpoint_op()
+            && self.has_uncheckpointed_commits()
             && through_op <= persistence.head())
         .then_some(through_op)
     }

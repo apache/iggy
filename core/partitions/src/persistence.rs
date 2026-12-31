@@ -857,6 +857,7 @@ enum Mutation<S: DurableStorage> {
 #[derive(Clone, Copy)]
 struct SegmentCheckpoint {
     position: Option<SegmentPosition>,
+    tail_next_offset: Option<u64>,
     full: bool,
     reserved: bool,
 }
@@ -1275,6 +1276,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get().position
     }
 
+    /// The written message cursor, also available while the writer owns the WAL.
+    pub(crate) const fn segment_tail_next_offset(&self) -> Option<u64> {
+        self.segment_checkpoint.get().tail_next_offset
+    }
+
     /// The append cursor of a WAL opened for recovery, before its writer starts.
     pub(crate) fn recovered_segment_tail(&self) -> Option<SegmentPosition> {
         self.journal.borrow().as_ref()?.data.segment_tail()
@@ -1296,9 +1302,10 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get().reserved
     }
 
-    const fn checkpoint_cursor(journal: &PartitionPrepareJournal<S>) -> SegmentCheckpoint {
+    fn checkpoint_cursor(journal: &PartitionPrepareJournal<S>) -> SegmentCheckpoint {
         SegmentCheckpoint {
             position: journal.segment_checkpoint(),
+            tail_next_offset: journal.segment_tail().map(|tail| tail.next_offset),
             full: journal.segment_checkpoint_is_full(),
             reserved: journal.segment_checkpoint_is_reserved(),
         }
