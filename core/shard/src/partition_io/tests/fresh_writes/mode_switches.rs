@@ -1223,7 +1223,10 @@ async fn assert_replacement_answers_a_send_held_for_the_backlog(places_batches: 
             until(&owner, |owner| takes_whole_sends(owner, namespace())).await;
         }
         let first = submit_send(&owner, 1, 100);
-        until(&owner, |owner| committed_end(owner) == 1).await;
+        until(&owner, |owner| {
+            committed_end(owner) == 1 && !first.is_empty()
+        })
+        .await;
         assert_eq!(status(&first), 0);
         owner.request_rewrite_segments(namespace(), staged_revision(&owner));
         let backlog = |owner: &IoTestShard| {
