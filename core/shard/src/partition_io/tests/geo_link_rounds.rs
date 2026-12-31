@@ -558,7 +558,7 @@ async fn given_storage_under_verification_when_a_round_ends_should_answer_not_re
         "the replica may hold what the cluster lost"
     );
 
-    frontier.finish_storage_verification();
+    frontier.finish_storage_verification(owner.bus.monotonic_now());
     run_round(&owner).await;
 
     assert_eq!(answered_partitions(&board), [0]);
