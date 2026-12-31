@@ -422,19 +422,7 @@ Revision 33 branches from revision 32 and includes its changes. It orders the se
 
 Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-33) with the revision 33 build. **Perform the restart manually** from 0.10.1-edge.17 on revision 27, 28, 30, 31 or 32, from a 0.10.1-edge.16 development build on revisions 23 through 29 or from a revision 20, 21 or 22 cluster already at activation level 2. The catalog has no step for those sources. From a build without the geo position changes of edge.17 revision 28, which includes every 0.10.1-edge.16 build and edge.17 revisions 27, 30 and 31, also follow the geo peer and rollback rules of the [revision 28 upgrade](#upgrade-from-replica-wire-revision-27-to-28), because revision 33 publishes forgotten positions and marks offset prepares too. From a 0.10.1-edge.16 build or earlier, also follow the backup and rollback rules of the [revision 27 upgrade](#upgrade-from-replica-wire-revision-26-to-27), because revision 33 seals message batches too.
 
-At activation level 1, the `iggy-upgrade` catalog lists direct coordinated restart paths to 0.10.1-edge.18 on revision 33 from these builds.
-
-| Source version | Replica wire revision | Maximum client protocol |
-| --- | --- | --- |
-| 0.10.1-edge.4 | 17 | 0.12.5 |
-| 0.10.1-edge.11 | 18 | 0.12.5 |
-| 0.10.1-edge.12 | 18 | 0.12.6 |
-| 0.10.1-edge.13 | 19 | 0.12.6 |
-| 0.10.1-edge.14 | 20 | 0.12.7 |
-| 0.10.1-edge.15 | 21 | 0.12.7 |
-| 0.10.1-edge.16 | 22 | 0.12.7 |
-
-The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
+From 0.10.1-edge.19, the `iggy-upgrade` catalog qualifies the direct coordinated restarts from published builds through 0.10.1-edge.16 to [revision 34](#upgrade-from-replica-wire-revision-33-to-34) instead of revision 33.
 
 ## Upgrade from replica wire revision 33 to 34
 
