@@ -23,7 +23,7 @@ use configs::http::HttpConfig;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-use super::attempt::LoginAttempt;
+use super::attempt::{LoginAttempt, SessionId};
 use super::claims::ClaimPolicy;
 use super::provider::Provider;
 use crate::external_auth::get_http_client;
@@ -68,8 +68,9 @@ pub(super) enum StepCookie<'a> {
     /// attempt has a cookie of its own, so sign-ins in several tabs do not
     /// replace or clear those of the others.
     Login(&'a str),
-    /// Holds the Iggy token until the UI collects it.
-    Session,
+    /// Holds the Iggy token of one finished sign-in until the UI collects it.
+    /// Each has a cookie of its own for the same reason.
+    Session(&'a SessionId),
 }
 
 impl OidcLogin {
@@ -160,7 +161,7 @@ impl OidcLogin {
         let prefix = if self.secure_cookies { "__Host-" } else { "" };
         match cookie {
             StepCookie::Login(state) => format!("{prefix}iggy_oidc_login_{state}"),
-            StepCookie::Session => format!("{prefix}iggy_oidc_session"),
+            StepCookie::Session(id) => format!("{prefix}iggy_oidc_session_{id}"),
         }
     }
 
@@ -184,7 +185,7 @@ impl StepCookie<'_> {
     const fn route(self) -> &'static str {
         match self {
             Self::Login(_) => OIDC_CALLBACK_PATH,
-            Self::Session => OIDC_SESSION_PATH,
+            Self::Session(_) => OIDC_SESSION_PATH,
         }
     }
 
@@ -193,14 +194,14 @@ impl StepCookie<'_> {
     const fn same_site(self) -> &'static str {
         match self {
             Self::Login(_) => "Lax",
-            Self::Session => "Strict",
+            Self::Session(_) => "Strict",
         }
     }
 
     const fn max_age_secs(self) -> u32 {
         match self {
             Self::Login(_) => LOGIN_COOKIE_MAX_AGE_SECS,
-            Self::Session => SESSION_COOKIE_MAX_AGE_SECS,
+            Self::Session(_) => SESSION_COOKIE_MAX_AGE_SECS,
         }
     }
 }
@@ -261,6 +262,10 @@ pub(in crate::http) mod tests {
                 .expect("the section is enabled")
         }
 
+        fn session_id() -> SessionId {
+            "abcdefgh12345678".parse().expect("a session ID")
+        }
+
         fn cookies(values: &[&'static str]) -> HeaderMap {
             values
                 .iter()
@@ -287,8 +292,8 @@ pub(in crate::http) mod tests {
                 "__Host-iggy_oidc_login_state=value; Path=/; Max-Age=600; HttpOnly; SameSite=Lax; Secure"
             );
             assert_eq!(
-                oidc.clear_cookie(StepCookie::Session),
-                "__Host-iggy_oidc_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
+                oidc.clear_cookie(StepCookie::Session(&session_id())),
+                "__Host-iggy_oidc_session_abcdefgh12345678=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
             );
         }
 
@@ -300,28 +305,39 @@ pub(in crate::http) mod tests {
                 "iggy_oidc_login_state=value; Path=/auth/callback; Max-Age=600; HttpOnly; SameSite=Lax"
             );
             assert_eq!(
-                oidc.set_cookie(StepCookie::Session, "value"),
-                "iggy_oidc_session=value; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"
+                oidc.set_cookie(StepCookie::Session(&session_id()), "value"),
+                "iggy_oidc_session_abcdefgh12345678=value; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"
             );
         }
 
         #[test]
         fn given_several_cookies_when_reading_one_should_match_its_whole_name() {
             let headers = cookies(&[
-                "a=1; iggy_oidc_session_old=no",
-                "iggy_oidc_session=yes; b=2",
+                "a=1; iggy_oidc_session_abcdefgh=no",
+                "iggy_oidc_session_abcdefgh12345678=yes; b=2",
             ]);
             let oidc = login_at("http://localhost:3000");
-            assert_eq!(oidc.cookie(&headers, StepCookie::Session), Some("yes"));
+            assert_eq!(
+                oidc.cookie(&headers, StepCookie::Session(&session_id())),
+                Some("yes")
+            );
             assert_eq!(oidc.cookie(&headers, StepCookie::Login("state")), None);
-            assert_eq!(oidc.cookie(&HeaderMap::new(), StepCookie::Session), None);
+            assert_eq!(
+                oidc.cookie(&HeaderMap::new(), StepCookie::Session(&session_id())),
+                None
+            );
         }
 
         #[test]
         fn given_https_when_reading_a_cookie_without_the_host_prefix_should_ignore_it() {
-            let headers = cookies(&["iggy_oidc_session=planted; iggy_oidc_login_state=planted"]);
+            let headers = cookies(&[
+                "iggy_oidc_session_abcdefgh12345678=planted; iggy_oidc_login_state=planted",
+            ]);
             let oidc = oidc_login();
-            assert_eq!(oidc.cookie(&headers, StepCookie::Session), None);
+            assert_eq!(
+                oidc.cookie(&headers, StepCookie::Session(&session_id())),
+                None
+            );
             assert_eq!(oidc.cookie(&headers, StepCookie::Login("state")), None);
         }
     }

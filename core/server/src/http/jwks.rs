@@ -197,7 +197,35 @@ impl JwksClient {
         if let Some(key) = self.cache.get(&cache_key) {
             return Ok(key.clone());
         }
-        compio::time::timeout(limit, self.fetch_key(&cache_key, jwks_url))
+        self.fetch_key_within(limit, &cache_key, jwks_url).await
+    }
+
+    /// The key for `{issuer, kid}` when the one from [`Self::get_key`] does not
+    /// fit a signature, because an issuer can replace a key and keep its `kid`.
+    /// Skips the cache, but keeps to the same limits: within
+    /// [`JWKS_REFRESH_MIN_INTERVAL`] of the last fetch it returns the key of
+    /// that fetch, which can be the same one.
+    pub async fn reread_key(
+        &self,
+        issuer: &str,
+        jwks_url: &str,
+        kid: &str,
+    ) -> Result<DecodingKey, IggyError> {
+        let cache_key = CacheKey {
+            issuer: issuer.to_string(),
+            kid: kid.to_string(),
+        };
+        self.fetch_key_within(LOOKUP_TIMEOUT, &cache_key, jwks_url)
+            .await
+    }
+
+    async fn fetch_key_within(
+        &self,
+        limit: Duration,
+        cache_key: &CacheKey,
+        jwks_url: &str,
+    ) -> Result<DecodingKey, IggyError> {
+        compio::time::timeout(limit, self.fetch_key(cache_key, jwks_url))
             .await
             .unwrap_or_else(|_| Err(IggyError::CannotFetchJwks("timed out".to_owned())))
     }
@@ -222,24 +250,21 @@ impl JwksClient {
         drop(guard_entry);
         let mut last_fetch = guard.lock().await;
 
-        // A prior holder of the guard may have populated our kid while we waited.
-        if let Some(key) = self.cache.get(cache_key) {
-            return Ok(key.clone());
-        }
-
         // Inside the refresh window the key set of a fetch that succeeded still
-        // stands, so a miss here means the kid is genuinely absent: reject
-        // without touching the network. One per-issuer timestamp both
-        // negative-caches unknown kids and rate-limits outbound fetches, with no
-        // attacker-keyed state.
+        // stands, also when a prior holder of the guard made it while we waited.
+        // A miss here means the kid is genuinely absent: reject without touching
+        // the network. One per-issuer timestamp both negative-caches unknown
+        // kids and rate-limits outbound fetches, with no attacker-keyed state.
         if let Some(fetch) = *last_fetch
             && fetch.started_at.elapsed() < JWKS_REFRESH_MIN_INTERVAL
         {
-            return Err(if fetch.succeeded {
-                IggyError::InvalidAccessToken
+            return if fetch.succeeded {
+                self.cached_key(cache_key)
             } else {
-                IggyError::CannotFetchJwks("the last fetch did not succeed".to_owned())
-            });
+                Err(IggyError::CannotFetchJwks(
+                    "the last fetch did not succeed".to_owned(),
+                ))
+            };
         }
 
         // Stale or first contact: fetch. Record the attempt up front so a failing
@@ -250,11 +275,20 @@ impl JwksClient {
         });
         self.refresh_keys(issuer, jwks_url).await?;
         fetch.succeeded = true;
+        self.cached_key(cache_key)
+    }
 
+    fn cached_key(&self, cache_key: &CacheKey) -> Result<DecodingKey, IggyError> {
         self.cache
             .get(cache_key)
             .map(|entry| entry.clone())
             .ok_or(IggyError::InvalidAccessToken)
+    }
+
+    /// Let the next miss of every issuer fetch again.
+    #[cfg(test)]
+    pub fn end_refresh_window(&self) {
+        self.refresh_guards.clear();
     }
 
     async fn refresh_keys(&self, issuer: &str, jwks_url: &str) -> Result<(), IggyError> {
@@ -320,24 +354,30 @@ impl JwksClient {
 }
 
 impl Jwk {
-    /// `None` for a key that this verifier cannot use.
+    /// `None` for a key of a type or curve that this verifier cannot use. One
+    /// that it could use but that lacks a member is an error, so the caller does
+    /// not take it for a key that the issuer removed.
     fn decoding_key(&self) -> Result<Option<DecodingKey>, IggyError> {
         match self.kty {
             JwkKeyType::Rsa => {
                 let (Some(n), Some(e)) = (&self.n, &self.e) else {
-                    return Ok(None);
+                    return Err(IggyError::CannotFetchJwks(
+                        "an RSA key lacks 'n' or 'e'".to_owned(),
+                    ));
                 };
                 DecodingKey::from_rsa_components(n, e)
                     .map(Some)
                     .map_err(|e| IggyError::CannotFetchJwks(format!("Invalid RSA key: {e}")))
             }
             JwkKeyType::Ec => {
-                let (Some(x), Some(y), Some(Ok(_))) = (
-                    &self.x,
-                    &self.y,
-                    self.crv.as_deref().map(str::parse::<EcCurve>),
-                ) else {
+                let curve = self.crv.as_deref().map(str::parse::<EcCurve>);
+                if matches!(curve, Some(Err(_))) {
                     return Ok(None);
+                }
+                let (Some(x), Some(y), Some(_)) = (&self.x, &self.y, curve) else {
+                    return Err(IggyError::CannotFetchJwks(
+                        "an EC key lacks 'crv', 'x' or 'y'".to_owned(),
+                    ));
                 };
                 DecodingKey::from_ec_components(x, y)
                     .map(Some)
@@ -509,6 +549,45 @@ mod tests {
             ]
             .map(|(issuer, kid)| (issuer.to_string(), kid.to_string()))
         );
+    }
+
+    #[test]
+    fn given_incomplete_key_when_replacing_should_refuse_the_set_unless_it_is_unsupported() {
+        let client = JwksClient::default();
+        let cache_key = CacheKey {
+            issuer: TEST_ISSUER.to_string(),
+            kid: TEST_KID.to_string(),
+        };
+        client
+            .cache
+            .insert(cache_key.clone(), create_test_decoding_key());
+        let replace_with = |key: serde_json::Value| {
+            let set = serde_json::from_value(serde_json::json!({"keys": [key]}));
+            client.replace_keys(TEST_ISSUER, set.expect("a key set"))
+        };
+        for incomplete in [
+            serde_json::json!({"kty": "RSA", "kid": TEST_KID, "e": "AQAB"}),
+            serde_json::json!({"kty": "RSA", "kid": TEST_KID, "n": "AQAB"}),
+            serde_json::json!({"kty": "EC", "kid": TEST_KID, "x": "AQAB", "y": "AQAB"}),
+            serde_json::json!({"kty": "EC", "kid": TEST_KID, "crv": "P-256", "y": "AQAB"}),
+            serde_json::json!({"kty": "EC", "kid": TEST_KID, "crv": "P-256", "x": "AQAB"}),
+        ] {
+            assert!(
+                matches!(
+                    replace_with(incomplete.clone()),
+                    Err(IggyError::CannotFetchJwks(_))
+                ),
+                "{incomplete}"
+            );
+            assert!(client.cache.contains_key(&cache_key), "{incomplete}");
+        }
+        for unsupported in [
+            serde_json::json!({"kty": "OKP", "kid": "other"}),
+            serde_json::json!({"kty": "EC", "kid": "other", "crv": "secp256k1"}),
+        ] {
+            replace_with(unsupported).expect("a key to skip");
+        }
+        assert!(client.cache.is_empty(), "the set no longer holds the key");
     }
 
     #[test]

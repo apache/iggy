@@ -109,7 +109,8 @@ impl SsoError {
                  Ask your administrator for help."
             }
             Self::UserNotAllowed => {
-                "There is no active Iggy user for your account. Ask your administrator to add one."
+                "Your account has no Iggy user that can use single sign-on. Ask your administrator \
+                 for help."
             }
             Self::ServerUnavailable => "The server cannot sign you in right now. Try again.",
             Self::Unknown => "Single sign-on failed. Try again.",

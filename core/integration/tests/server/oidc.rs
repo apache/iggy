@@ -59,7 +59,8 @@ const ACCESS_TOKEN: &str = "provider-access-token";
 const UI_SSO_PATH: &str = "/ui/auth/sso";
 /// The state of the sign-in follows.
 const LOGIN_COOKIE: &str = "iggy_oidc_login_";
-const SESSION_COOKIE: &str = "iggy_oidc_session";
+/// The ID of the finished sign-in follows.
+const SESSION_COOKIE: &str = "iggy_oidc_session_";
 const APPLY_BUDGET: Duration = Duration::from_secs(20);
 const LOG_BUDGET: Duration = Duration::from_secs(10);
 
@@ -102,6 +103,21 @@ struct PendingLogin {
     cookie: String,
     /// The query of the authorization request.
     request: HashMap<String, String>,
+}
+
+/// A finished sign-in that the UI has not collected yet.
+#[derive(Clone)]
+struct Session {
+    /// The ID in the redirect to the UI.
+    attempt: String,
+    /// The value of its cookie.
+    cookie: String,
+}
+
+impl Session {
+    fn cookie_name(&self) -> String {
+        format!("{SESSION_COOKIE}{}", self.attempt)
+    }
 }
 
 impl PendingLogin {
@@ -312,23 +328,39 @@ impl Browser {
         self.callback(server, &[login], &query).await
     }
 
+    /// The session that a successful callback leaves in the browser.
+    fn session(&self, response: &Response) -> Session {
+        let mut session = Session {
+            attempt: finished_attempt(response),
+            cookie: String::new(),
+        };
+        session.cookie = self
+            .cookie(response, &session.cookie_name())
+            .expect("a session cookie");
+        session
+    }
+
+    /// Ask for the session `attempt`. `sessions` are the ones whose cookies the
+    /// browser still has.
     async fn take_session(
         &self,
         server: SocketAddr,
-        cookie: Option<&str>,
+        sessions: &[&Session],
+        attempt: &str,
         origin: &str,
     ) -> Response {
-        let mut request = self
-            .http
-            .post(format!("http://{server}/auth/session"))
-            .header(ORIGIN, origin);
-        if let Some(cookie) = cookie {
-            request = request.header(
-                COOKIE,
-                format!("other=1; {}{SESSION_COOKIE}={cookie}", self.cookie_prefix),
-            );
-        }
-        request.send().await.unwrap()
+        let mut cookies = vec!["other=1".to_owned()];
+        cookies.extend(sessions.iter().map(|session| {
+            let name = session.cookie_name();
+            format!("{}{name}={}", self.cookie_prefix, session.cookie)
+        }));
+        self.http
+            .post(format!("http://{server}/auth/session?attempt={attempt}"))
+            .header(ORIGIN, origin)
+            .header(COOKIE, cookies.join("; "))
+            .send()
+            .await
+            .unwrap()
     }
 
     async fn get(&self, server: SocketAddr, route: &str, token: &str) -> Response {
@@ -402,6 +434,15 @@ fn location(response: &Response) -> &str {
     response.headers()[LOCATION].to_str().unwrap()
 }
 
+/// The ID that a successful callback gives the UI.
+fn finished_attempt(response: &Response) -> String {
+    let location = location(response);
+    location
+        .strip_prefix(&format!("{UI_SSO_PATH}?attempt="))
+        .unwrap_or_else(|| panic!("the sign-in ended at {location}"))
+        .to_owned()
+}
+
 fn set_cookie<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
     response
         .headers()
@@ -435,7 +476,12 @@ fn assert_refused(response: &Response, code: &str, case: &str) {
         format!("/ui/auth/sign-in?error={code}"),
         "{case}"
     );
-    assert_eq!(cookie(response, SESSION_COOKIE), None, "{case}");
+    let sets_session = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .any(|value| value.to_str().unwrap().contains(SESSION_COOKIE));
+    assert!(!sets_session, "{case}");
 }
 
 /// Neither the log nor the written config may hold a credential, or any text
@@ -522,10 +568,9 @@ async fn sign_in(provider: &FakeProvider, browser: &Browser, server: SocketAddr)
     let login = browser.start_login(server).await;
     let code = provider.grant(&login, &json!({}), Signature::Valid);
     let response = browser.finish_login(server, &login, &code).await;
-    assert_eq!(location(&response), UI_SSO_PATH);
-    let session = cookie(&response, SESSION_COOKIE).expect("a session cookie");
+    let session = browser.session(&response);
     let response = browser
-        .take_session(server, Some(&session), PUBLIC_URL)
+        .take_session(server, &[&session], &session.attempt, PUBLIC_URL)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let identity: Value = response.json().await.unwrap();
@@ -557,7 +602,7 @@ async fn given_verified_user_when_signing_in_should_hand_the_ui_a_token_without_
     let code = provider.grant(&login, &json!({}), Signature::Valid);
     let response = browser.finish_login(server, &login, &code).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location(&response), UI_SSO_PATH);
+    let session = browser.session(&response);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["referrer-policy"], "no-referrer");
     assert!(
@@ -566,20 +611,19 @@ async fn given_verified_user_when_signing_in_should_hand_the_ui_a_token_without_
             .contains("Max-Age=0"),
         "the attempt is used"
     );
-    let set_session = set_cookie(&response, SESSION_COOKIE).unwrap();
+    let set_session = set_cookie(&response, &session.cookie_name()).unwrap();
     assert!(
         set_session.ends_with("; Path=/auth/session; Max-Age=60; HttpOnly; SameSite=Strict"),
         "unexpected session cookie attributes"
     );
-    let session = cookie(&response, SESSION_COOKIE).unwrap();
 
     let response = browser
-        .take_session(server, Some(&session), PUBLIC_URL)
+        .take_session(server, &[&session], &session.attempt, PUBLIC_URL)
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert!(
-        set_cookie(&response, SESSION_COOKIE)
+        set_cookie(&response, &session.cookie_name())
             .unwrap()
             .contains("Max-Age=0")
     );
@@ -816,11 +860,12 @@ async fn given_foreign_callback_when_received_should_refuse_it_without_asking_th
     );
 
     let response = browser.finish_login(server, &login, &code).await;
-    assert_eq!(location(&response), UI_SSO_PATH, "the code was never used");
+    // The code was never used.
+    let _: String = finished_attempt(&response);
 }
 
 #[tokio::test]
-async fn given_sign_ins_in_two_tabs_when_the_older_finishes_should_leave_the_newer_alone() {
+async fn given_sign_ins_in_two_tabs_when_both_finish_first_should_give_each_its_own_session() {
     let provider = FakeProvider::start().await;
     let (_harness, server, root) = start_server(&provider).await;
     create_user(&root, USER).await;
@@ -829,15 +874,31 @@ async fn given_sign_ins_in_two_tabs_when_the_older_finishes_should_leave_the_new
     let older = browser.start_login(server).await;
     let newer = browser.start_login(server).await;
     let mut cookies = vec![&older, &newer];
+    let mut sessions = Vec::new();
     for login in [&older, &newer] {
         let code = provider.grant(login, &json!({}), Signature::Valid);
         let query = format!("code={code}&state={}", login.request["state"]);
         let response = browser.callback(server, &cookies, &query).await;
-        assert_eq!(location(&response), UI_SSO_PATH);
+        sessions.push(browser.session(&response));
         // Drop what the server cleared, as the browser does.
         cookies.retain(|login| set_cookie(&response, &login.cookie_name()).is_none());
     }
     assert!(cookies.is_empty(), "each callback clears its own cookie");
+
+    let [first, second] = &sessions[..] else {
+        panic!("two sessions");
+    };
+    // Each tab collects after both callbacks, while the browser has both cookies.
+    for (own, other) in [(first, second), (second, first)] {
+        let response = browser
+            .take_session(server, &[first, second], &own.attempt, PUBLIC_URL)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(set_cookie(&response, &own.cookie_name()).is_some());
+        assert!(set_cookie(&response, &other.cookie_name()).is_none());
+        let identity: Value = response.json().await.unwrap();
+        assert_eq!(identity["access_token"]["token"], own.cookie);
+    }
 }
 
 #[tokio::test]
@@ -850,7 +911,7 @@ async fn given_foreign_session_request_when_received_should_refuse_it() {
     let login = browser.start_login(server).await;
     let code = provider.grant(&login, &json!({}), Signature::Valid);
     let response = browser.finish_login(server, &login, &code).await;
-    let session = cookie(&response, SESSION_COOKIE).expect("a session cookie");
+    let session = browser.session(&response);
     let password_login = browser
         .post_json(
             server,
@@ -866,31 +927,44 @@ async fn given_foreign_session_request_when_received_should_refuse_it() {
     let identity: Value = password_login.json().await.unwrap();
     let password_token = identity["access_token"]["token"].as_str().unwrap();
 
+    let with_cookie = |cookie: &str| Session {
+        cookie: cookie.to_owned(),
+        ..session.clone()
+    };
+    let another = Session {
+        attempt: "abcdefgh12345678".to_owned(),
+        ..session.clone()
+    };
+    let evil = "http://evil.example.com";
+    let refused = StatusCode::UNAUTHORIZED;
     for (case, cookie, origin, status) in [
-        ("no cookie", None, PUBLIC_URL, StatusCode::UNAUTHORIZED),
-        (
-            "not a token",
-            Some("x"),
-            PUBLIC_URL,
-            StatusCode::UNAUTHORIZED,
-        ),
+        ("no cookie", None, PUBLIC_URL, refused),
+        ("another sign-in", Some(&another), PUBLIC_URL, refused),
+        ("not a token", Some(&with_cookie("x")), PUBLIC_URL, refused),
         (
             "password token",
-            Some(password_token),
+            Some(&with_cookie(password_token)),
             PUBLIC_URL,
-            StatusCode::UNAUTHORIZED,
+            refused,
         ),
         (
             "another origin",
-            Some(session.as_str()),
-            "http://evil.example.com",
+            Some(&session),
+            evil,
             StatusCode::FORBIDDEN,
         ),
-        ("the UI", Some(session.as_str()), PUBLIC_URL, StatusCode::OK),
+        ("the UI", Some(&session), PUBLIC_URL, StatusCode::OK),
     ] {
-        let response = browser.take_session(server, cookie, origin).await;
+        let cookies: Vec<&Session> = cookie.into_iter().collect();
+        let response = browser
+            .take_session(server, &cookies, &session.attempt, origin)
+            .await;
         assert_eq!(response.status(), status, "{case}");
     }
+    let response = browser
+        .take_session(server, &[&session], "", PUBLIC_URL)
+        .await;
+    assert_eq!(response.status(), refused, "no ID");
     let log = wait_for_log(&harness, &["compare the JWT keys"]).await;
     let warnings = log
         .lines()
@@ -924,7 +998,7 @@ async fn given_required_claims_when_signing_in_should_read_userinfo_only_for_mis
     };
 
     let response = finish(json!({"hd": "acme.com", "groups": ["dev", "iggy"]})).await;
-    assert_eq!(location(&response), UI_SSO_PATH);
+    let _: String = finished_attempt(&response);
     let response = finish(json!({"hd": "evil.com", "groups": ["iggy"]})).await;
     assert_refused(&response, "claim_not_allowed", "another value");
     assert_eq!(provider.calls_to("/userinfo").await, 0);
@@ -939,11 +1013,8 @@ async fn given_required_claims_when_signing_in_should_read_userinfo_only_for_mis
         )
         .await;
     let response = finish(json!({"hd": "acme.com", "email": null, "email_verified": null})).await;
-    assert_eq!(
-        location(&response),
-        UI_SSO_PATH,
-        "userinfo holds the missing claims"
-    );
+    // UserInfo holds the missing claims.
+    let _: String = finished_attempt(&response);
     let response = finish(json!({"groups": ["iggy"]})).await;
     assert_refused(&response, "claim_not_allowed", "missing in both");
     let response = finish(json!({"hd": "acme.com", "sub": "user-2"})).await;
@@ -968,15 +1039,14 @@ async fn given_https_public_url_when_signing_in_should_only_take_cookies_of_the_
     assert_refused(&planted, "login_expired", "planted login cookie");
 
     let response = browser.finish_login(server, &login, &code).await;
-    assert_eq!(location(&response), UI_SSO_PATH);
-    let session = browser
-        .cookie(&response, SESSION_COOKIE)
-        .expect("a session cookie");
+    let session = browser.session(&response);
     let planted = Browser::new()
-        .take_session(server, Some(&session), ORIGIN)
+        .take_session(server, &[&session], &session.attempt, ORIGIN)
         .await;
     assert_eq!(planted.status(), StatusCode::UNAUTHORIZED);
-    let response = browser.take_session(server, Some(&session), ORIGIN).await;
+    let response = browser
+        .take_session(server, &[&session], &session.attempt, ORIGIN)
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
 }
 
@@ -1108,7 +1178,7 @@ async fn given_disabled_section_when_requesting_the_routes_should_not_serve_them
         let response = browser.get(server, route, "").await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route}");
     }
-    let response = browser.take_session(server, None, PUBLIC_URL).await;
+    let response = browser.take_session(server, &[], "", PUBLIC_URL).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
@@ -1136,10 +1206,9 @@ async fn given_cluster_when_each_step_reaches_another_node_should_sign_in() {
         let login = browser.start_login(node(0)).await;
         let code = provider.grant(&login, &json!({}), Signature::Valid);
         let response = browser.finish_login(node(1), &login, &code).await;
-        assert_eq!(location(&response), UI_SSO_PATH);
-        let session = cookie(&response, SESSION_COOKIE).unwrap();
+        let session = browser.session(&response);
         let response = browser
-            .take_session(node(2), Some(&session), PUBLIC_URL)
+            .take_session(node(2), &[&session], &session.attempt, PUBLIC_URL)
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let identity: Value = response.json().await.unwrap();

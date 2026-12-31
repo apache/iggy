@@ -25,17 +25,21 @@ use crate::sso::SsoError;
 
 /// Where the server sends the browser after a single sign-on. The page takes
 /// the session and moves on, so the user only sees it when that fails.
+/// `attempt` says which sign-in, because other tabs can have one too.
 #[component]
-pub fn SsoSignIn() -> Element {
+pub fn SsoSignIn(attempt: String) -> Element {
     let mut session = use_session();
     let navigator = navigator();
-    let mut taken = use_resource(move || async move {
-        let identity = ApiClient::default().take_sso_session().await?;
-        // Replaces a session of another account that this browser still has.
-        let new_session = Session::from(identity);
-        new_session.persist();
-        session.set(Some(new_session));
-        Ok::<(), ApiError>(())
+    let mut taken = use_resource(move || {
+        let attempt = attempt.clone();
+        async move {
+            let identity = ApiClient::default().take_sso_session(&attempt).await?;
+            // Replaces a session of another account that this browser still has.
+            let new_session = Session::from(identity);
+            new_session.persist();
+            session.set(Some(new_session));
+            Ok::<(), ApiError>(())
+        }
     });
 
     let _: Effect = use_effect(move || {
@@ -54,13 +58,25 @@ pub fn SsoSignIn() -> Element {
         Some(Err(ApiError::Unauthorized) | Ok(())) | None => None,
         Some(Err(error)) => Some(error.to_string()),
     };
+    // `pending` alone would not render the page again when it changes.
+    let retrying = *taken.state().read() == UseResourceState::Pending;
     rsx! {
         main { class: "auth",
             if let Some(message) = failure {
                 div { class: "auth-card",
                     h1 { "Could not finish signing in" }
                     p { class: "error-box", "{message}" }
-                    button { onclick: move |_| taken.restart(), "Retry" }
+                    button {
+                        disabled: retrying,
+                        // A restart cancels the request before it. The server
+                        // may have given out the session by then.
+                        onclick: move |_| {
+                            if !taken.pending() {
+                                taken.restart();
+                            }
+                        },
+                        "Retry"
+                    }
                 }
             }
         }

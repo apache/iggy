@@ -33,6 +33,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use configs::http::HttpConfig;
 use iggy_common::IggyError;
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, Validation, decode, decode_header};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -175,22 +176,23 @@ impl Provider {
     /// document.
     pub async fn authorization_url(&self, attempt: &LoginAttempt) -> Result<String, SignInError> {
         let endpoints = self.endpoints().await?;
-        let request = client()?
-            .get(&endpoints.authorization_endpoint)
-            .and_then(|request| {
-                request.query(&[
-                    ("response_type", "code"),
-                    ("client_id", &self.client_id),
-                    ("redirect_uri", &self.redirect_uri),
-                    ("scope", &self.scope),
-                    ("state", &attempt.state),
-                    ("nonce", &attempt.nonce),
-                    ("code_challenge", &pkce_challenge(&attempt.verifier)),
-                    ("code_challenge_method", "S256"),
-                ])
-            })
-            .map_err(|error| unavailable("authorization URL", &error))?;
-        Ok(request.build().url().to_string())
+        let challenge = pkce_challenge(&attempt.verifier);
+        // Keeps a query that the endpoint already has.
+        Url::parse_with_params(
+            &endpoints.authorization_endpoint,
+            [
+                ("response_type", "code"),
+                ("client_id", &self.client_id),
+                ("redirect_uri", &self.redirect_uri),
+                ("scope", &self.scope),
+                ("state", &attempt.state),
+                ("nonce", &attempt.nonce),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+            ],
+        )
+        .map(String::from)
+        .map_err(|error| unavailable("authorization URL", &error))
     }
 
     /// Exchange `code` and return the verified claims of the user. The
@@ -351,26 +353,30 @@ impl Provider {
             warn!("single sign-on refused: the ID token names no key id");
             return Err(SignInError::InvalidIdToken);
         };
-        let key = endpoints
-            .jwks
-            .get_key(&self.issuer, &endpoints.jwks_uri, key_id)
-            .await
-            .map_err(|error| {
-                warn!(%error, key_id, "single sign-on refused: no signing key");
-                if matches!(error, IggyError::CannotFetchJwks(_)) {
-                    SignInError::ProviderUnavailable
-                } else {
-                    SignInError::InvalidIdToken
-                }
-            })?;
-
         let mut validation = Validation::new(header.alg);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.client_id]);
         validation.validate_nbf = true;
         validation.leeway = self.clock_skew_secs;
-        let claims = decode::<Claims>(id_token, &key, &validation)
+
+        let (jwks, jwks_uri) = (&endpoints.jwks, &endpoints.jwks_uri);
+        let no_key = |error: IggyError| {
+            warn!(%error, key_id, "single sign-on refused: no signing key");
+            if matches!(error, IggyError::CannotFetchJwks(_)) {
+                SignInError::ProviderUnavailable
+            } else {
+                SignInError::InvalidIdToken
+            }
+        };
+        let key = jwks.get_key(&self.issuer, jwks_uri, key_id).await;
+        let mut verified = decode::<Claims>(id_token, &key.map_err(no_key)?, &validation);
+        // The provider may have replaced the key and kept its ID.
+        if verified.as_ref().is_err_and(is_key_mismatch) {
+            let latest = jwks.reread_key(&self.issuer, jwks_uri, key_id).await;
+            verified = decode::<Claims>(id_token, &latest.map_err(no_key)?, &validation);
+        }
+        let claims = verified
             .map_err(|error| {
                 warn!(%error, "single sign-on refused: the ID token is not valid");
                 SignInError::InvalidIdToken
@@ -631,6 +637,15 @@ pub(super) fn known_error_code(code: &str) -> &'static str {
         .unwrap_or("unrecognized")
 }
 
+/// Whether another key could verify the token. A key of another type or curve
+/// than the token needs fails before the signature is compared.
+fn is_key_mismatch(error: &jsonwebtoken::errors::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidSignature | ErrorKind::InvalidKeyFormat | ErrorKind::InvalidEcdsaKey
+    )
+}
+
 /// Whether an ID token was issued to this client. A token for several
 /// audiences must say so in `azp`.
 fn is_authorized_party(claims: &Claims, client_id: &str) -> bool {
@@ -677,6 +692,8 @@ mod tests {
     use super::*;
     use configs::http::HttpOidcConfig;
     use futures::poll;
+    use jsonwebtoken::jwk::Jwk;
+    use jsonwebtoken::{EncodingKey, Header, encode};
     use message_bus::transports::tls::install_default_crypto_provider;
     use serde_json::json;
     use std::io::{Read as _, Write as _};
@@ -716,6 +733,24 @@ mod tests {
         (listener, Provider::new(&http, String::new()))
     }
 
+    /// Answer one request with each of `bodies`, in that order.
+    fn answer_with(listener: TcpListener, bodies: Vec<Value>) {
+        // Not joined, because it waits forever when no request arrives.
+        drop(thread::spawn(move || {
+            for body in bodies {
+                let (mut connection, _) = listener.accept().unwrap();
+                let _: usize = connection.read(&mut [0; 4096]).unwrap();
+                let body = body.to_string();
+                let length = body.len();
+                write!(
+                    connection,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        }));
+    }
+
     /// Refresh an old document that names the keys at `/jwks`, while the
     /// provider answers with `changes` to it. Returns the endpoints before and
     /// after.
@@ -737,18 +772,7 @@ mod tests {
         for (key, value) in changes.as_object().unwrap() {
             document[key] = value.clone();
         }
-        // Not joined, because it waits forever when no request arrives.
-        drop(thread::spawn(move || {
-            let (mut connection, _) = listener.accept().unwrap();
-            let _: usize = connection.read(&mut [0; 4096]).unwrap();
-            let body = document.to_string();
-            let length = body.len();
-            write!(
-                connection,
-                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-            )
-            .unwrap();
-        }));
+        answer_with(listener, vec![document]);
         let new = provider.endpoints().await.unwrap();
         (old, new)
     }
@@ -762,6 +786,52 @@ mod tests {
         let (previous, other_url) = refreshed_with(&json!({"jwks_uri": "http://new/jwks"})).await;
         assert_eq!(other_url.jwks_uri, "http://new/jwks");
         assert!(!Arc::ptr_eq(&previous.jwks, &other_url.jwks));
+    }
+
+    #[compio::test]
+    async fn given_replaced_key_with_the_same_id_when_verifying_should_read_the_keys_once_more() {
+        const NONCE: &str = "nonce";
+        const KEY_ID: &str = "only";
+        let signing_key =
+            EncodingKey::from_rsa_pem(include_bytes!("../../../../certs/iggy_key.pem")).unwrap();
+        let mut current =
+            serde_json::to_value(Jwk::from_encoding_key(&signing_key, Algorithm::RS256).unwrap())
+                .unwrap();
+        current["kid"] = json!(KEY_ID);
+        let mut other_modulus = current.clone();
+        let modulus = current["n"].as_str().unwrap();
+        other_modulus["n"] = json!(format!("{}AAAA{}", &modulus[..4], &modulus[8..]));
+        let other_type =
+            json!({"kty": "EC", "kid": KEY_ID, "crv": "P-256", "x": "AQAB", "y": "AQAB"});
+        let keys = |key: &Value| json!({"keys": [key]});
+
+        for (case, replaced) in [("modulus", other_modulus), ("type", other_type)] {
+            let (listener, mut provider) = silent_provider();
+            provider.client_id = "iggy".to_owned();
+            let issuer = provider.issuer.clone();
+            let endpoints = endpoints(&json!({"jwks_uri": format!("{issuer}/jwks")}));
+            let expiry = jsonwebtoken::get_current_timestamp() + 60;
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some(KEY_ID.to_owned());
+            let id_token = encode(
+                &header,
+                &json!({"iss": issuer, "aud": "iggy", "sub": "1", "exp": expiry, "nonce": NONCE}),
+                &signing_key,
+            )
+            .unwrap();
+            answer_with(listener, vec![keys(&replaced), keys(&current)]);
+            let verify = || provider.verify_id_token(&endpoints, &id_token, NONCE);
+
+            // The keys were read a moment ago, so they are not read again yet.
+            for _ in 0..2 {
+                assert_eq!(verify().await, Err(SignInError::InvalidIdToken), "{case}");
+            }
+            endpoints.jwks.end_refresh_window();
+            // The second one would wait for an answer if it read them again.
+            for _ in 0..2 {
+                assert!(verify().await.is_ok(), "{case}");
+            }
+        }
     }
 
     #[compio::test]

@@ -22,9 +22,9 @@
 //! 1. [`start_login`] stores a [`LoginAttempt`] in a cookie of its own and
 //!    redirects to the provider.
 //! 2. [`finish_login`] takes the code, verifies the user and stores an Iggy
-//!    token in a second cookie.
+//!    token in a second cookie, which also belongs to this sign-in alone.
 //! 3. [`take_session`] hands that token to the UI, so it never appears in a
-//!    URL.
+//!    URL. The URL only holds the ID that names the cookie.
 //!
 //! All state between the steps is in the cookies, so any node of a cluster
 //! that shares a JWT key can serve any step.
@@ -50,7 +50,7 @@ use send_wrapper::SendWrapper;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
-use self::attempt::{LoginAttempt, SignInError};
+use self::attempt::{LoginAttempt, SessionId, SignInError};
 use self::login::{OidcLogin, StepCookie};
 use self::provider::known_error_code;
 use crate::external_auth::{AccountRejection, WarnThrottle, resolve_username, warn_due};
@@ -75,6 +75,12 @@ pub(in crate::http) struct CallbackQuery {
     state: Option<String>,
     code: Option<SecretString>,
     error: Option<String>,
+}
+
+/// The query of the session request.
+#[derive(Deserialize)]
+pub(in crate::http) struct SessionQuery {
+    attempt: String,
 }
 
 /// `GET /auth/login`: send the browser to the provider.
@@ -109,21 +115,28 @@ pub(in crate::http) async fn finish_login(
     };
     let used_attempt = oidc.clear_cookie(StepCookie::Login(&attempt.state));
     match SendWrapper::new(sign_in(&oidc, &state, &attempt, callback)).await {
-        Ok(token) => see_other(
-            UI_SSO_PATH,
-            [used_attempt, oidc.set_cookie(StepCookie::Session, &token)],
-        ),
+        Ok(token) => {
+            let session_id = SessionId::random();
+            see_other(
+                &format!("{UI_SSO_PATH}?attempt={session_id}"),
+                [
+                    used_attempt,
+                    oidc.set_cookie(StepCookie::Session(&session_id), &token),
+                ],
+            )
+        }
         Err(error) => sign_in_failed(error, [used_attempt]),
     }
 }
 
-/// `POST /auth/session`: give the UI the token of the sign-in that just
-/// finished, in the shape of `POST /users/login`, and clear its cookie.
+/// `POST /auth/session`: give the UI the token of the sign-in that `attempt`
+/// names, in the shape of `POST /users/login`, and clear its cookie.
 /// Answers 401 without one, which is not logged, because anyone can ask.
 pub(in crate::http) async fn take_session(
     State(state): State<HttpState>,
     Extension(oidc): Extension<Arc<OidcLogin>>,
     headers: HeaderMap,
+    query: Result<Query<SessionQuery>, QueryRejection>,
 ) -> Response {
     // SameSite keeps the cookie off cross-site requests, but not off those of
     // a sibling subdomain.
@@ -134,10 +147,16 @@ pub(in crate::http) async fn take_session(
         debug!("refusing a single sign-on session to another origin");
         return refusal(StatusCode::FORBIDDEN, &IggyError::Unauthorized);
     }
-    let Some(token) = oidc.cookie(&headers, StepCookie::Session) else {
+    let session_id = query
+        .ok()
+        .and_then(|Query(session)| session.attempt.parse::<SessionId>().ok());
+    let Some((session_id, token)) = session_id.and_then(|session_id| {
+        let token = oidc.cookie(&headers, StepCookie::Session(&session_id))?;
+        Some((session_id, token))
+    }) else {
         return refusal(StatusCode::UNAUTHORIZED, &IggyError::Unauthenticated);
     };
-    let used_session = oidc.clear_cookie(StepCookie::Session);
+    let used_session = oidc.clear_cookie(StepCookie::Session(&session_id));
     let response = match state.jwt.decode_sso(token) {
         Ok((user_id, expiry)) => Json(IdentityInfo {
             user_id,

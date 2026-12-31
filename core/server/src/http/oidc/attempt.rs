@@ -18,6 +18,9 @@
 //! One sign-in: the random values that tie its steps together, and the reasons
 //! to refuse it.
 
+use std::fmt;
+use std::str::FromStr;
+
 use server_common::crypto;
 use thiserror::Error;
 
@@ -26,12 +29,23 @@ use thiserror::Error;
 /// 7636 allows.
 const RANDOM_LEN: usize = 43;
 
+const SESSION_ID_LEN: usize = 16;
+
 /// The values that tie a callback to the browser that started the sign-in.
 pub(super) struct LoginAttempt {
     pub state: String,
     pub nonce: String,
     pub verifier: String,
 }
+
+/// Names the cookie of a finished sign-in in the redirect to the UI. It is no
+/// secret: it only has to differ between the sign-ins of one browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionId(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("not the ID of a finished sign-in")]
+pub(super) struct InvalidSessionId;
 
 /// Why a sign-in failed. The UI gets the code, and the log has the details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -62,11 +76,10 @@ pub(super) enum SignInError {
 
 impl LoginAttempt {
     pub fn random() -> Self {
-        let random = || crypto::generate_secret(RANDOM_LEN..RANDOM_LEN + 1);
         Self {
-            state: random(),
-            nonce: random(),
-            verifier: random(),
+            state: random(RANDOM_LEN),
+            nonce: random(RANDOM_LEN),
+            verifier: random(RANDOM_LEN),
         }
     }
 
@@ -77,16 +90,35 @@ impl LoginAttempt {
 
     /// The attempt that [`Self::to_cookie`] wrote to the cookie for `state`.
     pub fn from_cookie(state: &str, value: &str) -> Option<Self> {
-        let random = |part: &str| {
-            (part.len() == RANDOM_LEN && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-                .then(|| part.to_owned())
-        };
+        let part = |part: &str| is_random(part, RANDOM_LEN).then(|| part.to_owned());
         let (nonce, verifier) = value.split_once('.')?;
         Some(Self {
-            state: random(state)?,
-            nonce: random(nonce)?,
-            verifier: random(verifier)?,
+            state: part(state)?,
+            nonce: part(nonce)?,
+            verifier: part(verifier)?,
         })
+    }
+}
+
+impl SessionId {
+    pub fn random() -> Self {
+        Self(random(SESSION_ID_LEN))
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SessionId {
+    type Err = InvalidSessionId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        is_random(text, SESSION_ID_LEN)
+            .then(|| Self(text.to_owned()))
+            .ok_or(InvalidSessionId)
     }
 }
 
@@ -109,6 +141,15 @@ impl SignInError {
     }
 }
 
+fn random(length: usize) -> String {
+    crypto::generate_secret(length..length + 1)
+}
+
+/// Whether [`random`] can have made `text`.
+fn is_random(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +164,17 @@ mod tests {
         assert_eq!(read.state, attempt.state);
         assert_eq!(read.nonce, attempt.nonce);
         assert_eq!(read.verifier, attempt.verifier);
+    }
+
+    #[test]
+    fn given_session_id_when_parsing_should_only_take_one_that_it_can_make() {
+        let id = SessionId::random();
+        assert_ne!(id, SessionId::random());
+        assert_eq!(id.to_string().parse(), Ok(id));
+        // It comes from the query and ends up in a `Set-Cookie` header.
+        for text in ["", "a", "aaaaaaaaaaaaaaa;", "aaaaaaaaaaaaaaaaa"] {
+            assert_eq!(text.parse::<SessionId>(), Err(InvalidSessionId), "{text:?}");
+        }
     }
 
     #[test]

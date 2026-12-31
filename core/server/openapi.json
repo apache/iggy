@@ -2028,14 +2028,14 @@
             "description": "A page of the web UI, for a success and for a failure.",
             "headers": {
               "Location": {
-                "description": "`/ui/auth/sso` after a success, or `/ui/auth/sign-in?error=<code>`.",
+                "description": "`/ui/auth/sso?attempt=<id>` after a success, or `/ui/auth/sign-in?error=<code>`.",
                 "schema": {
                   "type": "string",
                   "format": "uri-reference"
                 }
               },
               "Set-Cookie": {
-                "description": "After a success, the access token for `/auth/session`, for 60 seconds. The login cookie is cleared, unless the callback does not belong to it.",
+                "description": "After a success, the access token for `/auth/session`, for 60 seconds, in a cookie whose name ends with the `attempt` of the `Location`. The login cookie is cleared, unless the callback does not belong to it.",
                 "schema": {
                   "type": "string"
                 }
@@ -2052,7 +2052,18 @@
         "tags": [
           "Users"
         ],
-        "description": "Registered only when `http.oidc.enabled` is true. Takes no bearer credential and no body. The caller proves itself with the cookie of `/auth/callback`, whose name depends on the scheme of `http.oidc.public_url`. The token cannot be refreshed.",
+        "description": "Registered only when `http.oidc.enabled` is true. Takes no bearer credential and no body. The caller proves itself with the cookie of `/auth/callback`, whose name depends on `attempt` and on the scheme of `http.oidc.public_url`. The token cannot be refreshed.",
+        "parameters": [
+          {
+            "name": "attempt",
+            "in": "query",
+            "required": true,
+            "description": "The `attempt` from the redirect of `/auth/callback`. It names the cookie and is no secret.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "security": [
           {
             "ssoSessionHttps": []
@@ -2087,7 +2098,7 @@
             }
           },
           "401": {
-            "description": "The cookie is missing or expired, or this node cannot verify its token.",
+            "description": "`attempt` or its cookie is missing, the cookie expired, or this node cannot verify its token.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5054,14 +5065,14 @@
       "ssoSessionHttps": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "__Host-iggy_oidc_session",
-        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` uses HTTPS."
+        "name": "__Host-iggy_oidc_session_{attempt}",
+        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` uses HTTPS. `{attempt}` stands for the `attempt` parameter."
       },
       "ssoSessionHttp": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "iggy_oidc_session",
-        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` is plain HTTP."
+        "name": "iggy_oidc_session_{attempt}",
+        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` is plain HTTP. `{attempt}` stands for the `attempt` parameter."
       }
     },
     "parameters": {

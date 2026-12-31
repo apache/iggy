@@ -130,6 +130,8 @@ Mount it, and point the server at the file:
 ```yaml
 server:
   env:
+    - name: IGGY_HTTP_WEB_UI
+      value: "true"
     - name: IGGY_ENV_PATH
       value: /etc/iggy/oidc/oidc.env
   extraVolumes:
@@ -151,8 +153,8 @@ If your other nodes use `required_claims`, leave single sign-on off on this node
 | Route | Purpose |
 | --- | --- |
 | `GET /auth/login` | Stores a login attempt in a cookie and redirects to the provider. |
-| `GET /auth/callback` | Verifies the user, stores the access token in a cookie for 60 seconds and redirects to `/ui/auth/sso`, a page of the Web UI that collects it. |
-| `POST /auth/session` | Returns the access token to the Web UI, in the shape of `POST /users/login`, and clears the cookie. Answers 401 without that cookie, and 403 to a page of another origin. |
+| `GET /auth/callback` | Verifies the user, stores the access token in a cookie for 60 seconds and redirects to `/ui/auth/sso?attempt=<id>`, a page of the Web UI that collects it. The ID names the cookie, so sign-ins in several tabs do not mix. |
+| `POST /auth/session?attempt=<id>` | Returns the access token of that sign-in to the Web UI, in the shape of `POST /users/login`, and clears its cookie. Answers 401 without that cookie, and 403 to a page of another origin. |
 
 The cookies are `HttpOnly`. When `public_url` uses `https`, they are also `Secure` and have the `__Host-` prefix, so no other subdomain can set them. A sign-in must start at `public_url`, because the browser returns the login cookie only to the host that set it. `/ui/config.json` gives the full login URL.
 

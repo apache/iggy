@@ -98,8 +98,8 @@ mod route {
         #[redirect("/", || Route::SignIn { error: None })]
         #[route("/auth/sign-in?:error")]
         SignIn { error: Option<SsoError> },
-        #[route("/auth/sso")]
-        SsoSignIn {},
+        #[route("/auth/sso?:attempt")]
+        SsoSignIn { attempt: String },
         #[route("/auth/logout")]
         SignOut {},
         #[layout(DashboardLayout)]
@@ -234,7 +234,16 @@ mod tests {
 
     #[test]
     fn given_redirects_of_a_single_sign_on_when_routing_should_reach_their_pages() {
-        assert_eq!("/auth/sso".parse::<Route>().ok(), Some(Route::SsoSignIn {}));
+        // Without an ID the server finds no session, and the page says so.
+        for (link, attempt) in [("/auth/sso?attempt=a1", "a1"), ("/auth/sso", "")] {
+            assert_eq!(
+                link.parse::<Route>().ok(),
+                Some(Route::SsoSignIn {
+                    attempt: attempt.to_owned()
+                }),
+                "{link}"
+            );
+        }
         for (link, error) in [
             ("/auth/sign-in", None),
             (
