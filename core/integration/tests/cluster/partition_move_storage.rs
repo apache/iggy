@@ -1067,6 +1067,14 @@ async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
+#[ignore = "requires wire 22 edge.16 and wire 28 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 28))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
 #[ignore = "requires wire 17 edge.4 and wire 34 edge.19 server builds"]
 async fn given_edge_4_wire_17_when_restarting_on_edge_19_wire_34_should_reopen_all_three_disks() {
     restart_three_voter_cluster(true, Some((4, 34))).await;
@@ -1121,14 +1129,6 @@ async fn given_edge_16_wire_22_when_restarting_on_edge_19_wire_34_should_reopen_
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-#[serial_test::parallel]
-#[ignore = "requires wire 22 edge.16 and wire 28 edge.17 server builds"]
-async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((16, 28))).await;
-}
-
-#[cfg(target_os = "linux")]
 struct RestartBuild {
     wire: u32,
     executable: blake3::Hash,
@@ -1167,7 +1167,8 @@ impl RestartBuild {
                 match edge {
                     11 => 0x3005,
                     12 | 13 => 0x3006,
-                    14..=17 | 19 => 0x3007,
+                    14..=17 => 0x3007,
+                    19 => 0x3008,
                     _ => panic!("unexpected server release {release}"),
                 }
             );

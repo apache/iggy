@@ -1265,6 +1265,7 @@ pub(in crate::http) mod tests {
                         | PartitionRead::ConsumerOffset { .. }
                         | PartitionRead::ConsumerOffsetsOnPrimary { .. }
                         | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+                        | PartitionRead::EndOnPrimary { .. }
                         | PartitionRead::GroupOffsetState { .. }
                         | PartitionRead::ResolveSegmentDeleteOffset { .. }
                         | PartitionRead::Uncommitted => {
@@ -1815,6 +1816,40 @@ pub(in crate::http) mod tests {
             body, expected,
             "{uri} must refuse the old data without retrying an admitted read"
         );
+    }
+
+    /// The answer of an owner that holds no message to the partition read
+    /// that `uri` sends.
+    fn empty_read_reply(uri: &str, read: &PartitionRead) -> PartitionReadReply {
+        match read {
+            PartitionRead::UnboundPollOnPrimary { metadata, .. } => PartitionReadReply::Poll {
+                context: metadata.context(0),
+                empty_permit: None,
+                fragments: Vec::new().into(),
+                current_offset: 0,
+                encryptor: None,
+                next_offset: None,
+            },
+            PartitionRead::ConsumerOffsetOnPrimary { .. } => PartitionReadReply::ConsumerOffset {
+                stored: Some(0),
+                current_offset: 0,
+            },
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                panic!("{uri} sent an unexpected partition read")
+            }
+        }
     }
 
     /// The account of [`create_reader_request`], the first one after root.

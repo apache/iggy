@@ -54,6 +54,7 @@ impl PartitionRead {
                 | Self::UnboundPollOnPrimary { .. }
                 | Self::ConsumerOffsetOnPrimary { .. }
                 | Self::ExternalGroupOffsetOnPrimary { .. }
+                | Self::EndOnPrimary { .. }
                 | Self::ResolveSegmentDeleteOffset { .. }
         )
     }
@@ -75,6 +76,7 @@ impl PartitionRead {
             | Self::ConsumerOffsetOnPrimary { .. }
             | Self::ConsumerOffsetsOnPrimary { .. }
             | Self::ExternalGroupOffsetOnPrimary { .. }
+            | Self::EndOnPrimary { .. }
             | Self::GroupOffsetState { .. }
             | Self::ResolveSegmentDeleteOffset { .. }
             | Self::Uncommitted => None,
@@ -90,6 +92,7 @@ impl PartitionRead {
             | Self::ConsumerOffsetOnPrimary { .. }
             | Self::ConsumerOffsetsOnPrimary { .. }
             | Self::ExternalGroupOffsetOnPrimary { .. }
+            | Self::EndOnPrimary { .. }
             | Self::PollOnPrimary { .. }
             | Self::UnboundPollOnPrimary { .. }
             | Self::Poll { .. } => true,
@@ -864,6 +867,7 @@ where
                 | PartitionReadReply::Poll { .. }
                 | PartitionReadReply::ConsumerOffset { .. }
                 | PartitionReadReply::ConsumerOffsets(_)
+                | PartitionReadReply::End { .. }
                 | PartitionReadReply::GroupOffsetState { .. }
                 | PartitionReadReply::SegmentDeleteOffset { .. }
                 | PartitionReadReply::Uncommitted { .. }

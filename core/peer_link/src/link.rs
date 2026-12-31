@@ -23,14 +23,17 @@ use crate::session::{Bound, PeerSession, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::TlsContext;
 use crate::wire::request_frame;
+use bytes::BytesMut;
 use futures::future::join_all;
 use futures::lock::Mutex;
 use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
-    GET_PARTITION_ROUTE_CODE,
+    CREATE_CONSUMER_GROUP_CODE, FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, operation_for_code};
+use iggy_binary_protocol::requests::consumer_groups::CreateLinkGroupRequest;
+use iggy_binary_protocol::requests::consumer_offsets::StoreLinkOffsetRequest;
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesTarget;
 use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
 use iggy_binary_protocol::requests::system::get_cluster_metadata::GetClusterMetadataRequest;
@@ -38,7 +41,7 @@ use iggy_binary_protocol::responses::messages::partition_route::{
     PartitionEpochRouteResponse, PartitionRouteResponse,
 };
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
-use iggy_binary_protocol::version::ROUTES_BY_EPOCH;
+use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, ROUTES_BY_EPOCH};
 use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode, WireError};
 use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
@@ -180,8 +183,42 @@ pub struct PartitionTarget {
     /// The partition history the request is for. `None` takes the history
     /// the partition has now.
     pub incarnation: Option<u64>,
-    /// The consumer group owner generation, zero without a group.
-    pub owner_generation: u64,
+    /// What the request names in its owner generation.
+    pub generation: TargetGeneration,
+}
+
+/// The generation that a partition request names in the owner generation
+/// of its header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TargetGeneration {
+    /// None: the field is zero.
+    #[default]
+    None,
+    /// The owner generation of a consumer group.
+    Owner(u64),
+    /// The link generation that a store of an external group's offset
+    /// names. It goes out only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, and as zero to an earlier one,
+    /// which refuses such a store unless the field is zero.
+    Link(u64),
+}
+
+impl TargetGeneration {
+    /// The owner generation that the request carries to a node bound at
+    /// `protocol`.
+    const fn at(self, protocol: u32) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Owner(generation) => generation,
+            Self::Link(generation) => {
+                if reads_link_fields(protocol) {
+                    generation
+                } else {
+                    0
+                }
+            }
+        }
+    }
 }
 
 impl PeerLink {
@@ -500,6 +537,24 @@ impl PeerLink {
         self.cluster_exchange(code, request, 0).await.map(drop)
     }
 
+    /// [`Self::send`] of the `CreateConsumerGroup` of this cluster's link
+    /// group. The revision of the topic goes only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later. An earlier node would commit
+    /// the op with the revision unchecked, and a later build that replays it
+    /// from the log checks it, so a topic replaced in between would lose
+    /// the group on replay and shift the ids of the groups after it.
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    pub async fn create_link_group(
+        &self,
+        request: &CreateLinkGroupRequest,
+    ) -> Result<(), LinkError> {
+        self.cluster_exchange(CREATE_CONSUMER_GROUP_CODE, &LinkGroupBody(request), 0)
+            .await
+            .map(drop)
+    }
+
     /// Sends the request of command `code` to the primary of a partition and
     /// decodes the reply as `S`.
     ///
@@ -532,6 +587,24 @@ impl PeerLink {
         request: &R,
     ) -> Result<(), LinkError> {
         self.partition_exchange(code, target, request)
+            .await
+            .map(drop)
+    }
+
+    /// [`Self::send_partition`] of the `StoreConsumerOffset` of a shadow
+    /// partition's position in this cluster's link group. The revision of
+    /// the shadow partition goes only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, as the link generation in
+    /// `target` does. An earlier node gets the store alone.
+    ///
+    /// # Errors
+    /// As [`Self::call_partition`].
+    pub async fn store_link_offset(
+        &self,
+        target: &PartitionTarget,
+        request: &StoreLinkOffsetRequest,
+    ) -> Result<(), LinkError> {
+        self.partition_exchange(STORE_CONSUMER_OFFSET_CODE, target, &LinkStoreBody(request))
             .await
             .map(drop)
     }
@@ -805,6 +878,52 @@ impl FetchGroup {
     }
 }
 
+/// Whether a node bound at `protocol` reads what [`LINK_GENERATION_PROTOCOL`]
+/// added for the link of a peer cluster.
+const fn reads_link_fields(protocol: u32) -> bool {
+    protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL
+}
+
+/// The body of a request, which can depend on the client protocol that the
+/// node taking it negotiated.
+trait RequestBody {
+    /// The frame of the request to a node bound at `protocol`, with room for
+    /// the header.
+    fn frame(&self, protocol: u32) -> BytesMut;
+}
+
+impl<R: WireEncode> RequestBody for R {
+    fn frame(&self, _protocol: u32) -> BytesMut {
+        request_frame(self)
+    }
+}
+
+/// The body of [`PeerLink::create_link_group`].
+struct LinkGroupBody<'a>(&'a CreateLinkGroupRequest);
+
+impl RequestBody for LinkGroupBody<'_> {
+    fn frame(&self, protocol: u32) -> BytesMut {
+        if reads_link_fields(protocol) {
+            request_frame(self.0)
+        } else {
+            request_frame(&self.0.group)
+        }
+    }
+}
+
+/// The body of [`PeerLink::store_link_offset`].
+struct LinkStoreBody<'a>(&'a StoreLinkOffsetRequest);
+
+impl RequestBody for LinkStoreBody<'_> {
+    fn frame(&self, protocol: u32) -> BytesMut {
+        if reads_link_fields(protocol) {
+            request_frame(self.0)
+        } else {
+            request_frame(&self.0.store)
+        }
+    }
+}
+
 /// The reply frame of a call and where its payload sits.
 struct Payload {
     frame: Owned<MESSAGE_ALIGN>,
@@ -818,7 +937,7 @@ impl Payload {
 }
 
 impl PeerLink {
-    async fn cluster_exchange<R: WireEncode>(
+    async fn cluster_exchange<R: RequestBody>(
         &self,
         code: u32,
         request: &R,
@@ -894,7 +1013,7 @@ impl PeerLink {
         }
     }
 
-    async fn partition_exchange<R: WireEncode>(
+    async fn partition_exchange<R: RequestBody>(
         &self,
         code: u32,
         target: &PartitionTarget,
@@ -923,7 +1042,7 @@ impl PeerLink {
         }
     }
 
-    async fn partition_attempt<R: WireEncode>(
+    async fn partition_attempt<R: RequestBody>(
         &self,
         code: u32,
         target: &PartitionTarget,
@@ -949,14 +1068,18 @@ impl PeerLink {
             let session = self.inner.session.borrow();
             (session.fence(), session.metadata_watermark())
         };
-        let context = PartitionContext {
-            incarnation: target.incarnation.unwrap_or(route.incarnation),
-            owner_generation: target.owner_generation,
-            metadata_op,
+        let reply = match self.connection(&node).await {
+            Ok(connection) => {
+                let context = PartitionContext {
+                    incarnation: target.incarnation.unwrap_or(route.incarnation),
+                    owner_generation: target.generation.at(connection.bound().protocol),
+                    metadata_op,
+                };
+                self.request_on((&node, &connection), code, context, request, deadline)
+                    .await
+            }
+            Err(error) => Err(error),
         };
-        let reply = self
-            .node_request(&node, code, context, request, deadline)
-            .await;
         if let Err(error) = &reply {
             self.note_partition_error(&target.key, fence, route, error);
         }
@@ -1311,7 +1434,7 @@ impl PeerLink {
         .await
     }
 
-    async fn request_on<R: WireEncode>(
+    async fn request_on<R: RequestBody>(
         &self,
         (node, connection): (&Node, &Rc<Connection>),
         code: u32,
@@ -1329,7 +1452,7 @@ impl PeerLink {
             connection.request(
                 code,
                 context,
-                request_frame(request),
+                request.frame(connection.bound().protocol),
                 request_id,
                 Expect::Frame,
             ),
@@ -1379,17 +1502,13 @@ impl PeerLink {
             return Err(LinkError::Unreachable);
         }
         let settings = &self.inner.settings;
-        let opened = compio::time::timeout(
-            settings.connect_timeout,
-            Connection::open(
-                node.address,
-                self.inner.tls.as_ref(),
-                settings,
-                Rc::clone(&self.inner.session),
-            ),
-        )
-        .await
-        .unwrap_or(Err(LinkError::Unreachable));
+        let opened = Box::pin(Connection::open(
+            node.address,
+            self.inner.tls.as_ref(),
+            settings,
+            Rc::clone(&self.inner.session),
+        ))
+        .await;
         match opened {
             Ok(connection) => {
                 let connection = Rc::new(connection);
@@ -1439,11 +1558,18 @@ impl PeerLink {
     }
 
     /// A refusal as unauthenticated on a bound connection means the peer
-    /// dropped the session, so the next call signs in again. A link without epoch routing also resets on `EpochRoutesRequired` so login can negotiate that capability.
+    /// dropped the session, and one as an invalid session that it holds
+    /// another session of the client, so the next call signs in again. A
+    /// link without epoch routing also resets on `EpochRoutesRequired` so
+    /// login can negotiate that capability.
     fn note_session_error(&self, connection: &Connection, error: &LinkError) {
         let bound = connection.bound();
-        let should_reset = matches!(error, LinkError::Permission(IggyError::Unauthenticated))
-            || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
+        let should_reset =
+            matches!(
+                error,
+                LinkError::Permission(IggyError::Unauthenticated)
+                    | LinkError::Rejected(IggyError::InvalidSession(_))
+            ) || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
                 && bound.protocol & ROUTES_BY_EPOCH == 0);
         if should_reset
             && let Err(reset_error) = self

@@ -57,16 +57,19 @@ use upgrade::assessment::{
     Assessment, AssessmentRequest, BlockerKind, ControlProof, SlotHealth, Supervision, assess,
 };
 use upgrade::catalog::{compiled_matrix, historical_identities};
-use upgrade::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use upgrade::cluster_control::{
+    ClusterControl, ClusterEndpoint, Credentials, ReleaseState, SdkClusterControl,
+};
 use upgrade::deployment::TlsSettings;
 use upgrade::ids::{ClusterLifetime, NodeSlot, PlanGeneration};
-use upgrade::journal::{ControlJournal, RecoveryCause};
+use upgrade::journal::{ControlJournal, RecoveryCause, StepOutcome};
 use upgrade::matrix::{DeploymentProfile, StepMode, SupportMatrix};
 use upgrade::release::{ActivationLevel, ReleaseIdentity, WireRevision};
 use upgrade::restart::{
-    AssessmentInputs, BackupSettings, Canary, CoordinatedKind, CoordinatedPlan, CoordinatedRestart,
-    IdentityProof, Ledger, LocalRestartExecutor, PinnedBuild, PlannedSlot, RecoveryRecord,
-    RestartExecutor, RestartReport, RestartSettings, RunOutcome, recovery_record_path,
+    AssessmentInputs, BackupSettings, Canary, CoordinatedKind, CoordinatedOutcome, CoordinatedPlan,
+    CoordinatedRestart, IdentityProof, Ledger, LocalRestartExecutor, PinnedBuild, PlannedSlot,
+    RecoveryRecord, RestartExecutor, RestartReport, RestartSettings, RunOutcome,
+    recovery_record_path,
 };
 use upgrade::rolling::{deployment_observation, survey};
 use upgrade::selection::{self, FileSelectors};
@@ -160,20 +163,7 @@ async fn restart_same_build(level: ActivationLevel) {
         cluster.activate().await;
     }
     let (generation, report) = cluster.restart(&mut controller, &build, &build).await;
-    assert_eq!(
-        controller
-            .journal()
-            .state()
-            .latest_plan()
-            .expect("plan")
-            .plan
-            .assessment
-            .as_ref()
-            .expect("assessment")
-            .observation
-            .activation_level,
-        level
-    );
+    assert_eq!(recorded_levels(&controller), [Some(level); 3]);
 
     assert_eq!(report.kind, CoordinatedKind::Restart);
     assert_eq!(report.verified.ledger, expected(&[(0, "before")]));
@@ -247,6 +237,41 @@ async fn restart_same_build(level: ActivationLevel) {
         .expect("the untouched process needs no supervisor boot log");
 
     verify_restore_guards(&cluster, &mut controller, &backup, record);
+}
+
+/// The activation level of the assessment, the source rehearsal and the
+/// verified set of the latest plan.
+fn recorded_levels(
+    controller: &CoordinatedRestart<LocalRestartExecutor>,
+) -> [Option<ActivationLevel>; 3] {
+    let plan = controller.journal().state().latest_plan().expect("plan");
+    let reported = |pick: fn(&CoordinatedOutcome) -> Option<ReleaseState>| {
+        plan.steps
+            .iter()
+            .find_map(|step| match &step.outcome {
+                Some(StepOutcome::Coordinated(outcome)) => pick(outcome),
+                _ => None,
+            })
+            .map(|state| state.activation_level)
+    };
+    [
+        plan.plan
+            .assessment
+            .as_ref()
+            .map(|inputs| inputs.observation.activation_level),
+        reported(|outcome| {
+            let CoordinatedOutcome::Rehearsed(rehearsal) = outcome else {
+                return None;
+            };
+            rehearsal.release
+        }),
+        reported(|outcome| {
+            let CoordinatedOutcome::Verified(verified) = outcome else {
+                return None;
+            };
+            verified.release
+        }),
+    ]
 }
 
 fn verify_restore_guards(

@@ -780,6 +780,12 @@ pub enum PartitionRead {
         /// The metadata identity that the read was admitted against.
         metadata: metadata::stm::stream::PollMetadata,
     },
+    /// Where the log of the partition ends, served only by the primary, see
+    /// [`PartitionReadReply::End`].
+    EndOnPrimary {
+        /// The metadata identity that the read was admitted against.
+        metadata: metadata::stm::stream::PollMetadata,
+    },
     /// [`Self::ConsumerOffsetOnPrimary`] for each of `reads`, partitions that
     /// the receiving shard owns, in one frame. See
     /// [`IggyShard::consumer_offsets_on_primary`].
@@ -920,6 +926,13 @@ pub enum PartitionReadReply {
     /// Reply to [`PartitionRead::ConsumerOffsetsOnPrimary`]: the reply to
     /// each of its reads, in order.
     ConsumerOffsets(Vec<Self>),
+    /// Reply to [`PartitionRead::EndOnPrimary`].
+    End {
+        /// The offset that the next message of the partition takes, also
+        /// after retention removed the messages before it, and 0 while no
+        /// message of it ever committed.
+        end: u64,
+    },
     /// The read was refused and returns no messages. A poll that needs a new
     /// consumer offset key beyond the configured limit returns
     /// `TooManyConsumerOffsets`. A completion whose history changed, whose owner

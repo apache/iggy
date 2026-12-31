@@ -30,6 +30,7 @@ use std::collections::BTreeSet;
 
 const EDGE_16_SERVER_RELEASE: &str = "0.10.1-edge.16";
 const EDGE_17_SERVER_RELEASE: &str = "0.10.1-edge.17";
+const EDGE_18_SERVER_RELEASE: &str = "0.10.1-edge.18";
 const EDGE_19_SERVER_RELEASE: &str = "0.10.1-edge.19";
 
 /// The server version of this build.
@@ -52,6 +53,7 @@ pub const CANDIDATE_CHECKPOINTS: CheckpointFormats = CheckpointFormats {
     min_readable: 8,
     written: 9,
     activated: 12,
+    linked: 18,
 };
 /// The release level this build activates.
 pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
@@ -124,6 +126,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
     let v0_12_5 = pack_protocol_version(0, 12, 5);
     let v0_12_6 = pack_protocol_version(0, 12, 6);
     let v0_12_7 = pack_protocol_version(0, 12, 7);
+    let v0_12_8 = pack_protocol_version(0, 12, 8);
     let historical = |server: &str, wire, maximum, written, activated, level| {
         Ok(ReleaseIdentity {
             key: ReleaseKey::parse(server, wire)?,
@@ -142,6 +145,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
                 min_readable: 8,
                 written: 9,
                 activated: if level == 1 { 9 } else { 10 },
+                linked: 0,
             },
             compatible_releases: BTreeSet::new(),
             client_table_magic: "ICT6".to_owned(),
@@ -194,6 +198,15 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         migrating(EDGE_17_SERVER_RELEASE, 30, v0_12_7, 29, 30, 12),
         migrating(EDGE_17_SERVER_RELEASE, 31, v0_12_7, 29, 30, 12),
         migrating(EDGE_17_SERVER_RELEASE, 32, v0_12_7, 29, 30, 12),
+        migrating(EDGE_18_SERVER_RELEASE, 33, v0_12_8, 29, 30, 12).map(|identity| {
+            ReleaseIdentity {
+                checkpoints: CheckpointFormats {
+                    linked: 18,
+                    ..identity.checkpoints
+                },
+                ..identity
+            }
+        }),
     ]
     .into_iter()
     .collect()
@@ -317,7 +330,7 @@ fn candidate_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
     if *candidate_key != ReleaseKey::parse(EDGE_19_SERVER_RELEASE, 34)? {
         return Ok(Vec::new());
     }
-    let restarts: &[(&str, u32, &[&str])] = &[
+    let published: &[(&str, u32, &[&str])] = &[
         (
             "0.10.1-edge.4",
             17,
@@ -336,7 +349,7 @@ fn candidate_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
             &[EDGE_16_CANDIDATE_RESTART_EVIDENCE],
         ),
     ];
-    restarts
+    published
         .iter()
         .map(|&(server, wire, evidence)| {
             Ok(coordinated_restart(

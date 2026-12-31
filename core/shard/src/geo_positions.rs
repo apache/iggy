@@ -1492,6 +1492,7 @@ where
             | PartitionRead::ConsumerOffsetOnPrimary { consumer: None, .. }
             | PartitionRead::ConsumerOffsetsOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::ResolveSegmentDeleteOffset { .. }
             | PartitionRead::Uncommitted => read
                 .polling_consumer()

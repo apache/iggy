@@ -864,6 +864,12 @@ where
                     // cut batch always follows.
                     AssembleError::Discontinuity { found, .. } => PullError::Break { first: found },
                     AssembleError::Join(_) => PullError::Break { first: held_from },
+                    // The peer's end moved back below the batch it cut, as a
+                    // shadow restored from a backup does. That is no break of
+                    // the copy, and a later pull may find the batch whole.
+                    error @ AssembleError::EndReachedWhileHeld { .. } => {
+                        PullError::Peer(error.to_string())
+                    }
                 })?;
             for batch in whole {
                 let next = pages.next_offset();
@@ -2438,6 +2444,41 @@ mod tests {
             assert_eq!(starts, [STORE_END, STORE_END + 20], "{refusal}");
             assert!(store.is_empty(), "{refusal}: {:?}", store.keys());
         }
+    }
+
+    #[test]
+    fn given_a_shadow_whose_end_moves_back_below_a_held_batch_when_pulling_should_give_no_tail_for_now()
+     {
+        let store = LostPutAnswers::from_put(usize::MAX);
+
+        // The first read stops before the shadow's last committed offset, so
+        // the pull holds its last batch back. The shadow then ends below that
+        // batch, as one restored from a backup does. Pages of one batch each,
+        // so the pull stores pages before it gives up.
+        let (pulled, starts) = pull_from(
+            vec![
+                reply(
+                    vec![
+                        whole_batch(STORE_END, 10),
+                        whole_batch(STORE_END + 10, 5),
+                        whole_batch(STORE_END + 15, 5),
+                    ],
+                    STORE_END + 39,
+                    STORE_END + 20,
+                ),
+                reply(Vec::new(), STORE_END + 14, STORE_END + 20),
+            ],
+            STORE_END + 40,
+            (&store, 1),
+        );
+
+        assert!(
+            matches!(pulled, Err(PullError::Peer(_))),
+            "a later pull may read the batch whole, so the copy does not break: {pulled:?}"
+        );
+        assert_eq!(starts, [STORE_END, STORE_END + 20]);
+        assert!(store.puts.get() > 0, "the pull stored pages");
+        assert!(store.store.is_empty(), "{:?}", store.store.keys());
     }
 
     #[test]
