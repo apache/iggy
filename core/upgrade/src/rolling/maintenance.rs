@@ -255,6 +255,17 @@ impl<C: ClusterControl, E: SlotExecutor> RollingController<C, E> {
                 )?;
                 Ok(OpenProgress::Settled)
             }
+            // The uncertain copy can still open the window once the refusal
+            // clears, so the step stays outstanding for a resume to read back.
+            Err(error @ (ControlError::OperationActive | ControlError::OriginRecoveryPending)) => {
+                self.halt(
+                    Some(slot),
+                    RecoveryCause::MaintenanceRefused,
+                    RecoveryChoice::ClearBlockerThenResume,
+                    error.to_string(),
+                )?;
+                Ok(OpenProgress::Settled)
+            }
             Err(error @ ControlError::Uncertain(_)) => {
                 *uncertain = true;
                 Ok(OpenProgress::Retry(error.to_string()))

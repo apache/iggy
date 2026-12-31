@@ -60,3 +60,35 @@ async fn given_a_refusal_that_clears_by_itself_when_opening_should_pause_and_hal
         assert_eq!(state.events, Vec::<Event>::new());
     }
 }
+
+/// A refusal that clears by itself says nothing about an earlier uncertain
+/// copy of the open, which can still raise the window once the refusal ends.
+/// The halt keeps the open outstanding, so a resume reads the window back
+/// before it sends the request again.
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_open_then_a_refusal_that_clears_by_itself_when_opening_should_halt_with_the_open_outstanding()
+ {
+    let world = world(3);
+    let directory = TempDir::new().unwrap();
+    let mut controller = planned(&world, directory.path(), None).await;
+    world.fault(Call::Open, 1, Fault::UncertainBefore);
+    let refusal = ControlError::from(IggyError::ClusterOriginRecoveryPending);
+    world.state().open_refusal = Some(refusal.clone());
+
+    let result = controller.drive(false).await.unwrap();
+
+    let RollProgress::Halted(halt) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(halt.cause, RecoveryCause::MaintenanceRefused);
+    assert_eq!(halt.detail, refusal.to_string());
+    let outstanding = controller.open_plan().unwrap().outstanding().cloned();
+    assert_eq!(
+        outstanding.map(|intent| intent.effect),
+        Some(IntendedEffect::OpenMaintenance)
+    );
+    world.state().open_refusal = None;
+    let resumed = controller.drive(true).await.unwrap();
+    assert_eq!(resumed, RollProgress::Completed);
+    assert_rolled(&world, &default_order(3));
+}
