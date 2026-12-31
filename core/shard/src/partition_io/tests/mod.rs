@@ -117,6 +117,7 @@ mod repair_donors;
 mod repair_rings;
 mod transfer_rearm;
 mod transfer_stall;
+mod transfer_views;
 mod view_adoption;
 
 const SEGMENT_BYTES: u64 = 1024 * 1024;

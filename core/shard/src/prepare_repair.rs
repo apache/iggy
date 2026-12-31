@@ -1237,57 +1237,12 @@ where
         // floor-held resident prefix that grew and an unproven walk that
         // gained ops below its hole. A shorter run is left to the retry
         // timer.
+        let refused = partition.repair().copied();
         if let partitions::RepairConclusion::FloorRefused { floor, to_op } =
             partition.complete_repair(config).await
         {
-            if partition.consensus().state_transfer_stage() == consensus::StateTransferStage::Idle
-                && partition.transfer_rearm.is_none()
-            {
-                // Repair proved the gap below the floor is neither
-                // locally durable nor repairable: the one authoritative
-                // "repair is impossible" signal. Arm from Idle only; a
-                // transfer already in flight owns the stage, and its own
-                // post-install tail repair can re-raise through this
-                // path, each round lifting the floor, so it converges.
-                // A pending scheduled re-arm owns recovery likewise --
-                // arming here would defeat its backoff.
-                tracing::info!(
-                    target: "shard",
-                    shard = self.id,
-                    namespace_raw = header.group,
-                    floor,
-                    to_op,
-                    peer = header.replica,
-                    attempts = partition.transfer_attempts(),
-                    "partition repair floor unreachable; converting to state transfer"
-                );
-                // Same reason as the StartView arm: this id becomes
-                // `session.peer` and later reaches the peer rotation.
-                if self.member_is_known(
-                    partition.consensus().replica_count(),
-                    header.replica,
-                    "RepairRangeReply",
-                ) {
-                    self.arm_partition_transfer(partition, header.replica).await;
-                    #[cfg(feature = "simulator")]
-                    if let Some(mut record) = self.transfer_record(partition) {
-                        record.refused_floor(floor);
-                    }
-                }
-            } else {
-                // The refusal cleared the repair session, so falling
-                // through would log "repair complete" right after
-                // the refusal diagnostic. The in-flight transfer (or
-                // the scheduled re-arm) owns recovery from here.
-                tracing::info!(
-                    target: "shard",
-                    shard = self.id,
-                    namespace_raw = header.group,
-                    floor,
-                    to_op,
-                    "partition repair floor refused; transfer in flight or scheduled"
-                );
-            }
+            self.on_partition_floor_refused(partition, header, (floor, to_op), refused)
+                .await;
             return;
         }
         if let Some(live) = partition.repair() {
@@ -1349,6 +1304,126 @@ where
                 "partition journal repair complete"
             );
         }
+    }
+
+    /// Act on a repair floor that `header.replica` refused: re-target the
+    /// merged-log repair of a primary-elect, or convert a backup's repair to a
+    /// state transfer.
+    async fn on_partition_floor_refused(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        header: &RepairRangeReplyHeader,
+        (floor, to_op): (u64, u64),
+        refused: Option<partitions::RepairSession>,
+    ) where
+        B: MessageBus,
+    {
+        // A source refused the merged log's window. A walk over its memory
+        // budget refuses at `commit_min` instead and keeps its transfer.
+        if let Some(refused) = refused
+            && partition.consensus().is_primary_elect()
+            && floor > partition.consensus().commit_min()
+            && !partition.requires_state_transfer()
+        {
+            self.retarget_refused_view_repair(partition, refused, header.replica)
+                .await;
+            return;
+        }
+        if partition.consensus().state_transfer_stage() == consensus::StateTransferStage::Idle
+            && partition.transfer_rearm.is_none()
+        {
+            // Repair proved the gap below the floor is neither
+            // locally durable nor repairable: the one authoritative
+            // "repair is impossible" signal. Arm from Idle only; a
+            // transfer already in flight owns the stage, and its own
+            // post-install tail repair can re-raise through this
+            // path, each round lifting the floor, so it converges.
+            // A pending scheduled re-arm owns recovery likewise --
+            // arming here would defeat its backoff.
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                floor,
+                to_op,
+                peer = header.replica,
+                attempts = partition.transfer_attempts(),
+                "partition repair floor unreachable; converting to state transfer"
+            );
+            // Same reason as the StartView arm: this id becomes
+            // `session.peer` and later reaches the peer rotation.
+            if self.member_is_known(
+                partition.consensus().replica_count(),
+                header.replica,
+                "RepairRangeReply",
+            ) {
+                self.arm_partition_transfer(partition, header.replica).await;
+                #[cfg(feature = "simulator")]
+                if let Some(mut record) = self.transfer_record(partition) {
+                    record.refused_floor(floor);
+                }
+            }
+        } else {
+            // The refusal cleared the repair session, so falling
+            // through would log "repair complete" right after
+            // the refusal diagnostic. The in-flight transfer (or
+            // the scheduled re-arm) owns recovery from here.
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                floor,
+                to_op,
+                "partition repair floor refused; transfer in flight or scheduled"
+            );
+        }
+    }
+
+    /// Re-target a primary-elect's merged-log repair after `refusing` answered
+    /// that it compacted the window, as the metadata plane does.
+    ///
+    /// Never a transfer: only a settled primary serves one, and the session
+    /// would drop the repaired prepares this view needs. The refusal is
+    /// definitive, not a stall, so the next source is asked at once. Each one
+    /// still charges a round of the repair budget, which a new view restarts.
+    /// Once the rounds are spent, the session stays with the refusing source,
+    /// so its stall retry paces the asking until the view-change timeout moves
+    /// the group on.
+    async fn retarget_refused_view_repair(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        refused: partitions::RepairSession,
+        refusing: u8,
+    ) where
+        B: MessageBus,
+    {
+        let spent = partition.burn_repair_attempt();
+        tracing::warn!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = partition.consensus().group(),
+            peer = refusing,
+            from_op = refused.from_op,
+            spent,
+            "merged-log repair peer evicted the requested range; re-targeting rather than \
+             transferring state mid view change"
+        );
+        if spent {
+            partition.set_repair(Some(partitions::RepairSession {
+                floor: None,
+                floor_pulled_from: 0,
+                idle_ticks: 0,
+                ..refused
+            }));
+            return;
+        }
+        self.request_partition_view_repair(
+            partition,
+            refused.from_op,
+            refused.fetch_to_op,
+            Some(refusing),
+        )
+        .await;
     }
 
     /// Ask `target` to stream its journaled prepares in `[from_op, to_op]`
@@ -1592,6 +1667,10 @@ where
                     .repair_header(op)
                     .is_some_and(|held| consensus.adopted_view_committed(&held)))
     };
+    // The vote of this view marked every journaled op outside the unproven
+    // range present, fence or not, so its candidate is owed the body. The
+    // merge chose the header and checks the body against it.
+    let offered = |op| repairing_view && !consensus.view_log_unproven_range().contains(&op);
     let mut from_op = header.from_op;
     if !can_serve(from_op) {
         return None;
@@ -1627,7 +1706,7 @@ where
             },
         };
         if !fenced_serve_admits(fence_floor, op, || {
-            partition.consensus().adopted_view_vouches_for(&held)
+            offered(op) || partition.consensus().adopted_view_vouches_for(&held)
         }) {
             break;
         }
@@ -1635,11 +1714,7 @@ where
         if response_bytes > 0 && response_bytes + size > REPAIR_BYTES_MAX {
             break;
         }
-        if live
-            && !partition
-                .consensus()
-                .replication_window_takes(target, response_bytes, size)
-        {
+        if live && !consensus.replication_window_takes(target, response_bytes, size) {
             break;
         }
         response_bytes += size;
