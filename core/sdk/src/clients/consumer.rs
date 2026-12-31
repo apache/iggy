@@ -442,9 +442,33 @@ impl IggyConsumer {
         self.state.progress.reader()
     }
 
-    /// As [`PartitionReader::end_wait`].
-    pub(crate) fn end_wait(&self) -> bool {
+    /// For language bindings: the caller stopped waiting without a result. With
+    /// `CommitPolicy::OnRead`, no read starts until the next poll.
+    #[doc(hidden)]
+    pub fn end_wait(&self) -> bool {
         self.reader.as_ref().is_some_and(PartitionReader::end_wait)
+    }
+
+    /// For language bindings: yields the next already-buffered message synchronously without
+    /// entering the async runtime or allocating a waker. Returns `None` when the current batch
+    /// is empty, the consumer is not initialized, or shutdown has started.
+    #[doc(hidden)]
+    pub fn try_next_buffered(&mut self) -> Option<ReceivedMessage> {
+        if !self.initialized || self.shutdown.load(ORDERING) || self.current.is_none() {
+            return None;
+        }
+        self.count_uncounted();
+        let (received, ends_batch) = self.yield_current()?;
+        self.record_yield(received.checkpoint, ends_batch);
+        Some(received)
+    }
+
+    fn record_yield(&mut self, checkpoint: Checkpoint, ends_batch: bool) {
+        match self.counts_after() {
+            Some(CommitAfter::Delivery) => self.count(checkpoint, ends_batch),
+            Some(CommitAfter::Processing) => self.uncounted = Some((checkpoint, ends_batch)),
+            Some(CommitAfter::Marked) | None => {}
+        }
     }
 
     /// As [`Membership::check_rejoins`].
@@ -1005,13 +1029,7 @@ impl Stream for IggyConsumer {
         consumer.count_uncounted();
         let polled = consumer.poll_message(cx);
         if let Poll::Ready(Some(Ok((received, ends_batch)))) = &polled {
-            match consumer.counts_after() {
-                Some(CommitAfter::Delivery) => consumer.count(received.checkpoint, *ends_batch),
-                Some(CommitAfter::Processing) => {
-                    consumer.uncounted = Some((received.checkpoint, *ends_batch));
-                }
-                Some(CommitAfter::Marked) | None => {}
-            }
+            consumer.record_yield(received.checkpoint, *ends_batch);
         }
         polled.map_ok(|(received, _)| received)
     }

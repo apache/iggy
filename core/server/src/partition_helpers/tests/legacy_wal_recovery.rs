@@ -63,6 +63,7 @@ async fn load_replicas(
         ReplicaSet::all(replicas),
         Rc::new(IggyMessageBus::new(0)),
         None,
+        &mut ChainRecovery::Kept,
     ))
     .await
 }

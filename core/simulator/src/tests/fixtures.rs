@@ -464,7 +464,7 @@ fn given_retention_decision_on_metadata_backup_when_relayed_should_commit_the_tr
                     shard::MetadataSubmit::RetentionTruncate {
                         namespace,
                         created_revision,
-                        up_to_offset: DECIDED,
+                        up_to_offset: Some(DECIDED),
                     },
                 );
             }

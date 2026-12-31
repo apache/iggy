@@ -100,6 +100,7 @@ pub(crate) fn apply_user_import(
     if matches!(
         resolved.request.action,
         WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
     ) {
         let known = streams.read(|state| {
             state

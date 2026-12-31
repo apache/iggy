@@ -25,6 +25,7 @@ use crate::release_activation::{PartitionReleaseFloor, release_part};
 use crate::state_machine::StateMachines;
 use crate::{IggyPartition, WalStorage};
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_object_store::{ObjectPrefix, PartitionManifest};
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
@@ -34,6 +35,15 @@ use std::path::{Path, PathBuf};
 
 const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
 
+/// What a restart restores from a receipt checkpoint besides its machine state.
+#[derive(Debug, Default)]
+pub struct ReceiptCheckpoint {
+    /// The committed message frontier the receipt records.
+    pub frontier: ReceiptFrontier,
+    /// The consumer group retirement catalog, `None` without one.
+    pub owner_retirement: Option<RetireConsumerGroupOwnersRequest>,
+}
+
 /// The committed message frontier recorded in a receipt at a specific WAL op.
 /// Legacy local receipts omitted both fields, including after committing messages.
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,14 +51,18 @@ pub struct ReceiptFrontier {
     next_offset: u64,
     prepare_checksum: Option<u128>,
     peer_manifest: Option<(ObjectPrefix, u64)>,
+    peer_rewound_end: Option<u64>,
 }
 
 impl ReceiptFrontier {
-    fn from_wire(wire: &ConsumerOffsetsWire, manifest: Option<&PartitionManifest>) -> Self {
+    fn from_wire(wire: &ConsumerOffsetsWire, peer: Option<&PeerManifests>) -> Self {
         Self {
             next_offset: wire.next_offset,
             prepare_checksum: wire.prepare_checksum,
-            peer_manifest: manifest.map(|manifest| (manifest.prefix, peer_next_offset(manifest))),
+            peer_manifest: peer
+                .and_then(PeerManifests::applied)
+                .map(|manifest| (manifest.prefix, peer_next_offset(manifest))),
+            peer_rewound_end: peer.and_then(PeerManifests::rewound_end),
         }
     }
 
@@ -56,6 +70,12 @@ impl ReceiptFrontier {
     #[must_use]
     pub const fn peer_manifest(&self) -> Option<(ObjectPrefix, u64)> {
         self.peer_manifest
+    }
+
+    /// [`PeerManifests::rewound_end`] in this same receipt snapshot.
+    #[must_use]
+    pub const fn peer_rewound_end(&self) -> Option<u64> {
+        self.peer_rewound_end
     }
 
     /// A bound receipt proves an intentional zero. Older transfers could also
@@ -286,7 +306,10 @@ where
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         self.follow_committed_peer_manifest();
         *self.dedup_mut() = table;
-        let frontier = ReceiptFrontier::from_wire(&wire, self.committed_peer_manifest());
+        let frontier = ReceiptFrontier::from_wire(
+            &wire,
+            self.state_machine::<PeerManifests>(PEER_MANIFEST_MACHINE),
+        );
         self.restore_producers(wire.producers);
         self.history_transition = wire.history_transition;
         self.owner_retirement = wire.owner_retirement;
@@ -378,6 +401,35 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
     expected: Option<PartitionReleaseFloor>,
     machines: &mut StateMachines,
 ) -> std::io::Result<Option<ReceiptFrontier>> {
+    Ok(inspect_receipt_checkpoint(
+        storage,
+        wal_directory,
+        group,
+        created_revision,
+        through_op,
+        expected,
+        machines,
+    )
+    .await?
+    .map(|receipt| receipt.frontier))
+}
+
+/// Check a receipt checkpoint as [`inspect_retry_checkpoint`] does.
+///
+/// Returns the committed message frontier and the consumer group retirement
+/// catalog that a restart restores from it, `None` without a checkpoint.
+///
+/// # Errors
+/// The errors of [`inspect_retry_checkpoint`].
+pub async fn inspect_receipt_checkpoint<S: DurableStorage>(
+    storage: &S,
+    wal_directory: &Path,
+    group: u64,
+    created_revision: u64,
+    through_op: u64,
+    expected: Option<PartitionReleaseFloor>,
+    machines: &mut StateMachines,
+) -> std::io::Result<Option<ReceiptCheckpoint>> {
     let invalid = |error: String| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
     let path = wal_directory.join(format!(
         "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
@@ -407,7 +459,7 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
         ],
     )
     .map_err(|error| invalid(error.to_string()))?;
-    let manifest = if let Some(snapshot) = &wire.machines {
+    let peer = if let Some(snapshot) = &wire.machines {
         if snapshot.op() != through_op {
             return Err(invalid(format!(
                 "receipt checkpoint carries machine state of op {} for op {through_op}",
@@ -417,13 +469,14 @@ pub async fn inspect_retry_checkpoint_frontier<S: DurableStorage>(
         machines
             .restore(snapshot)
             .map_err(|error| invalid(error.to_string()))?;
-        machines
-            .machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
-            .and_then(PeerManifests::applied)
+        machines.machine::<PeerManifests>(PEER_MANIFEST_MACHINE)
     } else {
         None
     };
-    Ok(Some(ReceiptFrontier::from_wire(&wire, manifest)))
+    Ok(Some(ReceiptCheckpoint {
+        frontier: ReceiptFrontier::from_wire(&wire, peer),
+        owner_retirement: wire.owner_retirement,
+    }))
 }
 
 fn decode_retry_checkpoint(

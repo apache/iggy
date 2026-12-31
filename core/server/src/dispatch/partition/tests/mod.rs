@@ -49,7 +49,7 @@ use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
 };
 use iggy_binary_protocol::requests::consumer_offsets::{
-    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
+    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest, StoreLinkOffsetRequest,
 };
 use iggy_binary_protocol::requests::messages::{
     RawMessage, SendMessagesEncoder, SendMessagesHeader,

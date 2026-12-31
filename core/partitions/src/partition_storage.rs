@@ -23,7 +23,7 @@
 
 use crate::offset_recovery::{
     RecoveredOffsets, load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
-    load_group_offsets_with_storage,
+    load_group_offsets_with_storage, reclaim_retired_group_files,
 };
 use crate::offset_storage::{
     delete_persisted_offset_with_storage, persist_emptied_marker_with_storage,
@@ -35,8 +35,8 @@ use crate::segment_recovery::{
 };
 use crate::state_transfer::OFFSET_PERSIST_CONCURRENCY;
 use crate::{
-    ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, MessagesWriter,
-    PartitionsConfig, Segment,
+    ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, LinkGeneration,
+    MessagesWriter, PartitionsConfig, Segment,
 };
 use iggy_common::{ConsumerKind, ConsumerOffset, IggyError};
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
@@ -293,8 +293,10 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
 /// calling this. These values bound which saved consumer positions are plausible.
 ///
 /// Missing directories are recreated with empty maps. Valid records seed the visible
-/// offsets and their persistence state. Unreadable records and invalid records
-/// whose removal cannot be made durable retain their admission capacity slots.
+/// offsets and their persistence state. Unreadable, torn and corrupt records
+/// stay on disk and retain their admission capacity slots, except those of the
+/// consumer groups that the retirement catalog of the restored checkpoint
+/// retires, which are removed.
 /// Offsets beyond the space reserved by the partition are clamped as
 /// [`clamp_consumer_offsets`] does during server boot. External group offsets
 /// are never clamped.
@@ -367,7 +369,7 @@ pub async fn recover_consumer_offsets_with_storage<
             consumer_offsets.insert(offset.consumer_id as usize, offset);
     }
 
-    let recovered_groups = load_partition_offsets(
+    let mut recovered_groups = load_partition_offsets(
         storage,
         namespace,
         &consumer_group_offsets_path,
@@ -379,6 +381,14 @@ pub async fn recover_consumer_offsets_with_storage<
         ),
     )
     .await?;
+    // The catalog of the restored checkpoint, which is durable.
+    reclaim_retired_group_files(
+        storage,
+        &consumer_group_offsets_path,
+        &mut recovered_groups,
+        |group_id| partition.consumer_group_retired(group_id),
+    )
+    .await;
     let mut consumer_group_offsets = ConsumerGroupOffsets::new();
     for (group_id, offset) in recovered_groups.entries {
         seed_recovered_offset(partition, ConsumerKind::ConsumerGroup, &offset);
@@ -405,6 +415,9 @@ pub async fn recover_consumer_offsets_with_storage<
     for (_, offset) in &recovered_external.entries {
         seed_recovered_offset(partition, ConsumerKind::ExternalGroup, offset);
     }
+    for &(group_id, generation) in &recovered_external.link_generations {
+        partition.seed_recovered_link_generation(group_id, generation);
+    }
 
     // Offset files have their own knob, not the topic's `persisted`: that
     // one gates message and index writes, and syncing a 16-byte cursor on every
@@ -418,23 +431,45 @@ pub async fn recover_consumer_offsets_with_storage<
         consumer_offsets,
         consumer_group_offsets,
     );
-    for (kind, path, stranded_ids) in [
-        (
-            ConsumerKind::Consumer,
-            &consumer_offsets_path,
-            recovered_consumers.stranded_ids,
-        ),
-        (
-            ConsumerKind::ConsumerGroup,
-            &consumer_group_offsets_path,
-            recovered_groups.stranded_ids,
-        ),
-        (
-            ConsumerKind::ExternalGroup,
-            &external_group_offsets_path,
-            recovered_external.stranded_ids,
-        ),
-    ] {
+    seed_stranded_offsets(
+        partition,
+        namespace,
+        [
+            (
+                ConsumerKind::Consumer,
+                consumer_offsets_path.as_str(),
+                recovered_consumers.stranded_ids,
+            ),
+            (
+                ConsumerKind::ConsumerGroup,
+                consumer_group_offsets_path.as_str(),
+                recovered_groups.stranded_ids,
+            ),
+            (
+                ConsumerKind::ExternalGroup,
+                external_group_offsets_path.as_str(),
+                recovered_external.stranded_ids,
+            ),
+        ],
+    );
+    restore_emptied_marker(storage, partition).await?;
+    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
+    Ok(())
+}
+
+/// Count each id whose offset file in the directory of its kind did not load
+/// against the capacity of that kind.
+fn seed_stranded_offsets<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    stranded: [(ConsumerKind, &str, Vec<u32>); ConsumerKind::COUNT],
+) {
+    let (stream_id, topic_id, partition_id) = (
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    for (kind, path, stranded_ids) in stranded {
         for consumer_id in stranded_ids {
             if partition.seed_stranded_consumer_offset(kind, consumer_id) {
                 warn!(stream_id, topic_id, partition_id, %kind, consumer_id, path = %path,
@@ -442,9 +477,6 @@ pub async fn recover_consumer_offsets_with_storage<
             }
         }
     }
-    restore_emptied_marker(storage, partition).await?;
-    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
-    Ok(())
 }
 
 fn warn_offsets_over_limit<B: MessageBus, SB: SuperblockStore>(
@@ -522,7 +554,9 @@ fn seed_recovered_offset<B: MessageBus, SB: SuperblockStore>(
 ///
 /// A partition that awaits a state transfer keeps every offset. Its boot skipped the WAL
 /// replay, so its counters read below the data it holds. The install replaces the offset
-/// table, and until then a stored offset refuses an offer that holds nothing.
+/// table, and until then a stored offset refuses an offer that holds nothing. A shadow
+/// partition keeps the offsets below the end of its committed peer manifest, or below the
+/// end before a rewind lowered it, since its consumers committed those on every replica.
 ///
 /// # Errors
 /// Returns [`PartitionRecoveryError::ConsumerOffsetClamp`] if an offset file cannot be
@@ -603,9 +637,12 @@ async fn clamp_offsets<S: DurableStorage, B: MessageBus, SB: SuperblockStore>(
     // instead walks a committed consumer position BACKWARD across the restart,
     // which is the silent re-read the reservation exists to prevent.
     // Both frontiers are one past an offset and read 0 while the partition has
-    // minted nothing, which leaves no valid stored offset, 0 included.
+    // minted nothing, which leaves no valid stored offset, 0 included. A rewind
+    // of a shadow's peer log to an origin recovery's successor lowers its end
+    // on every replica and keeps the offsets committed above it on each, so
+    // they stay up to the end before the rewind.
     let offset_frontier = peer_end.unwrap_or_else(|| {
-        partition.offset_frontier_with_peer_manifest().max(
+        partition.offset_space_with_peer_manifest().max(
             partition
                 .import_fence()
                 .map_or(0, |fence| fence.target.next_offset),
@@ -715,6 +752,7 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus, SB: Superblock
         offset.kind,
         offset.consumer_id,
         last_offset,
+        LinkGeneration::NONE,
         offset.path.clone(),
     );
     Ok(())

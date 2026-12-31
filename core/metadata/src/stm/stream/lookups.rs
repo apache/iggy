@@ -531,6 +531,22 @@ impl Streams {
         })
     }
 
+    /// One past the highest consumer group id that the `geo_link` topic of
+    /// `namespace` gave out, `None` for any other topic. Group ids are never
+    /// reused, so an offset stored under a higher one belongs to a group
+    /// that this copy of the metadata has not created yet.
+    #[must_use]
+    pub fn geo_link_group_ids_end(&self, namespace: IggyNamespace) -> Option<u64> {
+        self.inner.read(|inner| {
+            inner
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .filter(|topic| topic.resolved.runtime.geo_link_origin)
+                .map(|topic| topic.next_consumer_group_id)
+        })
+    }
+
     /// Whether `group` names a link group on the topic `(stream_id, topic_id)`:
     /// a name under [`iggy_common::LINK_GROUP_PREFIX`], or the id of a group
     /// that has one, on a `geo_link` topic. A name counts before its group

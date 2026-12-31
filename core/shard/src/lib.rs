@@ -79,6 +79,7 @@ mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
 mod release_activation;
+pub mod retention_starts;
 mod retirement;
 pub mod rewrite_pacing;
 mod router;
@@ -440,19 +441,24 @@ pub enum MetadataSubmit {
     /// A `SegmentDelete` query that another node sent. Shard 0 resolves it and
     /// answers that node.
     ForwardedSegmentDelete(Message<SegmentDeleteHeader>),
-    /// The primary of a tiered partition decided that retention removes its
-    /// segments up to `up_to_offset`. Shard 0 commits that as a
+    /// Retention removes the segments of a partition up to `up_to_offset`,
+    /// as the primary of a tiered partition decided or as every voter's
+    /// reported retained start shows. Shard 0 commits that as a
     /// `TruncatePartition` when this node leads the metadata group, and
-    /// relays it to the node that does otherwise. No reply: the next timed
-    /// pass decides again.
+    /// relays a decision to the node that does otherwise. No reply: the next
+    /// timed pass decides again.
     RetentionTruncate {
-        /// The tiered partition.
+        /// The partition.
         namespace: IggyNamespace,
         /// The incarnation the offset was read from. Slab ids are reused
         /// after a delete, so the namespace alone can name a later partition.
         created_revision: u64,
-        /// Retention removes the segments up to this offset.
-        up_to_offset: u64,
+        /// Retention removes the segments up to this offset. `None` for the
+        /// deletion floor of every voter's reported start, which shard 0 of
+        /// the metadata primary reads again in the step that prepares it, so
+        /// a report that applied since the walk is not overtaken. Never
+        /// relayed.
+        up_to_offset: Option<u64>,
     },
     /// A step of a cluster operation that this node observed. Shard 0 commits
     /// it on the metadata primary and relays it there from a backup. No
@@ -780,6 +786,12 @@ pub enum PartitionRead {
         /// The metadata identity that the read was admitted against.
         metadata: metadata::stm::stream::PollMetadata,
     },
+    /// Where the log of the partition ends, served only by the primary, see
+    /// [`PartitionReadReply::End`].
+    EndOnPrimary {
+        /// The metadata identity that the read was admitted against.
+        metadata: metadata::stm::stream::PollMetadata,
+    },
     /// [`Self::ConsumerOffsetOnPrimary`] for each of `reads`, partitions that
     /// the receiving shard owns, in one frame. See
     /// [`IggyShard::consumer_offsets_on_primary`].
@@ -812,6 +824,15 @@ pub enum PartitionRead {
         /// Oldest sealed segments that the client asked to delete.
         count: u32,
     },
+    /// Whether the replica is unsettled for origin recovery: not a settled
+    /// acting primary, holds a batch of messages it prepared and has not
+    /// committed yet, has one queued or parked for handover, or has committed
+    /// ops outside its pipeline that it has not applied yet. A backup or
+    /// recovering replica answers `pending: true` so a view change before the
+    /// follow-up read cannot mistake it for settled. The owner answers at
+    /// once, and one that holds no built copy of the partition answers
+    /// `NotFound`.
+    Uncommitted,
 }
 
 /// The group whose external offset an [`PartitionRead::ExternalGroupOffsetOnPrimary`] returns.
@@ -823,62 +844,6 @@ pub enum ExternalGroupRead {
     /// shadow topic, a position that another datacenter published for its
     /// external offsets answers it.
     Missing(String),
-}
-
-impl PartitionRead {
-    pub(crate) const fn requires_primary(&self) -> bool {
-        matches!(
-            self,
-            Self::PollOnPrimary { .. }
-                | Self::UnboundPollOnPrimary { .. }
-                | Self::ConsumerOffsetOnPrimary { .. }
-                | Self::ExternalGroupOffsetOnPrimary { .. }
-                | Self::ResolveSegmentDeleteOffset { .. }
-        )
-    }
-
-    /// The consumer whose messages the read polls, `None` for any other
-    /// read.
-    #[must_use]
-    pub(crate) const fn polling_consumer(&self) -> Option<PollingConsumer> {
-        match self {
-            Self::PollOnPrimary { consumer, .. }
-            | Self::UnboundPollOnPrimary { consumer, .. }
-            | Self::Poll { consumer, .. } => Some(*consumer),
-            Self::Primary
-            | Self::PrimaryNow
-            | Self::DeferredPoll(_)
-            | Self::SessionsRetired { .. }
-            | Self::RetirementDebt { .. }
-            | Self::ConsumerOffset { .. }
-            | Self::ConsumerOffsetOnPrimary { .. }
-            | Self::ConsumerOffsetsOnPrimary { .. }
-            | Self::ExternalGroupOffsetOnPrimary { .. }
-            | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => None,
-        }
-    }
-
-    /// Whether the read returns polled messages or a stored consumer offset.
-    #[must_use]
-    pub(crate) const fn reads_messages_or_offset(&self) -> bool {
-        match self {
-            Self::DeferredPoll(_)
-            | Self::ConsumerOffset { .. }
-            | Self::ConsumerOffsetOnPrimary { .. }
-            | Self::ConsumerOffsetsOnPrimary { .. }
-            | Self::ExternalGroupOffsetOnPrimary { .. }
-            | Self::PollOnPrimary { .. }
-            | Self::UnboundPollOnPrimary { .. }
-            | Self::Poll { .. } => true,
-            Self::Primary
-            | Self::PrimaryNow
-            | Self::SessionsRetired { .. }
-            | Self::RetirementDebt { .. }
-            | Self::GroupOffsetState { .. }
-            | Self::ResolveSegmentDeleteOffset { .. } => false,
-        }
-    }
 }
 
 /// The limits of a hold that a read carries to its owner, see
@@ -967,6 +932,13 @@ pub enum PartitionReadReply {
     /// Reply to [`PartitionRead::ConsumerOffsetsOnPrimary`]: the reply to
     /// each of its reads, in order.
     ConsumerOffsets(Vec<Self>),
+    /// Reply to [`PartitionRead::EndOnPrimary`].
+    End {
+        /// The offset that the next message of the partition takes, also
+        /// after retention removed the messages before it, and 0 while no
+        /// message of it ever committed.
+        end: u64,
+    },
     /// The read was refused and returns no messages. A poll that needs a new
     /// consumer offset key beyond the configured limit returns
     /// `TooManyConsumerOffsets`. A completion whose history changed, whose owner
@@ -1001,6 +973,15 @@ pub enum PartitionReadReply {
         up_to_offset: Option<u64>,
         /// Whether the answer is transient, see above.
         lagging: bool,
+        /// The incarnation that answered.
+        created_revision: u64,
+    },
+    /// Reply to [`PartitionRead::Uncommitted`].
+    Uncommitted {
+        /// Whether the primary holds a batch of messages that it prepared
+        /// and has not committed, or one queued for its pipeline, or
+        /// committed ops outside its pipeline that it has not applied.
+        pending: bool,
         /// The incarnation that answered.
         created_revision: u64,
     },
@@ -1334,30 +1315,6 @@ pub(crate) fn validate_sender_ordering(senders: &[TaggedSender]) -> Result<(), S
     Ok(())
 }
 
-/// The low half of this boot's consensus incarnation: the starting point for
-/// [`IggyShard::next_forward_nonce`] and the boot field of every client id
-/// shard 0 mints ([`coordinator::ShardZeroCoordinator`]).
-///
-/// Forward nonces are node-local and never persisted, so a counter that starts
-/// at zero every boot re-mints the exact sequence the previous boot used. A
-/// forward answer still in flight across a restart would then match a nonce a
-/// DIFFERENT login now holds and confirm a login that never committed. The
-/// incarnation is fresh per boot, which moves the whole sequence.
-///
-/// Zero on shards owning no metadata consensus (they never forward) and
-/// wherever nothing set an incarnation. Production shard 0 always gets a
-/// nonzero nonce, since boot draws the incarnation at random with the low bit
-/// set. It must: the client ids shard 0 mints stay unique across boots only
-/// through this nonce.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the nonce is the low 64 bits of the incarnation, which boot draws at random with \
-              the low bit set"
-)]
-fn boot_nonce<B: MessageBus>(consensus: Option<&VsrConsensus<B>>) -> u64 {
-    consensus.map_or(0, VsrConsensus::incarnation) as u64
-}
-
 /// Lifecycle frame variants.
 ///
 /// Connection setup and cross-shard forwards: every frame the inter-shard
@@ -1665,6 +1622,10 @@ pub enum LifecycleFrame {
     CleanPartition {
         /// The partition to clean.
         namespace: IggyNamespace,
+        /// The incarnation mounted when the request was staged. Slab ids are
+        /// reused after a delete, so by the time the pump takes the frame the
+        /// namespace can name a recreated partition with another policy.
+        created_revision: u64,
         /// The time that expiry is measured against.
         now: IggyTimestamp,
         /// The message expiry of the topic.
@@ -1716,6 +1677,9 @@ pub enum LifecycleFrame {
     EvictPartition {
         /// The tiered partition.
         namespace: IggyNamespace,
+        /// The incarnation mounted when the request was staged, as for
+        /// `CleanPartition`.
+        created_revision: u64,
         /// The time of the pass.
         now: IggyTimestamp,
         /// How much of the partition stays on local disk.
@@ -2729,7 +2693,7 @@ where
     /// Monotonic source of forwarding nonces. Node-local: the
     /// nonce only has to distinguish this node's own in-flight forwards, across
     /// its restarts as well as within one boot. Seeded by
-    /// [`boot_nonce`].
+    /// [`construction::boot_nonce`].
     forward_nonce: Cell<u64>,
 
     /// Channel senders to every shard, indexed by shard id.
@@ -3036,6 +3000,8 @@ where
     target_probe_lock: futures::lock::Mutex<()>,
     /// Shard 0 of the metadata primary: the placement steps it proposed.
     placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
+    /// Shard 0 of the metadata primary: the retention starts to commit.
+    retention_starts: RefCell<retention_starts::RetentionStartQueue>,
     release_activation: RefCell<release_activation::ReleaseActivationCoordinator>,
     migration_seal: RefCell<migration_seal::MigrationSealCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
