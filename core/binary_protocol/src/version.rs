@@ -369,7 +369,21 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `HistoryUnavailable` on a topic of another incarnation, where a server
 /// before client protocol 0.12.8 creates the group. Revisions 32 and 33
 /// refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 33;
+///
+/// Revision 34 branches from revision 33. It lets a `FOLLOW_PEER_MANIFEST`
+/// command (kind 7) of a shadow partition name the cluster that wrote the
+/// peer manifest it leads to, in flag bit 3 and 16 bytes after its header,
+/// and drop segments from the end of the committed manifest, in flag bit 4,
+/// once an origin recovery retired that writer. The committed peer manifest
+/// in the partition snapshot then names that writer, in the `IGGYMAN2`
+/// layout it already had. After such a drop, and until a later manifest
+/// reaches the end that the committed manifest had before it, the peer
+/// manifest machine's state in partition checkpoints and state transfers
+/// leads the manifest with `IGGYPMR1` and that end as a little-endian u64.
+/// An earlier build refuses both flags and that state, so its copy of a
+/// shadow partition would stop at the first such command while the others
+/// go on. Revisions 33 and 34 refuse replica links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 34;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

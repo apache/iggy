@@ -34,14 +34,24 @@
 //!    the shadow partition no longer serves it and no later peer manifest
 //!    lists it again. Its objects wait to be deleted. A trim that the
 //!    primary read but the partition did not commit removes nothing yet.
+//!    Each version records the writer of the committed peer manifest that
+//!    the pass judged it by. Once the committed manifest names another
+//!    writer, a listed segment that neither it nor the wanted manifest lists
+//!    is superseded and leaves at once, whatever the floor: the rewind after
+//!    an origin recovery lowers the floor below segments of the retired
+//!    writer, and the successor's floor may never reach them again. Its
+//!    objects still wait until it is retired. A writer of 0, that of a
+//!    version stored by an older build or of a peer manifest committed under
+//!    the older revision, is unknown and supersedes nothing.
 //! 4. A wanted segment the copy lacks is copied, its `.index` and then its
 //!    `.log`, and only then listed in a new version. The first copied
 //!    object of an incarnation follows a version that lists nothing, so the
 //!    sweep of removed copies finds the copy by its manifest. A segment that
-//!    overlaps one the copy lists waits until that one is retired. A merged
-//!    segment is listed in one version in the place of the segments that the
-//!    peer merged into it. Only what the partition committed displaces them:
-//!    the merged segment itself, once it is stored, or the trim of it.
+//!    overlaps one the copy lists waits until that one is retired or
+//!    superseded. A merged segment is listed in one version in the place of
+//!    the segments that the peer merged into it. Only what the partition
+//!    committed displaces them: the merged segment itself, once it is
+//!    stored, or the trim of it.
 //! 5. An object that waited out the grace, that no listed segment names and
 //!    whose segment is retired is deleted, once the current version is read
 //!    back as the one this pass holds. Another primary may still be passing,
@@ -615,7 +625,7 @@ pub struct CopyPass {
     /// [`partitions::IggyPartition::peer_copy_wanted`].
     pub wanted: PartitionManifest,
     /// The peer manifest the shadow partition committed, which alone
-    /// retires segments.
+    /// retires and supersedes segments.
     pub committed: Option<PartitionManifest>,
     /// The copy manifest as the last pass stored or read it, `None` before
     /// the first pass on this primary and after another writer stored a
@@ -1072,7 +1082,7 @@ impl CopyPass {
         let Some((version, key)) = versions.last() else {
             let held = HeldCopy {
                 version: 0,
-                manifest: self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new()),
+                manifest: self.nothing_listed(),
             };
             let vanished = self.queue_unnamed(own, &held, outcome, token).await?;
             return Ok((held, vanished));
@@ -1089,7 +1099,7 @@ impl CopyPass {
                     key,
                     "the copy manifest does not describe its incarnation; the copy starts again"
                 );
-                self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new())
+                self.nothing_listed()
             }
         };
         for (_, older) in &versions[..versions.len() - 1] {
@@ -1313,7 +1323,10 @@ impl CopyPass {
             })
             .collect();
         let kept = lacking(&held.segments, vanished).collect();
-        let next = self.listing(held.segments_keyed_by_both_offsets, kept);
+        // The pass has not judged the copy by the committed manifest yet, so
+        // the version keeps the writer it read, and the drop that follows
+        // still finds what a change of writers supersedes.
+        let next = self.listing(held.segments_keyed_by_both_offsets, held.writer, kept);
         self.store_manifest(own, next, outcome, token).await?;
         for key in leftovers {
             outcome.queue(key, self.now);
@@ -1321,8 +1334,13 @@ impl CopyPass {
         Ok(())
     }
 
-    /// Store a copy manifest without the retired segments, but for the
-    /// sources of a committed merge, and queue their objects.
+    /// Store a copy manifest without the retired and the superseded
+    /// segments, but for the sources of a committed merge, and queue their
+    /// objects. A segment is superseded once the committed manifest names
+    /// another writer than the held version records, and neither it nor the
+    /// wanted manifest lists the segment. The wanted manifest may list a
+    /// segment of the successor that an earlier pass copied before the
+    /// committed manifest did.
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
@@ -1333,6 +1351,7 @@ impl CopyPass {
             return Ok(());
         };
         let held = &held.manifest;
+        let superseded = other_writer(&held.writer, &committed.writer);
         let unlisted: Vec<&ManifestSegment> =
             if held.segments_keyed_by_both_offsets == committed.segments_keyed_by_both_offsets {
                 lacking(&held.segments, &committed.segments).collect()
@@ -1341,7 +1360,9 @@ impl CopyPass {
             };
         let dropped: Vec<ManifestSegment> = unlisted
             .into_iter()
-            .filter(|segment| covers(committed, segment.end_offset))
+            .filter(|segment| {
+                covers(committed, segment.end_offset) || (superseded && !self.wants(held, segment))
+            })
             .filter(|segment| merged_into(committed, held, segment).is_none())
             .copied()
             .collect();
@@ -1355,7 +1376,11 @@ impl CopyPass {
             })
             .collect();
         let kept = lacking(&held.segments, &dropped).collect();
-        let next = self.listing(held.segments_keyed_by_both_offsets, kept);
+        let next = self.listing(
+            held.segments_keyed_by_both_offsets,
+            self.recorded_writer(held.writer, &held.segments),
+            kept,
+        );
         self.store_manifest(own, next, outcome, token).await?;
         for key in dropped_keys {
             outcome.queue(key, self.now);
@@ -1385,12 +1410,17 @@ impl CopyPass {
             return Ok(());
         };
         let first_version = held.version == 0;
+        let held_writer = self.recorded_writer(held.manifest.writer, &held.manifest.segments);
         let attempts = self.attempts(&held.manifest);
         if attempts.is_empty() {
             return Ok(());
         }
         if first_version {
-            let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
+            let empty = self.listing(
+                self.wanted.segments_keyed_by_both_offsets,
+                held_writer,
+                Vec::new(),
+            );
             self.store_manifest(own, empty, outcome, token).await?;
         }
         let reach = Reach {
@@ -1523,7 +1553,11 @@ impl CopyPass {
         let mut segments: Vec<&ManifestSegment> =
             kept.into_iter().chain(copied.iter().copied()).collect();
         segments.sort_by_key(|listed| listed.start_offset);
-        let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
+        let next = self.listing(
+            self.wanted.segments_keyed_by_both_offsets,
+            self.recorded_writer(held.manifest.writer, &held.manifest.segments),
+            segments,
+        );
         self.store_listing(own, next, copied.len(), outcome, token)
             .await?;
         for key in replaced_keys {
@@ -1541,6 +1575,19 @@ impl CopyPass {
                 .iter()
                 .all(|listed| merged_into(committed, held, listed) == Some(segment))
         })
+    }
+
+    /// Whether the wanted manifest lists `segment` of `held` as it is, under
+    /// the same keys.
+    fn wants(&self, held: &PartitionManifest, segment: &ManifestSegment) -> bool {
+        held.segments_keyed_by_both_offsets == self.wanted.segments_keyed_by_both_offsets
+            && self
+                .wanted
+                .segments
+                .binary_search_by_key(&segment.start_offset, |listed| listed.start_offset)
+                .ok()
+                .and_then(|at| self.wanted.segments.get(at))
+                .is_some_and(|listed| listed == segment)
     }
 
     /// Copy the segment of `attempt`, and join its `.log` from the copy
@@ -2037,11 +2084,13 @@ impl CopyPass {
     }
 
     /// The copy manifest that lists `segments`, in offset order and keyed
-    /// as `keyed_by_both_offsets` says, of the wanted incarnation. Its trim
-    /// point is the committed one, which no listed segment reaches.
+    /// as `keyed_by_both_offsets` says, of the wanted incarnation, judged by
+    /// the committed manifest of `writer`. Its trim point is the committed
+    /// one, which no listed segment reaches.
     fn listing(
         &self,
         keyed_by_both_offsets: bool,
+        writer: ManifestWriter,
         segments: Vec<&ManifestSegment>,
     ) -> PartitionManifest {
         let trim_point = self
@@ -2056,14 +2105,61 @@ impl CopyPass {
         PartitionManifest {
             prefix: self.wanted.prefix,
             published_at: self.wanted.published_at,
-            // Each version is a key of its own, created only where none is,
+            // The peer's writer, not the primary that stores the version:
+            // each version is a key of its own, created only where none is,
             // so no writer of a copy manifest needs the fence of a writer.
-            writer: ManifestWriter::default(),
+            writer,
             floor: segments.last().map(|segment| segment.end_offset),
             trim_point,
             segments_keyed_by_both_offsets: keyed_by_both_offsets,
             may_hold_unpublished_whole_batches: false,
             segments: segments.into_iter().copied().collect(),
+        }
+    }
+
+    /// The copy manifest that lists nothing, as a pass holds it before the
+    /// first version is stored.
+    fn nothing_listed(&self) -> PartitionManifest {
+        self.listing(
+            self.wanted.segments_keyed_by_both_offsets,
+            self.recorded_writer(ManifestWriter::default(), &[]),
+            Vec::new(),
+        )
+    }
+
+    /// The writer that a version stored after [`Self::drop_unwanted`]
+    /// records, where `held` and `held_segments` are the writer and the
+    /// segments of the version it follows: the writer of the committed
+    /// manifest, by which the pass judged what the copy lists. The version
+    /// keeps `held` while the committed manifest names no writer or the
+    /// wanted one names another, so a later pass still drops what a change of
+    /// writers supersedes. The wanted manifest may then be one that a
+    /// successor proposes, or one of the retired writer that the primary read
+    /// before the rewind committed.
+    ///
+    /// Before any manifest commits, a copy that lists nothing yet records the
+    /// writer of the wanted manifest, whose segments it is about to list. A
+    /// writer of 0 would supersede nothing, so once a rewind to a successor
+    /// commits, a retired segment of that first copy would hold back the
+    /// shorter segments of the successor at its offsets.
+    fn recorded_writer(
+        &self,
+        held: ManifestWriter,
+        held_segments: &[ManifestSegment],
+    ) -> ManifestWriter {
+        let committed = match self.committed.as_ref() {
+            Some(committed) => committed.writer.cluster_uid,
+            None if held_segments.is_empty() => self.wanted.writer.cluster_uid,
+            None => 0,
+        };
+        let wanted = self.wanted.writer.cluster_uid;
+        if committed == 0 || committed != wanted {
+            return held;
+        }
+        // A copy fences nothing, so only the writer's cluster counts.
+        ManifestWriter {
+            cluster_uid: committed,
+            ..ManifestWriter::default()
         }
     }
 
@@ -2273,6 +2369,12 @@ fn lists(manifest: &PartitionManifest, start_offset: u64, end_offset: Option<u64
 /// Whether `manifest` lists or trimmed offsets up to `offset`.
 fn covers(manifest: &PartitionManifest, offset: u64) -> bool {
     manifest.floor.max(manifest.trim_point) >= Some(offset)
+}
+
+/// Whether `held` and `committed` name two different writers. A writer of 0
+/// is unknown.
+const fn other_writer(held: &ManifestWriter, committed: &ManifestWriter) -> bool {
+    held.cluster_uid != 0 && committed.cluster_uid != 0 && held.cluster_uid != committed.cluster_uid
 }
 
 /// A wanted segment that a pass copies.

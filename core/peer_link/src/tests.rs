@@ -1294,6 +1294,65 @@ async fn given_nodes_listed_by_name_when_connected_should_reach_only_the_ones_wi
     );
     assert!(link.nodes()[0].is_leader);
     assert_eq!(link.unresolved_hosts(), ["node-c.peer"]);
+    assert!(
+        matches!(
+            link.call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, |_| text("ask"))
+                .await,
+            Err(LinkError::Unreachable)
+        ),
+        "call_each_node must refuse a clustered roster with unresolved hosts instead of omitting them"
+    );
+}
+
+#[compio::test]
+async fn given_a_clustered_roster_with_zero_tcp_port_when_calling_each_node_should_refuse_incomplete_roster()
+ {
+    let listed = Rc::new(RefCell::new(Vec::new()));
+    let roster_of = Rc::clone(&listed);
+    let peer = FakePeer::start(move |request| {
+        (request.code == GET_CLUSTER_METADATA_CODE)
+            .then(|| Answer::Payload(roster_of.borrow().clone()))
+    })
+    .await;
+    let port = peer.address.port();
+    let nodes = vec![
+        ClusterNodeResponse {
+            replica_id: 0,
+            name: "node-a".to_string(),
+            ip: "127.0.0.1".to_string(),
+            tcp_port: port,
+            quic_port: 0,
+            http_port: 0,
+            websocket_port: 0,
+            role: 0,
+            status: 0,
+        },
+        ClusterNodeResponse {
+            replica_id: 1,
+            name: "node-b".to_string(),
+            ip: "127.0.0.1".to_string(),
+            tcp_port: 0,
+            quic_port: 0,
+            http_port: 0,
+            websocket_port: 0,
+            role: 1,
+            status: 0,
+        },
+    ];
+    *listed.borrow_mut() = ClusterMetadataResponse {
+        name: "peer".to_string(),
+        nodes,
+    }
+    .to_bytes()
+    .to_vec();
+    let link = link_to(&peer);
+    link.connect().await.unwrap();
+
+    assert!(matches!(
+        link.call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, |_| text("ask"))
+            .await,
+        Err(LinkError::Unreachable)
+    ));
 }
 
 #[compio::test]
@@ -1669,6 +1728,48 @@ async fn given_a_recreated_partition_when_fetching_the_old_incarnation_should_se
     assert_eq!(fetches.len(), 1);
     let sent = FetchMessagesRequest::decode_from(&fetches[0].payload).unwrap();
     assert_eq!(sent.targets[0].incarnation, INCARNATION);
+}
+
+#[compio::test]
+async fn given_a_partition_whose_node_cannot_be_reached_when_fetched_should_name_only_the_nodes_its_reads_reached()
+ {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let listed = Rc::clone(&addresses);
+    let peer = FakePeer::start(move |request| match request.code {
+        GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&listed.borrow(), 0))),
+        GET_PARTITION_EPOCH_ROUTE_CODE => {
+            let query = GetPartitionRouteRequest::decode_from(&request.payload).unwrap();
+            Some(route(1, u8::try_from(query.partition_id).unwrap()))
+        }
+        FETCH_MESSAGES_CODE => {
+            let records = batch_record(TEST_PARTITION, 0, 0, &["a"]);
+            Some(fetch_reply(vec![section(0, 0, 0, 1, &records)]))
+        }
+        _ => None,
+    })
+    .await;
+    // Nothing listens at the address of the second node once the listener
+    // that drew its port is gone.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    addresses.borrow_mut().extend([peer.address, closed]);
+    let link = link_to(&peer);
+
+    let served = link
+        .fetch_served(&fetch_of(&[(0, 0), (1, 0)]))
+        .await
+        .unwrap();
+
+    assert_eq!(served.len(), 2);
+    assert!(served[0].partition.status.is_ok());
+    assert_eq!(served[0].node, Some(peer.address));
+    assert!(served[1].partition.status.is_err());
+    assert_eq!(
+        served[1].node, None,
+        "no read of the second partition reached its node"
+    );
 }
 
 #[compio::test]

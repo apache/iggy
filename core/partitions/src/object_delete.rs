@@ -18,16 +18,22 @@
 //! The deletion of the objects of segments a tiered partition no longer has.
 //!
 //! Only the partition primary deletes, and only the objects of a segment that
-//! ended at or below both the truncation watermark metadata committed and the
-//! primary's own trim point. A segment waits [`RETIRED_OBJECT_GRACE`] between
-//! the moment the primary learned it is gone and the delete.
+//! ended at or below the truncation watermark metadata committed, the
+//! primary's own trim point and every consumer offset committed on it. A
+//! segment waits [`RETIRED_OBJECT_GRACE`] between the moment the primary
+//! learned it is gone and the delete.
 //!
-//! The segments that wait are kept in memory. A primary that starts without
-//! them lists its incarnation's objects once and takes up the ones that
-//! [`sweepable`] allows and whose log records an end at or below the same
-//! bound. A bound hint left after its log also supplies its recorded end.
-//! A live incarnation checks the current range and deletes each object
-//! conditionally on its inspected etag.
+//! The segments that wait are kept in memory, up to
+//! [`RETIRED_SEGMENTS_MAX`]. A primary that starts without them lists its
+//! incarnation's objects once and takes up the ones that [`sweepable`]
+//! allows and whose log records an end at or below the same bound. A bound
+//! hint left after its log also supplies its recorded end. It keeps those
+//! that end above that bound, up to [`SWEPT_KEPT_MAX`], and takes each up
+//! once the bound passes its end. The same primary lists again and reads on
+//! from the first segment it did not read, once nothing is kept or the bound
+//! reaches it: after a read above the bound failed, after the kept set was
+//! full, and after the queue was. A live incarnation checks the current
+//! range and deletes each object conditionally on its inspected etag.
 //!
 //! A partition that a committed delete removed has no primary left, so
 //! [`DeletedIncarnations`] holds its incarnation for the node that saw the
@@ -78,6 +84,18 @@ pub const MAX_QUEUED_INCARNATIONS: usize = 65_536;
 /// deletes.
 pub const MAX_QUEUED_ORPHANS: usize = MAX_QUEUED_INCARNATIONS / 4;
 
+/// The most segments a sweep reads past its bound for a primary to keep
+/// until the bound passes them. A later sweep of the same primary reads on
+/// from the first one it left out, once nothing is kept or the bound
+/// reaches that segment.
+pub const SWEPT_KEPT_MAX: usize = 256;
+
+/// The most segments whose objects wait for their delete at once. While a
+/// consumer offset holds the bound below them, every segment that retention
+/// removes waits, so the queue leaves the rest out and a later sweep of the
+/// same primary finds their objects, once the queue is at most half full.
+pub const RETIRED_SEGMENTS_MAX: usize = 4096;
+
 /// The most segments whose objects of one kind fit one delete call to the
 /// store.
 const SEGMENTS_PER_DELETE_CALL: usize = MAX_KEYS_PER_REQUEST;
@@ -86,17 +104,31 @@ const SEGMENTS_PER_DELETE_CALL: usize = MAX_KEYS_PER_REQUEST;
 /// while holding a delete slot shared with other partitions.
 pub const RETIRED_SEGMENTS_PER_TURN: usize = 8;
 
+/// The most delete jobs in a row before a sweep that has more to read gets a
+/// turn, so segments that become due on every pass cannot hold back the
+/// objects the sweep has not read yet.
+pub const DELETES_PER_SWEEP_TURN: u32 = 4;
+
 /// What one job does in the store for a partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectDeleteWork {
-    /// List segment starts and read the range of each candidate selected by
-    /// [`sweepable`]. If the `.log` is missing, the `.index` can supply its
+    /// List segment starts and read the range of each candidate from `from`
+    /// on that [`sweepable`] selects for the partition's `segment_starts` and
+    /// `bound`, and of up to `SWEPT_KEPT_MAX` more that it selects for
+    /// `keep_up_to`. If the `.log` is missing, the `.index` can supply its
     /// bound log range when its recorded start matches the key.
     Sweep {
         /// The first offsets of the partition's own segments, ascending.
         segment_starts: Vec<u64>,
         /// The last offset a segment may hold for its objects to be deleted.
         bound: u64,
+        /// The last offset a segment may hold for the primary to keep it
+        /// until `bound` passes it: the primary's own trim point.
+        keep_up_to: u64,
+        /// The first offset of the segments the sweep reads: 0 for the first
+        /// listing of a primary, else where the reads of the one before it
+        /// stopped.
+        from: u64,
     },
     /// Delete the `.index` and then the `.log` of the segments that start
     /// at these offsets.
@@ -105,7 +137,10 @@ pub enum ObjectDeleteWork {
         start_offsets: Vec<u64>,
         /// Conditional deletes that did not confirm durability on an earlier turn.
         retry_etags: BTreeMap<u64, (SegmentObject, String)>,
-        /// Lower of the committed and local trim watermarks at dispatch.
+        /// The last offset a deleted segment may hold: the lowest of the
+        /// committed truncation watermark, the primary's own trim point and
+        /// the lowest offset a consumer or a consumer group committed or
+        /// the primary staged, at dispatch.
         bound: u64,
     },
     /// Delete every segment object and the manifest of the incarnation,
@@ -274,13 +309,24 @@ impl<E: TierExecutor> ObjectDeleter for ExecutorDeleter<E> {
             ObjectDeleteWork::Sweep {
                 segment_starts,
                 bound,
+                keep_up_to,
+                from,
             } => self
                 .executor
                 .submit(
                     TierJobRequest::new(TierJobClass::Housekeeping, scope),
                     move |store| async move {
                         ObjectDeleteDone::Swept(
-                            sweep_segments(&*store, &layout, &prefix, &segment_starts, bound).await,
+                            sweep_segments(
+                                &*store,
+                                &layout,
+                                &prefix,
+                                &segment_starts,
+                                bound,
+                                keep_up_to,
+                                from,
+                            )
+                            .await,
                         )
                     },
                 )
@@ -600,8 +646,14 @@ pub async fn list_segment_starts<S: ObjectStore>(
         .collect())
 }
 
-/// List the segment objects of `prefix`, and read where each segment ends
-/// that [`sweepable`] takes for `segment_starts` and `bound`.
+/// List the segment objects of `prefix`, and read where each segment from
+/// `from` on ends that [`sweepable`] takes for `segment_starts` and `bound`.
+///
+/// Of the others that it takes for `keep_up_to`, the first
+/// `SWEPT_KEPT_MAX` are read too, for the primary to keep. The reads stop
+/// there, or at the first of them that fails, and
+/// [`SweptObjects::unread_from`] says where, so the primary reads on from
+/// there later.
 ///
 /// The end is the one in the user metadata of the segment's `.log` object,
 /// read with a HEAD. If the log is missing, a second HEAD reads the `.index`.
@@ -609,19 +661,35 @@ pub async fn list_segment_starts<S: ObjectStore>(
 /// the end. An unbound legacy index has no proven range.
 ///
 /// # Errors
-/// The store's error for the listing page or the HEAD that failed, unless
-/// the HEAD found no object. Nothing is returned for what came before it, so
-/// the caller sweeps again and no segment is passed over for good.
+/// The store's error for the listing page or a HEAD that failed at or below
+/// `bound`, unless the HEAD found no object. Nothing is returned for what
+/// came before it, so the caller sweeps again and no segment is passed over
+/// for good.
 pub async fn sweep_segments<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
     segment_starts: &[u64],
     bound: u64,
+    keep_up_to: u64,
+    from: u64,
 ) -> Result<SweptObjects, ObjectStoreError> {
     let listed = list_segment_starts(store, layout, prefix).await?;
     let mut end_offsets = BTreeMap::new();
-    for (start_offset, _) in sweepable(&listed, segment_starts, bound) {
+    let mut unread_from = None;
+    let mut kept = 0;
+    let readable = sweepable(&listed, segment_starts, bound.max(keep_up_to))
+        .into_iter()
+        .filter(|(start_offset, _)| *start_offset >= from);
+    for (start_offset, last_possible) in readable {
+        let above_bound = last_possible > bound;
+        if above_bound {
+            if kept == SWEPT_KEPT_MAX {
+                unread_from = Some(start_offset);
+                break;
+            }
+            kept += 1;
+        }
         let key_of = |object| {
             layout.segment_key(&SegmentKey {
                 prefix: *prefix,
@@ -630,15 +698,22 @@ pub async fn sweep_segments<S: ObjectStore>(
             })
         };
         let mut key = key_of(SegmentObject::Log);
-        let held = match store.head(&key).await {
+        let mut read = store.head(&key).await;
+        if matches!(read, Err(ObjectStoreError::NotFound { .. })) {
+            key = key_of(SegmentObject::Index);
+            read = store.head(&key).await;
+        }
+        let held = match read {
             Ok(held) => held,
-            Err(ObjectStoreError::NotFound { .. }) => {
-                key = key_of(SegmentObject::Index);
-                match store.head(&key).await {
-                    Ok(held) => held,
-                    Err(ObjectStoreError::NotFound { .. }) => continue,
-                    Err(error) => return Err(error),
-                }
+            Err(ObjectStoreError::NotFound { .. }) => continue,
+            Err(error) if above_bound => {
+                warn!(
+                    key,
+                    %error,
+                    "a segment object above the delete bound was not read, and a later sweep reads on from it"
+                );
+                unread_from = Some(start_offset);
+                break;
             }
             Err(error) => return Err(error),
         };
@@ -661,6 +736,7 @@ pub async fn sweep_segments<S: ObjectStore>(
     Ok(SweptObjects {
         listed,
         end_offsets,
+        unread_from,
     })
 }
 
@@ -888,6 +964,9 @@ pub struct SweptObjects {
     pub listed: BTreeSet<u64>,
     /// The last offset from the log or its orphaned bound hint, by start.
     pub end_offsets: BTreeMap<u64, u64>,
+    /// The first offset of the first segment above the bound whose objects
+    /// the sweep did not read, `None` when it read every one it takes.
+    pub unread_from: Option<u64>,
 }
 
 impl SweptObjects {
@@ -896,13 +975,130 @@ impl SweptObjects {
     /// [`sweepable`] and the recorded range must fall within the current bound.
     #[must_use]
     pub fn ended_by(&self, segment_starts: &[u64], bound: u64) -> Vec<(u64, u64)> {
+        self.recorded_by(segment_starts, bound)
+            .filter(|(_, end_offset)| *end_offset <= bound)
+            .collect()
+    }
+
+    /// The segments that the listing places at or below `bound` and whose
+    /// objects record an end, each as `(first offset, recorded last
+    /// offset)`, wherever that end lies. A log that another replica sealed
+    /// later can end past the segments this replica still holds.
+    #[must_use]
+    pub fn read_by(&self, segment_starts: &[u64], bound: u64) -> Vec<(u64, u64)> {
+        self.recorded_by(segment_starts, bound).collect()
+    }
+
+    fn recorded_by(&self, segment_starts: &[u64], bound: u64) -> impl Iterator<Item = (u64, u64)> {
         sweepable(&self.listed, segment_starts, bound)
             .into_iter()
             .filter_map(|(start_offset, _)| {
-                let end_offset = *self.end_offsets.get(&start_offset)?;
-                (end_offset <= bound).then_some((start_offset, end_offset))
+                Some((start_offset, *self.end_offsets.get(&start_offset)?))
             })
-            .collect()
+    }
+}
+
+/// The segments a sweep proved gone above the bound of its moment, by first
+/// offset, each with the end its `.log` object records. Each waits here
+/// until the bound passes that end, and then waits its grace period in
+/// [`RetiredSegments`]. Also where the reads of the last sweep stopped,
+/// for a later sweep to read on from there.
+///
+/// Boxed, and dropped while empty, so an idle partition fits one allocation
+/// size class.
+#[derive(Debug, Default)]
+pub struct KeptSegments {
+    kept: Option<Box<Kept>>,
+}
+
+#[derive(Debug, Default)]
+struct Kept {
+    end_by_start: BTreeMap<u64, u64>,
+    unread_from: Option<u64>,
+}
+
+impl KeptSegments {
+    /// Keep `segments`, as `(first offset, end)`, from a sweep whose reads
+    /// stopped at `unread_from`. Of all that are kept only the
+    /// [`SWEPT_KEPT_MAX`] lowest stay, and a later sweep reads on from the
+    /// first one left out. A segment above them is left out before it takes
+    /// any room, since a consumer that rewound during the sweep can put
+    /// every segment it read above the bound.
+    pub fn keep(
+        &mut self,
+        segments: impl IntoIterator<Item = (u64, u64)>,
+        unread_from: Option<u64>,
+    ) {
+        let kept = self.kept.get_or_insert_default();
+        kept.unread_from = unread_from;
+        for (start_offset, end_offset) in segments {
+            if kept.end_by_start.len() >= SWEPT_KEPT_MAX
+                && !kept.end_by_start.contains_key(&start_offset)
+            {
+                let last = kept.end_by_start.last_key_value().map(|(last, _)| *last);
+                match last {
+                    Some(last) if start_offset < last => {
+                        let _: Option<(u64, u64)> = kept.end_by_start.pop_last();
+                        kept.unread_from = Some(lowest(kept.unread_from, last));
+                    }
+                    Some(_) | None => {
+                        kept.unread_from = Some(lowest(kept.unread_from, start_offset));
+                        continue;
+                    }
+                }
+            }
+            let _: Option<u64> = kept.end_by_start.insert(start_offset, end_offset);
+        }
+        self.drop_if_empty();
+    }
+
+    /// Queue in `retired` the kept segments that end at or below `bound`,
+    /// to wait their grace period from `now`. A segment that a full queue
+    /// does not admit stays kept.
+    pub fn release(&mut self, bound: u64, now: IggyTimestamp, retired: &mut RetiredSegments) {
+        let Some(kept) = self.kept.as_mut() else {
+            return;
+        };
+        kept.end_by_start.retain(|start_offset, end_offset| {
+            let queued = *end_offset <= bound && retired.admits(*start_offset);
+            if queued {
+                retired.observe_range(*start_offset, *end_offset, now);
+            }
+            !queued
+        });
+        self.drop_if_empty();
+    }
+
+    /// Where a sweep reads on, once nothing is kept or `bound` reached the
+    /// first segment the last one did not read.
+    #[must_use]
+    pub fn resume_from(&self, bound: u64) -> Option<u64> {
+        let kept = self.kept.as_ref()?;
+        kept.unread_from
+            .filter(|from| kept.end_by_start.is_empty() || bound >= *from)
+    }
+
+    /// Whether nothing is kept and the last sweep read everything it takes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.kept.is_none()
+    }
+
+    fn drop_if_empty(&mut self) {
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.end_by_start.is_empty() && kept.unread_from.is_none())
+        {
+            self.kept = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn start_offsets(&self) -> Vec<u64> {
+        self.kept
+            .as_ref()
+            .map_or_default(|kept| kept.end_by_start.keys().copied().collect())
     }
 }
 
@@ -929,15 +1125,23 @@ struct RetiredQueue {
     retry_etags: BTreeMap<u64, (SegmentObject, String)>,
     /// Resume past the last attempted segment, even when the whole turn failed.
     next_start: u64,
+    /// The first offset of the lowest segment that the full queue left out,
+    /// which a later sweep reads on from.
+    left_out: Option<u64>,
 }
 
 impl RetiredSegments {
     /// Queue the segment from `start_offset` to `end_offset`. A segment that
     /// is queued already waits from the later of the two moments: an upload
     /// that lands after its segment was removed stores objects after the
-    /// first one.
+    /// first one. A full queue leaves a new segment out, for a later sweep
+    /// to find, see [`Self::resweep_from`].
     pub fn retire(&mut self, start_offset: u64, end_offset: u64, retired_at: IggyTimestamp) {
         let retired_at = retired_at.as_micros();
+        if !self.admits(start_offset) {
+            self.leave_out(start_offset);
+            return;
+        }
         let queue = self.queue.get_or_insert_with(Box::default);
         let retired = queue
             .by_start
@@ -950,8 +1154,14 @@ impl RetiredSegments {
         retired.retired_at = retired.retired_at.max(retired_at);
     }
 
-    /// Record the range seen in the store without restarting an existing grace period.
+    /// Record the range seen in the store without restarting an existing
+    /// grace period. A full queue leaves a new segment out, as
+    /// [`Self::retire`] does.
     pub fn observe_range(&mut self, start_offset: u64, end_offset: u64, retired_at: IggyTimestamp) {
+        if !self.admits(start_offset) {
+            self.leave_out(start_offset);
+            return;
+        }
         let queue = self.queue.get_or_insert_with(Box::default);
         let retired = queue
             .by_start
@@ -990,6 +1200,45 @@ impl RetiredSegments {
             .map(|(start_offset, retired)| (*start_offset, *retired))
     }
 
+    /// Whether the queue takes the segment at `start_offset`: it is queued
+    /// already, or fewer than [`RETIRED_SEGMENTS_MAX`] are.
+    #[must_use]
+    pub fn admits(&self, start_offset: u64) -> bool {
+        self.queue.as_ref().is_none_or(|queue| {
+            queue.by_start.len() < RETIRED_SEGMENTS_MAX
+                || queue.by_start.contains_key(&start_offset)
+        })
+    }
+
+    /// Where a sweep reads on for the segments the queue left out, once it
+    /// is at most half full. The wait keeps a queue that hovers at its limit
+    /// from listing the store again for each segment that leaves it.
+    #[must_use]
+    pub fn resweep_from(&self) -> Option<u64> {
+        let queue = self.queue.as_ref()?;
+        queue
+            .left_out
+            .filter(|_| queue.by_start.len() <= RETIRED_SEGMENTS_MAX / 2)
+    }
+
+    /// Hand the lowest segment left out to a sweep that reads on from
+    /// `from`, which finds it. A sweep that does not finish gives it back
+    /// with [`Self::leave_out`].
+    pub fn take_left_out(&mut self, from: u64) -> Option<u64> {
+        let queue = self.queue.as_mut()?;
+        let left_out = queue.left_out.take_if(|left_out| from <= *left_out);
+        if queue.by_start.is_empty() && queue.left_out.is_none() {
+            self.queue = None;
+        }
+        left_out
+    }
+
+    /// Note that the queue left out the segment at `start_offset`.
+    pub fn leave_out(&mut self, start_offset: u64) {
+        let queue = self.queue.get_or_insert_with(Box::default);
+        queue.left_out = Some(lowest(queue.left_out, start_offset));
+    }
+
     /// The last unconfirmed conditional delete for this start.
     pub fn retry_etag(&self, start: u64) -> Option<&(SegmentObject, String)> {
         self.queue.as_ref()?.retry_etags.get(&start)
@@ -1023,7 +1272,7 @@ impl RetiredSegments {
                 }
             }
         }
-        if queue.by_start.is_empty() {
+        if queue.by_start.is_empty() && queue.left_out.is_none() {
             self.queue = None;
         }
     }
@@ -1032,6 +1281,7 @@ impl RetiredSegments {
         self.queue.as_ref().map_or(0, |queue| queue.by_start.len())
     }
 
+    /// Whether nothing is queued and the queue left nothing out.
     pub const fn is_empty(&self) -> bool {
         self.queue.is_none()
     }
@@ -1329,6 +1579,11 @@ fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// The lower of `current`, when there is one, and `offset`.
+fn lowest(current: Option<u64>, offset: u64) -> u64 {
+    current.map_or(offset, |current| current.min(offset))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1393,6 +1648,7 @@ mod tests {
         SweptObjects {
             listed: listed(start_offsets),
             end_offsets: end_offsets.iter().copied().collect(),
+            unread_from: None,
         }
     }
 
@@ -1527,6 +1783,51 @@ mod tests {
             .due(at(grace()), u64::MAX, |_| false)
             .collect::<Vec<_>>();
         assert_eq!(last, [first[RETIRED_SEGMENTS_PER_TURN - 1]]);
+    }
+
+    #[test]
+    fn given_a_full_queue_when_more_segments_retire_should_leave_them_out_until_it_is_half_empty() {
+        let mut retired = RetiredSegments::default();
+        let max = RETIRED_SEGMENTS_MAX as u64;
+        for start_offset in 0..max + 2 {
+            retired.retire(start_offset, start_offset, at(0));
+        }
+        assert_eq!(retired.len(), RETIRED_SEGMENTS_MAX);
+        assert!(retired.admits(0));
+        assert!(!retired.admits(max));
+        assert_eq!(retired.resweep_from(), None);
+
+        let sent: Vec<(u64, RetiredSegment)> = (0..max / 2)
+            .map(|start_offset| {
+                (
+                    start_offset,
+                    RetiredSegment {
+                        end_offset: start_offset,
+                        retired_at: 0,
+                    },
+                )
+            })
+            .collect();
+        retired.settle(&sent, BTreeMap::new());
+
+        assert_eq!(retired.resweep_from(), Some(max));
+        assert_eq!(retired.take_left_out(max + 1), None);
+        assert_eq!(retired.take_left_out(max), Some(max));
+        assert_eq!(retired.resweep_from(), None);
+        retired.leave_out(max);
+        assert_eq!(retired.resweep_from(), Some(max));
+    }
+
+    #[test]
+    fn given_more_segments_than_a_sweep_keeps_when_keeping_should_keep_the_lowest_and_read_on_from_the_first_left_out()
+     {
+        let max = SWEPT_KEPT_MAX as u64;
+        let mut kept = KeptSegments::default();
+        kept.keep((0..max + 10).rev().map(|start| (start, start)), None);
+
+        assert_eq!(kept.start_offsets(), (0..max).collect::<Vec<_>>());
+        assert_eq!(kept.resume_from(max), Some(max));
+        assert_eq!(kept.resume_from(max - 1), None);
     }
 
     #[test]

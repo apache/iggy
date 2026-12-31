@@ -980,7 +980,9 @@ where
         partition: &mut IggyPartition<B, SB>,
         now: Instant,
     ) -> Option<HandoverAction> {
-        if !store_gates(&record.phase) || !(partition.is_tiered() || partition.places_batches()) {
+        if !store_gates(&record.phase)
+            || !(partition.is_tiered() || partition.keeps_long_term_log())
+        {
             return None;
         }
         let verified = self

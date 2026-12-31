@@ -1281,8 +1281,8 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
 fn given_published_builds_when_qualifying_candidate_restarts_should_require_exact_directed_evidence()
  {
     assert_direct_restarts(
-        &ReleaseKey::parse("0.10.1-edge.18", 33).unwrap(),
-        "edge_18_wire_33",
+        &ReleaseKey::parse("0.10.1-edge.19", 34).unwrap(),
+        "edge_19_wire_34",
         &[4, 11, 12, 13, 14, 15, 16],
         crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
     );
@@ -1373,15 +1373,14 @@ fn given_wire_32_when_assessing_cross_revision_upgrades_should_require_a_manual_
 }
 
 #[test]
-fn given_wire_33_when_assessing_development_sources_should_require_a_manual_restart() {
+fn given_wire_34_when_assessing_development_sources_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
     let target = crate::catalog::candidate_identity().unwrap().key;
-    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.18", 33).unwrap());
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.19", 34).unwrap());
     assert_manual_restarts(
         &matrix,
         &target,
         &[
-            ("0.10.1-edge.9", 17),
             ("0.10.1-edge.16", 23),
             ("0.10.1-edge.16", 24),
             ("0.10.1-edge.16", 25),
@@ -1394,8 +1393,17 @@ fn given_wire_33_when_assessing_development_sources_should_require_a_manual_rest
             ("0.10.1-edge.17", 30),
             ("0.10.1-edge.17", 31),
             ("0.10.1-edge.17", 32),
+            ("0.10.1-edge.18", 33),
         ],
     );
+    // Published builds up to edge.16 on wire 22 restart to the candidate on
+    // evidence of the catalog.
+    assert!(matrix.steps().iter().all(|step| {
+        step.to != target
+            || step.from == target
+            || step.qualification == Qualification::Unqualified
+            || step.from.wire <= WireRevision(22)
+    }));
 }
 
 /// Every source in `sources` finds no route to `target` at activation level 1.
