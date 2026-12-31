@@ -591,7 +591,9 @@ async fn given_a_checkpoint_before_the_first_peer_floor_sync_when_restarting_sho
     .unwrap();
     let frontier = machines.peer_manifest_end().unwrap();
     assert_eq!(frontier, floor + 1);
-    let inspected = inspect_offsets(&storage, &config, namespace).await.unwrap();
+    let inspected = inspect_offsets(&storage, &config, namespace, |_| false)
+        .await
+        .unwrap();
     let clamps: Vec<_> = inspected
         .positions
         .iter()

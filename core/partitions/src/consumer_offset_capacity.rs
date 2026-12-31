@@ -463,6 +463,11 @@ impl ConsumerOffsetCapacity {
         self.stranded.borrow().len()
     }
 
+    /// Whether `counts` holds for a stranded key.
+    pub(crate) fn any_stranded(&self, counts: impl Fn(u32) -> bool) -> bool {
+        self.stranded.borrow().iter().any(|&id| counts(id))
+    }
+
     pub(crate) fn extend_stranded_ids(&self, ids: &mut HashSet<u32>) {
         ids.extend(self.stranded.borrow().iter().copied());
     }

@@ -23,7 +23,7 @@
 
 use crate::offset_recovery::{
     RecoveredOffsets, load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
-    load_group_offsets_with_storage,
+    load_group_offsets_with_storage, reclaim_retired_group_files,
 };
 use crate::offset_storage::{
     delete_persisted_offset_with_storage, persist_emptied_marker_with_storage,
@@ -293,8 +293,10 @@ pub async fn recover_consumer_offsets<B: MessageBus>(
 /// calling this. These values bound which saved consumer positions are plausible.
 ///
 /// Missing directories are recreated with empty maps. Valid records seed the visible
-/// offsets and their persistence state. Unreadable records and invalid records
-/// whose removal cannot be made durable retain their admission capacity slots.
+/// offsets and their persistence state. Unreadable, torn and corrupt records
+/// stay on disk and retain their admission capacity slots, except those of the
+/// consumer groups that the retirement catalog of the restored checkpoint
+/// retires, which are removed.
 /// Offsets beyond the space reserved by the partition are clamped as
 /// [`clamp_consumer_offsets`] does during server boot. External group offsets
 /// are never clamped.
@@ -367,7 +369,7 @@ pub async fn recover_consumer_offsets_with_storage<
             consumer_offsets.insert(offset.consumer_id as usize, offset);
     }
 
-    let recovered_groups = load_partition_offsets(
+    let mut recovered_groups = load_partition_offsets(
         storage,
         namespace,
         &consumer_group_offsets_path,
@@ -379,6 +381,14 @@ pub async fn recover_consumer_offsets_with_storage<
         ),
     )
     .await?;
+    // The catalog of the restored checkpoint, which is durable.
+    reclaim_retired_group_files(
+        storage,
+        &consumer_group_offsets_path,
+        &mut recovered_groups,
+        |group_id| partition.consumer_group_retired(group_id),
+    )
+    .await;
     let mut consumer_group_offsets = ConsumerGroupOffsets::new();
     for (group_id, offset) in recovered_groups.entries {
         seed_recovered_offset(partition, ConsumerKind::ConsumerGroup, &offset);
@@ -421,23 +431,45 @@ pub async fn recover_consumer_offsets_with_storage<
         consumer_offsets,
         consumer_group_offsets,
     );
-    for (kind, path, stranded_ids) in [
-        (
-            ConsumerKind::Consumer,
-            &consumer_offsets_path,
-            recovered_consumers.stranded_ids,
-        ),
-        (
-            ConsumerKind::ConsumerGroup,
-            &consumer_group_offsets_path,
-            recovered_groups.stranded_ids,
-        ),
-        (
-            ConsumerKind::ExternalGroup,
-            &external_group_offsets_path,
-            recovered_external.stranded_ids,
-        ),
-    ] {
+    seed_stranded_offsets(
+        partition,
+        namespace,
+        [
+            (
+                ConsumerKind::Consumer,
+                consumer_offsets_path.as_str(),
+                recovered_consumers.stranded_ids,
+            ),
+            (
+                ConsumerKind::ConsumerGroup,
+                consumer_group_offsets_path.as_str(),
+                recovered_groups.stranded_ids,
+            ),
+            (
+                ConsumerKind::ExternalGroup,
+                external_group_offsets_path.as_str(),
+                recovered_external.stranded_ids,
+            ),
+        ],
+    );
+    restore_emptied_marker(storage, partition).await?;
+    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
+    Ok(())
+}
+
+/// Count each id whose offset file in the directory of its kind did not load
+/// against the capacity of that kind.
+fn seed_stranded_offsets<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    stranded: [(ConsumerKind, &str, Vec<u32>); ConsumerKind::COUNT],
+) {
+    let (stream_id, topic_id, partition_id) = (
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+    );
+    for (kind, path, stranded_ids) in stranded {
         for consumer_id in stranded_ids {
             if partition.seed_stranded_consumer_offset(kind, consumer_id) {
                 warn!(stream_id, topic_id, partition_id, %kind, consumer_id, path = %path,
@@ -445,9 +477,6 @@ pub async fn recover_consumer_offsets_with_storage<
             }
         }
     }
-    restore_emptied_marker(storage, partition).await?;
-    warn_offsets_over_limit(partition, stream_id, topic_id, partition_id);
-    Ok(())
 }
 
 fn warn_offsets_over_limit<B: MessageBus, SB: SuperblockStore>(

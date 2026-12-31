@@ -176,7 +176,11 @@ shadow topic. A message becomes readable in another datacenter once its origin p
    commits it to the shadow partition. Its shadow partitions then serve the messages that the
    manifest lists, from the long-term segments. The manifest is the only thing another datacenter
    reads of a partition: it never reads the fresh objects.
-7. A sweep runs every minute. It starts a 10-minute grace period when no local placement references the fresh object above its partition's long-term floor. Each proof row also keeps the object until the floor covers its batch. After a partition move, the former holder checks the new assignment's manifest before it starts a separate 10-minute grace period.
+7. A sweep runs every minute. It starts a 10-minute grace period when no local placement
+   references the fresh object above its partition's long-term floor. Each proof row also keeps
+   the object until the floor covers its batch, and the object stays until a stored manifest lists
+   every batch it holds or proves. After a partition move, the former holder checks the new
+   assignment's manifest before it starts a separate 10-minute grace period.
 
 The rest of the long-term work runs on the same primary: small segments are merged, the topic's
 retention trims the oldest segments, and the objects that the log no longer lists are deleted
@@ -229,8 +233,11 @@ the other datacenters pull its committed messages over a link, see
   within a second. A partition stores its manifest at most once a second, within that limit. Each
   node rewrites one positions object per log, so set `[geo] consumer_offset_upload_interval` to
   `1 s` or more, or to `disabled`, on a `gcs` backend.
-- **No lifecycle rule that expires objects under the prefix.** The cluster deletes what it no
-  longer needs. An object that a rule removes early is lost data.
+- **No lifecycle rule that expires or archives objects under the prefix.** The cluster deletes
+  what it no longer needs. An object that a rule removes early is lost data. An object that a rule
+  moves to a storage class that must restore it before a read, such as S3 Glacier Flexible
+  Retrieval or Deep Archive, cannot be read: polls that need it fail with `TieredReadFailed` (96),
+  and the sweep keeps a fresh object that it cannot read until a read succeeds.
 - **The segment cleaner stays on.** `[data_maintenance.messages] cleaner_enabled = true` is the
   default. The cleaner starts the first rewrite of each partition after a node starts, and runs
   retention and the deletes of long-term objects. With it off, a geo topic publishes nothing and
@@ -1359,6 +1366,16 @@ being refused. Switch the topic back to `geo_tiered` to clear it. That mode take
 whole, without a hold, so the rewrite ends its segment past the adopted key and stores it, and the
 topic can be set to `geo` again.
 
+A change of the partition's view, or of its configuration as at the cut of a move, refuses with
+`TransientNotAccepted` (58) every send that came before it and still waits on the shard, even
+when this node leads the partition again: another leader may have committed later sends of the
+same producer in between. A held send is refused at once. A staged send, one that waits for the
+upload of its fresh object, is refused at the first of these: the next tick of the shard, which
+comes every 10 ms on a shard that keeps up, the end of the upload, or the next send of the
+partition. An upload that started goes on, and the sweep deletes the object later if no batch
+needs it. A send that comes while this node changes the view of the partition, even to one it
+will lead, waits for nothing and is refused at once.
+
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
 change between a geo topic and a normal one.
@@ -1987,22 +2004,23 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 
 ## What fails and what is lost
 
-| Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                   |
-| A cluster's bucket does not answer                                 | Its `geo` topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                        |
-| A cluster's bucket does not answer, on a `geo_tiered` topic        | The topic takes sends into its local log, slowed past `long_term_backlog_limit` and refused with 58 past twice it, since no rewrite publishes them. Polls, offsets, rewrites and peers behave as in the row above.                                                                                                                                        |
-| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic is always `persisted`, in every mode, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                      |
-| A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                             |
-| A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
-| A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                              |
-| A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
-| A live shadow lags past the origin's delete delay                  | A poll returns messages before the gap. A missing first object gives `TransientNotAccepted` (58) and one early listing of that peer stream. If a post-miss listing confirms the committed manifest still names the segment, another miss gives `TieredReadFailed` (96). Missing copies and detached, linked or retired shadows give 96.                   |
-| A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
-| The link to a peer does not answer                                 | The linked shadow topics of that peer keep serving what they pulled and stop growing, and `geo_link_pull_state` shows `waiting_for_link`. The peer keeps every message that they did not pull yet, see [How the link pulls](#how-the-link-pulls). Once the link answers, they pull on from their end.                                                     |
-| A peer that has `geo_link` topics is destroyed with its disks      | Its linked shadow topics keep what they pulled. A cluster rebuilt in its place takes the topics back from its bucket and the tail from the fullest shadow, which then follows it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The link refuses a cluster rebuilt without a recovery.                             |
-| A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                         |
-| A peer's object counts fewer partitions than its shadow            | The shadow topic keeps every partition and serves what it holds. The metadata primary logs a warning once. A geo topic never deletes a partition, so only a store changed behind its cluster's back holds such an object.                                                                                                                                 |
+| Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                                                                       |
+| A cluster's bucket does not answer                                 | Its `geo` topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                                                                            |
+| A cluster's bucket does not answer, on a `geo_tiered` topic        | The topic takes sends into its local log, slowed past `long_term_backlog_limit` and refused with 58 past twice it, since no rewrite publishes them. Polls, offsets, rewrites and peers behave as in the row above.                                                                                                                                                                                            |
+| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic is always `persisted`, in every mode, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                                                                          |
+| A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                                                                                 |
+| A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                                                                     |
+| A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                                                                                  |
+| A cluster's bucket refuses reads for good                          | A poll that needs bytes from the bucket gets `TieredReadFailed` (96), which a retry does not change: the bucket denies the read, holds the object in an archive class, or lost it. A poll that reads messages before it, as on a tiered `geo_link` topic, returns them, and the next poll, from that object, gets 96 while it stays unreadable. The sweep keeps each fresh object whose index it cannot read. |
+| A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                                                                                  |
+| A live shadow lags past the origin's delete delay                  | A poll returns messages before the gap. A missing first object gives `TransientNotAccepted` (58) and one early listing of that peer stream. If a post-miss listing confirms the committed manifest still names the segment, another miss gives `TieredReadFailed` (96). Missing copies and detached, linked or retired shadows give 96.                                                                       |
+| A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                     |
+| The link to a peer does not answer                                 | The linked shadow topics of that peer keep serving what they pulled and stop growing, and `geo_link_pull_state` shows `waiting_for_link`. The peer keeps every message that they did not pull yet, see [How the link pulls](#how-the-link-pulls). Once the link answers, they pull on from their end.                                                                                                         |
+| A peer that has `geo_link` topics is destroyed with its disks      | Its linked shadow topics keep what they pulled. A cluster rebuilt in its place takes the topics back from its bucket and the tail from the fullest shadow, which then follows it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The link refuses a cluster rebuilt without a recovery.                                                                                 |
+| A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                                                                             |
+| A peer's object counts fewer partitions than its shadow            | The shadow topic keeps every partition and serves what it holds. The metadata primary logs a warning once. A geo topic never deletes a partition, so only a store changed behind its cluster's back holds such an object.                                                                                                                                                                                     |
 
 What a destroyed cluster loses for certain is what it committed and had not yet proven in a
 stored fresh object. `fresh_proof_lag_seconds` shows how far behind the proofs are. A recovery
@@ -2636,23 +2654,52 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 The first shard of each node sweeps the fresh objects that this replica wrote.
 
-| Metric                            | Kind    | Meaning                                                                                         |
-| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                       |
-| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                    |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                         |
-| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                  |
-| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                           |
-| `fresh_objects_proving`           | gauge   | Objects kept for proofs, remote coverage, grace after a move or a failed read.                  |
-| `fresh_objects_unreadable`        | gauge   | Objects kept across sweeps because their index could not be read while remote partitions exist. |
-| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.    |
-| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                             |
-| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.            |
+| Metric                            | Kind    | Meaning                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep that settled listed. A held sweep leaves it unchanged.                                                                                                                                                                                  |
+| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                                                                                                                                                                                                              |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one when that sweep settled. It grows when publication stops, but not while sweeps are held.                                                                                                                                                                            |
+| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                                                                                                                                                                                                            |
+| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                                                                                                                                                                                                                     |
+| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes that the last sweep kept: for proofs until a stored manifest lists their batches and those of their proof rows, for remote coverage, for the grace after a move or after a failed read. Objects in their 10 minutes do not count.                           |
+| `fresh_objects_unreadable`        | gauge   | Objects that no record names and whose index a sweep found unreadable, because the bucket refused the read for good or the index does not decode. An object counts until it is deleted or named again, also after a later read succeeds, so the count can exceed `fresh_objects_proving`. |
+| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.                                                                                                                                                                                              |
+| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                                                                                                                                                                                                                       |
+| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.                                                                                                                                                                                                      |
 
-A sweep deletes nothing while a placing partition of this node is rebuilt or waits for a state
-transfer, since the rebuilt copy still reads those objects. `fresh_sweeps_held` is then 1, and
-`fresh_objects` and `fresh_object_oldest_age_seconds` grow until the partition is back. A hold
-that lasts longer than the 10 minutes of grace is also logged as a warning.
+A sweep deletes nothing while a placing partition of this node is rebuilt, waits for a state
+transfer, recovers its storage after a restart, has yet to prove the log of a view it took, or is
+a learner copy during a move, since the copy still reads those objects or may still lack batches
+that name them. `fresh_sweeps_held` is then 1. Only a sweep that settles sets `fresh_objects`,
+`fresh_object_bytes` and `fresh_object_oldest_age_seconds`, so during a hold they keep the values
+of the last sweep that settled and stay flat while the bucket fills. Watch `fresh_sweeps_held` to
+see a hold. A hold that lasts longer than the 10 minutes of grace is also logged as a warning.
+
+A sweep keeps an object past its 10 minutes until the stored manifest of each partition of this
+node with batches or proof rows in it lists every batch the object holds or proves, because a
+recovery from the bucket starts at that manifest. For the batches the object holds, the sweep
+takes the long-term floor that this node had committed at an earlier sweep that already found the
+object unnamed, up to about 10 minutes before, so a manifest that lags the commit by a second
+under a steady stream of sends does not keep it. While the primary of a partition fails to store
+its manifest, the objects of the partition stay and `fresh_objects_proving` grows.
+
+An object with batches or proof rows of a partition that has no copy on this node, as after a
+move, stays until the manifest of the partition's current assignment covers them, and 10 minutes
+more after that, as [Cost](#cost) describes. A missing manifest, or one the sweep cannot read,
+keeps it. This applies to the topics in the `geo` and the `geo_tiered` mode. `fresh_objects_proving`
+counts the objects past their 10 minutes that the last sweep kept, so after a move it can read zero
+while the objects of the partition are still in their 10 minutes, even before the new primary
+stores a manifest that covers the move.
+
+A sweep also keeps an object while the bucket refuses to read its index or such a manifest, for
+example after a policy change that denies reads under `<prefix>/meta/fresh/`, or while the index
+it reads is damaged, since the messages behind it can still be whole. A read that fails for a
+moment, and a failed read of the manifest of a partition of this node, log a warning with the
+error. An index that the bucket refuses for good or that does not decode counts in
+`fresh_objects_unreadable` and logs one warning per object. Each later sweep reads them again. An
+object stays in that count until it is deleted or named again, even after a later read succeeds. A
+policy that also denies the read of `<prefix>/meta/identity` fails the store identity check
+instead, and the node then stores and sweeps no object until the check passes again.
 
 ### Long-term segments
 
@@ -2736,6 +2783,8 @@ Alert on these first:
 - `fresh_upload_failures` or `fresh_sends_denied` that keep growing: producers are refused.
 - `partition_long_term_rewrite_lag_messages` or `fresh_object_oldest_age_seconds` that keep
   growing: publication stopped, and the window a destroyed cluster would lose grows with them.
+- `fresh_sweeps_held` at 1 for longer than 10 minutes: the sweeps delete no fresh object, and the
+  object gauges no longer move.
 - `partition_long_term_delayed_sends` that keeps growing: the rewrites fall behind and the
   producers of those partitions are slowed.
 - `partition_long_term_segments` near 65,536: the log stops taking segments when it is full.
