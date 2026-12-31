@@ -49,6 +49,24 @@ fn given_a_lost_partition_when_peers_trimmed_the_prefix_should_install_and_serve
 
 fn transfer_lost_partition(suffix: Option<&'static [u8]>) -> (u64, u64, Vec<TransferRecord>) {
     const SEGMENT_BYTES: usize = 320 * 1024;
+    thread_local! {
+        static PARTITION_REPAIRS: Cell<u64> = const { Cell::new(0) };
+    }
+    /// Observer, not a fault: counts the prepares repaired into the partition
+    /// group and passes every packet through. The restarted receiver repairs
+    /// its metadata log too, at a point that depends on the whole schedule.
+    fn count_partition_repairs(packet: &Packet) -> bool {
+        if packet.message.header().command == Command::RepairPrepare {
+            let header: &PrepareHeader = bytemuck::checked::from_bytes(
+                &packet.message.as_slice()[..size_of::<PrepareHeader>()],
+            );
+            if header.group != METADATA_GROUP {
+                PARTITION_REPAIRS.set(PARTITION_REPAIRS.get() + 1);
+            }
+        }
+        false
+    }
+
     let mut config = FileBackedConfig {
         messages_required_to_save: 1,
         segment_size: IggyByteSize::from(SEGMENT_BYTES as u64),
@@ -78,7 +96,10 @@ fn transfer_lost_partition(suffix: Option<&'static [u8]>) -> (u64, u64, Vec<Tran
     }
     let target = restart_and_accept_target(&mut sim, namespace, expected[0].op);
     let mut head = target;
-    let before = sim.network.command_counts()[Command::RepairPrepare as usize];
+    PARTITION_REPAIRS.set(0);
+    for peer in 0..LAGGING {
+        hook_link(&mut sim, peer, LAGGING, count_partition_repairs);
+    }
     if let Some(payload) = suffix {
         expected.push(send_during_fetch(&mut sim, &client, namespace, payload));
         head = group_state(&sim, 0, namespace).2;
@@ -94,7 +115,7 @@ fn transfer_lost_partition(suffix: Option<&'static [u8]>) -> (u64, u64, Vec<Tran
     assert_eq!(installed.accepted_target, Some(target));
     assert!(installed.spills > 0, "{installed:?}");
     assert_eq!(
-        sim.network.command_counts()[Command::RepairPrepare as usize] > before,
+        PARTITION_REPAIRS.get() > 0,
         head > target,
         "only a suffix above the installed target should need journal repair"
     );
