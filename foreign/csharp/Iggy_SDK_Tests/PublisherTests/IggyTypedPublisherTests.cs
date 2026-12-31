@@ -18,6 +18,7 @@
 using System.Buffers;
 using System.Text;
 using Apache.Iggy.Contracts;
+using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
 using Apache.Iggy.Extensions;
 using Apache.Iggy.Headers;
@@ -380,6 +381,7 @@ public class IggyTypedPublisherTests
     private static IIggyClient BuildClient(SendRecorder recorder)
     {
         var mock = new Mock<IIggyClient>(MockBehavior.Loose);
+        mock.Setup(c => c.State).Returns(ConnectionState.Authenticated);
         mock.Setup(c => c.ConnectAsync(It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
         mock.Setup(c => c.GetStreamByIdAsync(It.IsAny<Identifier>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(StreamResponse());

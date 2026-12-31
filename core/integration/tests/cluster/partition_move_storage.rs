@@ -913,7 +913,7 @@ async fn expect_records(
 
 async fn read_within(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
     let deadline = Instant::now() + MOVE_DEADLINE;
-    while let Err(error) = read_every_message(client, stream, topic).await {
+    while let Err(error) = read_every_message(client, stream, topic, MESSAGES).await {
         assert!(
             Instant::now() < deadline,
             "within {MOVE_DEADLINE:?} the moved tiered partition did not serve every message: \
@@ -1067,9 +1067,9 @@ async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires wire 22 edge.16 and wire 27 edge.17 server builds"]
-async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_27_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true, Some((16, 27))).await;
+#[ignore = "requires wire 22 edge.16 and wire 28 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 28))).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -1172,7 +1172,7 @@ fn pin_restart_builds(
     let destination_edge = match wire {
         18 => 12,
         23 => 16,
-        27 => 17,
+        28 => 17,
         _ => panic!("unexpected destination wire revision {wire}"),
     };
     (

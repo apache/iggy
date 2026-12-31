@@ -27,6 +27,25 @@ import { ResponseError } from '../wire/error.utils.js';
 import { PartitionReader, ReadError } from './partition-reader.js';
 
 const CONSUMER_GROUP_NAME_ALREADY_EXISTS = 5004;
+const EARLY_CLOSE_CODES = new Set(['ABORT_ERR', 'ERR_STREAM_PREMATURE_CLOSE']);
+
+const isEarlyClose = (error: Error): boolean =>
+  EARLY_CLOSE_CODES.has((error as NodeJS.ErrnoException).code ?? '');
+
+/**
+ * @internal Picks the error for a stream's `destroy` callback: an application
+ * error stays first, a shutdown/close failure replaces Node's early-end error
+ * (`ABORT_ERR` or `ERR_STREAM_PREMATURE_CLOSE`), and any existing `cause` on
+ * the shutdown failure is preserved.
+ */
+export const chooseStreamCloseError = (streamError: Error | null, closeFailure: unknown): Error | null => {
+  if (closeFailure === undefined) return streamError;
+  const failure = closeFailure instanceof Error
+    ? closeFailure : new Error('Consumer shutdown failed', { cause: closeFailure });
+  if (!streamError) return failure;
+  if (!isEarlyClose(streamError)) return streamError;
+  return new Error(failure.message, { cause: failure });
+};
 
 /** One message that a consumer hands over. */
 export type ConsumerMessage = {
@@ -95,6 +114,7 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   /** The batch retained across loops while the reader still allows delivery. */
   private current?: PolledBatch;
   private index = 0;
+  private readonly seekListeners = new Set<(partitionId: number) => void>();
 
   /** @internal */
   constructor(
@@ -166,8 +186,18 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
    * does, and drops the rest of the batch of that partition that the consumer
    * hands over.
    */
-  seek(partitionId: number, start: PollingStrategy): Promise<void> {
-    return this.reader.seek(partitionId, start);
+  async seek(partitionId: number, start: PollingStrategy): Promise<void> {
+    await this.reader.seek(partitionId, start);
+    if (this.current?.partitionId === partitionId) {
+      this.current = undefined;
+      this.index = 0;
+    }
+    for (const listener of this.seekListeners) listener(partitionId);
+  }
+
+  /** @internal Current partition generation of the underlying reader. */
+  partitionGeneration(partitionId: number): number | undefined {
+    return this.reader.partitionGeneration(partitionId);
   }
 
   /**
@@ -188,31 +218,114 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   /**
    * The messages as an object mode `Readable`, which shuts the consumer down
    * when it is destroyed. It takes the next message only when its own consumer
-   * asks, so a message counts as processed only after that. If shutdown
-   * fails, the stream emits that error unless it already has an error.
+   * asks, and counts a pushed message only once the application reads it out
+   * of the stream. If shutdown fails, the stream emits that error unless it
+   * already has a real error of the application.
    */
   toReadable(): Readable {
-    const messages = this[Symbol.asyncIterator]();
+    let buffered: { checkpoint: Checkpoint, endsBatch: boolean } | undefined;
+    let discarding = false;
+    let reading = false;
+    const confirmBuffered = () => {
+      if (discarding) return;
+      const item = buffered;
+      buffered = undefined;
+      if (!item) return;
+      this.reader.delivered(item.checkpoint);
+      if (this.after === 'delivery') this.reader.countDelivered(item.checkpoint, 1, item.endsBatch);
+      else if (this.after === 'processing') this.uncounted = item;
+    };
+    const nextItem = async (): Promise<{
+      batch: PolledBatch, message: ConsumerMessage, checkpoint: Checkpoint, endsBatch: boolean
+    } | undefined> => {
+      while (!this.stopped) {
+        let batch: PolledBatch | undefined;
+        if (this.holds(this.current)) {
+          batch = this.current;
+        } else {
+          batch = await this.nextBatch();
+          if (!batch) return undefined;
+          if (this.current !== batch || !this.holds(batch)) continue;
+        }
+        const index = this.index++;
+        const checkpoint = batch.checkpointAt(index)!;
+        const endsBatch = index === batch.messages.length - 1;
+        return {
+          batch,
+          message: { partitionId: batch.partitionId, message: batch.messages[index], checkpoint },
+          checkpoint,
+          endsBatch
+        };
+      }
+      return undefined;
+    };
+    const countProcessed = () => this.countProcessed();
     const shutdown = () => this.shutdown();
-    return new Readable({
+    const keepsBatch = (batch: PolledBatch) => this.reader.keepsBatch(batch);
+    class ConsumerReadable extends Readable {
+      override emit(event: string | symbol, ...args: unknown[]): boolean {
+        if (discarding && event === 'data') return false;
+        if (event === 'data') confirmBuffered();
+        return super.emit(event, ...args);
+      }
+    }
+    const readable = new ConsumerReadable({
       objectMode: true,
       highWaterMark: 0,
       read() {
-        messages.next().then(({ done, value }) => {
-          if (!this.destroyed) this.push(done ? null : value);
-        }, (error: unknown) => {
-          if (!this.destroyed) this.destroy(error as Error);
-        });
+        if (discarding || reading) return;
+        reading = true;
+        countProcessed();
+        const pump = (): void => {
+          nextItem().then((item) => {
+            if (this.destroyed) {
+              reading = false;
+              return;
+            }
+            if (!item) {
+              reading = false;
+              this.push(null);
+              return;
+            }
+            if (!keepsBatch(item.batch)) {
+              pump();
+              return;
+            }
+            reading = false;
+            buffered = { checkpoint: item.checkpoint, endsBatch: item.endsBatch };
+            this.push(item.message);
+          }, (error: unknown) => {
+            reading = false;
+            if (!this.destroyed) this.destroy(error as Error);
+          });
+        };
+        pump();
       },
       destroy(error, callback) {
+        buffered = undefined;
+        detachSeek();
         shutdown().then(
           () => callback(error),
-          (failure: unknown) => callback(error ?? (
-            failure instanceof Error ? failure : new Error('Consumer shutdown failed', { cause: failure })
-          ))
+          (failure: unknown) => callback(chooseStreamCloseError(error, failure))
         );
       }
     });
+    const onSeek = (partitionId: number) => {
+      if (readable.destroyed || !buffered || buffered.checkpoint.partitionId !== partitionId) return;
+      buffered = undefined;
+      discarding = true;
+      try {
+        // Pop the stale message out of the paused Readable buffer without delivering or confirming it.
+        readable.read();
+      } finally {
+        discarding = false;
+      }
+      if (readable.readableFlowing === true || readable.listenerCount('readable') > 0)
+        readable.read(0);
+    };
+    this.seekListeners.add(onSeek);
+    const detachSeek = () => { this.seekListeners.delete(onSeek); };
+    return readable;
   }
 
   /**
@@ -236,9 +349,13 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
     { signal, throwsRetried = false }: { signal?: AbortSignal, throwsRetried?: boolean } = {}
   ): Promise<PolledBatch | undefined> {
     while (true) {
-      if (this.holds(this.current)) return this.current;
-      this.current = undefined;
       try {
+        if (this.current && this.index < this.current.messages.length) {
+          if (this.reader.keepsBatch(this.current)) return this.current;
+          await this.reader.waitForOwner(this.current, signal);
+          if (this.holds(this.current)) return this.current;
+        }
+        this.current = undefined;
         const batch = await this.reader.next({ signal });
         this.index = 0;
         this.current = batch;

@@ -87,13 +87,13 @@ async fn register_in_mid_commit_window_is_queued_then_committed() {
         .expect("loopback holds self PrepareOks");
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    let mut driver = Box::pin(md.on_ack(ack));
+    let mut driver = std::pin::pin!(md.on_ack(ack));
     assert!(driver.as_mut().poll(&mut cx).is_pending());
     assert_eq!(consensus.commit_max(), 1);
     assert_eq!(consensus.commit_min(), 0);
 
     // C's register lands in the window: absorbed, not bounced.
-    let mut register = Box::pin(md.submit_register_in_process(
+    let mut register = std::pin::pin!(md.submit_register_in_process(
         CLIENT_C,
         ACTING_USER,
         RegisterRequest {
@@ -2188,7 +2188,7 @@ async fn tick_backstop_must_resume_stranded_commits_and_promotions() {
     assert_eq!(consensus.commit_min(), 0);
 
     // C's register lands in the window: absorbed into the request queue.
-    let mut register = Box::pin(md.submit_register_in_process(
+    let mut register = std::pin::pin!(md.submit_register_in_process(
         CLIENT_C,
         ACTING_USER,
         RegisterRequest {

@@ -120,6 +120,7 @@ impl ObjectResource {
             size: self.size,
             etag: self.generation.to_string(),
             last_modified: parse_time(&self.time_created)?,
+            filesystem_revision: None,
             crc32c: self.crc32c.as_deref().map(parse_crc32c).transpose()?,
             metadata: self.metadata.unwrap_or_default(),
         })

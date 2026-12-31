@@ -71,7 +71,7 @@ final class PageReads {
         } catch (IggyValidationException refused) {
             return CompletableFuture.failedFuture(refused);
         }
-        return AsyncTcpConnection.mapResponse(
+        return TcpConnectionSupport.mapResponse(
                 connection.send(command.getValue(), BytesSerializer.toPageRequest(query, parents), deadline, state),
                 response -> {
                     try {
@@ -118,7 +118,7 @@ final class PageReads {
     }
 
     /**
-     * Completes {@code result} by hand, as {@link AsyncTcpConnection#mapResponse} does, so a failed page reaches the
+     * Completes {@code result} by hand, as {@link TcpConnectionSupport#mapResponse} does, so a failed page reaches the
      * caller as its own error and not inside a {@link java.util.concurrent.CompletionException}. A cancelled result
      * stops the walk after the page in flight.
      */

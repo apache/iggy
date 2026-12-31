@@ -146,33 +146,22 @@ impl IggyConsumerState {
         partition_id: Option<u32>,
     ) -> Result<(), IggyError> {
         let partition_id = partition_id.unwrap_or_else(|| self.partition_id());
-        let on_read = self.commit == CommitPolicy::OnRead;
-        let progress = Arc::clone(&self.progress);
-        let store = async move {
-            let stored = if let Some(last) = progress.last_delivered(partition_id) {
-                let stored = Checkpoint::new(partition_id, offset, last.context());
-                progress.store(stored).await?;
-                stored
-            } else {
-                // Nothing was consumed from this partition, so there is no captured context to
-                // keep.
-                progress.store_offset(partition_id, offset).await?;
-                Checkpoint::new(partition_id, offset, PartitionContext::default())
-            };
-            // The batches that the reader holds and its close would undo the store.
-            if on_read {
-                progress.read_after(stored);
-            }
-            Ok(())
-        };
-        if !on_read {
-            return store.await;
+        let progress = &self.progress;
+        if self.commit == CommitPolicy::OnRead {
+            let hold = progress.hold(partition_id).await?;
+            let context = progress
+                .last_delivered(partition_id)
+                .filter(|last| progress.is_current(last))
+                .map(|last| last.context());
+            return hold.store(offset, context, None).await;
         }
-        // A committing read in flight would store its end over the offset, so the store holds
-        // the reads of the partition as a seek does.
-        let mut hold = self.progress.hold(partition_id).await?;
-        hold.look_up_before().await?;
-        hold.finish(store).await
+        if let Some(last) = progress.last_delivered(partition_id) {
+            progress
+                .store(Checkpoint::new(partition_id, offset, last.context()))
+                .await
+        } else {
+            progress.store_offset(partition_id, offset).await
+        }
     }
 
     /// Deletes the stored offset either for the current partition or the provided partition ID,
@@ -453,9 +442,33 @@ impl IggyConsumer {
         self.state.progress.reader()
     }
 
-    /// As [`PartitionReader::end_wait`].
-    pub(crate) fn end_wait(&self) -> bool {
+    /// For language bindings: the caller stopped waiting without a result. With
+    /// `CommitPolicy::OnRead`, no read starts until the next poll.
+    #[doc(hidden)]
+    pub fn end_wait(&self) -> bool {
         self.reader.as_ref().is_some_and(PartitionReader::end_wait)
+    }
+
+    /// For language bindings: yields the next already-buffered message synchronously without
+    /// entering the async runtime or allocating a waker. Returns `None` when the current batch
+    /// is empty, the consumer is not initialized, or shutdown has started.
+    #[doc(hidden)]
+    pub fn try_next_buffered(&mut self) -> Option<ReceivedMessage> {
+        if !self.initialized || self.shutdown.load(ORDERING) || self.current.is_none() {
+            return None;
+        }
+        self.count_uncounted();
+        let (received, ends_batch) = self.yield_current()?;
+        self.record_yield(received.checkpoint, ends_batch);
+        Some(received)
+    }
+
+    fn record_yield(&mut self, checkpoint: Checkpoint, ends_batch: bool) {
+        match self.counts_after() {
+            Some(CommitAfter::Delivery) => self.count(checkpoint, ends_batch),
+            Some(CommitAfter::Processing) => self.uncounted = Some((checkpoint, ends_batch)),
+            Some(CommitAfter::Marked) | None => {}
+        }
     }
 
     /// As [`Membership::check_rejoins`].
@@ -570,10 +583,11 @@ impl IggyConsumer {
         self.state.store_offset(offset, partition_id).await
     }
 
-    /// Stores the offset of a checkpoint that this consumer yielded, which covers every earlier
-    /// message of its partition. It keeps the partition history that delivered the message, so a
-    /// commit after a recreation or an ownership change is refused instead of landing on the
-    /// newer partition.
+    /// Stores a checkpoint from this consumer, covering all earlier messages in its partition.
+    /// A recreated partition rejects the old checkpoint. If ownership changes, the consumer
+    /// checks the stored offset against its starting position, confirmed progress and writes
+    /// or reads that may have committed. If the offset is consistent, the consumer can retry
+    /// under the installed owner. Conflicting progress ends the assignment.
     ///
     /// A checkpoint of an older generation of its partition, after a [`seek`](Self::seek) or a
     /// new assignment, or at or below the last commit of its generation, stores nothing.
@@ -956,9 +970,9 @@ pub struct ReceivedMessage {
 
 impl ReceivedMessage {
     /// The position after this message, to commit it and every earlier message of its partition
-    /// with [`IggyConsumer::commit`]. It keeps the partition incarnation and owner that delivered
-    /// the message, so a commit after a recreation or an ownership change is refused instead of
-    /// landing on the newer partition.
+    /// with [`IggyConsumer::commit`]. The checkpoint keeps the partition incarnation and owner.
+    /// It cannot commit to a recreated partition. If the owner changes, the consumer checks
+    /// the stored offset before retrying under the installed owner.
     #[must_use]
     pub const fn checkpoint(&self) -> Checkpoint {
         self.checkpoint
@@ -1015,13 +1029,7 @@ impl Stream for IggyConsumer {
         consumer.count_uncounted();
         let polled = consumer.poll_message(cx);
         if let Poll::Ready(Some(Ok((received, ends_batch)))) = &polled {
-            match consumer.counts_after() {
-                Some(CommitAfter::Delivery) => consumer.count(received.checkpoint, *ends_batch),
-                Some(CommitAfter::Processing) => {
-                    consumer.uncounted = Some((received.checkpoint, *ends_batch));
-                }
-                Some(CommitAfter::Marked) | None => {}
-            }
+            consumer.record_yield(received.checkpoint, *ends_batch);
         }
         polled.map_ok(|(received, _)| received)
     }
@@ -1035,8 +1043,10 @@ impl IggyConsumer {
     /// - Under [`CommitPolicy::Auto`], the message that the stream yielded last counts under
     ///   [`CommitAfter::Processing`], and the latest counted position of each partition is
     ///   stored. The stores wait at most
-    ///   [`offset_drain_timeout`](crate::prelude::IggyConsumerBuilder::offset_drain_timeout),
-    ///   and a failure is logged.
+    ///   [`offset_drain_timeout`](crate::prelude::IggyConsumerBuilder::offset_drain_timeout);
+    ///   zero skips that wait and returns `Ok(())` for the drain. Any store left uncertain at
+    ///   a non-zero deadline is abandoned on the client so the partition is not left blocked,
+    ///   and a failure is logged and returned.
     /// - The reader closes with [`PartitionReader::close`]: with [`CommitPolicy::OnRead`] it
     ///   moves the offset back to the last message that the consumer yielded, and a group
     ///   member leaves its group, so the server gives its partitions to the remaining members
@@ -1049,17 +1059,20 @@ impl IggyConsumer {
     ///
     /// # Errors
     ///
-    /// The errors of [`PartitionReader::close`]: the first failed store of the `OnRead` close,
-    /// or else `PartitionLaneBlocked` for a partition that another call on the client left with
-    /// an unknown outcome. Explicitly abandon that operation on the client before starting a
-    /// replacement consumer. Group-leave failures are logged.
+    /// Returns the first failed auto-commit drain store if one occurred, or the errors of
+    /// [`PartitionReader::close`]: the first failed store of the `OnRead` close,
+    /// `FetchProgressUncertain` when an `OnRead` lost read cannot be separated from a retention
+    /// trim after an owner change, or else `PartitionLaneBlocked` for a partition that another
+    /// call on the client left with an unknown outcome. Resolve a retained offset write or abandon a blocked committing poll before starting a replacement consumer. Group-leave failures are logged.
     pub async fn shutdown(&mut self) -> Result<(), IggyError> {
         if self.shutdown.swap(true, ORDERING) {
             return Ok(());
         }
         self.current = None;
         info!("Shutting down consumer: {}...", self.consumer_name);
-        self.count_uncounted();
+        if !self.offset_drain_timeout.is_zero() {
+            self.count_uncounted();
+        }
 
         let progress = &self.state.progress;
         let unstored = progress.unstored_delivered(None);
@@ -1079,21 +1092,28 @@ impl IggyConsumer {
             return Ok(());
         };
         // The stores go out while the member still owns its partitions, before the close leaves
-        // the group.
-        match time::timeout(self.offset_drain_timeout.get_duration(), reader.flush()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warn!(
-                "Failed to store the counted offsets of consumer: {}. {error}",
-                self.consumer_name
-            ),
-            Err(_) => warn!(
-                "Timed out storing the counted offsets of consumer: {} after {}.",
-                self.consumer_name, self.offset_drain_timeout
-            ),
-        }
-        let result = reader.close().await;
+        // the group. A zero drain timeout skips the final flush wait while still stopping the
+        // background committer cleanly.
+        let flush_result = if self.offset_drain_timeout.is_zero() {
+            reader.skip_flush().await;
+            Ok(())
+        } else if let Some(drain_deadline) =
+            time::Instant::now().checked_add(self.offset_drain_timeout.get_duration())
+        {
+            let result = reader.flush_until(drain_deadline).await;
+            if let Err(error) = &result {
+                warn!(
+                    "Failed to store the counted offsets of consumer: {}. {error}",
+                    self.consumer_name
+                );
+            }
+            result
+        } else {
+            Ok(())
+        };
+        let close_result = reader.close().await;
         info!("Consumer: {} has been shut down.", self.consumer_name);
-        result
+        flush_result.and(close_result)
     }
 
     /// Under `CommitAfter::Processing`, the message that the stream yielded last counts once the

@@ -23,7 +23,7 @@
 #
 # Build context is the repository root, like the other images.
 
-ARG RUST_VERSION=1.100
+ARG RUST_VERSION=1.101
 ARG NGINX_VERSION=1.30.6
 
 # The bundle is WebAssembly, the same on every platform, so it is built once

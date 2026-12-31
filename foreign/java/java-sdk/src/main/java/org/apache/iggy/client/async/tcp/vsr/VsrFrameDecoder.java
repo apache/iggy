@@ -20,6 +20,7 @@
 package org.apache.iggy.client.async.tcp.vsr;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.codec.DecoderException;
@@ -39,6 +40,7 @@ public class VsrFrameDecoder extends ByteToMessageDecoder {
 
     private final int maxFrameSize;
     private final LongUnaryOperator requestLimit;
+    private int expectedFrameSize = -1;
 
     public VsrFrameDecoder() {
         this(DEFAULT_MAX_FRAME_SIZE);
@@ -64,21 +66,55 @@ public class VsrFrameDecoder extends ByteToMessageDecoder {
         }
         this.maxFrameSize = maxFrameSize;
         this.requestLimit = requestLimit;
+        setCumulator(this::cumulate);
+    }
+
+    private ByteBuf cumulate(ByteBufAllocator alloc, ByteBuf cumulation, ByteBuf in) {
+        if (expectedFrameSize > 0
+                && cumulation.isReadable()
+                && (!cumulation.isWritable(in.readableBytes()) || cumulation.refCnt() > 1 || cumulation.isReadOnly())) {
+            int readable = cumulation.readableBytes();
+            int incoming = in.readableBytes();
+            int targetCapacity = Math.max(expectedFrameSize, readable + incoming);
+            ByteBuf expanded = null;
+            try {
+                expanded = alloc.buffer(targetCapacity, Integer.MAX_VALUE);
+                expanded.writeBytes(cumulation, cumulation.readerIndex(), readable);
+                expanded.writeBytes(in, in.readerIndex(), incoming);
+                in.readerIndex(in.writerIndex());
+            } catch (RuntimeException | Error error) {
+                if (expanded != null) {
+                    expanded.release();
+                }
+                throw error;
+            } finally {
+                cumulation.release();
+                in.release();
+            }
+            return expanded;
+        }
+        return MERGE_CUMULATOR.cumulate(alloc, cumulation, in);
     }
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
-        if (in.readableBytes() < VsrHeaders.HEADER_SIZE) {
+        if (expectedFrameSize < 0) {
+            if (in.readableBytes() < VsrHeaders.HEADER_SIZE) {
+                return;
+            }
+            long totalSize = VsrHeaders.readSize(in);
+            if (totalSize < VsrHeaders.HEADER_SIZE
+                    || totalSize
+                            > Math.min(maxFrameSize, requestLimit.applyAsLong(VsrHeaders.readReplyRequestId(in)))) {
+                throw new DecoderException("Invalid VSR frame size " + totalSize + ", connection is desynchronized");
+            }
+            expectedFrameSize = (int) totalSize;
+        }
+        if (in.readableBytes() < expectedFrameSize) {
             return;
         }
-        long totalSize = VsrHeaders.readSize(in);
-        if (totalSize < VsrHeaders.HEADER_SIZE
-                || totalSize > Math.min(maxFrameSize, requestLimit.applyAsLong(VsrHeaders.readReplyRequestId(in)))) {
-            throw new DecoderException("Invalid VSR frame size " + totalSize + ", connection is desynchronized");
-        }
-        if (in.readableBytes() < totalSize) {
-            return;
-        }
-        out.add(in.readRetainedSlice((int) totalSize));
+        int frameSize = expectedFrameSize;
+        expectedFrameSize = -1;
+        out.add(in.readRetainedSlice(frameSize));
     }
 }

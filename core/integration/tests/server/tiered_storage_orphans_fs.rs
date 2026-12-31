@@ -36,8 +36,8 @@ use tokio::time::{Instant, sleep};
 
 use super::http_client::HttpClient;
 use super::tiered_storage_fs::{
-    POLL_INTERVAL, STREAM, TOPIC, assert_reads_every_message, create_tiered_topic, fs_store_envs,
-    metric, send_every_message, wait_for_upload,
+    MESSAGES, POLL_INTERVAL, STREAM, TOPIC, assert_reads_every_message, create_tiered_topic,
+    fs_store_envs, metric, send_every_message, wait_for_upload,
 };
 
 /// Short, so the sweeps a delete needs fit a test. The sweep runs every
@@ -135,7 +135,7 @@ async fn given_an_orphan_next_to_other_keys_when_two_sweeps_pass_its_grace_shoul
         assert!(store.path().join(key).exists(), "the sweep deleted {key}");
     }
     assert!(store.path().join(layout.identity_key()).exists());
-    assert_reads_every_message(&client, &stream, &topic).await;
+    assert_reads_every_message(&client, &stream, &topic, MESSAGES).await;
 }
 
 #[tokio::test]

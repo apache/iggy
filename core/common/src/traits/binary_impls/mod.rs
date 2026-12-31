@@ -29,7 +29,8 @@ mod users;
 
 pub use messages::{
     BinarySendPartitioning, SendTransforms, decode_send_confirmations, fetch_binary_messages,
-    look_up_partition_count, select_counted_partition, select_send_partition, send_binary_messages,
+    look_up_partition_count, preferred_send_partitions, select_counted_partition,
+    select_send_partition, send_binary_messages,
 };
 pub use messages::{group_cache_key, sync_group_assignment};
 
@@ -205,16 +206,37 @@ pub async fn binary_sign_in<B: BinaryClient>(
 /// following Register takes the full register path and rebinds the newly
 /// authenticated user. Connection establishment shares the login deadline and
 /// finishes before the caller captures the session fence.
+///
+/// If the logout returns [`IggyError::Unauthenticated`], or returns
+/// [`IggyError::TransientNotCommitted`] after the local session has already
+/// been reset, the old session is treated as gone and the connection is
+/// prepared again so the new login proceeds with one `Register`.
 pub async fn logout_before_relogin<B: BinaryClient>(client: &B) -> Result<(), IggyError> {
-    timeout_at(crate::binary_operation_deadline(), client.prepare_sign_in())
-        .await
-        .map_err(|_| IggyError::TransientNotAccepted)??;
+    prepare_sign_in_with_deadline(client).await?;
     if client.get_state().await == ClientState::Authenticated
         || client.session_identity().await.is_ok()
     {
-        users::logout(client, true).await?;
+        match users::logout(client, true).await {
+            Ok(()) => {}
+            Err(IggyError::Unauthenticated) => {
+                if client.session_identity().await.is_ok() {
+                    client.finish_sign_out(true).await?;
+                }
+                prepare_sign_in_with_deadline(client).await?;
+            }
+            Err(IggyError::TransientNotCommitted) if client.session_identity().await.is_err() => {
+                prepare_sign_in_with_deadline(client).await?;
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
+}
+
+async fn prepare_sign_in_with_deadline<B: BinaryClient>(client: &B) -> Result<(), IggyError> {
+    timeout_at(crate::binary_operation_deadline(), client.prepare_sign_in())
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)?
 }
 
 /// Same bounds and error every server (HTTP and binary) enforces, applied

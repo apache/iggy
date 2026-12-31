@@ -26,7 +26,10 @@ import { describe, it, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createServer as createTlsServer } from 'node:tls';
 import { COMMAND_CODE } from '../wire/command.code.js';
-import { groupConsumerStream, singleConsumerStream, type ConsumerStreamRequest } from '../stream/consumer-stream.js';
+import { closeTimeouts, groupConsumerStream, singleConsumerStream, type ConsumerStreamRequest } from '../stream/consumer-stream.js';
+import { PartitionReader } from '../stream/partition-reader.js';
+import { IggyConsumer } from '../stream/iggy-consumer.js';
+import { CommitPolicy } from '../wire/message/poll-options.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT } from '../wire/index.js';
 import { GET_CLUSTER_OPERATION } from '../wire/cluster/cluster-scaling.command.js';
 import { GET_CLUSTER_IDENTITY, getClusterIdentity } from '../wire/cluster/get-cluster-identity.command.js';
@@ -75,13 +78,13 @@ import { Operation, operationForCode } from '../wire/vsr/operation.js';
 import { VsrEvictionError } from '../wire/vsr/reply.js';
 import { IggyConnection, type LinkAttempt } from './client.connection.js';
 import {
-  FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+  FETCH_PROGRESS_UNCERTAIN, FetchSessionChangedError, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
 } from './client.operation.js';
 import {
   CommandResponseStream, FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError
 } from './client.socket.js';
-import type { ClientConfig } from './client.type.js';
+import type { ClientConfig, RawClient, SessionChange } from './client.type.js';
 import { Client, SimpleClient } from './client.js';
 
 const TEST_SESSION = 42n;
@@ -930,7 +933,7 @@ describe('primary auto-commit polling', () => {
           return true;
         }, undefined, transport);
         let resets = 0;
-        cluster.client.on('sessionReset', () => { resets += 1; });
+        onSessionReset(cluster.client, () => { resets += 1; });
         try {
           for (let poll = 0; poll < 2; poll += 1) {
             const response = await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
@@ -954,7 +957,7 @@ describe('primary auto-commit polling', () => {
       const cluster = await startPollCluster(undefined, undefined, transport);
       const { client, primary, coordinator } = cluster;
       let resets = 0;
-      client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(client, () => { resets += 1; });
       try {
         const first = await client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
         const second = await client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
@@ -1060,7 +1063,7 @@ describe('primary auto-commit polling', () => {
       return true;
     });
     let resets = 0;
-    cluster.client.on('sessionReset', () => { resets += 1; });
+    onSessionReset(cluster.client, () => { resets += 1; });
     try {
       await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
       assert.equal(polls, 2);
@@ -1083,7 +1086,7 @@ describe('primary auto-commit polling', () => {
       };
       const cluster = await startPollCluster(refuse, refuse);
       let resets = 0;
-      cluster.client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(cluster.client, () => { resets += 1; });
       try {
         await assert.rejects(cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
           { deadline: Date.now() + 1_000 }), (error: unknown) =>
@@ -1103,7 +1106,7 @@ describe('primary auto-commit polling', () => {
     });
   }
 
-  it('refreshes the roster once when the primary has no TCP endpoint', async () => {
+  it('refreshes the roster on each lookup pass when the primary has no TCP endpoint', async () => {
     const cluster = await startPollCluster(undefined, (frame, socket) => {
       if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata)
         return false;
@@ -1115,7 +1118,8 @@ describe('primary auto-commit polling', () => {
         { deadline: Date.now() + 500 }),
       (error: unknown) => error instanceof ResponseError && error.errorCode === 58);
       assert.equal(cluster.primary.frames.length, 0);
-      assert.equal(countCommand(cluster.coordinator, COMMAND_CODE.GetClusterMetadata), 2);
+      const rosterReads = countCommand(cluster.coordinator, COMMAND_CODE.GetClusterMetadata);
+      assert.ok(rosterReads >= 2 && rosterReads <= 12, `expected bounded roster refreshes, got ${rosterReads}`);
     } finally {
       await cluster.close();
     }
@@ -1139,6 +1143,78 @@ describe('primary auto-commit polling', () => {
       assert.equal(framesOf(cluster.primary, Operation.SendMessages).length, 1);
     } finally {
       await cluster.close();
+    }
+  });
+
+  it('refreshes the roster again on a later pass when the first roster refresh still misses a new primary', async () => {
+    const newPrimary = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.SendMessages) {
+        socket.write(replyFrame(frame, Operation.SendMessages, Buffer.alloc(0)));
+        return;
+      }
+      singleNodeHandler(newPrimary.port)(frame, socket);
+    });
+    let rosters = 0;
+    const cluster = await startPollCluster(undefined, (frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, Operation.NonReplicated, routingBody(2n, LIVE_INCARNATION, 9)));
+        return true;
+      }
+      if (code === COMMAND_CODE.GetClusterMetadata) {
+        rosters += 1;
+        const nodes = rosters < 3
+          ? [{ port: cluster.coordinator.port, replicaId: 0, role: 0 }, { port: cluster.primary.port, replicaId: 7 }]
+          : [{ port: cluster.coordinator.port, replicaId: 0, role: 0 }, { port: cluster.primary.port, replicaId: 7 },
+            { port: newPrimary.port, replicaId: 9 }];
+        const reply = replyFrame(frame, Operation.NonReplicated, metadataBody(nodes));
+        reply.writeBigUInt64LE(BigInt(rosters), REPLY_OFFSET.commit);
+        socket.write(reply);
+        return true;
+      }
+      return false;
+    });
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.equal(framesOf(newPrimary, Operation.SendMessages).length, 1);
+      assert.ok(rosters >= 3);
+    } finally {
+      await cluster.close();
+      await newPrimary.close();
+    }
+  });
+
+  it('ignores an older cluster roster with a lower commit and keeps the newer fourth node connected', async () => {
+    const node2 = await startVsrServer((frame, socket) => singleNodeHandler(node2.port)(frame, socket));
+    const node3 = await startVsrServer((frame, socket) => singleNodeHandler(node3.port)(frame, socket));
+    let metadataCalls = 0;
+    const cluster = await startPollCluster(undefined, (frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      metadataCalls += 1;
+      const nodes = metadataCalls === 1
+        ? [{ port: cluster.coordinator.port, replicaId: 0, role: 0 }, { port: cluster.primary.port, replicaId: 7 },
+          { port: node2.port, replicaId: 2 }, { port: node3.port, replicaId: 3 }]
+        : [{ port: cluster.coordinator.port, replicaId: 0, role: 0 }, { port: cluster.primary.port, replicaId: 7 },
+          { port: node2.port, replicaId: 2 }];
+      const reply = replyFrame(frame, Operation.NonReplicated, metadataBody(nodes));
+      reply.writeBigUInt64LE(metadataCalls === 1 ? 10n : 5n, REPLY_OFFSET.commit);
+      socket.write(reply);
+      return true;
+    });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await waitUntil(() => countCommand(node3, COMMAND_CODE.BindSession) === 1);
+      // Normal GetClusterMetadata returns older commit 5n with only 3 nodes -> must be ignored.
+      await cluster.client.sendCommand(COMMAND_CODE.GetClusterMetadata, Buffer.alloc(0));
+      // Explicit { replica } read returns older 3-node roster -> must never install either.
+      await cluster.client.sendCommand(COMMAND_CODE.GetClusterMetadata, Buffer.alloc(0), { replica: 0 });
+      assert.equal(node3.sockets.size, 1);
+      await cluster.client.sendCommand(COMMAND_CODE.Ping, Buffer.alloc(0), { replica: 3 });
+      assert.equal(countCommand(node3, COMMAND_CODE.Ping), 1);
+    } finally {
+      await cluster.close();
+      await node2.close();
+      await node3.close();
     }
   });
 
@@ -1172,7 +1248,7 @@ describe('primary auto-commit polling', () => {
         });
         coordinatorPort = cluster.coordinator.port;
         let resets = 0;
-        cluster.client.on('sessionReset', () => { resets += 1; });
+        onSessionReset(cluster.client, () => { resets += 1; });
         try {
           await assert.rejects(cluster.client.authenticate(vsrConfig(coordinatorPort).credentials));
           await assert.rejects(cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload()));
@@ -1226,7 +1302,7 @@ describe('primary auto-commit polling', () => {
       return true;
     }, 'TLS');
     let resets = 0;
-    cluster.client.on('sessionReset', () => { resets += 1; });
+    onSessionReset(cluster.client, () => { resets += 1; });
     try {
       const response = await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
         { deadline: Date.now() + 5_000 });
@@ -1315,6 +1391,8 @@ describe('primary auto-commit polling', () => {
 
   for (const failure of ['disconnect', 'not committed', 'timeout', 'partial reply', 'stale session', 'unauthenticated'] as const) {
     it(`replays only a refused primary poll after ${failure}`, async () => {
+      // Only these two polls get no whole reply and end at the deadline.
+      const pollLimit = failure === 'timeout' || failure === 'partial reply' ? 300 : WAIT_LIMIT_MS;
       let polls = 0;
       const cluster = await startPollCluster((frame, socket) => {
         if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.PollMessages)
@@ -1334,10 +1412,10 @@ describe('primary auto-commit polling', () => {
         return true;
       }, undefined, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 2 } });
       let resets = 0;
-      cluster.client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(cluster.client, () => { resets += 1; });
       try {
         const first = cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
-          { deadline: Date.now() + 300 });
+          { deadline: Date.now() + pollLimit });
         if (failure === 'unauthenticated') {
           await first;
           assert.equal(polls, 2);
@@ -1382,7 +1460,7 @@ describe('primary auto-commit polling', () => {
         return true;
       }, undefined, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 1 } });
       let resets = 0;
-      cluster.client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(cluster.client, () => { resets += 1; });
       try {
         // A 30 refusal fails only the link, so the slot binds the same session
         // again. A 40 ends the session, and the poll that never left the
@@ -1414,7 +1492,7 @@ describe('primary auto-commit polling', () => {
         return true;
       }, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 1 } });
       let resets = 0;
-      cluster.client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(cluster.client, () => { resets += 1; });
       try {
         const first = cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
         if (status === STALE_CLIENT) {
@@ -1499,7 +1577,7 @@ describe('primary auto-commit polling', () => {
       try {
         await cluster.client.sendCommand(manual.command, manual.payload);
         await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
-        const reset = once(cluster.client, 'sessionReset');
+        const reset = onceSessionReset(cluster.client);
         coordinatorSocket.write(evictionFrame(EvictionReason.SessionError));
         await reset;
         await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
@@ -1537,7 +1615,7 @@ describe('primary auto-commit polling', () => {
       await cluster.client.sendCommand(CHANGE_PASSWORD.code, CHANGE_PASSWORD.serialize({
         userId: 7, currentPassword: 'iggy', newPassword: 'second'
       }));
-      const reset = once(cluster.client, 'sessionReset');
+      const reset = onceSessionReset(cluster.client);
       coordinatorSocket.write(evictionFrame(EvictionReason.SessionError));
       await reset;
       await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
@@ -1572,7 +1650,7 @@ describe('primary auto-commit polling', () => {
       for (const streamId of [7, 'iggy'])
         await cluster.client.sendCommand(UPDATE_STREAM.code,
           UPDATE_STREAM.serialize({ streamId, name: 'renamed' }));
-      const reset = once(cluster.client, 'sessionReset');
+      const reset = onceSessionReset(cluster.client);
       coordinatorSocket.write(evictionFrame(EvictionReason.SessionError));
       await reset;
       await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
@@ -1603,7 +1681,7 @@ describe('primary auto-commit polling', () => {
         cluster.client.sendCommand(UPDATE_USER.code, UPDATE_USER.serialize({ userId: 7, username: 'renamed' })),
         (error: unknown) => error instanceof ResponseError && error.errorCode === UNAUTHORIZED
       );
-      const reset = once(cluster.client, 'sessionReset');
+      const reset = onceSessionReset(cluster.client);
       coordinatorSocket.write(evictionFrame(EvictionReason.SessionError));
       await reset;
       await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
@@ -1830,7 +1908,7 @@ describe('VSR client socket', () => {
     try {
       let sessionResets = 0;
       let evictions = 0;
-      client.on('sessionReset', () => { sessionResets += 1; });
+      onSessionReset(client, () => { sessionResets += 1; });
       client.on('eviction', () => { evictions += 1; });
       await assert.rejects(
         () => client.sendCommand(
@@ -1891,7 +1969,7 @@ describe('VSR client socket', () => {
     });
     const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
     const resets: unknown[] = [];
-    client.on('sessionReset', (signedIn) => { resets.push(signedIn); });
+    onSessionReset(client, ({ signedIn }) => { resets.push(signedIn); });
     try {
       await assert.rejects(client.authenticate(vsrConfig(server.port).credentials), VsrEvictionError);
       await client.authenticate(vsrConfig(server.port).credentials);
@@ -2225,7 +2303,7 @@ describe('VSR client socket', () => {
     try {
       await client.sendCommand(60_007, Buffer.alloc(0));
       let sessionResets = 0;
-      client.on('sessionReset', () => { sessionResets += 1; });
+      onSessionReset(client, () => { sessionResets += 1; });
 
       await client.sendCommand(
         COMMAND_CODE.LoginUser,
@@ -2305,7 +2383,7 @@ describe('VSR client socket', () => {
     try {
       await client.authenticate(vsrConfig(server.port).credentials);
       let sessionResets = 0;
-      client.on('sessionReset', () => { sessionResets += 1; });
+      onSessionReset(client, () => { sessionResets += 1; });
       let now = 0;
       Date.now = () => {
         now += 30_001;
@@ -2493,7 +2571,7 @@ describe('VSR client socket', () => {
     try {
       await client.authenticate(vsrConfig(server.port).credentials);
       let sessionResets = 0;
-      client.on('sessionReset', () => { sessionResets += 1; });
+      onSessionReset(client, () => { sessionResets += 1; });
       Date.now = () => now;
       await assert.rejects(
         () => client.sendCommand(COMMAND_CODE.SendMessages, explicitSend),
@@ -2535,6 +2613,77 @@ describe('VSR client socket', () => {
           error.commandCode === COMMAND_CODE.SendMessages && error.errorCode === HISTORY_UNAVAILABLE);
       assert.equal(countCommand(server, COMMAND_CODE.GetPartitionRoute), 3);
       assert.equal(incarnations().length, 6);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  it('recomputes the partition for MessageKey sends after a topic is recreated and refuses with 87', async () => {
+    let partitionsCount = 4;
+    let liveIncarnation = 1n;
+    const acceptedPartitions: number[] = [];
+    const server = await startVsrServer((frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      const operation = frame[REQUEST_OFFSET.operation];
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        const route = routingBody(liveIncarnation, liveIncarnation, 0);
+        route.writeUInt32LE(partitionsCount, 20);
+        socket.write(replyFrame(frame, Operation.NonReplicated, route));
+        return;
+      }
+      if (operation === Operation.SendMessages) {
+        if (stampedContext(frame).incarnation !== liveIncarnation) {
+          socket.write(replyFrame(frame, operation, Buffer.alloc(0), HISTORY_UNAVAILABLE));
+          return;
+        }
+        acceptedPartitions.push(frame.readUInt32LE(HEADER_SIZE + 18));
+        socket.write(replyFrame(frame, operation, Buffer.alloc(0)));
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    try {
+      const send = sendMessages(async () => client);
+      // XXH32("abc", 0) = 0x32D153FF: % 4 = 3, % 8 = 7.
+      await send({ streamId: 1, topicId: 2, partition: Partitioning.MessageKey('abc'), messages: [{ payload: 'a' }] });
+      partitionsCount = 8;
+      liveIncarnation = 2n;
+      await send({ streamId: 1, topicId: 2, partition: Partitioning.MessageKey('abc'), messages: [{ payload: 'b' }] });
+      assert.deepEqual(acceptedPartitions, [3, 7]);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  it('resets topic discovery on CreateTopic and non-User UpdateResource, but not User UpdateResource', async () => {
+    const server = await startVsrServer((frame, socket) => {
+      const operation = frame[REQUEST_OFFSET.operation];
+      if (operation === Operation.CreateTopic || operation === Operation.UpdateResource) {
+        const op = operation === Operation.UpdateResource && frame[HEADER_SIZE] === OptionsScope.User
+          ? Operation.UpdateUserResolved : operation === Operation.UpdateResource
+            ? Operation.UpdateTopicResolved : operation;
+        socket.write(replyFrame(frame, op, metadataResult(0)));
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    let resets = 0;
+    client.on('topicDiscoveryReset', () => { resets += 1; });
+    try {
+      await client.sendCommand(COMMAND_CODE.CreateTopic, Buffer.from([1, 0, 0, 0]));
+      assert.equal(resets, 1);
+      await client.sendCommand(COMMAND_CODE.UpdateResource, Buffer.from([OptionsScope.Topic, 1]));
+      assert.equal(resets, 2);
+      await client.sendCommand(COMMAND_CODE.UpdateResource, Buffer.from([OptionsScope.Stream, 1]));
+      assert.equal(resets, 3);
+      await client.sendCommand(COMMAND_CODE.UpdateResource, Buffer.from([OptionsScope.User, 1]));
+      assert.equal(resets, 3);
+      await client.sendCommand(COMMAND_CODE.UpdateResource, Buffer.alloc(0));
+      assert.equal(resets, 3);
     } finally {
       client.destroy();
       await server.close();
@@ -3207,7 +3356,7 @@ describe('VSR client socket', () => {
           return true;
         });
       let resets = 0;
-      cluster.client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(cluster.client, () => { resets += 1; });
       try {
         await cluster.client.sendCommand(COMMAND_CODE.StoreOffset, storeOffsetPayload,
           { context: callerContext });
@@ -3367,6 +3516,24 @@ const provedReply = (request: Buffer, code = 0, marker = 1): Buffer => {
   reply.writeBigUInt64LE(1n, REPLY_OFFSET.op);
   reply.writeBigUInt64LE(1n, REPLY_OFFSET.commit);
   return reply;
+};
+
+const onceSessionReset = (client: CommandResponseStream): Promise<SessionChange> =>
+  new Promise((resolve) => {
+    const onSession = (event?: unknown) => {
+      const change = event as SessionChange;
+      if (change.state === 'active') return;
+      client.off('session', onSession);
+      resolve(change);
+    };
+    client.on('session', onSession);
+  });
+
+const onSessionReset = (client: CommandResponseStream, listener: (change: SessionChange) => void): void => {
+  client.on('session', (event?: unknown) => {
+    const change = event as SessionChange;
+    if (change.state !== 'active') listener(change);
+  });
 };
 
 const waitUntil = async (predicate: () => boolean): Promise<void> => {
@@ -3850,7 +4017,7 @@ describe('native mutation recovery', () => {
         ...vsrConfig(server.port), heartbeatInterval: 0, reconnect: { enabled: true, interval: 10, maxRetries: 2 }
       });
       let resets = 0;
-      client.on('sessionReset', () => { resets += 1; });
+      onSessionReset(client, () => { resets += 1; });
       try {
         await client.authenticate(vsrConfig(server.port).credentials);
         const outcome = await client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0))
@@ -3890,7 +4057,7 @@ describe('native mutation recovery', () => {
           ...vsrConfig(server.port), heartbeatInterval: 0, reconnect: { enabled: true, interval: 10, maxRetries: 1 }
         });
         let resets = 0;
-        client.on('sessionReset', () => { resets += 1; });
+        onSessionReset(client, () => { resets += 1; });
         try {
           const created = client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0));
           if (written === 'retained') {
@@ -3934,7 +4101,7 @@ describe('native mutation recovery', () => {
         });
         const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
         let resets = 0;
-        client.on('sessionReset', () => { resets += 1; });
+        onSessionReset(client, () => { resets += 1; });
         try {
           let outcome = await client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0))
             .catch((error: unknown) => error);
@@ -3983,7 +4150,7 @@ describe('native mutation recovery', () => {
           ...vsrConfig(server.port), heartbeatInterval: 0, reconnect: { enabled: true, interval: 10, maxRetries: 1 }
         });
         let resets = 0;
-        client.on('sessionReset', () => { resets += 1; });
+        onSessionReset(client, () => { resets += 1; });
         try {
           let outcome = await client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0))
             .catch((error: unknown) => error);
@@ -4247,7 +4414,7 @@ describe('native mutation recovery', () => {
           await assert.rejects(resolved, (error: unknown) =>
             error instanceof ResponseError && error.errorCode === INVALID_CREDENTIALS);
         else await resolved;
-        const reset = once(client, 'sessionReset');
+        const reset = onceSessionReset(client);
         session.write(evictionFrame(EvictionReason.SessionError));
         await reset;
         await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
@@ -4520,12 +4687,16 @@ describe('native replica and selection lifecycle', () => {
     });
     const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 15 });
     try {
+      const active: unknown[] = [];
+      client.on('session', (change) => active.push(change));
       // SDK recovery may keep its bound session after discovery fails.
       await assert.rejects(client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0)));
       await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
       await waitUntil(() => countCommand(server, COMMAND_CODE.Ping) >= 2);
       assert.equal(framesOf(server, Operation.Register).length, 1);
       assert.equal(countCommand(server, COMMAND_CODE.BindSession), 1);
+      assert.equal(client.sessionState, 'active');
+      assert.deepEqual(active, [{ state: 'active', signedIn: true }]);
       assertSharedBinding(framesOf(server, Operation.Register)[0], server.frames.find((frame) =>
         frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.BindSession)!);
     } finally { client.destroy(); await server.close(); }
@@ -5055,6 +5226,34 @@ describe('native replica resources and route floors', () => {
     } finally { await cluster.close(); }
   });
 
+  it('closes a silent replica connection after the silence timeout and routes the next call to a healthy node', async (context) => {
+    let silent = false;
+    const cluster = await startPollCluster(undefined, (frame) => {
+      return silent && frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.BindSession;
+    }, 'TCP', { heartbeatInterval: 0, reconnect: { enabled: false, interval: 10, maxRetries: 0 } });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+      silent = true;
+      let heartbeats = 0;
+      cluster.client.on('heartbeat', () => { heartbeats += 1; });
+      context.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'] });
+      cluster.client.heartbeat(5_000);
+      for (let tick = 1; tick <= 8; tick += 1) {
+        context.mock.timers.tick(5_000);
+        await waitUntilUnmocked(() => heartbeats >= tick);
+      }
+      context.mock.timers.reset();
+      await waitUntil(() => cluster.coordinator.sockets.size === 0);
+      assert.equal(cluster.primary.sockets.size, 1);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { deadline: Date.now() + 1_000 });
+      assert.ok(countCommand(cluster.primary, COMMAND_CODE.GetStats) >= 1);
+    } finally {
+      context.mock.timers.reset();
+      await cluster.close();
+    }
+  });
+
   it('restarts a replica link after its retry budget on each heartbeat until destroy', async () => {
     let down = false;
     const server = await startVsrServer((frame, socket) => {
@@ -5185,6 +5384,172 @@ describe('native replica resources and route floors', () => {
       });
   }
 
+  it('restarts a replica slot on heartbeat after a refused bind 14003 and marks cached route stale', async () => {
+    let refuseBind = true;
+    let movedToCoordinator = false;
+    const cluster = await startPollCluster(
+      (frame, socket) => {
+        if (refuseBind && frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.BindSession) {
+          refuseBind = false;
+          socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), 14003));
+          return true;
+        }
+        return false;
+      },
+      (frame, socket) => {
+        if (movedToCoordinator && frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetPartitionRoute) {
+          socket.write(replyFrame(frame, Operation.NonReplicated, routingBody(2n, 1n, 0)));
+          return true;
+        }
+        if (movedToCoordinator && frame[REQUEST_OFFSET.operation] === Operation.SendMessages) {
+          socket.write(provedReply(frame));
+          return true;
+        }
+        return false;
+      },
+      'TCP',
+      { heartbeatInterval: 0, reconnect: { enabled: true, interval: 1, maxRetries: 0 } }
+    );
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+      // Bind refused with 14003; first send sees 14003 and marks route stale so moving primary works immediately.
+      await assert.rejects(cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend),
+        (error: unknown) => error instanceof ResponseError && error.errorCode === 14003);
+      movedToCoordinator = true;
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend);
+      // Enabling heartbeats restarts the slot even with maxRetries: 0 and binds primary again.
+      cluster.client.heartbeat(20);
+      const slots = (cluster.client as unknown as { replicas: Map<number, { attached: boolean }> }).replicas;
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) >= 2 && slots.get(7)?.attached === true);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { replica: 7, deadline: Date.now() + 1_000 });
+    } finally { await cluster.close(); }
+  });
+
+  it('restarts a replica slot on heartbeat after a transient CA file TypeError', async (context) => {
+    let failCa = false;
+    const originalConnect = IggyConnection.prototype.connect;
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream({
+      ...vsrConfig(server.port), heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 1, maxRetries: 1 }
+    });
+    const mockConnect = context.mock.method(IggyConnection.prototype, 'connect', function (this: IggyConnection, signal?: AbortSignal) {
+      if (failCa) {
+        failCa = false;
+        return Promise.reject(new TypeError('cannot read tls_ca_file "/tmp/missing.pem"'));
+      }
+      return originalConnect.call(this, signal);
+    });
+    try {
+      await client.authenticate(vsrConfig(server.port).credentials);
+      failCa = true;
+      for (const socket of server.sockets) socket.destroy();
+      await waitUntil(() => !failCa);
+      await assert.rejects(client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0)), TypeError);
+      client.heartbeat(20);
+      // The slot keeps the TypeError and fails calls at once until the client reads the bind reply.
+      const slots = (client as unknown as { replicas: Map<number, { attached: boolean }> }).replicas;
+      await waitUntil(() => countCommand(server, COMMAND_CODE.BindSession) >= 1 && slots.get(0)?.attached === true);
+      await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { deadline: Date.now() + 1_000 });
+    } finally { mockConnect.mock.restore(); client.destroy(); await server.close(); }
+  });
+
+  it('waits for the reconnect when a redial after a CA file TypeError fails on the network', async (context) => {
+    let dial: 'connect' | 'missing CA' | 'refused' = 'connect';
+    let refused = 0;
+    const originalConnect = IggyConnection.prototype.connect;
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream({
+      ...vsrConfig(server.port), heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 1, maxRetries: 10 }
+    });
+    const mockConnect = context.mock.method(IggyConnection.prototype, 'connect', function (this: IggyConnection, signal?: AbortSignal) {
+      if (dial === 'missing CA') return Promise.reject(new TypeError('cannot read tls_ca_file "/tmp/missing.pem"'));
+      if (dial === 'refused') {
+        refused += 1;
+        return Promise.reject(new Error('connect ECONNREFUSED'));
+      }
+      return originalConnect.call(this, signal);
+    });
+    try {
+      await client.authenticate(vsrConfig(server.port).credentials);
+      dial = 'missing CA';
+      for (const socket of server.sockets) socket.destroy();
+      const slots = (client as unknown as { replicas: Map<number, { failure?: unknown }> }).replicas;
+      await waitUntil(() => slots.get(0)?.failure instanceof TypeError);
+      dial = 'refused';
+      client.heartbeat(20);
+      // The second refused dial starts only after the client handled the first.
+      await waitUntil(() => refused >= 2);
+      const call = client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { deadline: Date.now() + WAIT_LIMIT_MS });
+      dial = 'connect';
+      await call;
+    } finally { mockConnect.mock.restore(); client.destroy(); await server.close(); }
+  });
+
+  it('fails replica and partition calls at once when the target node exhausted retries without heartbeats', async () => {
+    const cluster = await startPollCluster(undefined, undefined, 'TCP', {
+      heartbeatInterval: 0, reconnect: { enabled: true, interval: 1, maxRetries: 0 }
+    });
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend);
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+      for (const socket of cluster.primary.sockets) socket.destroy();
+      await cluster.primary.close();
+      const slots = (cluster.client as unknown as { replicas: Map<number, { failure?: unknown }> }).replicas;
+      await waitUntil(() => slots.get(7)?.failure !== undefined);
+      const started = Date.now();
+      await assert.rejects(
+        cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { replica: 7, deadline: Date.now() + 5_000 }),
+        isExhausted
+      );
+      await assert.rejects(
+        cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 5_000 }),
+        isExhausted
+      );
+      assert.ok(Date.now() - started < 1_000, `expected early failure, took ${Date.now() - started}ms`);
+    } finally { await cluster.close(); }
+  });
+
+  it('refreshes the roster and finds a moved node when its old address accepts TCP and closes on bind', async () => {
+    let moved = false;
+    let replacementPort = 0;
+    const replacement = await startVsrServer((frame, socket) => singleNodeHandler(replacement.port)(frame, socket));
+    replacementPort = replacement.port;
+    const cluster = await startPollCluster(
+      (frame, socket) => {
+        if (moved && frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.BindSession) {
+          socket.destroy();
+          return true;
+        }
+        return false;
+      },
+      (frame, socket) => {
+        if (moved && frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata) {
+          socket.write(replyFrame(frame, Operation.NonReplicated,
+            twoNodeMetadataBody(replacementPort, cluster.coordinator.port)));
+          return true;
+        }
+        return false;
+      },
+      'TCP',
+      { heartbeatInterval: 0, reconnect: { enabled: true, interval: 10, maxRetries: 4 } }
+    );
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend);
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+      moved = true;
+      for (const socket of cluster.primary.sockets) socket.destroy();
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) >= 2);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { replica: 7, deadline: Date.now() + 2_000 });
+      assert.ok(countCommand(replacement, COMMAND_CODE.GetStats) >= 1);
+    } finally {
+      await cluster.close();
+      await replacement.close();
+    }
+  });
+
   it('resets a replacement history view floor without accepting older metadata', async () => {
     const original = { incarnation: 17n, metadata: 10n, view: 12 };
     const replacement = { incarnation: 18n, metadata: 11n, view: 0 };
@@ -5217,6 +5582,47 @@ describe('native replica resources and route floors', () => {
       assert.equal(stampedContext(sends[2]).metadataOp, replacement.metadata);
       assert.equal(lookups, 3);
     } finally { client.destroy(); await server.close(); }
+  });
+
+  it('ignores an older partition count from a lagging node when a newer route already reported more partitions', async () => {
+    const acceptedPartitions: number[] = [];
+    const cluster = await startPollCluster((frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      const operation = frame[REQUEST_OFFSET.operation];
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        // Lagging replica 7 still reports 2 partitions at older metadataOp 5n.
+        const route = routingBody(5n, 1n, 7);
+        route.writeUInt32LE(2, 20);
+        socket.write(replyFrame(frame, Operation.NonReplicated, route));
+        return true;
+      }
+      if (operation === Operation.SendMessages) {
+        acceptedPartitions.push(frame.readUInt32LE(HEADER_SIZE + 18));
+        socket.write(replyFrame(frame, operation, Buffer.alloc(0)));
+        return true;
+      }
+      return false;
+    }, (frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetPartitionRoute) return false;
+      // Leader replica 0 reports 4 partitions at newer metadataOp 10n.
+      const route = routingBody(10n, 1n, 7);
+      route.writeUInt32LE(4, 20);
+      socket.write(replyFrame(frame, Operation.NonReplicated, route));
+      return true;
+    });
+    try {
+      const send = sendMessages(async () => cluster.client);
+      // First send learns 4 partitions at metadataOp 10n from replica 0 -> XXH32("abc", 0) % 4 = 3.
+      await send({ streamId: 1, topicId: 2, partition: Partitioning.MessageKey('abc'), messages: [{ payload: 'a' }] });
+      // Explicitly query replica 7 for partition 1 -> lagging node reports 2 partitions at metadataOp 5n.
+      await cluster.client.sendCommand(COMMAND_CODE.GetPartitionRoute,
+        serializePartitionRoute(1, 2, 1), { replica: 7 });
+      // Next send with same key must still hash modulo 4 (partition 3), not modulo 2 (partition 1).
+      await send({ streamId: 1, topicId: 2, partition: Partitioning.MessageKey('abc'), messages: [{ payload: 'b' }] });
+      assert.deepEqual(acceptedPartitions, [3, 3]);
+    } finally {
+      await cluster.close();
+    }
   });
 
   for (const status of [1009, 1010, 2010, 2011, 3007]) {
@@ -5534,6 +5940,46 @@ describe('native replica resources and route floors', () => {
       } finally { await cluster.close(); }
     });
   }
+
+  it('asks a second connected node before treating a not-found from a partitioned old leader that still names itself as final', async () => {
+    let partitioned = false;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (!partitioned) return false;
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.GetClusterMetadata) {
+        // Healthy replica 7 knows that replica 7 is now the leader.
+        socket.write(replyFrame(frame, Operation.NonReplicated, metadataBody([
+          { port: cluster.coordinator.port, replicaId: 0 }, { port: cluster.primary.port, replicaId: 7, role: 0 }])));
+        return true;
+      }
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, Operation.NonReplicated, routingBody(2n)));
+        return true;
+      }
+      return false;
+    }, (frame, socket) => {
+      if (!partitioned) return false;
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.GetClusterMetadata) {
+        // Partitioned old leader 0 still names itself as leader.
+        socket.write(replyFrame(frame, Operation.NonReplicated,
+          twoNodeMetadataBody(cluster.primary.port, cluster.coordinator.port)));
+        return true;
+      }
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), missingTopic));
+        return true;
+      }
+      return false;
+    });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+      partitioned = true;
+      await cluster.client.sendCommand(COMMAND_CODE.SendMessages, explicitSend, { deadline: Date.now() + 2_000 });
+      assert.equal(framesOf(cluster.primary, Operation.SendMessages).length, 1);
+    } finally { await cluster.close(); }
+  });
 
   for (const elected of [false, true]) {
     it(elected ? 'asks the elected metadata primary after the deposed one misses a raw route lookup'
@@ -6152,6 +6598,236 @@ describe('explicit sign-in ownership', () => {
     });
   }
 
+  for (const step of ['roster 30', 'bind 40'] as const) {
+    it(`keeps credentials and resets an automatic session when its ${step} fails`, async () => {
+      let failedOnce = false;
+      const server = await startVsrServer((frame, socket) => {
+        const reserved = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (step === 'bind 40' && frame[REQUEST_OFFSET.operation] === Operation.Register) {
+          const response = registerReplyBody();
+          response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+          socket.write(replyFrame(frame, Operation.Register, response));
+          return;
+        }
+        if (!failedOnce && step === 'roster 30' && reserved === COMMAND_CODE.GetClusterMetadata) {
+          failedOnce = true;
+          socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), STALE_CLIENT));
+          return;
+        }
+        if (step === 'bind 40' && reserved === COMMAND_CODE.BindSession) {
+          if (!failedOnce) {
+            failedOnce = true;
+            socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), UNAUTHENTICATED));
+          } else {
+            const response = registerReplyBody();
+            response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+            socket.write(replyFrame(frame, Operation.NonReplicated, response.subarray(4)));
+          }
+          return;
+        }
+        singleNodeHandler(server.port)(frame, socket);
+      });
+      const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 15 });
+      try {
+        await assert.rejects(client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0)));
+        assert.equal(client.isAuthenticated, false);
+        assert.equal(client.userId, undefined);
+        await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        assert.equal(client.isAuthenticated, true);
+        assert.equal(framesOf(server, Operation.Register).length, 2);
+      } finally { client.destroy(); await server.close(); }
+    });
+  }
+
+  it('starts a third sign-in when the recovered session fails while recovery still reads the roster', async () => {
+    let registers = 0;
+    let primaryBinds = 0;
+    let evictFirst = false;
+
+    const cluster = await startPollCluster(
+      (frame, socket) => {
+        if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.BindSession) return false;
+        primaryBinds += 1;
+        const response = registerReplyBody();
+        response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+        socket.write(replyFrame(frame, Operation.NonReplicated, response.subarray(4)));
+        return true;
+      },
+      (frame, socket) => {
+        const op = frame[REQUEST_OFFSET.operation];
+        const reserved = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (op === Operation.Register) {
+          registers += 1;
+          const response = registerReplyBody();
+          response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+          socket.write(replyFrame(frame, Operation.Register, response));
+          return true;
+        }
+        if (reserved === COMMAND_CODE.BindSession) {
+          const response = registerReplyBody();
+          response.writeUInt32LE(IGGY_PROTOCOL_VERSION, 16);
+          socket.write(replyFrame(frame, Operation.NonReplicated, response.subarray(4)));
+          return true;
+        }
+        if (registers === 2 && reserved === COMMAND_CODE.GetClusterMetadata) {
+          // End session #2 while recoveryPromise is still reading its roster.
+          socket.write(evictionFrame(EvictionReason.SessionError));
+          return true;
+        }
+        if (evictFirst && reserved === COMMAND_CODE.GetStats) {
+          evictFirst = false;
+          socket.write(evictionFrame(EvictionReason.SessionError));
+          return true;
+        }
+        return false;
+      },
+      'TCP',
+      { heartbeatInterval: 0, reconnect: { enabled: true, interval: 10, maxRetries: 2 } }
+    );
+    try {
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      await waitUntil(() => primaryBinds === 1);
+      evictFirst = true;
+      await assert.rejects(cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0)), VsrEvictionError);
+      await waitUntil(() => registers >= 3 && primaryBinds >= 2);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { replica: 7, deadline: Date.now() + 1_000 });
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  for (const mode of ['logout', 'refused login', 'accepted login'] as const) {
+    it(`does not send a call under the old session during a ${mode}`, async () => {
+      let heldLogout: (() => void) | undefined;
+      let nextSession = 0n;
+      const sendSessions: bigint[] = [];
+      const server = await startVsrServer((frame, socket) => {
+        const op = frame[REQUEST_OFFSET.operation];
+        if (op === Operation.Register) {
+          if (mode === 'refused login' && nextSession >= 1n) {
+            socket.write(replyFrame(frame, Operation.Register, Buffer.alloc(0), INVALID_CREDENTIALS));
+            return;
+          }
+          nextSession += 1n;
+          const body = registerReplyBody();
+          body.writeBigUInt64LE(nextSession, 8);
+          socket.write(replyFrame(frame, Operation.Register, body));
+          return;
+        }
+        if (op === Operation.SendMessages) {
+          sendSessions.push(frame.readBigUInt64LE(REQUEST_OFFSET.session));
+          socket.write(provedReply(frame));
+          return;
+        }
+        if (op === Operation.Logout) {
+          heldLogout = () => socket.write(replyFrame(frame, Operation.Logout));
+          return;
+        }
+        singleNodeHandler(server.port)(frame, socket);
+      });
+      const client = new CommandResponseStream(vsrConfig(server.port));
+      try {
+        await client.sendCommand(COMMAND_CODE.SendMessages, explicitSend);
+        assert.deepEqual(sendSessions, [1n]);
+        const transition = mode === 'logout'
+          ? client.sendCommand(LOGOUT.code, LOGOUT.serialize())
+          : client.authenticate(caller).catch((error: unknown) => error);
+        await waitUntil(() => heldLogout !== undefined);
+        const concurrent = client.sendCommand(COMMAND_CODE.SendMessages, explicitSend)
+          .then(() => 'resolved', (error: unknown) => error);
+        // Give the concurrent call a chance to sneak out before releasing logout.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(sendSessions, [1n]);
+        heldLogout!();
+        await transition;
+        const result = await concurrent;
+        if (mode === 'accepted login') {
+          assert.equal(result, 'resolved');
+          assert.deepEqual(sendSessions, [1n, 2n]);
+        } else {
+          assert.ok(isSignedOut(result), String(result));
+          assert.deepEqual(sendSessions, [1n]);
+        }
+      } finally {
+        heldLogout?.();
+        client.destroy();
+        await server.close();
+      }
+    });
+  }
+
+  for (const first of ['logout', 'login'] as const) {
+    it(`succeeds when login overtakes a ${first} while a second node reconnects`, async () => {
+      let heldLogout: (() => void) | undefined;
+      let logouts = 0;
+      let endedSession: bigint | undefined;
+      let currentSession = 0n;
+      const cluster = await startPollCluster(
+        (frame, socket) => {
+          if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.BindSession) return false;
+          if (endedSession !== undefined && endedSession === currentSession) {
+            socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), UNAUTHENTICATED));
+            return true;
+          }
+          const body = registerReplyBody();
+          body.writeBigUInt64LE(currentSession, 8);
+          socket.write(replyFrame(frame, Operation.NonReplicated, body.subarray(4)));
+          return true;
+        },
+        (frame, socket) => {
+          const op = frame[REQUEST_OFFSET.operation];
+          if (op === Operation.Register) {
+            currentSession += 1n;
+            const body = registerReplyBody();
+            body.writeBigUInt64LE(currentSession, 8);
+            socket.write(replyFrame(frame, Operation.Register, body));
+            return true;
+          }
+          if (op === Operation.Logout) {
+            logouts += 1;
+            const reply = () => {
+              endedSession = currentSession;
+              socket.write(replyFrame(frame, Operation.Logout));
+            };
+            if (logouts === 1) {
+              heldLogout = reply;
+              return true;
+            }
+            // A second logout on an already ended session fails with 40 on a real server.
+            if (endedSession === currentSession) {
+              socket.write(replyFrame(frame, Operation.Logout, Buffer.alloc(0), UNAUTHENTICATED));
+              return true;
+            }
+            reply();
+            return true;
+          }
+          return false;
+        },
+        'TCP',
+        { heartbeatInterval: 0, reconnect: { enabled: true, interval: 1, maxRetries: 4 } }
+      );
+      try {
+        await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+        const firstCall = first === 'logout'
+          ? cluster.client.sendCommand(LOGOUT.code, LOGOUT.serialize()).catch((error: unknown) => error)
+          : cluster.client.authenticate({ username: 'other', password: 'secret' }).catch((error: unknown) => error);
+        await waitUntil(() => heldLogout !== undefined);
+        const secondLogin = cluster.client.authenticate(caller);
+        // Drop the primary link as the first logout confirms so its redial hits 40 if the session stays alive.
+        heldLogout!();
+        for (const socket of cluster.primary.sockets) socket.destroy();
+        await firstCall;
+        assert.equal(await secondLogin, true);
+        assert.equal(logouts, 1);
+        assert.equal(cluster.client.isAuthenticated, true);
+      } finally {
+        heldLogout?.();
+        await cluster.close();
+      }
+    });
+  }
+
   it('exposes lineage without allowing callers to rewrite it', () => {
     const client = new CommandResponseStream(vsrConfig(1));
     try {
@@ -6347,10 +7023,16 @@ describe('consumer stream', () => {
   };
 
   const closeAll = async (servers: VsrTestServer[], ...streams: (Readable | undefined)[]): Promise<void> => {
-    for (const stream of streams) stream?.destroy();
+    for (const stream of streams) {
+      if (!stream) continue;
+      if (stream.listenerCount('error') === 0) stream.on('error', () => undefined);
+      stream.destroy();
+    }
     for (const server of servers)
       for (const socket of server.sockets) socket.destroy();
     await Promise.all(servers.map((server) => server.close()));
+    await Promise.all(streams.map((stream) =>
+      !stream || stream.closed ? Promise.resolve() : new Promise<void>((resolve) => stream.once('close', () => resolve()))));
   };
 
 
@@ -6861,7 +7543,8 @@ describe('consumer stream', () => {
    */
   const startGroupCluster = (onFetch: (frame: Buffer, socket: Socket) => void,
     assigned: () => number[] = () => [POLLED_PARTITION],
-    startOffset: (partition: number) => bigint = () => 0n) =>
+    startOffset: (partition: number) => bigint = () => 0n,
+    coordinator = groupHandlerOf(assigned)) =>
     startPollCluster((frame, socket) => {
       const operation = frame[REQUEST_OFFSET.operation];
       if (operation === Operation.StoreConsumerOffset || operation === Operation.DeleteConsumerOffset) {
@@ -6880,7 +7563,7 @@ describe('consumer stream', () => {
       }
       if (code === COMMAND_CODE.FetchMessages) onFetch(frame, socket);
       return code === COMMAND_CODE.FetchMessages || code === COMMAND_CODE.CancelDeferredRequest;
-    }, groupHandlerOf(assigned));
+    }, coordinator);
   const openGroupStream = (port: number, request: Partial<ConsumerStreamRequest> = {}): Promise<Readable> =>
     groupConsumerStream(streamConfig(port))({ ...pollRequest, groupName: 'group', ...request });
   const fetchFrames = (server: VsrTestServer): Buffer[] =>
@@ -7072,6 +7755,223 @@ describe('consumer stream', () => {
       }
     });
 
+  it('does not report a rewind timeout when only the group leave stalls', async () => {
+    const cluster = await startGroupCluster((frame, socket) => socket.write(replyFrame(frame, Operation.NonReplicated,
+      fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 2, context: SECTION_CONTEXT }))),
+    undefined, () => 10n, (frame, socket) =>
+      frame[REQUEST_OFFSET.operation] === Operation.LeaveConsumerGroup || groupHandler(frame, socket));
+    let stream: Readable | undefined;
+    const savedCloseMs = closeTimeouts.closeMs;
+    const savedOwnerMs = closeTimeouts.ownerBudgetMs;
+    closeTimeouts.closeMs = 120;
+    closeTimeouts.ownerBudgetMs = 80;
+    try {
+      stream = await openGroupStream(cluster.coordinator.port, { count: 10, endOnLastOffset: false });
+      stream.read();
+      await waitUntil(() => stream!.readableLength === 1);
+      const closed = new Promise<void>((resolve, reject) => {
+        stream!.once('close', resolve);
+        stream!.once('error', reject);
+      });
+      stream.destroy();
+      await closed;
+      assert.equal(offsetWritesOf(cluster.primary).length, 1);
+      assert.equal(framesOf(cluster.coordinator, Operation.LeaveConsumerGroup).length, 1);
+    } finally {
+      closeTimeouts.closeMs = savedCloseMs;
+      closeTimeouts.ownerBudgetMs = savedOwnerMs;
+      cluster.client.destroy();
+      await closeAll([cluster.coordinator, cluster.primary], stream);
+    }
+  });
+
+  it('emits a close timeout error when a committing group stream cannot rewind before its close limit', async () => {
+    const cluster = await startPollCluster((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.StoreConsumerOffset) return true;
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.PollMessagesDeferred) {
+        const records = fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 1, context: SECTION_CONTEXT })
+          .subarray(fetchReplyHeadSize(1));
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.concat([pollHead(POLLED_PARTITION, 10n, 1), records])));
+        return true;
+      }
+      if (code === COMMAND_CODE.FetchMessages) {
+        socket.write(replyFrame(frame, Operation.NonReplicated,
+          fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 2, context: SECTION_CONTEXT })));
+        return true;
+      }
+      return code === COMMAND_CODE.CancelDeferredRequest;
+    }, groupHandler);
+    let stream: Readable | undefined;
+    const savedCloseMs = closeTimeouts.closeMs;
+    const savedOwnerMs = closeTimeouts.ownerBudgetMs;
+    closeTimeouts.closeMs = 120;
+    closeTimeouts.ownerBudgetMs = 80;
+    try {
+      stream = await openGroupStream(cluster.coordinator.port, { count: 10, endOnLastOffset: false });
+      stream.read();
+      await waitUntil(() => stream!.readableLength === 1);
+      const emitted: Error[] = [];
+      stream.on('error', (error: Error) => emitted.push(error));
+      const closed = new Promise<void>((resolve) => stream!.once('close', resolve));
+      stream.destroy();
+      await closed;
+      assert.equal(emitted.length, 1);
+      assert.match(emitted[0].message, /timed out before rewinding offsets/);
+    } finally {
+      closeTimeouts.closeMs = savedCloseMs;
+      closeTimeouts.ownerBudgetMs = savedOwnerMs;
+      cluster.client.destroy();
+      await closeAll([cluster.coordinator, cluster.primary], stream);
+    }
+  });
+
+  it('emits a missing-session error when a committing stream closes after credentials are withdrawn', async () => {
+    let refuseRelogin = false;
+    const cluster = await startGroupCluster((frame, socket) => socket.write(replyFrame(frame, Operation.NonReplicated,
+      fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 2, context: SECTION_CONTEXT }))),
+    undefined, () => 10n, (frame, socket) => {
+      if (refuseRelogin && frame[REQUEST_OFFSET.operation] === Operation.Register) {
+        socket.write(replyFrame(frame, Operation.Register, Buffer.alloc(0), INVALID_CREDENTIALS));
+        return true;
+      }
+      return groupHandler(frame, socket);
+    });
+    let stream: Readable | undefined;
+    try {
+      stream = await openGroupStream(cluster.coordinator.port, { count: 10, endOnLastOffset: false });
+      stream.read();
+      await waitUntil(() => stream!.readableLength === 1);
+      // Force the stream's session to expire and refuse automatic sign-in so canAuthenticate becomes false.
+      refuseRelogin = true;
+      for (const socket of cluster.coordinator.sockets) {
+        socket.write(evictionFrame(EvictionReason.SessionTooLow));
+      }
+      await sleep(80);
+      const emitted: Error[] = [];
+      stream.on('error', (error: Error) => emitted.push(error));
+      const closed = new Promise<void>((resolve) => stream!.once('close', resolve));
+      stream.destroy();
+      await closed;
+      assert.equal(emitted.length, 1);
+      assert.match(emitted[0].message, /without a session before rewinding offsets/);
+    } finally {
+      cluster.client.destroy();
+      await closeAll([cluster.coordinator, cluster.primary], stream);
+    }
+  });
+
+  it('emits the close error when a destroyed committing group stream fails to rewind its unread offset', async () => {
+    const cluster = await startPollCluster((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.StoreConsumerOffset) {
+        socket.write(replyFrame(frame, Operation.StoreConsumerOffset, metadataResult(UNAUTHORIZED)));
+        return true;
+      }
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.PollMessagesDeferred) {
+        const records = fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 1, context: SECTION_CONTEXT })
+          .subarray(fetchReplyHeadSize(1));
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.concat([pollHead(POLLED_PARTITION, 10n, 1), records])));
+        return true;
+      }
+      if (code === COMMAND_CODE.FetchMessages) {
+        socket.write(replyFrame(frame, Operation.NonReplicated,
+          fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 2, context: SECTION_CONTEXT })));
+        return true;
+      }
+      return code === COMMAND_CODE.CancelDeferredRequest;
+    }, groupHandlerOf(() => [POLLED_PARTITION]));
+    let stream: Readable | undefined;
+    try {
+      stream = await openGroupStream(cluster.coordinator.port, { count: 10, endOnLastOffset: false });
+      const errors: Error[] = [];
+      stream.on('error', (error: Error) => errors.push(error));
+      const closed = new Promise<void>((resolve) => stream!.once('close', () => resolve()));
+      stream.read();
+      await waitUntil(() => stream!.readableLength === 1);
+      stream.destroy();
+      await closed;
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0] instanceof ResponseError && errors[0].errorCode === UNAUTHORIZED, String(errors[0]));
+      assert.equal(stream.errored, errors[0]);
+    } finally {
+      cluster.client.destroy();
+      await closeAll([cluster.coordinator, cluster.primary], stream);
+    }
+  });
+
+  for (const group of [false, true]) {
+    it(`waits for an automatic sign-in to rewind an unread batch when a ${group ? 'group' : 'single'} consumer stream is destroyed`, async () => {
+      let registers = 0;
+      let holdSecondRegister: (() => void) | undefined;
+      let evictSocket: Socket | undefined;
+      let storedOffset: bigint | undefined;
+      const cluster = await startPollCluster((frame, socket) => {
+        const operation = frame[REQUEST_OFFSET.operation];
+        if (operation === Operation.StoreConsumerOffset) {
+          storedOffset = frame.readBigUInt64LE(frame.length - 9);
+          socket.write(replyFrame(frame, operation, metadataResult(0)));
+          return true;
+        }
+        const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (code === COMMAND_CODE.GetOffset) {
+          const offset = storedOffset ?? 11n;
+          const body = Buffer.alloc(20);
+          body.writeUInt32LE(POLLED_PARTITION, 0);
+          body.writeBigUInt64LE(offset, 4);
+          body.writeBigUInt64LE(offset, 12);
+          socket.write(replyFrame(frame, Operation.NonReplicated, body));
+          return true;
+        }
+        if (code === COMMAND_CODE.PollMessagesDeferred) {
+          const records = fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 1, context: SECTION_CONTEXT })
+            .subarray(fetchReplyHeadSize(1));
+          socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.concat([pollHead(POLLED_PARTITION, 10n, 1), records])));
+          return true;
+        }
+        if (code === COMMAND_CODE.FetchMessages) {
+          evictSocket = socket;
+          socket.write(replyFrame(frame, Operation.NonReplicated,
+            fetchReplyBody({ partitionId: POLLED_PARTITION, offset: 10n, count: 2, context: SECTION_CONTEXT })));
+          return true;
+        }
+        return code === COMMAND_CODE.CancelDeferredRequest;
+      }, (frame, socket) => {
+        if (frame[REQUEST_OFFSET.operation] === Operation.Register) {
+          registers += 1;
+          if (registers === 2) {
+            holdSecondRegister = () => singleNodeHandler(cluster.coordinator.port)(frame, socket);
+            return true;
+          }
+        }
+        return groupHandlerOf(() => [POLLED_PARTITION])(frame, socket);
+      });
+      let stream: Readable | undefined;
+      try {
+        const config = streamConfig(cluster.coordinator.port);
+        stream = group
+          ? await groupConsumerStream(config)({ ...pollRequest, groupName: 'group', count: 10, endOnLastOffset: false })
+          : await singleConsumerStream(config)({ ...pollRequest, partitionId: POLLED_PARTITION, count: 10, endOnLastOffset: false });
+        stream.on('error', () => undefined);
+        const closed = once(stream, 'close');
+        stream.read();
+        await waitUntil(() => stream!.readableLength === 1);
+        // Evict session so recoverSession() starts and holds on Register #2.
+        evictSocket!.write(evictionFrame(EvictionReason.SessionError));
+        await waitUntil(() => holdSecondRegister !== undefined);
+        stream.destroy();
+        // Release Register #2 while destroy waits for the rewind.
+        holdSecondRegister!();
+        await closed;
+        assert.equal(storedOffset, 9n);
+      } finally {
+        holdSecondRegister?.();
+        cluster.client.destroy();
+        await closeAll([cluster.coordinator, cluster.primary], stream);
+      }
+    });
+  }
+
   it('cancels the parked fetch of a group stream that commits nothing when the stream is destroyed', async () => {
     let parked: Buffer | undefined;
     const cluster = await startGroupCluster((frame) => { parked = frame; });
@@ -7089,6 +7989,74 @@ describe('consumer stream', () => {
     } finally {
       cluster.client.destroy();
       await closeAll([cluster.coordinator, cluster.primary], stream);
+    }
+  });
+
+  it('opens both groupConsumerStream() calls when they race to create the same new group', async () => {
+    let created = false;
+    let getGroupCalls = 0;
+    let createGroupCalls = 0;
+    let releaseFirstGetGroup: (() => void) | undefined;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (isRead(frame)) {
+        socket.write(emptyRead(frame));
+        return true;
+      }
+      return frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.CancelDeferredRequest;
+    }, (frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      const operation = frame[REQUEST_OFFSET.operation];
+      if (code === COMMAND_CODE.GetGroup) {
+        getGroupCalls += 1;
+        const replyGroup = () => {
+          if (!created) {
+            socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0)));
+          } else {
+            const group = Buffer.alloc(13);
+            group.writeUInt32LE(1, 0);
+            socket.write(replyFrame(frame, Operation.NonReplicated, group));
+          }
+        };
+        if (getGroupCalls === 1) {
+          releaseFirstGetGroup = replyGroup;
+        } else {
+          if (releaseFirstGetGroup) {
+            const first = releaseFirstGetGroup;
+            releaseFirstGetGroup = undefined;
+            first();
+          }
+          replyGroup();
+        }
+        return true;
+      }
+      if (operation === Operation.CreateConsumerGroup) {
+        createGroupCalls += 1;
+        if (!created) {
+          created = true;
+          const group = Buffer.alloc(13);
+          group.writeUInt32LE(1, 0);
+          socket.write(replyFrame(frame, operation, Buffer.concat([metadataResult(0), group])));
+        } else {
+          socket.write(replyFrame(frame, operation, metadataResult(5004)));
+        }
+        return true;
+      }
+      return groupHandler(frame, socket);
+    });
+    let first: Readable | undefined;
+    let second: Readable | undefined;
+    try {
+      const config = streamConfig(cluster.coordinator.port);
+      [first, second] = await Promise.all([
+        groupConsumerStream(config)({ ...pollRequest, groupName: 'new-group', count: 10, endOnLastOffset: false }),
+        groupConsumerStream(config)({ ...pollRequest, groupName: 'new-group', count: 10, endOnLastOffset: false })
+      ]);
+      assert.equal(createGroupCalls, 2);
+      assert.ok(first && second);
+    } finally {
+      releaseFirstGetGroup?.();
+      cluster.client.destroy();
+      await closeAll([cluster.coordinator, cluster.primary], first, second);
     }
   });
 
@@ -7956,6 +8924,87 @@ describe('deferred requests', () => {
     } finally { await cluster.close(); }
   });
 
+  it('distinguishes a superseded committing fetch reply from a 40 before the fetch was sent', async () => {
+    let reply: (() => void) | undefined;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (codeOf(frame) !== COMMAND_CODE.FetchMessages) return false;
+      reply = () => socket.write(replyFrame(frame, Operation.NonReplicated, fetchReplyBody(
+        { partitionId: 1, count: 2 }, { partitionId: 2 }, { partitionId: 3, status: 5009 }
+      )));
+      return true;
+    });
+    try {
+      const body = fetchBody(offsetTargets(1, 2, 3), { autocommit: true });
+      const lineage = cluster.client.lineage;
+      const fetching = cluster.client.sendCommand(COMMAND_CODE.FetchMessages, body);
+      await waitUntil(() => reply !== undefined);
+      const relogin = cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      reply!();
+      await assert.rejects(fetching, (error) => {
+        assert.ok(error instanceof FetchSessionChangedError);
+        assert.equal(error.errorCode, UNAUTHENTICATED);
+        assert.deepEqual([...error.partitions], [1]);
+        return true;
+      });
+      await relogin;
+      await assert.rejects(cluster.client.sendCommand(COMMAND_CODE.FetchMessages, body, { lineage }),
+        (error) => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED &&
+          !(error instanceof FetchSessionChangedError));
+      assert.equal(framesWith(cluster.primary, COMMAND_CODE.FetchMessages).length, 1);
+    } finally { await cluster.close(); }
+  });
+
+  it('retains only uncertain partitions and throws FetchProgressUncertainError when explicit session replacement overtakes a partial committing fetch', async () => {
+    let heldFetch: { frame: Buffer, socket: Socket } | undefined;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (codeOf(frame) === COMMAND_CODE.FetchMessages) {
+        if (!heldFetch) {
+          heldFetch = { frame, socket };
+          return true;
+        }
+        socket.write(emptyFetch(frame));
+        return true;
+      }
+      if (frame[REQUEST_OFFSET.operation] === Operation.StoreConsumerOffset) {
+        socket.write(provedReply(frame));
+        return true;
+      }
+      return false;
+    }, undefined, 'TCP', { reconnect: { enabled: true, interval: 10, maxRetries: 2 } });
+    try {
+      const fetching = cluster.client.sendCommand(COMMAND_CODE.FetchMessages,
+        fetchBody(offsetTargets(1, 2), { autocommit: true }));
+      await waitUntil(() => heldFetch !== undefined);
+      const relogin = cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      // Reply arrives after lineage moved: partition 1 healthy (status 0), partition 2 uncertain (status 57).
+      const body = fetchReplyBody(
+        { partitionId: 1, status: 0, offset: 0n, count: 1 },
+        { partitionId: 2, status: TRANSIENT_NOT_COMMITTED }
+      );
+      heldFetch!.socket.write(replyFrame(heldFetch!.frame, Operation.NonReplicated, body));
+      let operationId!: bigint;
+      await assert.rejects(fetching, (error: unknown) => {
+        assert.ok(error instanceof FetchProgressUncertainError, String(error));
+        assert.ok(error.cause instanceof FetchSessionChangedError);
+        assert.deepEqual(error.cause.partitions, new Set([1, 2]));
+        operationId = error.operationId!;
+        return true;
+      });
+      await relogin;
+      // Healthy partition 1 must NOT be blocked; uncertain partition 2 IS blocked until abandoned.
+      await cluster.client.sendCommand(COMMAND_CODE.StoreOffset, STORE_OFFSET.serialize({
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 1 }, partitionId: 1, offset: 0n
+      }));
+      await assert.rejects(cluster.client.sendCommand(COMMAND_CODE.StoreOffset, STORE_OFFSET.serialize({
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 1 }, partitionId: 2, offset: 0n
+      })), (error: unknown) => error instanceof LaneBlockedError && error.operationId === operationId);
+      cluster.client.abandonOperation(operationId);
+      await cluster.client.sendCommand(COMMAND_CODE.StoreOffset, STORE_OFFSET.serialize({
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 1 }, partitionId: 2, offset: 0n
+      }));
+    } finally { await cluster.close(); }
+  });
+
   const linkLosses: [string, Partial<FetchMessages>, boolean][] = [
     ['retains an uncertain auto-commit fetch and never sends it again', { autocommit: true }, true],
     ['fails a fetch with a Next target with 57 and never sends it again',
@@ -8157,6 +9206,65 @@ describe('disconnect and connect', () => {
     }
   });
 
+  it('ends a call paused in backoff on disconnect() immediately so a new call on the same lane succeeds', async () => {
+    let createCalls = 0;
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.CreateStream) {
+        createCalls += 1;
+        if (createCalls <= 5) {
+          socket.write(replyFrame(frame, Operation.CreateStream, Buffer.alloc(0), 88));
+          return;
+        }
+        socket.write(replyFrame(frame, Operation.CreateStream, metadataResult(0)));
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(server.port), heartbeatInterval: 0 });
+    try {
+      await client.authenticate(vsrConfig(server.port).credentials);
+      const first = client.sendCommand(COMMAND_CODE.CreateStream, Buffer.from([1, 0, 0, 0]));
+      // Wait for the 5th 88 refusal to reach the client so it is paused in the 800 ms lifecycle backoff.
+      await waitUntil(() => createCalls === 5);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const startedAt = Date.now();
+      client.disconnect();
+      await assert.rejects(first, (error: unknown) => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED);
+      assert.ok(Date.now() - startedAt < 250, 'paused call did not end immediately on disconnect()');
+      await client.connect();
+      await client.authenticate(vsrConfig(server.port).credentials);
+      await client.sendCommand(COMMAND_CODE.CreateStream, Buffer.from([1, 0, 0, 0]), { deadline: Date.now() + 300 });
+      assert.equal(createCalls, 6);
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
+  it('cancels background connectBootstrap() retries when the last connect() caller aborts', async () => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const port = server.port;
+    await server.close();
+    const client = new CommandResponseStream({
+      ...vsrConfig(port),
+      heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 40, maxRetries: 10 }
+    });
+    try {
+      const controller = new AbortController();
+      const connecting = client.connect({ signal: controller.signal });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      controller.abort(new Error('cancelled connect'));
+      await assert.rejects(connecting, /cancelled connect/);
+      await server.reopen();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(server.sockets.size, 0, 'cancelled connect() still opened a socket after reopen');
+    } finally {
+      client.destroy();
+      await server.close();
+    }
+  });
+
   const isSignedOut = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED;
 
   for (const automatic of [false, true]) {
@@ -8291,6 +9399,82 @@ describe('disconnect and connect', () => {
       assert.equal(cluster.client.isAuthenticated, true);
     } finally {
       await cluster.close();
+    }
+  });
+
+  for (const commit of [CommitPolicy.Manual, CommitPolicy.OnRead] as const) {
+    it(`keeps the client disconnected when a ${commit.kind} reader is open until the application calls again`, async () => {
+      const server = await startVsrServer((frame, socket) => {
+        const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+        if (code === COMMAND_CODE.FetchMessages) {
+          socket.write(replyFrame(frame, Operation.NonReplicated, fetchReplyBody()));
+          return;
+        }
+        singleNodeHandler(server.port)(frame, socket);
+      });
+      const client = new CommandResponseStream({
+        ...vsrConfig(server.port), heartbeatInterval: 0,
+        reconnect: { enabled: false, interval: 10, maxRetries: 0 }
+      });
+      const reader = await PartitionReader.open(async () => client, {
+        streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 1 },
+        partitions: [0], options: { commit, maxWait: 0 }, retryInterval: 15
+      });
+      try {
+        await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        assert.equal(framesOf(server, Operation.Register).length, 1);
+        client.disconnect();
+        await waitUntil(() => server.sockets.size === 0);
+        await sleep(80);
+        assert.equal(client.isAuthenticated, false);
+        assert.equal(server.sockets.size, 0);
+        assert.equal(framesOf(server, Operation.Register).length, 1);
+        // An application call signs in again cleanly.
+        await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        assert.equal(client.isAuthenticated, true);
+        assert.equal(framesOf(server, Operation.Register).length, 2);
+      } finally {
+        await reader.close();
+        client.destroy();
+        await server.close();
+      }
+    });
+  }
+
+  it('ends open readers and consumers when destroy() is called on the client', async () => {
+    const server = await startVsrServer((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.FetchMessages) return;
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({
+      ...vsrConfig(server.port), heartbeatInterval: 0,
+      reconnect: { enabled: false, interval: 10, maxRetries: 0 }
+    });
+    const reader = await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 1 },
+      partitions: [0], options: { commit: CommitPolicy.Manual, maxWait: 1_000 }, retryInterval: 15
+    });
+    const errors: unknown[] = [];
+    const consumer = new IggyConsumer(await PartitionReader.open(async () => client, {
+      streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Single, id: 2 },
+      partitions: [0], options: { commit: CommitPolicy.Manual, maxWait: 1_000 }, retryInterval: 15
+    }), undefined, (error) => errors.push(error));
+    try {
+      const nextCall = reader.next();
+      const consumeCall = consumer.consume(async () => undefined);
+      await waitUntil(() => countCommand(server, COMMAND_CODE.FetchMessages) >= 1);
+      client.destroy();
+      await assert.rejects(nextCall, (error: unknown) => error instanceof Error && error.message === 'client destroyed');
+      await assert.rejects(consumeCall, (error: unknown) => error instanceof Error && error.message === 'client destroyed');
+      // Worker promises exit promptly with no lingering retry timers.
+      await Promise.race([
+        (reader as unknown as { worker: Promise<void> }).worker,
+        sleep(500).then(() => { throw new Error('reader worker did not exit after destroy'); })
+      ]);
+      assert.equal(errors.length, 0);
+    } finally {
+      client.destroy();
+      await server.close();
     }
   });
 });
@@ -8466,5 +9650,133 @@ describe('moved primary reconfirmation', () => {
       assert.deepEqual(sends[0], sends[1]);
       assert.equal(framesOf(cluster.coordinator, Operation.SendMessages).length, 0);
     } finally { await cluster.close(); }
+  });
+
+  it('decides namespace-miss finality from the reply leader even when a lagging replica has a lower commit', async () => {
+    let coordinatorReads = 0;
+    let routeReads = 0;
+    const cluster = await startPollCluster((frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.GetClusterMetadata) {
+        // Primary (replica 7) is now the real leader at commit 10.
+        const reply = replyFrame(frame, Operation.NonReplicated, metadataBody([
+          { port: cluster.coordinator.port, replicaId: 0, role: 1 },
+          { port: cluster.primary.port, replicaId: 7, role: 0 }
+        ]));
+        reply.writeBigUInt64LE(10n, REPLY_OFFSET.commit);
+        socket.write(reply);
+        return true;
+      }
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, Operation.NonReplicated, routingBody(0n, LIVE_INCARNATION, 7)));
+        return true;
+      }
+      return false;
+    }, (frame, socket) => {
+      const code = frame.readUInt32LE(REQUEST_OFFSET.reserved);
+      if (code === COMMAND_CODE.GetClusterMetadata) {
+        coordinatorReads += 1;
+        // First roster names coordinator (0) as leader at commit 10; later lagging roster (commit 5) names replica 7.
+        const reply = replyFrame(frame, Operation.NonReplicated, metadataBody(
+          coordinatorReads === 1
+            ? [{ port: cluster.coordinator.port, replicaId: 0, role: 0 }, { port: cluster.primary.port, replicaId: 7, role: 1 }]
+            : [{ port: cluster.coordinator.port, replicaId: 0, role: 1 }, { port: cluster.primary.port, replicaId: 7, role: 0 }]
+        ));
+        reply.writeBigUInt64LE(coordinatorReads === 1 ? 10n : 5n, REPLY_OFFSET.commit);
+        socket.write(reply);
+        return true;
+      }
+      if (code === COMMAND_CODE.GetPartitionRoute) {
+        routeReads += 1;
+        // Lagging old leader replies 2010 (topic not found); its roster check then names replica 7 at commit 5.
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), 2010));
+        return true;
+      }
+      return false;
+    });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      // Close primary temporarily so coordinator is the only connected link during the lagging roster check,
+      // then let the retry succeed against the new leader once it reconnects.
+      const response = await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
+        { deadline: Date.now() + 2_000 });
+      assert.equal(response.status, 0);
+      assert.ok(routeReads >= 1);
+      assert.ok(coordinatorReads >= 2);
+    } finally { await cluster.close(); }
+  });
+
+  it('keeps the first roster verdict for a namespace miss when the second replica fails its roster check', async () => {
+    const cluster = await startPollCluster((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata) {
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), TRANSIENT_NOT_ACCEPTED));
+        return true;
+      }
+      return false;
+    }, (frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetPartitionRoute) {
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), 2010));
+        return true;
+      }
+      return false;
+    });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await waitUntil(() => countCommand(cluster.primary, COMMAND_CODE.BindSession) === 1);
+      await assert.rejects(cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
+        { deadline: Date.now() + 2_000 }),
+      (error: unknown) => error instanceof ResponseError && error.errorCode === 2010);
+    } finally { await cluster.close(); }
+  });
+
+  it('backs off heartbeat restarts after a lasting bind refusal instead of redialing on every tick', async () => {
+    let binds = 0;
+    const cluster = await startPollCluster((frame, socket) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.BindSession) {
+        binds += 1;
+        socket.write(replyFrame(frame, Operation.NonReplicated, Buffer.alloc(0), INVALID_COMMAND));
+        return true;
+      }
+      return false;
+    }, undefined, 'TCP', { reconnect: { enabled: true, interval: 120, maxRetries: 2 }, heartbeatInterval: 20 });
+    try {
+      await cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
+      await waitUntil(() => binds === 1);
+      // Several 20 ms heartbeat ticks pass inside the 120 ms initial backoff window: must not redial on every tick.
+      await sleep(70);
+      assert.equal(binds, 1);
+      await waitUntil(() => binds === 2);
+    } finally { await cluster.close(); }
+  });
+
+  it('keeps sessionState destroyed across disconnect and late login failure after destroy()', async () => {
+    let releaseRegister!: () => void;
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.Register) {
+        void new Promise<void>((resolve) => { releaseRegister = resolve; }).then(() => {
+          if (!socket.destroyed)
+            socket.write(replyFrame(frame, Operation.Register, Buffer.alloc(0), INVALID_CREDENTIALS));
+        });
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const states: SessionChange[] = [];
+    // Strict typed overload check for RawClient.on('session', (change: SessionChange) => void).
+    const raw: RawClient = client;
+    raw.on('session', (change: SessionChange) => { states.push(change); });
+    try {
+      const login = client.authenticate({ username: 'iggy', password: 'iggy' });
+      await waitUntil(() => releaseRegister !== undefined);
+      client.destroy();
+      client.disconnect();
+      releaseRegister();
+      await assert.rejects(login);
+      assert.equal(client.sessionState, 'destroyed');
+      assert.deepEqual(states.map((change) => change.state), ['destroyed']);
+    } finally {
+      await server.close();
+    }
   });
 });

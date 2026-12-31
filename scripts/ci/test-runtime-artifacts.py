@@ -614,6 +614,129 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual(outputs, {})
 
 
+class RunnerSelection(unittest.TestCase):
+    def select(self, workflow, job="run", *, component="", task="", event="pull_request",
+               repository="apache/iggy", head_repository="apache/iggy", opt_out=False,
+               save_cache=False, partition=""):
+        document = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())
+        expression = document["jobs"][job]["runs-on"]
+        if not isinstance(expression, str) or not expression.startswith("${{"):
+            return expression
+        context = {
+            "github": {
+                "repository": repository,
+                "event_name": event,
+                "event": {"pull_request": {"head": {"repo": {"full_name": head_repository}}}}
+                if event == "pull_request" else {},
+            },
+            "vars": {"ASF_INFRA_RUNNER": "false" if opt_out else ""},
+            "inputs": {"task": task, "save-cache": save_cache},
+            "matrix": {"component": component, "task": task, "partition": partition},
+        }
+        # These selectors use only boolean operators and the functions below.
+        script = """
+            const vm = require('node:vm');
+            const context = JSON.parse(process.argv[2]);
+            context.fromJSON = JSON.parse;
+            context.contains = (values, value) => values.includes(value);
+            context.format = (pattern, component, task) =>
+                pattern.replace('{0}', component).replace('{1}', task);
+            const expression = process.argv[1].slice(3, -2)
+                .replaceAll('inputs.save-cache', 'inputs["save-cache"]');
+            process.stdout.write(JSON.stringify(vm.runInNewContext(expression, context)));
+        """
+        result = run("node", "-e", script, expression, json.dumps(context))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_fixed_port_suites_use_separate_hosts(self):
+        for partition in ("storage", "upgrade"):
+            with self.subTest(partition=partition):
+                self.assertEqual(self.select("_rust", "checks", task="test-scaling-compat",
+                                             partition=partition), "ubuntu-26.04")
+        for component, task in [
+            ("sdk-python", "test"), ("sdk-java", "test"), ("sdk-cpp", "test"),
+            ("sdk-go", "e2e"), ("sdk-node", "e2e"),
+            ("sdk-csharp", "e2e-net8.0"), ("sdk-csharp", "e2e-net10.0"),
+        ]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+        for workflow in ("_test_conformance", "_test_examples"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(self.select(workflow), "ubuntu-26.04")
+
+    def test_shared_sysroot_and_missing_toolchains_stay_hosted(self):
+        self.assertEqual(self.select("_rust", "checks", task="miri"), "ubuntu-26.04")
+        for component, task in [
+            ("sdk-cpp", "build"), ("sdk-php", "lint"), ("sdk-swift", "lint"),
+        ]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+
+    def test_rust_artifacts_and_shards_use_the_same_hosted_image(self):
+        image = self.select("_rust_tests", "tests")
+        self.assertEqual(image, "ubuntu-26.04")
+        for task in ("test-build", "runtime"):
+            for save_cache in (False, True):
+                with self.subTest(task=task, save_cache=save_cache):
+                    self.assertEqual(self.select("_build_ci_artifacts", "build", task=task,
+                                                 save_cache=save_cache), image)
+        self.assertEqual(self.select("_rust", "checks", task="test-storage-compat"), image)
+        self.assertEqual(self.select("_test_conformance", "conformance-matrix"), image)
+
+    def test_helm_tools_and_smoke_cluster_stay_hosted(self):
+        for component, task in [("helm", "smoke"), ("helm", "validate"), ("helm-release", "validate")]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+
+    def test_forks_and_opt_out_never_select_infra(self):
+        for workflow, job, component, task, expected in [
+            ("_common", "license-headers", "", "", "ubuntu-slim"),
+            ("_common", "typos", "", "", "ubuntu-slim"),
+            ("_test_docs", "build", "", "", "ubuntu-26.04"),
+            ("_rust", "checks", "rust", "clippy", "ubuntu-26.04"),
+            ("_test", "run", "sdk-go", "lint", "ubuntu-26.04"),
+        ]:
+            for options in [
+                {"head_repository": "contributor/iggy"},
+                {"repository": "contributor/iggy", "head_repository": "contributor/iggy"},
+                {"opt_out": True}, {"opt_out": True, "event": "workflow_dispatch"},
+            ]:
+                with self.subTest(workflow=workflow, job=job, options=options):
+                    self.assertEqual(self.select(workflow, job, component=component, task=task,
+                                                 **options), expected)
+
+    def test_supported_jobs_still_use_infra(self):
+        for task in ("clippy", "deny", "verify-publish"):
+            with self.subTest(task=task):
+                self.assertEqual(self.select("_rust", "checks", task=task),
+                                 ["self-hosted", "asf-infra-public-runner"])
+        for component in ("sdk-go", "sdk-node", "sdk-java", "sdk-csharp", "sdk-cpp"):
+            with self.subTest(component=component):
+                self.assertEqual(self.select("_test", component=component, task="lint"),
+                                 ["self-hosted", "asf-infra-public-runner"])
+        for workflow, job in [("_common", "license-headers"), ("_common", "typos"), ("_test_docs", "build")]:
+            with self.subTest(workflow=workflow, job=job):
+                self.assertEqual(self.select(workflow, job),
+                                 ["self-hosted", "asf-infra-public-runner"])
+
+    def test_native_build_targets_keep_their_hosts(self):
+        for task, expected in [
+            ("build-aarch64-gnu", "ubuntu-26.04-arm"),
+            ("build-aarch64-musl", "ubuntu-26.04-arm"),
+            ("build-macos-aarch64", "macos-15"),
+            ("clippy-macos-aarch64", "macos-15"),
+            ("build-windows-sdk", "windows-latest"),
+        ]:
+            with self.subTest(task=task):
+                self.assertEqual(self.select("_rust", "checks", task=task), expected)
+        self.assertEqual(self.select("_test", component="sdk-swift", task="build-macos"), "macos-15")
+
+    def test_new_matrix_entries_default_to_hosted_runners(self):
+        self.assertEqual(self.select("_test", component="sdk-go", task="new-task"), "ubuntu-26.04")
+        self.assertEqual(self.select("_rust", "checks", task="new-task"), "ubuntu-26.04")
+
+
 class RuntimeConsumers(unittest.TestCase):
     def test_conformance_restores_runtime_after_rust_setup_and_before_corpus(self):
         action = yaml.safe_load((REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml").read_text())

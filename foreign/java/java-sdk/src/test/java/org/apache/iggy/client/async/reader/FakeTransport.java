@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -91,8 +92,10 @@ final class FakeTransport implements ReaderTransport {
     // Every store that the reader sends, before its reply.
     final List<Store> sent = new CopyOnWriteArrayList<>();
     final BlockingQueue<RuntimeException> storeFailures = new LinkedBlockingQueue<>();
+    volatile RuntimeException storeRefusal;
     // The reply to each store, which the test holds back. A store takes effect with its reply.
     volatile CompletableFuture<Void> storeReply = CompletableFuture.completedFuture(null);
+    final Map<Long, CompletableFuture<Void>> storeReplies = new ConcurrentHashMap<>();
     // The reply to each lookup of the groups, which the test holds back.
     volatile CompletableFuture<Void> groupsReply = CompletableFuture.completedFuture(null);
     // The refusal that the next lookup of the groups throws before it sends, as the client does for a bad partition id.
@@ -106,6 +109,8 @@ final class FakeTransport implements ReaderTransport {
     // The partition of every read and poll, also of each probe that the fake answers itself.
     final List<Long> requested = new CopyOnWriteArrayList<>();
     final List<List<Long>> groupings = new CopyOnWriteArrayList<>();
+    // What the transport reports as its destinations generation, which a test moves as a client in a rack does.
+    final AtomicLong destinations = new AtomicLong();
     final BlockingQueue<CompletableFuture<Optional<ConsumerGroupAssignment>>> assignments = new LinkedBlockingQueue<>();
     final List<String> membership = new CopyOnWriteArrayList<>();
     volatile RuntimeException joinFailure;
@@ -216,6 +221,11 @@ final class FakeTransport implements ReaderTransport {
     }
 
     @Override
+    public long destinationsGeneration() {
+        return destinations.get();
+    }
+
+    @Override
     public CompletableFuture<List<FetchedMessages>> read(
             Map<Long, PollingStrategy> targets, long count, boolean commit, DeferredPollOptions options) {
         requested.addAll(targets.keySet());
@@ -267,9 +277,15 @@ final class FakeTransport implements ReaderTransport {
 
     @Override
     public CompletableFuture<Void> store(long partition, BigInteger offset, PartitionContext context) {
+        RuntimeException refusal = storeRefusal;
+        if (refusal != null) {
+            storeRefusal = null;
+            throw refusal;
+        }
         sent.add(new Store(partition, offset.longValue()));
         written.add(context);
-        return storeReply.thenCompose(ignored -> {
+        CompletableFuture<Void> reply = storeReplies.getOrDefault(partition, storeReply);
+        return reply.thenCompose(ignored -> {
             if (uncertain.containsKey(partition)) {
                 return CompletableFuture.failedFuture(laneBlocked(partition));
             }

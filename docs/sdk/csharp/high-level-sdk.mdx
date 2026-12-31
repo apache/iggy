@@ -66,8 +66,26 @@ await publisher.WaitUntilAllSendsAsync();
 | `WithBackgroundSending(enabled = true, queueCapacity = 10000, batchSize = 100, flushInterval = 100ms, disposalTimeout = 5s)` | Queue and flush sends in the background for higher throughput |
 | `WithEncryptor(encryptor)` | Client-side payload encryption. Only valid on a builder-created client - for an external client, set `IggyClientConfigurator.MessageEncryptor` instead |
 | `SubscribeOnBackgroundError(handler)` | Observe background-processing errors (only fires when background sending is enabled) |
-| `SubscribeOnMessageBatchFailed(handler)` | Fires when a batch fails after all retries are exhausted (only with background sending - direct sends throw to the caller instead) |
+| `SubscribeOnMessageBatchFailed(handler)` | Fires when a batch fails after all retries are exhausted, or at once without retrying when a send has an unknown outcome or a final refusal (only with background sending - direct sends throw to the caller instead) |
 | `WithLogger(loggerFactory)` | Logger factory for diagnostics |
+
+`IggyPublisherBuilder` has no rack method. When the publisher creates its own TCP client, set `ClientRack` in an `IggyPublisherConfig` with `CreateIggyClient = true`, so the client [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The typed builder takes `WithClientRack(rack)` instead (see [Typed publisher](#typed-publisher)). For an existing client, set `ClientRack` on its configurator (see [Client configuration](/docs/sdk/csharp/guide#client-configuration)).
+
+```csharp
+using Apache.Iggy.Enums;
+
+await using var publisher = IggyPublisherBuilder.Create(new IggyPublisherConfig
+{
+    CreateIggyClient = true,
+    Protocol = Protocol.Tcp,
+    Address = "127.0.0.1:8090",
+    Login = "iggy",
+    Password = "iggy",
+    StreamId = Identifier.String("my-stream"),
+    TopicId = Identifier.String("my-topic"),
+    ClientRack = "zone-a"
+}).Build();
+```
 
 **`WithRetry` parameters**
 
@@ -77,7 +95,7 @@ await publisher.WaitUntilAllSendsAsync();
 | `maxAttempts` | `int` | `3` | Total send attempts, including the first send |
 | `initialDelay` | `TimeSpan?` | `100ms` | Delay before the first retry |
 | `maxDelay` | `TimeSpan?` | `10s` | Maximum delay between retries |
-| `backoffMultiplier` | `double` | `2.0` | Exponential backoff multiplier |
+| `backoffMultiplier` | `double` | `2.0` | Multiplier for the retry delay. With retries enabled, a negative value fails validation. |
 
 **`WithBackgroundSending` parameters**
 
@@ -87,7 +105,7 @@ await publisher.WaitUntilAllSendsAsync();
 | `queueCapacity` | `int` | `10000` | Max queued send calls (one slot per `SendMessagesAsync` call, regardless of batch size) |
 | `batchSize` | `int` | `100` | Flush threshold in messages. An individual send call is not split |
 | `flushInterval` | `TimeSpan?` | `100ms` | Interval at which pending messages are flushed |
-| `disposalTimeout` | `TimeSpan?` | `5s` | How long `DisposeAsync` waits for the processor to stop. Pending sends may be discarded |
+| `disposalTimeout` | `TimeSpan?` | `5s` | Initial wait for the processor to stop. If it expires, `DisposeAsync` cancels the send and waits up to five more seconds for its outcome. Disposal can discard queued sends. |
 
 A batch also flushes once its accumulated payload reaches `IggyPublisherConfig.BackgroundMaxBatchBytes` (default 256 KiB, `0` disables the byte gate) - whichever of `batchSize` or the byte limit is hit first. This knob has no builder method. Set it on the config directly if needed. If the next queued send spreads the origin timestamps of a batch more than `uint.MaxValue` microseconds apart, the batch flushes before that send. This span is the most that one TCP batch holds. Await `WaitUntilAllSendsAsync` before disposal to finish queued sends. Disposal alone can discard them. Background send calls return an empty confirmation list before delivery, and failures are reported through the subscribed events.
 
@@ -173,6 +191,18 @@ await using var publisher = IggyPublisherBuilder<Order>.Create(
 ).Build();
 ```
 
+A typed builder that creates its own TCP client takes the rack of that client with `WithClientRack`. The inherited `With*` methods return the untyped builder, so call them on the typed variable and build from it:
+
+```csharp
+var builder = IggyPublisherBuilder<Order>.Create(
+    Identifier.String("orders-stream"),
+    Identifier.String("orders-topic"),
+    new SystemTextJsonSerializer<Order>()
+).WithClientRack("zone-a");
+builder.WithConnection(Protocol.Tcp, "127.0.0.1:8090", "iggy", "iggy");
+await using var publisher = builder.Build();
+```
+
 With background sending enabled, typed values are serialized at flush time. Keep them immutable or pass a snapshot until `WaitUntilAllSendsAsync` completes.
 
 There is **no built-in deserializer counterpart** - consumers implement `IDeserializer<T>` themselves (see [Typed consumer](#typed-consumer)).
@@ -206,17 +236,21 @@ The fragment assumes a connected client. Manual commits are the default. Commit 
 
 ### Consumer groups
 
-Use `Consumer.Group("my-group")` and `WithConsumerGroup("my-group", createIfNotExists: true)`. Do not supply standalone partitions. Set `WithPollOptions(new PollOptions { Commit = CommitPolicy.Auto() })` for automatic commits after processing.
+Use `Consumer.Group("my-group")` and `WithConsumerGroup("my-group", createIfNotExists: true)`. For a numeric group ID, also specify the group name even when automatic creation is disabled; the consumer joins by group name, not by the numeric ID. Do not supply standalone partitions. Set `WithPollOptions(new PollOptions { Commit = CommitPolicy.Auto() })` for automatic commits after processing.
 
-`AutoCommit.Default` stores every 10,000 messages or five seconds. `CommitAfter.Processing` counts a message when enumeration advances or a `ConsumeAsync` handler succeeds. A handler exception ends consumption and leaves that message uncounted. `CommitAfter.Marked` supports explicit progress marking after concurrent work.
+`AutoCommit.Default` stores every 10,000 messages or five seconds. `CommitAfter.Processing` counts a message when enumeration advances or a `ConsumeAsync` handler succeeds. A handler exception ends consumption and, under `CommitAfter.Processing`, `CommitAfter.Marked`, and `CommitPolicy.Manual`, leaves that message uncounted and rewinds the batch cursor so the next `ConsumeAsync` delivers that message again (use `SeekAsync` to move past a message that always fails). Under `CommitAfter.Delivery`, the message is already counted before the handler runs and is not redelivered after a handler exception. `CommitAfter.Marked` supports explicit progress marking after concurrent work.
 
 `CommitPolicy.OnRead` submits the offset before processing. It cannot be combined with a consumer encryptor. See [Deferred polling](/docs/sdk/deferred-polling).
 
+If a handler (or a task started by it) calls `ShutdownAsync`, the call requests shutdown and returns immediately. After the handler succeeds, `ConsumeAsync` counts the message under `CommitAfter.Processing`, closes the reader and reports any close error. Keep any `CancellationTokenSource` passed to `ShutdownAsync` alive until `ConsumeAsync` completes the deferred close. If both the handler and the close fail, `ConsumeAsync` reports the handler error. A later `ShutdownAsync` call reports the close error.
+
 ### Consumer builder options
 
-Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
+Use `WithPollOptions` for count, wait, minimum count, byte budget and commit policy. Use `WithPartitions` for standalone partition selection, and `WithPollingStrategy` for the initial position. Use `WithClientRack` to set the `ClientRack` of the client the builder creates (see [Client configuration](/docs/sdk/csharp/guide#client-configuration)). For an existing client, set `ClientRack` on its configurator instead. The previous `WithBatchSize`, `WithPollingInterval`, `WithPartitionId` and `WithAutoCommitMode` consumer methods are replaced.
 
 A read error that stops a partition ends enumeration with `ReadException`. Inspect `StopsPartition`, `IsResumable` and `Skip` before selecting a new start with `SeekAsync`. Automatic retries do not discard an undecodable record without an application decision.
+
+A lost read ends the loop with `ReadException` and status 14010. When `Lost` is non-null, `Lost.Value.First` (or `Lost?.First`) is the first offset at risk, and `Lost.Value.Last` is `null` when the end is unknown (unlike the Rust, Go and Java SDKs, which always report both bounds). If `StopsPartition` is true, use `SeekAsync` before you read that partition again. Otherwise the next loop can continue. A loss from an earlier assignment never stops the current assignment.
 
 ### Geo topics and their shadow topics
 

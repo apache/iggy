@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.tcp.vsr;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.CompositeByteBuf;
 import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.CommandCode;
 
@@ -45,6 +46,7 @@ public final class VsrRequestEncoder {
     private static final int LOGIN_REGISTER_CODE = 40;
     private static final int LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE = 44;
     private static final int LOGIN_REGISTER_WITH_PAT_CODE = 45;
+    private static final int ZERO_COPY_BODY_THRESHOLD = 1024;
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] ZERO_IDENTIFIER = new byte[16];
 
@@ -139,43 +141,71 @@ public final class VsrRequestEncoder {
         }
 
         try {
-            int totalSize = VsrHeaders.HEADER_SIZE + body.readableBytes();
-            ByteBuf frame = alloc.buffer(totalSize);
-            frame.writeZero(VsrHeaders.HEADER_SIZE);
-            frame.setIntLE(VsrHeaders.SIZE_OFFSET, totalSize);
-            frame.setByte(VsrHeaders.COMMAND_OFFSET, VsrHeaders.COMMAND_REQUEST);
-            frame.setLongLE(VsrHeaders.REQUEST_CLIENT_OFFSET, session.clientIdLow());
-            frame.setLongLE(VsrHeaders.REQUEST_CLIENT_OFFSET + 8, session.clientIdHigh());
-            stampRequestIdentifier(frame, operation);
-            frame.setLongLE(VsrHeaders.REQUEST_ID_OFFSET, requestId);
-            frame.setByte(VsrHeaders.REQUEST_OPERATION_OFFSET, operation);
-            frame.setLongLE(VsrHeaders.REQUEST_SESSION_OFFSET, sessionId);
+            return buildFrame(alloc, commandCode, body, context, operation, requestId, sessionId, releaseBody);
+        } finally {
+            if (releaseBody) {
+                body.release();
+            }
+        }
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private ByteBuf buildFrame(
+            ByteBufAllocator alloc,
+            int commandCode,
+            ByteBuf body,
+            PartitionContext context,
+            int operation,
+            long requestId,
+            long sessionId,
+            boolean releaseBody) {
+        int bodyLength = body.readableBytes();
+        int totalSize = VsrHeaders.HEADER_SIZE + bodyLength;
+        boolean composeDirect = !releaseBody && body.isDirect() && bodyLength >= ZERO_COPY_BODY_THRESHOLD;
+        ByteBuf header = composeDirect
+                ? alloc.directBuffer(VsrHeaders.HEADER_SIZE, VsrHeaders.HEADER_SIZE)
+                : alloc.buffer(totalSize);
+        try {
+            header.writeZero(VsrHeaders.HEADER_SIZE);
+            header.setIntLE(VsrHeaders.SIZE_OFFSET, totalSize);
+            header.setByte(VsrHeaders.COMMAND_OFFSET, VsrHeaders.COMMAND_REQUEST);
+            header.setLongLE(VsrHeaders.REQUEST_CLIENT_OFFSET, session.clientIdLow());
+            header.setLongLE(VsrHeaders.REQUEST_CLIENT_OFFSET + 8, session.clientIdHigh());
+            stampRequestIdentifier(header, operation);
+            header.setLongLE(VsrHeaders.REQUEST_ID_OFFSET, requestId);
+            header.setByte(VsrHeaders.REQUEST_OPERATION_OFFSET, operation);
+            header.setLongLE(VsrHeaders.REQUEST_SESSION_OFFSET, sessionId);
             // Each fetch target carries its own fence. The header names only the metadata the session saw, so a
             // replica that has not applied it answers 58 instead of judging the targets against older group state.
-            if (commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()) {
-                frame.setLongLE(VsrHeaders.REQUEST_METADATA_OP_OFFSET, session.metadataWatermark());
+            if (commandCode == CommandCode.Messages.FETCH_MESSAGES.getValue()
+                    || commandCode == CommandCode.Messages.FETCH_MESSAGES_FROM_REPLICA.getValue()) {
+                header.setLongLE(VsrHeaders.REQUEST_METADATA_OP_OFFSET, session.metadataWatermark());
             } else {
-                frame.setLongLE(
+                header.setLongLE(
                         VsrHeaders.REQUEST_INCARNATION_OFFSET,
                         context.incarnation().longValue());
-                frame.setLongLE(
+                header.setLongLE(
                         VsrHeaders.REQUEST_OWNER_GENERATION_OFFSET,
                         context.ownerGeneration().longValue());
-                frame.setLongLE(
+                header.setLongLE(
                         VsrHeaders.REQUEST_METADATA_OP_OFFSET,
                         context.equals(PartitionContext.EMPTY)
                                 ? session.metadataWatermark()
                                 : context.metadataOp().longValue());
             }
             if (operation == VsrOperation.NON_REPLICATED) {
-                frame.setIntLE(VsrHeaders.REQUEST_RESERVED_CODE_OFFSET, commandCode);
+                header.setIntLE(VsrHeaders.REQUEST_RESERVED_CODE_OFFSET, commandCode);
             }
-            frame.writeBytes(body, body.readerIndex(), body.readableBytes());
-            return frame;
-        } finally {
-            if (releaseBody) {
-                body.release();
+            if (composeDirect) {
+                CompositeByteBuf frame = alloc.compositeDirectBuffer(1 + Math.max(1, body.nioBufferCount()));
+                frame.addComponents(true, header, body.retainedSlice());
+                return frame;
             }
+            header.writeBytes(body, body.readerIndex(), bodyLength);
+            return header;
+        } catch (RuntimeException | Error error) {
+            header.release();
+            throw error;
         }
     }
 

@@ -26,7 +26,7 @@ use iggy_common::login_user::LoginUser;
 use iggy_common::update_permissions::UpdatePermissions;
 use iggy_common::{
     IdentityInfo, NamedPageQuery, OptionInputMap, Page, Permissions, UserClient, UserCreateOptions,
-    UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions,
+    UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions, Validatable,
 };
 use secrecy::SecretString;
 
@@ -77,18 +77,15 @@ impl UserClient for HttpClient {
         permissions: Option<Permissions>,
         options: &UserCreateOptions,
     ) -> Result<UserInfoDetails, IggyError> {
-        let response = self
-            .post(
-                PATH,
-                &CreateUser {
-                    username: username.to_string(),
-                    password: SecretString::from(password),
-                    status,
-                    permissions,
-                    options: OptionInputMap(options.to_input_map()?),
-                },
-            )
-            .await?;
+        let command = CreateUser {
+            username: username.to_string(),
+            password: SecretString::from(password),
+            status,
+            permissions,
+            options: OptionInputMap(options.to_input_map()?),
+        };
+        command.validate()?;
+        let response = self.post(PATH, &command).await?;
         let user = response
             .json()
             .await
@@ -117,14 +114,13 @@ impl UserClient for HttpClient {
         user_id: &Identifier,
         permissions: Option<Permissions>,
     ) -> Result<(), IggyError> {
+        let command = UpdatePermissions {
+            user_id: user_id.clone(),
+            permissions,
+        };
+        command.validate()?;
         let _: reqwest::Response = self
-            .put(
-                &format!("{}/permissions", user_path(user_id)?),
-                &UpdatePermissions {
-                    user_id: user_id.clone(),
-                    permissions,
-                },
-            )
+            .put(&format!("{}/permissions", user_path(user_id)?), &command)
             .await?;
         Ok(())
     }
