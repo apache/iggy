@@ -345,7 +345,7 @@ async fn connect(nodes: &[Node]) {
         let peers = nodes
             .iter()
             .filter(|peer| peer.id != node.id)
-            .map(|peer| (peer.id, peer.addr))
+            .map(|peer| (peer.id, peer.addr.try_into().unwrap()))
             .collect();
         start_connector(&node.shards[0], node.id, peers, dial_fn(node), SWEEP).await;
     }

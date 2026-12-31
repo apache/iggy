@@ -19,6 +19,8 @@
 pub mod binary_client;
 /// Commands that show the cluster and admit or cancel a joining node.
 pub mod binary_cluster;
+/// Commands that call the connectors runtime HTTP API.
+pub mod binary_connectors;
 /// Commands that create, delete, show and list consumer groups.
 pub mod binary_consumer_groups;
 /// Commands that read and store the offset of a consumer.

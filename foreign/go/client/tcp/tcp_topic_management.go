@@ -46,15 +46,9 @@ func (c *IggyTcpClient) GetTopic(ctx context.Context, streamId iggcon.Identifier
 		return nil, err
 	}
 	if len(buffer) == 0 {
-		return nil, ierror.ErrTopicIdNotFound
+		return nil, nil
 	}
-
-	topic, err := binaryserialization.DeserializeTopic(buffer)
-	if err != nil {
-		return nil, err
-	}
-
-	return topic, nil
+	return binaryserialization.DeserializeTopic(buffer)
 }
 
 func (c *IggyTcpClient) CreateTopic(
@@ -114,9 +108,5 @@ func (c *IggyTcpClient) UpdateTopic(
 
 func (c *IggyTcpClient) DeleteTopic(ctx context.Context, streamId, topicId iggcon.Identifier) error {
 	_, err := c.do(ctx, &command.DeleteTopic{StreamId: streamId, TopicId: topicId})
-	if err != nil {
-		return err
-	}
-	c.dropTopicCache(streamId, topicId)
-	return nil
+	return err
 }

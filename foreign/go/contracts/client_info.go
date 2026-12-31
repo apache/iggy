@@ -17,6 +17,11 @@
 
 package iggcon
 
+// TransportIpc is the ClientInfo.Transport of a client on the shared memory
+// link of the server host. It is not a Protocol because this SDK cannot connect
+// that way.
+const TransportIpc = "ipc"
+
 type ClientInfoDetails struct {
 	ClientInfo
 	ConsumerGroups []ConsumerGroupInfo `json:"consumerGroups,omitempty"`

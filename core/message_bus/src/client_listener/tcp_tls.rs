@@ -37,10 +37,11 @@ use crate::AcceptedTlsClientFn;
 use crate::accept::pause_after_accept_error;
 use crate::client_listener::bind_nodelay_listener;
 use crate::lifecycle::ShutdownToken;
-use crate::transports::tls::{TlsServerCredentials, install_default_crypto_provider};
+use crate::transports::tls::{TlsServerCredentials, server_config_builder};
 use compio::net::TcpListener;
 use futures::FutureExt;
 use iggy_common::IggyError;
+use rustls::server::danger::ClientCertVerifier;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::{debug, error, info};
@@ -71,9 +72,30 @@ pub fn bind(
     addr: SocketAddr,
     credentials: TlsServerCredentials,
 ) -> Result<(TcpListener, Arc<rustls::ServerConfig>, SocketAddr), IggyError> {
-    install_default_crypto_provider();
-    let mut cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+    bind_with_client_auth(addr, credentials, None)
+}
+
+/// [`bind`] for a listener that asks its clients for a certificate.
+///
+/// `client_auth` is the verifier from
+/// [`client_cert_verifier`](crate::transports::tls::client_cert_verifier).
+/// `None` requests no certificate, as [`bind`] does.
+///
+/// # Errors
+///
+/// The errors of [`bind`].
+pub fn bind_with_client_auth(
+    addr: SocketAddr,
+    credentials: TlsServerCredentials,
+    client_auth: Option<Arc<dyn ClientCertVerifier>>,
+) -> Result<(TcpListener, Arc<rustls::ServerConfig>, SocketAddr), IggyError> {
+    let builder = server_config_builder()
+        .map_err(|e| IggyError::IoError(format!("TCP-TLS server config build failed: {e}")))?;
+    let builder = match client_auth {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    };
+    let mut cfg = builder
         .with_single_cert(credentials.cert_chain, credentials.key_der)
         .map_err(|e| IggyError::IoError(format!("TCP-TLS server config build failed: {e}")))?;
     // Defense-in-depth alongside the quic plane: TLS 1.3 0-RTT is off by

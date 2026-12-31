@@ -61,8 +61,9 @@ use crate::error::{KafkaWireError, Result};
 /// type.
 const MAX_COLLECTION_LEN: usize = 65_536;
 
-/// Cumulative cap on the total array elements this guard will walk across one request -
-/// deliberately much smaller than [`MAX_COLLECTION_LEN`]. A single array's count is capped by
+/// Cumulative cap on the total array elements this guard will walk across one request.
+///
+/// Deliberately much smaller than `MAX_COLLECTION_LEN`. A single array's count is capped by
 /// `MAX_COLLECTION_LEN`, but not the *product* across nested arrays (`topics` x `partitions`),
 /// and it was that product - not any single array - that let a 393 KB Produce v9 request
 /// (1 topic x 65,535 partitions, all within the old 65,536 cumulative budget) produce a
@@ -74,7 +75,7 @@ const MAX_COLLECTION_LEN: usize = 65_536;
 /// the default 8 MiB `max_frame_size` - while remaining generous for any real client (a single
 /// request with 4,096 total array elements across every nested array combined is already an
 /// unusually large batch).
-const MAX_REQUEST_ELEMENTS: usize = 4_096;
+pub const MAX_REQUEST_ELEMENTS: usize = 4_096;
 
 /// Conservative per-element upper bound on how many bytes one array entry can add to the
 /// response, used only to reject before decode when the *projected* response size would exceed
@@ -242,12 +243,13 @@ impl ShapeCursor {
     }
 
     fn charge_elements(&mut self, count: usize) -> Result<()> {
-        self.element_budget = self.element_budget.checked_sub(count).ok_or_else(|| {
-            KafkaWireError::Malformed(format!(
-                "request element budget exceeded: {count} more requested, {} remaining",
-                self.element_budget
-            ))
-        })?;
+        self.element_budget =
+            self.element_budget
+                .checked_sub(count)
+                .ok_or(KafkaWireError::TooManyElements {
+                    requested: count,
+                    remaining: self.element_budget,
+                })?;
         self.charge_response_bytes(count.saturating_mul(RESPONSE_BYTES_PER_ELEMENT))
     }
 
@@ -2757,6 +2759,10 @@ mod tests {
         assert!(validate_produce_shape(9, &within, TEST_MAX_FRAME_SIZE).is_ok());
         let over = produce_v9_with_partitions(cap);
         let error = validate_produce_shape(9, &over, TEST_MAX_FRAME_SIZE).unwrap_err();
+        assert!(
+            matches!(error, KafkaWireError::TooManyElements { .. }),
+            "{error}"
+        );
         assert!(error.to_string().contains("element budget"), "{error}");
     }
 }

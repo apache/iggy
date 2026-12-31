@@ -70,6 +70,7 @@ fn test_config(tmp: &TempDir) -> PartitionsConfig {
         size_of_messages_required_to_save: IggyByteSize::from(
             iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
         ),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_MAX_SIZE),
         preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,

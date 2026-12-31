@@ -39,7 +39,7 @@ Every partition is an append-only log. Messages are **immutable** once written, 
 | **AI Integration** | [MCP server](/docs/ai/mcp) with 40+ tools for LLM-driven message streaming management |
 | **Management** | [Web UI](/docs/web_ui/start) dashboard (embedded or standalone), [CLI](/docs/cli/start) with shell completions, Prometheus metrics. Connector OpenTelemetry export ([broker export limits](/docs/server/configuration#telemetry)) |
 | **Clustering** | Built on [Viewstamped Replication (VSR)](/docs/clustering/vsr) consensus. Single node by default, multi-node via `[cluster]` configuration |
-| **Deployment** | Single server process, [Docker & Helm](/docs/server/docker), configurable CPU/NUMA affinity on Linux |
+| **Deployment** | Single server process, [Docker](/docs/server/docker), [Helm charts](/docs/server/helm), configurable CPU/NUMA affinity on Linux |
 
 ## Ecosystem
 
@@ -47,7 +47,7 @@ Iggy is more than just a server. The project includes a full ecosystem of tools:
 
 - **[Connectors Runtime](/docs/connectors/introduction)** - dynamically loaded Rust plugins for data integration: 17 sinks and 6 sources. Ingest from PostgreSQL, Elasticsearch or InfluxDB into Iggy, or forward to MongoDB, Elasticsearch, ClickHouse, Apache Iceberg, Quickwit, S3 and more. Built-in data transforms and Prometheus metrics.
 - **[MCP Server](/docs/ai/mcp)** - Model Context Protocol server exposing 40+ tools for LLM integration. Works with Claude Desktop via stdio and HTTP transports.
-- **[Web UI](/docs/web_ui/start)** - SvelteKit dashboard for stream/topic management, message browsing with JSON/string/XML decoders, and user management.
+- **[Web UI](/docs/web_ui/start)** - dashboard (SvelteKit in 0.10.0, Rust and WebAssembly on master) for stream/topic management, message browsing with JSON/string/XML decoders, and user management.
 - **[CLI](/docs/cli/start)** - full-featured command-line interface with named connection contexts, session-based login, and shell completions.
 - **[SDKs](/docs/sdk/introduction)** - client libraries for 9 languages (Rust, Python, Java, Go, Node.js, C#, C++, PHP, Swift), most with runnable examples.
 - **[Benchmarking](/docs/server/benchmarking)** - built-in `iggy-bench` tool with a Yew/WebAssembly dashboard for performance testing.

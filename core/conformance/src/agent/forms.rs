@@ -23,19 +23,23 @@
 //! agent, never the judge.
 
 use crate::canonical::{
-    ClusterMetadataResult, ClusterNodeResult, ConsumerGroupResult, EndpointsResult,
-    GlobalPermissionsResult, HeaderEntryResult, HeaderFieldResult, IdentityResult, MemberResult,
-    MessageResult, OptionEntry, OptionSpecResult, Options, PartitionResult, PermissionsResult,
-    PolledMessagesResult, StreamDetailsResult, StreamResult, TopicDetailsResult, TopicResult,
-    UserDetailsResult,
+    CacheMetricsResult, ClientConsumerGroupResult, ClientInfoDetailsResult, ClientInfoResult,
+    ClusterMetadataResult, ClusterNodeResult, ConsumerGroupResult, ConsumerGroupSummaryResult,
+    ConsumerOffsetResult, EndpointsResult, GlobalPermissionsResult, HeaderEntryResult,
+    HeaderFieldResult, IdentityResult, MemberResult, MessageResult, OptionEntry, OptionSpecResult,
+    Options, PartitionResult, PermissionsResult, PersonalAccessTokenResult, PolledMessagesResult,
+    RawPersonalAccessTokenResult, StatsResult, StreamDetailsResult, StreamResult,
+    TopicDetailsResult, TopicResult, UserDetailsResult, UserResult,
 };
 use crate::protocol::Reply;
 use bytes::Bytes;
 use iggy_common::{
-    ClusterMetadata, ClusterNode, ConsumerGroupDetails, ConsumerGroupMember, GlobalPermissions,
-    HeaderKey, HeaderValue, IdentityInfo, IggyError, IggyMessage, IggyMessageHeader, OptionSpec,
-    Partition, PolledMessages, ResourceOptions, Stream, StreamDetails, Topic, TopicDetails,
-    TransportEndpoints, UserInfoDetails, resource_options_json,
+    CacheMetrics, CacheMetricsKey, ClientInfo, ClientInfoDetails, ClusterMetadata, ClusterNode,
+    ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
+    ConsumerOffsetInfo, GlobalPermissions, HeaderKey, HeaderValue, IdentityInfo, IggyError,
+    IggyMessage, IggyMessageHeader, OptionSpec, Partition, PersonalAccessTokenInfo, PolledMessages,
+    RawPersonalAccessToken, ResourceOptions, Stats, Stream, StreamDetails, Topic, TopicDetails,
+    TransportEndpoints, UserInfo, UserInfoDetails, resource_options_json,
 };
 
 /// An SDK value that the agent cannot write in its canonical form. It is a
@@ -101,6 +105,46 @@ impl TryFrom<&UserInfoDetails> for UserDetailsResult {
             }),
             options: options(user_options)?,
         })
+    }
+}
+
+impl TryFrom<&UserInfo> for UserResult {
+    type Error = ConvertError;
+
+    fn try_from(user: &UserInfo) -> Result<Self, ConvertError> {
+        let UserInfo {
+            id,
+            created_at,
+            status,
+            username,
+            options: user_options,
+        } = user;
+        Ok(Self {
+            id: *id,
+            username: username.clone(),
+            status: status.to_string(),
+            created_at: created_at.as_micros(),
+            options: options(user_options)?,
+        })
+    }
+}
+
+impl From<&PersonalAccessTokenInfo> for PersonalAccessTokenResult {
+    fn from(token: &PersonalAccessTokenInfo) -> Self {
+        let PersonalAccessTokenInfo { name, expiry_at } = token;
+        Self {
+            name: name.clone(),
+            expiry_at: expiry_at.map(|at| at.as_micros()),
+        }
+    }
+}
+
+impl From<&RawPersonalAccessToken> for RawPersonalAccessTokenResult {
+    fn from(token: &RawPersonalAccessToken) -> Self {
+        let RawPersonalAccessToken { token } = token;
+        Self {
+            token: token.clone(),
+        }
     }
 }
 
@@ -359,6 +403,183 @@ impl From<&ConsumerGroupDetails> for ConsumerGroupResult {
             partitions_count: *partitions_count,
             members_count: *members_count,
             members: members.iter().map(MemberResult::from).collect(),
+        }
+    }
+}
+
+impl From<&ConsumerGroup> for ConsumerGroupSummaryResult {
+    fn from(group: &ConsumerGroup) -> Self {
+        let ConsumerGroup {
+            id,
+            name,
+            partitions_count,
+            members_count,
+        } = group;
+        Self {
+            id: *id,
+            name: name.clone(),
+            partitions_count: *partitions_count,
+            members_count: *members_count,
+        }
+    }
+}
+
+impl From<&ClientInfo> for ClientInfoResult {
+    fn from(client: &ClientInfo) -> Self {
+        let ClientInfo {
+            client_id,
+            user_id,
+            address,
+            transport,
+            consumer_groups_count,
+        } = client;
+        Self {
+            client_id: *client_id,
+            user_id: *user_id,
+            address: address.clone(),
+            transport: transport.clone(),
+            consumer_groups_count: *consumer_groups_count,
+        }
+    }
+}
+
+impl From<&ClientInfoDetails> for ClientInfoDetailsResult {
+    fn from(client: &ClientInfoDetails) -> Self {
+        let ClientInfoDetails {
+            client_id,
+            user_id,
+            address,
+            transport,
+            consumer_groups_count,
+            consumer_groups,
+        } = client;
+        Self {
+            client_id: *client_id,
+            user_id: *user_id,
+            address: address.clone(),
+            transport: transport.clone(),
+            consumer_groups_count: *consumer_groups_count,
+            consumer_groups: consumer_groups
+                .iter()
+                .map(|group| {
+                    let ConsumerGroupInfo {
+                        stream_id,
+                        topic_id,
+                        group_id,
+                    } = group;
+                    ClientConsumerGroupResult {
+                        stream_id: *stream_id,
+                        topic_id: *topic_id,
+                        group_id: *group_id,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&Stats> for StatsResult {
+    fn from(stats: &Stats) -> Self {
+        let Stats {
+            process_id,
+            cpu_usage,
+            total_cpu_usage,
+            memory_usage,
+            total_memory,
+            available_memory,
+            run_time,
+            start_time,
+            read_bytes,
+            written_bytes,
+            messages_size_bytes,
+            streams_count,
+            topics_count,
+            partitions_count,
+            segments_count,
+            messages_count,
+            clients_count,
+            consumer_groups_count,
+            hostname,
+            os_name,
+            os_version,
+            kernel_version,
+            iggy_server_version,
+            iggy_server_semver,
+            cache_metrics,
+            threads_count,
+            free_disk_space,
+            total_disk_space,
+            open_files_count,
+            open_files_limit,
+        } = stats;
+        Self {
+            process_id: *process_id,
+            cpu_usage: f64::from(*cpu_usage),
+            total_cpu_usage: f64::from(*total_cpu_usage),
+            memory_usage: memory_usage.as_bytes_u64(),
+            total_memory: total_memory.as_bytes_u64(),
+            available_memory: available_memory.as_bytes_u64(),
+            run_time: run_time.as_micros(),
+            start_time: start_time.as_micros(),
+            read_bytes: read_bytes.as_bytes_u64(),
+            written_bytes: written_bytes.as_bytes_u64(),
+            messages_size_bytes: messages_size_bytes.as_bytes_u64(),
+            streams_count: *streams_count,
+            topics_count: *topics_count,
+            partitions_count: *partitions_count,
+            segments_count: *segments_count,
+            messages_count: *messages_count,
+            clients_count: *clients_count,
+            consumer_groups_count: *consumer_groups_count,
+            hostname: hostname.clone(),
+            os_name: os_name.clone(),
+            os_version: os_version.clone(),
+            kernel_version: kernel_version.clone(),
+            iggy_server_version: iggy_server_version.clone(),
+            iggy_server_semver: *iggy_server_semver,
+            cache_metrics: cache_metrics
+                .iter()
+                .map(|(key, metrics)| {
+                    let CacheMetricsKey {
+                        stream_id,
+                        topic_id,
+                        partition_id,
+                    } = key;
+                    let CacheMetrics {
+                        hits,
+                        misses,
+                        hit_ratio,
+                    } = metrics;
+                    CacheMetricsResult {
+                        stream_id: *stream_id,
+                        topic_id: *topic_id,
+                        partition_id: *partition_id,
+                        hits: *hits,
+                        misses: *misses,
+                        hit_ratio: f64::from(*hit_ratio),
+                    }
+                })
+                .collect(),
+            threads_count: *threads_count,
+            free_disk_space: free_disk_space.as_bytes_u64(),
+            total_disk_space: total_disk_space.as_bytes_u64(),
+            open_files_count: *open_files_count,
+            open_files_limit: *open_files_limit,
+        }
+    }
+}
+
+impl From<&ConsumerOffsetInfo> for ConsumerOffsetResult {
+    fn from(offset: &ConsumerOffsetInfo) -> Self {
+        let ConsumerOffsetInfo {
+            partition_id,
+            current_offset,
+            stored_offset,
+        } = offset;
+        Self {
+            partition_id: *partition_id,
+            current_offset: *current_offset,
+            stored_offset: *stored_offset,
         }
     }
 }

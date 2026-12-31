@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-{{- if and .Values.server.persistence.enabled (not .Values.server.persistence.existingClaim) }}
+{{- if and .Values.server.persistence.enabled (not .Values.server.persistence.existingClaim) (not (.Values.server.statefulSet | default dict).enabled) }}
 kind: PersistentVolumeClaim
 apiVersion: v1
 metadata:
@@ -28,16 +28,5 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  accessModes:
-    - {{ .Values.server.persistence.accessMode | quote }}
-  resources:
-    requests:
-      storage: {{ .Values.server.persistence.size | quote }}
-  {{- with .Values.server.persistence.storageClass }}
-    {{- if (eq "-" .) }}
-  storageClassName: ""
-    {{- else }}
-  storageClassName: "{{ . }}"
-    {{- end }}
-  {{- end }}
+  {{- include "iggy.pvcSpec" . | nindent 2 }}
 {{- end }}

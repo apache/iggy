@@ -24,42 +24,47 @@
 )]
 
 use super::*;
-use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
+use crate::commit_batch::{QueuedCommit, encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
 use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
 };
 use consensus::{
-    ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
-    Sequencer as _, StateTransferStage, TimeoutManager,
+    BootstrapPhase, ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
+    PlaneKind, ReplicaSet, Sequencer as _, StateTransferStage, TimeoutManager,
 };
 use iggy_binary_protocol::{
-    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
-    StartViewHeader,
+    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, Operation,
+    StartViewChangeHeader, StartViewHeader,
 };
 use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation, variadic};
 use journal::prepare_journal::PrepareJournal;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::{BusMessage, SendError};
 use metadata::impls::metadata::{IggySnapshot, PartitionPlacementView, StreamsFrontend};
-use metadata::stm::stream::Streams;
+use metadata::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
+use metadata::stm::stream::{Streams, StreamsInner};
 use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
-use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
-use server_common::MESSAGE_ALIGN;
+use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig, PrimaryTransferOrigin};
 use server_common::iobuf::Frozen;
 use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
+use server_common::{MESSAGE_ALIGN, MessageBag};
 use std::cell::{Cell, RefCell};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 mod admission;
 mod handoffs;
+mod losses;
 mod probes;
 mod reports;
 mod rounds;
+mod shedding;
+mod view_frames;
 
 /// How long one credit of fresh evidence keeps partition admission open.
 const FRESHNESS_WINDOW: Duration =
@@ -67,21 +72,21 @@ const FRESHNESS_WINDOW: Duration =
 
 const CLUSTER: u128 = 7;
 
-const REPLICAS: u8 = 3;
-const METADATA_VIEW: u32 = 3;
+pub const REPLICAS: u8 = 3;
+pub const METADATA_VIEW: u32 = 3;
 const PARTITION_VIEW: u32 = 4;
 const CREATED_REVISION: u64 = 11;
 const COMMITTED: u64 = 13;
 /// The primary of `PARTITION_VIEW`.
-const SOURCE: u8 = 1;
-const TARGET: u8 = 2;
+pub const SOURCE: u8 = 1;
+pub const TARGET: u8 = 2;
 const NONCE: u128 = 17;
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
-struct RecordingBus {
-    sent: RefCell<Vec<(u8, PrimaryRebalanceHeader)>>,
-    now: Cell<Option<Instant>>,
+pub struct RecordingBus {
+    pub sent: RefCell<Vec<(u8, PrimaryRebalanceHeader)>>,
+    pub now: Cell<Option<Instant>>,
     disconnected: Cell<bool>,
     /// A mask of the nodes whose link is down.
     links_down: Cell<u32>,
@@ -131,7 +136,7 @@ impl MessageBus for RecordingBus {
     }
 }
 
-type TestShard<SB = PingPongSuperblock> = IggyShard<
+pub type TestShard<SB = PingPongSuperblock> = IggyShard<
     Rc<RecordingBus>,
     PrepareJournal,
     IggySnapshot,
@@ -140,7 +145,7 @@ type TestShard<SB = PingPongSuperblock> = IggyShard<
     SB,
 >;
 
-fn owner() -> (TestShard, Receiver<ShardFrame>) {
+pub fn owner() -> (TestShard, Receiver<ShardFrame>) {
     owner_with_superblock(None)
 }
 
@@ -150,7 +155,7 @@ fn owner_with_superblock<SB: SuperblockStore>(
     owner_at(superblock, 0, REPLICAS, METADATA_VIEW)
 }
 
-fn owner_at<SB: SuperblockStore>(
+pub fn owner_at<SB: SuperblockStore>(
     superblock: Option<Rc<SB>>,
     replica: u8,
     replica_count: u8,
@@ -168,14 +173,46 @@ fn owner_at<SB: SuperblockStore>(
     );
     consensus.set_view(view);
     consensus.init();
-    owner_of(bus, consensus, superblock)
+    owner_of(bus, consensus, superblock, MuxStateMachine::default())
 }
 
-/// A shard 0 around a metadata `consensus` that already holds its view.
+/// A shard 0 whose metadata log already holds `transition`, so a source seal
+/// can be exercised without a journaled cut. The consensus holds `view` in the
+/// source epoch of the transition.
+fn owner_with_metadata_transition<SB: SuperblockStore>(
+    replica: u8,
+    replica_count: u8,
+    view: u32,
+    transition: MetadataTransitionRecord,
+) -> (TestShard<SB>, Receiver<ShardFrame>) {
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        replica,
+        replica_count,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(view);
+    consensus.init();
+    let mut streams = StreamsInner::new();
+    let _: Option<MetadataTransitionRecord> = streams
+        .cluster
+        .metadata_transitions
+        .insert(transition.operation_id, transition);
+    let mux = MuxStateMachine::new((Users::default(), (streams.into(), ())));
+    owner_of(bus, consensus, None::<Rc<SB>>, mux)
+}
+
+/// A shard 0 around a metadata `consensus` that already holds its view, over
+/// `mux_stm` as its metadata state machine.
 fn owner_of<SB: SuperblockStore>(
     bus: Rc<RecordingBus>,
     consensus: VsrConsensus<Rc<RecordingBus>>,
     superblock: Option<Rc<SB>>,
+    mux_stm: MuxStateMachine<variadic!(Users, Streams)>,
 ) -> (TestShard<SB>, Receiver<ShardFrame>) {
     let replica = consensus.node_id();
     let replica_count = consensus.replica_count();
@@ -185,6 +222,7 @@ fn owner_of<SB: SuperblockStore>(
         PartitionsConfig {
             messages_required_to_save: 100,
             size_of_messages_required_to_save: segment_size,
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size,
             preallocate_segments: false,
@@ -192,18 +230,11 @@ fn owner_of<SB: SuperblockStore>(
             path_layout: PartitionPathLayout::default(),
         },
     );
-    let metadata = IggyMetadata::new(
-        Some(consensus),
-        None,
-        None,
-        superblock,
-        MuxStateMachine::<variadic!(Users, Streams)>::default(),
-        None,
-    )
-    .with_applied_frontier(Arc::new(
-        metadata::AppliedFrontier::default()
-            .with_partition_freshness(bus.monotonic_now(), HEARTBEAT_TIMEOUT),
-    ));
+    let metadata = IggyMetadata::new(Some(consensus), None, None, superblock, mux_stm, None)
+        .with_applied_frontier(Arc::new(
+            metadata::AppliedFrontier::default()
+                .with_partition_freshness(bus.monotonic_now(), HEARTBEAT_TIMEOUT),
+        ));
     let mut shard = TestShard::<SB>::without_inbox(
         ShardIdentity::new(0, "primary-rebalance-test".to_owned()),
         Rc::clone(&bus),
@@ -217,18 +248,40 @@ fn owner_of<SB: SuperblockStore>(
     (shard, inboxes[0].take().unwrap())
 }
 
+/// The coordinator hears that the partition of `plan` is in `view`.
+fn report_partition_view<SB: SuperblockStore>(
+    shard: &TestShard<SB>,
+    plan: &PartitionPrimaryTransfer,
+    view: u32,
+) {
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace: plan.namespace,
+            created_revision: plan.created_revision,
+            configuration_epoch: plan.configuration_epoch,
+            view,
+        }]);
+}
+
 fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryRebalanceHeader {
     let namespace = IggyNamespace::new(1, 1, 0);
     // The coordinator names the source and target from the committed members.
-    shard.plane.metadata().mux_stm.streams().seed_namespace(
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+    let plan = PartitionPrimaryTransfer {
         namespace,
-        namespace.inner(),
-        PARTITION_VIEW,
-    );
+        created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        target: TARGET,
+    };
+    report_partition_view(shard, &plan, PARTITION_VIEW);
     let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
     let mut probe = probe_header(consensus, NONCE);
     probe.namespace = namespace.inner();
-    probe.created_revision = CREATED_REVISION;
+    probe.created_revision = plan.created_revision;
     probe.partition_view = PARTITION_VIEW;
     probe.commit = COMMITTED;
     probe.kind = if phase == MovePhase::Capture {
@@ -237,23 +290,29 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
         PrimaryRebalanceKind::PartitionProbe
     };
     *shard.primary_rebalance.borrow_mut() = PrimaryRebalance {
-        view: Some(METADATA_VIEW),
-        peers: vec![Peer::default(); usize::from(REPLICAS)],
-        eligible: vec![true; usize::from(REPLICAS)],
-        backoffs: vec![TargetBackoff::default(); usize::from(REPLICAS)],
+        view: Some(consensus.view()),
+        peers: vec![
+            Peer {
+                ready_at: Some(shard.bus.monotonic_now()),
+                ..Peer::default()
+            };
+            usize::from(consensus.replica_count())
+        ],
+        eligible: vec![true; usize::from(consensus.replica_count())],
+        backoffs: vec![TargetBackoff::default(); usize::from(consensus.replica_count())],
         pending: BTreeMap::from([(
             namespace,
             PendingMove {
-                plan: PartitionPrimaryTransfer {
-                    namespace,
-                    created_revision: CREATED_REVISION,
-                    configuration_epoch: 0,
-                    view: PARTITION_VIEW,
-                    target: TARGET,
+                confirmed: if phase == MovePhase::Probe {
+                    1 << consensus.primary_index(PARTITION_VIEW)
+                } else {
+                    0
                 },
+                plan,
                 probe,
                 phase,
                 since: Instant::now(),
+                source_unready: false,
             },
         )]),
         ..PrimaryRebalance::default()

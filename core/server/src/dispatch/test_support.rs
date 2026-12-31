@@ -29,7 +29,7 @@
 
 use bytes::Bytes;
 use consensus::client_table::SessionAttachment;
-use consensus::{LocalPipeline, MetadataHandle, VsrConsensus};
+use consensus::{LocalPipeline, MetadataHandle, PlaneKind, VsrAction, VsrConsensus};
 use futures::channel::oneshot;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::consumer_groups::{
@@ -41,8 +41,8 @@ use iggy_binary_protocol::requests::topics::{
 };
 use iggy_binary_protocol::requests::users::CreateUserRequest;
 use iggy_binary_protocol::{
-    Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode,
-    WireGlobalPermissions, WireIdentifier, WireName, WireOptions, WirePermissions,
+    Command, CommitReplyEntry, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader,
+    WireEncode, WireGlobalPermissions, WireIdentifier, WireName, WireOptions, WirePermissions,
     WireStreamPermissions,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
@@ -64,6 +64,7 @@ use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::stm::StateMachine as _;
 use metadata::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
 use metadata::stm::result::ApplyReply;
+use metadata::stm::shadow::ShadowTopicRequest;
 use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
@@ -90,6 +91,11 @@ pub type TestShard = IggyShard<SpyBus, PrepareJournal, IggySnapshot, TestMux, Pa
 pub type RecordedReplies = Rc<RefCell<Vec<(u128, Vec<u8>)>>>;
 /// `(target replica id, frame bytes)` per `send_to_replica` call.
 pub type RecordedReplicaSends = Rc<RefCell<Vec<(u8, Vec<u8>)>>>;
+
+fn spy_monotonic_origin() -> &'static Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    ORIGIN.get_or_init(Instant::now)
+}
 
 /// Records every client-bound reply and replica-bound frame (target +
 /// bytes) instead of writing to a socket, and counts connection-lost hook
@@ -207,10 +213,13 @@ impl MessageBus for SpyBus {
             .unwrap_or_else(|| iggy_common::IggyTimestamp::now().as_micros())
     }
     fn monotonic_micros(&self) -> u64 {
-        static ORIGIN: OnceLock<Instant> = OnceLock::new();
         self.monotonic.get().unwrap_or_else(|| {
-            u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_micros())
-                .unwrap_or(u64::MAX)
+            u64::try_from(spy_monotonic_origin().elapsed().as_micros()).unwrap_or(u64::MAX)
+        })
+    }
+    fn monotonic_now(&self) -> Instant {
+        self.monotonic.get().map_or_else(Instant::now, |micros| {
+            *spy_monotonic_origin() + std::time::Duration::from_micros(micros)
         })
     }
     fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
@@ -325,6 +334,70 @@ pub fn test_shard(bus: &SpyBus, replica: u8, replica_count: u8, incarnation: u12
     test_shard_with_key_context(bus, replica, replica_count, incarnation, Arc::default())
 }
 
+/// Give a metadata primary of several voters its quorum lease, through one
+/// backup that answers its heartbeat.
+pub fn acknowledge_heartbeat<B: MessageBus>(consensus: &VsrConsensus<B>) {
+    for _ in 0..16 {
+        consensus.tick_clock().advance();
+        for action in consensus.tick(PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                view,
+                group,
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&CommitReplyEntry::new(
+                    group,
+                    0,
+                    view,
+                    timestamp_monotonic,
+                    1,
+                    consensus.configuration_epoch(),
+                ));
+            }
+        }
+        if consensus.has_quorum_lease() {
+            return;
+        }
+    }
+    panic!("one backup must establish the quorum lease");
+}
+
+pub async fn journaled_shard(bus: &SpyBus, directory: &std::path::Path) -> TestShard {
+    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
+    shard.plane.metadata_mut().journal = Some(
+        PrepareJournal::open(&directory.join("journal.wal"), 0)
+            .await
+            .unwrap(),
+    );
+    shard
+}
+
+/// The topic name fills the last bytes of a revision 16 prepare after the
+/// primary adds the derived options and the single partition assignment.
+pub async fn assert_shadow_topic_at_frame_limit(
+    stream: ShadowTopicRequest,
+    topic: ShadowTopicRequest,
+) {
+    const FRAME_LIMIT: usize = 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let shard = Box::pin(journaled_shard(&SpyBus::default(), directory.path())).await;
+    let metadata = shard.plane.metadata();
+    // What the first readiness report of this sole voter says.
+    metadata.observe_replica_readiness(&[true], 0, 0, None);
+    for request in [stream, topic] {
+        assert_eq!(
+            metadata
+                .submit_shadow_topic_in_process(request, FRAME_LIMIT)
+                .await,
+            Ok(0)
+        );
+    }
+    let headers = metadata.journal.as_ref().unwrap().iter_headers_from(0);
+    assert_eq!(headers.last().unwrap().size as usize, FRAME_LIMIT);
+}
+
 /// [`test_shard`] holding `key_context` as its server keys.
 pub fn test_shard_with_key_context(
     bus: &SpyBus,
@@ -386,6 +459,7 @@ fn build_test_shard(
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
             preallocate_segments: false,
@@ -589,6 +663,7 @@ pub fn create_partitions_in(mux_stm: &TestMux, count: u32) -> Vec<IggyNamespace>
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -706,6 +781,7 @@ pub fn recreate_topic_in(mux_stm: &TestMux, namespace: IggyNamespace) {
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -841,6 +917,7 @@ pub fn create_link_group_topics(mux_stm: &TestMux) {
                     initial_view: 0,
                     members: Vec::new(),
                 }],
+                initial_segments_count: 1,
             }
             .to_bytes(),
         );

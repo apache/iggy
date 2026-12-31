@@ -59,6 +59,7 @@ accepted = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSD-3-Clause-Clear",
+    "0BSD",
     "ISC",
     "Zlib",
     "Unicode-3.0",

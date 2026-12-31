@@ -23,10 +23,14 @@
 
 use super::*;
 use compio::fs::File;
-use compio::io::AsyncWriteAtExt;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::batch::{BATCH_MESSAGE_HEADER_SIZE, BatchHeader};
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
+use iggy_binary_protocol::{Operation, prepare_body_checksum};
+use server_common::disk_io::DataFile;
+use server_common::send_messages::{
+    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+};
+use server_common::sharding::IggyNamespace;
 use std::cell::RefCell;
 use std::rc::Rc;
 use tempfile::tempdir;
@@ -41,13 +45,27 @@ use server_common::fs_utils::supports_preallocation;
 use std::os::unix::fs::MetadataExt;
 
 mod aged_segments;
+mod direct;
 mod frontier_slots;
 mod linked_gaps;
 mod owned_segments;
 mod placed_segments;
 mod references;
 mod reopen;
+mod roll_segment_rewinds;
 mod segment_durability;
+
+// Exercise the real-file recovery suites with the same mode as the server.
+fn test_storage() -> DiskStorage {
+    std::env::var("IGGY_PARTITION_DISK_IO").map_or_else(
+        |_| DiskStorage::default(),
+        |value| DiskStorage::new(value.parse().unwrap()),
+    )
+}
+
+async fn open_test_wal(directory: &Path) -> io::Result<PartitionPrepareJournal> {
+    PartitionPrepareJournal::open_with_storage(directory, 42, 7, test_storage()).await
+}
 
 async fn write_segment(
     partition: &Path,
@@ -57,12 +75,18 @@ async fn write_segment(
 ) -> SegmentReference {
     let body = &prepare.as_slice()[size_of::<PrepareHeader>()..];
     let path = partition.join(format!("{start_offset:020}.log"));
-    let mut file = DiskStorage.open(&path, OpenMode::Create).await.unwrap();
+    let mut file = DiskStorage::default()
+        .open(&path, OpenMode::Create)
+        .await
+        .unwrap();
     DurableFile::write(&mut file, 0, body.to_vec())
         .await
         .unwrap();
     DurableFile::sync(&file).await.unwrap();
-    DiskStorage.sync_directory(partition).await.unwrap();
+    DiskStorage::default()
+        .sync_directory(partition)
+        .await
+        .unwrap();
     SegmentReference {
         generation,
         start_offset,
@@ -99,14 +123,17 @@ fn published_frontier(directory: &Path) -> Vec<u8> {
 const INJECTED_FAULT: io::ErrorKind = io::ErrorKind::PermissionDenied;
 
 /// Disk storage with injected faults. Its unlinks survive a power loss
-/// only once their directory has been synced, and every open or unlink of
-/// the path it was told to fail returns [`INJECTED_FAULT`]. It records the
+/// only once their directory has been synced, and it can inject
+/// [`INJECTED_FAULT`] on open and unlink (`fail`), open only (`fail_open`),
+/// or the next directory sync (`fail_next_directory_sync`). It records the
 /// directories it syncs, and the aligned writes and the syncs of its files
 /// in the order they completed.
 #[derive(Clone, Default)]
 struct FaultyStorage {
     volatile_unlinks: Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
     failing_path: Rc<RefCell<Option<PathBuf>>>,
+    failing_open_path: Rc<RefCell<Option<PathBuf>>>,
+    fail_directory_sync: Rc<RefCell<Option<PathBuf>>>,
     synced_directories: Rc<RefCell<Vec<PathBuf>>>,
     file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
@@ -119,6 +146,15 @@ enum FileStep {
 }
 
 impl FaultyStorage {
+    fn sampled_file(&self, path: &Path, file: DataFile) -> SampledFile {
+        SampledFile {
+            file,
+            path: path.to_path_buf(),
+            file_steps: Rc::clone(&self.file_steps),
+            body_writes: self.body_writes.clone(),
+        }
+    }
+
     /// Also records the charge held during each body write. Sampling
     /// re-bases the process-wide [`DISK_USAGE`], which every other test
     /// thread charges, so only a test alone in its process may use it.
@@ -139,11 +175,34 @@ impl FaultyStorage {
         *self.failing_path.borrow_mut() = Some(path);
     }
 
+    fn fail_open(&self, path: PathBuf) {
+        *self.failing_open_path.borrow_mut() = Some(path);
+    }
+
+    fn fail_next_directory_sync(&self, path: &Path) {
+        *self.fail_directory_sync.borrow_mut() = Some(path.to_path_buf());
+    }
+
     fn injected_fault(&self, path: &Path) -> io::Result<()> {
         if self.failing_path.borrow().as_deref() == Some(path) {
             return Err(INJECTED_FAULT.into());
         }
         Ok(())
+    }
+
+    fn check_open(&self, path: &Path) -> io::Result<()> {
+        self.injected_fault(path)?;
+        if self.failing_open_path.borrow().as_deref() == Some(path) {
+            return Err(INJECTED_FAULT.into());
+        }
+        Ok(())
+    }
+
+    fn take_directory_sync_fault(&self, path: &Path) -> bool {
+        self.fail_directory_sync
+            .borrow_mut()
+            .take_if(|target| target.as_path() == path)
+            .is_some()
     }
 }
 
@@ -151,25 +210,31 @@ impl DurableStorage for FaultyStorage {
     type File = SampledFile;
 
     fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        DiskStorage.writer_identity(path)
+        DiskStorage::default().writer_identity(path)
     }
 
     async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
-        self.injected_fault(path)?;
-        Ok(SampledFile {
-            file: DiskStorage.open(path, mode).await?,
-            path: path.to_path_buf(),
-            file_steps: Rc::clone(&self.file_steps),
-            body_writes: self.body_writes.clone(),
-        })
+        self.check_open(path)?;
+        Ok(self.sampled_file(path, test_storage().open(path, mode).await?))
+    }
+
+    async fn open_data(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
+        self.check_open(path)?;
+        Ok(self.sampled_file(path, test_storage().open_data(path, mode).await?))
     }
 
     async fn create_directories(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.create_directories(path).await
+        DiskStorage::default().create_directories(path).await
     }
 
     async fn sync_directory(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.sync_directory(path).await?;
+        if self.take_directory_sync_fault(path) {
+            return Err(io::Error::new(
+                INJECTED_FAULT,
+                "simulated crash before directory sync",
+            ));
+        }
+        DiskStorage::default().sync_directory(path).await?;
         self.synced_directories
             .borrow_mut()
             .push(path.to_path_buf());
@@ -180,13 +245,13 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.rename(source, target).await
+        DiskStorage::default().rename(source, target).await
     }
 
     async fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.injected_fault(path)?;
         let bytes = std::fs::read(path);
-        DiskStorage.remove_file(path).await?;
+        DiskStorage::default().remove_file(path).await?;
         if let Ok(bytes) = bytes {
             self.volatile_unlinks
                 .borrow_mut()
@@ -196,19 +261,23 @@ impl DurableStorage for FaultyStorage {
     }
 
     async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.hard_link(source, target).await
+        DiskStorage::default().hard_link(source, target).await
     }
 
     async fn exists(&self, path: &Path) -> io::Result<bool> {
-        DiskStorage.exists(path).await
+        DiskStorage::default().exists(path).await
+    }
+
+    async fn same_file(&self, left: &Path, right: &Path) -> io::Result<bool> {
+        DiskStorage::default().same_file(left, right).await
     }
 
     async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
+        DiskStorage::default().entries(path).await
     }
 
     async fn remove_tree(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.remove_tree(path).await
+        DiskStorage::default().remove_tree(path).await
     }
 }
 
@@ -226,7 +295,7 @@ struct BodyWrite {
 /// volume fill past its limit, and one charged too much refuses appends
 /// early.
 struct SampledFile {
-    file: File,
+    file: DataFile,
     path: PathBuf,
     file_steps: Rc<RefCell<Vec<(PathBuf, FileStep)>>>,
     body_writes: Option<Rc<RefCell<Vec<BodyWrite>>>>,
@@ -251,6 +320,14 @@ impl SampledFile {
 }
 
 impl DurableFile for SampledFile {
+    fn is_direct(&self) -> bool {
+        self.file.is_direct()
+    }
+
+    fn cached_pages(&self) -> io::Result<u64> {
+        self.file.cached_pages()
+    }
+
     async fn preallocate(&self, path: &Path, length: u64) -> u64 {
         self.file.preallocate(path, length).await
     }
@@ -278,6 +355,13 @@ impl DurableFile for SampledFile {
     }
 
     async fn write_aligned(&mut self, offset: u64, bytes: Owned<4096>) -> io::Result<()> {
+        assert!(
+            bytes.backing_capacity() <= bytes.as_slice().len().max(REWRITE_EXTENT_BYTES),
+            "retained {} bytes for a {} byte write to {}",
+            bytes.backing_capacity(),
+            bytes.as_slice().len(),
+            self.path.display()
+        );
         self.file.write_aligned(offset, bytes).await?;
         self.record_step(FileStep::AlignedWrite);
         Ok(())
@@ -301,7 +385,17 @@ impl DurableFile for SampledFile {
     }
 
     async fn truncate(&self, length: u64) -> io::Result<()> {
-        self.file.truncate(length).await
+        self.file.truncate(length).await?;
+        if self.is_direct() {
+            self.record_step(FileStep::Sync);
+        }
+        Ok(())
+    }
+
+    async fn truncate_sealed(&self, length: u64) -> io::Result<()> {
+        self.file.truncate_sealed(length).await?;
+        self.record_step(FileStep::Sync);
+        Ok(())
     }
 
     async fn sync(&self) -> io::Result<()> {
@@ -359,7 +453,7 @@ async fn given_an_installed_checkpoint_body_outside_its_segment_when_writing_it_
 
 #[compio::test]
 async fn given_inline_bodies_when_enabling_segment_storage_should_hold_each_moved_body_charged() {
-    const BODY_BYTES: usize = 4096;
+    const BODY_BYTES: usize = REWRITE_EXTENT_BYTES;
     if !in_own_process(
         "partition_journal::tests::given_inline_bodies_when_enabling_segment_storage_should_hold_each_moved_body_charged",
     ) {
@@ -423,6 +517,23 @@ fn segment_prepare(
     timed_segment_prepare(op, parent, offset, body_length, 0)
 }
 
+fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    let size = size_of::<PrepareHeader>();
+    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::RollSegment;
+        header.group = 42;
+        header.op = op;
+        header.parent = parent;
+        header.client = 0;
+        header.request = op;
+        header.session = 1;
+        header.retry_capacity = 0;
+        header.size = u32::try_from(size).unwrap();
+        header.checksum = header.identity_checksum();
+    })
+}
+
 fn timed_segment_prepare(
     op: u64,
     parent: u128,
@@ -433,19 +544,34 @@ fn timed_segment_prepare(
     let template = sized_prepare(op, parent, size_of::<PrepareHeader>() + body_length);
     let mut bytes = Owned::copy_from_slice(template.as_slice());
     let body = &mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..];
-    let mut batch = BatchHeader::new(42, 0, body_length as u64, 1);
-    batch.base_offset = offset;
-    batch.base_timestamp = base_timestamp;
-    batch.batch_checksum = batch.checksum_for_blob(&body[BATCH_HEADER_SIZE..]);
-    batch.encode_into(body);
-    let checksum = XxHash3_64::oneshot(body);
-    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
-    );
-    header.checksum_body = u128::from(checksum);
-    header.checksum = header.identity_checksum();
+    let mut messages = IggyMessages::with_capacity(1);
+    messages.push(IggyMessage {
+        header: IggyMessageHeader {
+            id: u128::from(op),
+            ..IggyMessageHeader::default()
+        },
+        payload: vec![
+            u8::try_from(op).unwrap();
+            body_length
+                .checked_sub(ONE_MESSAGE_OVERHEAD)
+                .expect("the body holds a batch of one message")
+        ]
+        .into(),
+        user_headers: None,
+    });
+    let mut batch = SendMessagesOwned::from_messages(IggyNamespace::new(0, 0, 42), &messages)
+        .expect("a batch of one message");
+    batch.header.base_offset = offset;
+    batch.header.base_timestamp = base_timestamp;
+    batch.header.batch_checksum = batch.header.checksum_for_blob(&batch.blob);
+    batch.header.encode_into(body);
+    body[BATCH_HEADER_SIZE..].copy_from_slice(&batch.blob);
+    seal_prepare(bytes.as_mut_slice());
     Message::try_from(bytes).unwrap()
 }
+
+/// The body bytes of a batch of one message, besides its payload.
+const ONE_MESSAGE_OVERHEAD: usize = BATCH_HEADER_SIZE + BATCH_MESSAGE_HEADER_SIZE;
 
 fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
     sized_prepare(op, parent, size_of::<PrepareHeader>() + 16)
@@ -454,7 +580,6 @@ fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
 fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader> {
     let mut buffer = Owned::<4096>::zeroed(length);
     buffer.as_mut_slice()[size_of::<PrepareHeader>()..].fill(u8::try_from(op).unwrap());
-    let checksum_body = XxHash3_64::oneshot(&buffer.as_slice()[size_of::<PrepareHeader>()..]);
     let length = buffer.as_slice().len();
     let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
         &mut buffer.as_mut_slice()[..size_of::<PrepareHeader>()],
@@ -465,7 +590,17 @@ fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader>
     header.op = op;
     header.parent = parent;
     header.size = u32::try_from(length).unwrap();
-    header.checksum_body = u128::from(checksum_body);
-    header.checksum = header.identity_checksum();
+    seal_prepare(buffer.as_mut_slice());
     Message::try_from(buffer).unwrap()
+}
+
+/// Seal the prepare `frame` as its primary does: the body checksum, then the
+/// identity that covers it.
+fn seal_prepare(frame: &mut [u8]) {
+    let header_bytes = ..size_of::<PrepareHeader>();
+    let header = *bytemuck::checked::from_bytes::<PrepareHeader>(&frame[header_bytes]);
+    let checksum_body = prepare_body_checksum(header.operation, header.client, frame, header.size);
+    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(&mut frame[header_bytes]);
+    header.checksum_body = checksum_body;
+    header.checksum = header.identity_checksum();
 }

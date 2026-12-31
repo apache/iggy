@@ -26,8 +26,9 @@ use super::*;
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     ExecutorManifestPublisher, MANIFEST_REPEAT_AFTER, MANIFEST_RETRY_AFTER,
-    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishOutcome,
-    ManifestPublished, ManifestPublisher, TOPIC_OBJECT_RETRY, TopicObjectOutcome, upload_segment,
+    MANIFEST_RETRY_AFTER_MAX, MANIFEST_STORE_INTERVAL, ManifestBase, ManifestPublishError,
+    ManifestPublishOutcome, ManifestPublished, ManifestPublisher, TOPIC_OBJECT_RETRY,
+    TopicObjectOutcome, upload_segment,
 };
 use iggy_object_store::{
     FsStore, InlineTierExecutor, ManifestWriter, MemoryStore, ObjectStore, ObjectStoreError,
@@ -93,6 +94,7 @@ pub(super) fn regain_primacy(partition: &mut IggyPartition<IggyMessageBus>) {
     loop {
         let view = partition.consensus.view() + 1;
         partition.consensus.set_view(view);
+        partition.consensus.mark_superblock_durable(view, 0);
         if partition.consensus.is_primary() {
             break;
         }
@@ -214,7 +216,7 @@ async fn given_a_first_manifest_when_the_repeat_wait_ends_should_publish_the_sam
 async fn given_a_publish_the_store_refused_when_the_next_pass_runs_should_publish_again() {
     let (_directory, mut partition) = Box::pin(partition_with_stored(1)).await;
     let now = IggyTimestamp::now();
-    let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned())));
+    let refused = Ok(Err(ObjectStoreError::Unavailable("503".to_owned()).into()));
 
     assert!(pass(&mut partition, now, &refused).is_some());
     assert!(pass(&mut partition, now, &Err(TierJobCancelled)).is_some());
@@ -439,7 +441,9 @@ async fn placing_leader() -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) 
     (directory, partition)
 }
 
-const REFUSED: ManifestPublishOutcome = Ok(Err(ObjectStoreError::Unavailable(String::new())));
+const REFUSED: ManifestPublishOutcome = Ok(Err(ManifestPublishError::Store(
+    ObjectStoreError::Unavailable(String::new()),
+)));
 
 /// How long after `moment` the partition owes its next pass.
 fn owed_after(partition: &IggyPartition<IggyMessageBus>, moment: IggyTimestamp) -> Duration {
@@ -463,6 +467,27 @@ async fn given_a_failed_publish_of_a_placing_primary_when_asking_should_owe_a_pa
         &STORED,
     );
     assert!(retried.is_some(), "the owed pass publishes");
+}
+
+/// The bucket belongs to another cluster. The retry waits as after any
+/// failure, and reads the stored manifest before it puts.
+#[compio::test]
+async fn given_a_bucket_of_another_cluster_when_a_publish_fails_should_owe_a_retry_that_reads_first()
+ {
+    let (_directory, mut partition) = Box::pin(placing_leader()).await;
+    let etag = "1".to_owned();
+    let stored = Ok(Ok(ManifestPublished::Stored { etag: Some(etag) }));
+    let first = IggyTimestamp::now();
+    assert!(pass(&mut partition, first, &stored).is_some());
+    let failed_at = after(first, MANIFEST_REPEAT_AFTER);
+    let foreign = Ok(Err(ManifestPublishError::OwnedByAnother { owner: 7 }));
+
+    assert!(pass(&mut partition, failed_at, &foreign).is_some());
+
+    assert_eq!(owed_after(&partition, failed_at), MANIFEST_RETRY_AFTER);
+    let retried_at = after(failed_at, MANIFEST_RETRY_AFTER);
+    let (_, _, base, _) = partition.begin_manifest_publish(retried_at).unwrap();
+    assert_eq!(base, ManifestBase::Unread);
 }
 
 /// The executor of this view dropped the job: the scope the partition holds
@@ -708,16 +733,18 @@ async fn given_a_partition_added_to_a_geo_topic_when_its_object_does_not_count_i
 
     assert!(!partition.manifest_awaits_first_pass());
     assert!(partition.begin_manifest_publish(now).is_none());
-    let (id, key, _scope) = partition.begin_topic_object_check(now).unwrap();
-    partition.finish_topic_object_check(id, &counting(key, partition_id), now);
+    let (id, key, _scope) = partition.begin_topic_object_check(now.as_micros()).unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id), now.as_micros());
     assert!(
         partition.begin_manifest_publish(now).is_none(),
         "the object does not count the partition yet"
     );
 
     let later = after(now, TOPIC_OBJECT_RETRY);
-    let (id, key, _scope) = partition.begin_topic_object_check(later).unwrap();
-    partition.finish_topic_object_check(id, &counting(key, partition_id + 1), later);
+    let (id, key, _scope) = partition
+        .begin_topic_object_check(later.as_micros())
+        .unwrap();
+    partition.finish_topic_object_check(id, &counting(key, partition_id + 1), later.as_micros());
     assert!(partition.manifest_awaits_first_pass());
     assert!(partition.begin_manifest_publish(later).is_some());
 }
@@ -738,6 +765,7 @@ async fn given_a_manifest_of_a_later_view_in_the_store_when_publishing_should_st
     let newer = PartitionManifest {
         writer: ManifestWriter {
             cluster_uid: 0,
+            configuration_epoch: partition.consensus.configuration_epoch(),
             view: view + 1,
         },
         ..partition.manifest(now).unwrap()
@@ -868,7 +896,9 @@ async fn given_two_filesystem_publishers_when_one_is_behind_should_preserve_newe
                 first
                     .publish(older.clone(), ManifestBase::Unread, scope.token())
                     .await,
-                Ok(Err(ObjectStoreError::PreconditionFailed { .. }))
+                Ok(Err(ManifestPublishError::Store(
+                    ObjectStoreError::PreconditionFailed { .. }
+                )))
             ));
         }
         let current = store.get_range(&key, 0..u64::MAX).await.unwrap();
@@ -888,7 +918,9 @@ async fn given_two_filesystem_publishers_when_one_is_behind_should_preserve_newe
         second
             .publish(newer, ManifestBase::Unread, scope.token())
             .await,
-        Ok(Err(ObjectStoreError::Malformed(_)))
+        Ok(Err(ManifestPublishError::Store(
+            ObjectStoreError::Malformed(_)
+        )))
     ));
     assert_eq!(
         store

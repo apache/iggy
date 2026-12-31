@@ -59,6 +59,7 @@ use message_bus::{ConnectionPermit, ReplicaLinkId, SendError, SharedTlsServerCon
 use prometheus_client::metrics::gauge::Gauge;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -75,13 +76,38 @@ const CLIENT_ID_NONCE_SHIFT: u32 = 48;
 /// mint an id that an earlier boot already handed out.
 const CLIENT_SEQUENCE_MASK: u128 = (1 << CLIENT_ID_NONCE_SHIFT) - 1;
 
-/// Connection gauges of one shard, shared by its [`TaggedSender`]s and
-/// exported by its metrics.
+/// Placement signals of one shard, shared by its [`TaggedSender`]s.
 #[derive(Debug, Default)]
 pub struct ShardPlacement {
     pub(crate) delegated_clients: Gauge,
     /// Replica links installed on the shard. The bus of the shard counts them.
     pub installed_replica_links: Gauge,
+    /// 1 while the message pump of the shard runs too late to lead partitions.
+    /// Every shard of the node reads it, see `IggyShard::node_overloaded`.
+    pub pump_overloaded: Gauge,
+    /// When a partition of the shard last lost its primary on this node in a
+    /// view change the node did not ask for, on the bus clock in microseconds
+    /// plus one, or 0 if never. Every shard of the node reads it, see
+    /// `IggyShard::primary_probation`.
+    pub(crate) primary_lost_at_micros: AtomicU64,
+    partition_tick: AtomicU64,
+    failover_pending: AtomicBool,
+}
+
+impl ShardPlacement {
+    pub(crate) fn record_partition_tick(&self, tick: u64, pending: bool) {
+        self.failover_pending.store(pending, Ordering::Relaxed);
+        // Publish the sweep's vote status before the coordinator counts its tick.
+        self.partition_tick.store(tick, Ordering::Release);
+    }
+
+    pub(crate) fn partition_tick(&self) -> u64 {
+        self.partition_tick.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn failover_pending(&self) -> bool {
+        self.failover_pending.load(Ordering::Relaxed)
+    }
 }
 
 /// Coordinator owned by shard 0 only.
@@ -415,6 +441,65 @@ impl ShardZeroCoordinator {
         )
     }
 
+    /// Ship the accepted handshake of a shared memory client to `target`,
+    /// the shard that holds the TCP connection of the client. The round
+    /// robin of the TCP accepts already spread those connections, and a
+    /// second turn of it for each link would put all links on every other
+    /// shard. `build_setup` gets the metadata of the connection, with the
+    /// minted client id. Returns the target shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::RoutingFailed`] when the target shard's inbox
+    /// refuses the frame. The setup and its permit drop with the frame.
+    #[cfg(target_os = "linux")]
+    pub fn delegate_ipc_client(
+        &self,
+        peer_addr: std::net::SocketAddr,
+        target: u16,
+        build_setup: impl FnOnce(ClientConnMeta) -> message_bus::installer::ipc::IpcClientSetup,
+    ) -> Result<u16, SendError> {
+        let client_id = self.mint_client_id(target);
+        let meta = ClientConnMeta::new(client_id, peer_addr, ClientTransportKind::Ipc);
+        let setup = Box::new(build_setup(meta));
+        self.send_ipc_frame(
+            target,
+            message_bus::installer::ipc::IpcFrame::ClientSetup(setup),
+        )?;
+        Ok(target)
+    }
+
+    /// Send a frame about shared memory clients to the shard `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::RoutingFailed`] when `target` is not a shard
+    /// of this node, or when its inbox refuses the frame.
+    #[cfg(target_os = "linux")]
+    pub fn send_ipc_frame(
+        &self,
+        target: u16,
+        frame: message_bus::installer::ipc::IpcFrame,
+    ) -> Result<(), SendError> {
+        let sender = self
+            .senders
+            .get(usize::from(target))
+            .ok_or(SendError::RoutingFailed(target))?;
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::Ipc(frame)))
+            .map_err(|error| {
+                self.metrics
+                    .record_frame_drop(frame_drop_variant::IPC, classify_try_send_err(&error));
+                SendError::RoutingFailed(target)
+            })
+    }
+
+    /// The number of shards of this node.
+    #[must_use]
+    pub const fn total_shards(&self) -> u16 {
+        self.total_shards
+    }
+
     fn ship_client_fd(
         &self,
         stream: TcpStream,
@@ -693,6 +778,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: segment_size,
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size,
                 preallocate_segments: false,

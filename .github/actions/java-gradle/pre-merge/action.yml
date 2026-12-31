@@ -51,16 +51,6 @@ runs:
         time ./gradlew check -x test
         echo "::endgroup::"
 
-    - name: Lint BDD
-      if: inputs.task == 'lint'
-      shell: bash
-      working-directory: bdd/java
-      run: |
-        echo "::group::Linting bdd/java"
-        TIMEFORMAT='Java BDD lint: %3R seconds'
-        time ./gradlew check -x test
-        echo "::endgroup::"
-
     - name: Build
       shell: bash
       if: inputs.task == 'build'

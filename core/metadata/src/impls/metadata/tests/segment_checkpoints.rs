@@ -662,7 +662,7 @@ async fn given_a_reference_that_moved_after_the_capture_when_persisting_should_r
     let files = directory_files(root.parent().unwrap());
     let reference = checkpoint_reference(coordinator);
 
-    let refused = coordinator.persist_capture(stale, false).await;
+    let refused = Box::pin(coordinator.persist_capture(stale, false)).await;
 
     assert!(
         matches!(refused, Err(SnapshotError::InvalidState(_))),

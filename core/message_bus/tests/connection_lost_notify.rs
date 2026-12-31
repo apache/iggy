@@ -81,7 +81,7 @@ async fn connection_lost_fires_exactly_once_per_peer_disconnect() {
     start_connector(
         &bus0,
         0,
-        vec![(1u8, addr1)],
+        vec![(1u8, addr1.try_into().unwrap())],
         dial_0,
         bus0.config().reconnect_period,
     )

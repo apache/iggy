@@ -16,13 +16,16 @@
 // under the License.
 
 use crate::WireError;
-use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le, read_u128_le};
+use crate::codec::{
+    WireDecode, WireEncode, read_array, read_u8, read_u32_le, read_u64_le, read_u128_le,
+};
 use crate::primitives::cluster::{
-    ANY_NODE_SLOT, CLUSTER_NODE_SLOTS, JOIN_GRANT_VERIFIER_SIZE, WireClusterActionKind,
-    WireNodeEndpoint, check_node_id, optional_wire_name_size, put_optional_name,
-    read_optional_name,
+    ANY_NODE_SLOT, CLUSTER_NODE_SLOTS, JOIN_GRANT_VERIFIER_SIZE, MIGRATION_DIGEST_SIZE,
+    WireClusterActionKind, WireNodeEndpoint, check_node_id, optional_wire_name_size,
+    put_optional_name, read_digest, read_optional_name,
 };
 use crate::primitives::identifier::WireName;
+use crate::requests::cluster::import_catalog::WireImportCatalog;
 use bytes::{BufMut, BytesMut};
 use std::borrow::Cow;
 
@@ -43,6 +46,16 @@ use std::borrow::Cow;
 /// MaintainNode:      [node:1]
 /// PromoteMetadataVoters: [count:1][nodes:count][primary_node:1]
 /// RemoveMetadataVoter:   [node:1][primary_node:1]
+/// ActivateRelease:       [source_level:4][target_level:4]
+/// BeginMigration:        [migration_id:16][generation:8][target_cluster:16]
+/// SealMigration:         [operation_id:8]
+/// DecideMigration:       [operation_id:8][decision:1]
+///   Grant: [evidence:32][final_manifest:32][target_root:32]
+///   Abort: empty
+/// BeginImport:           [migration_id:16][generation:8][source_cluster:16][manifest:32][verification_key:32]
+/// PrepareImport:         [operation_id:8][target_root:32]
+/// OpenImport:            [operation_id:8][evidence:32][signature:64]
+/// ImportCatalog:         see `WireImportCatalog`
 /// ```
 ///
 /// `request_id` names the request across retries, reconnects and logins, and
@@ -66,6 +79,11 @@ pub enum WireClusterAction {
     /// Cancel a pending admission and revoke its grant.
     CancelAdmission {
         /// Id of the admission operation to cancel.
+        operation_id: u64,
+    },
+    /// Cancel a pending admission, placement, activation, move or metadata transition.
+    CancelOperation {
+        /// Id of the operation to cancel.
         operation_id: u64,
     },
     /// Install a new ordered voter set for one partition.
@@ -108,7 +126,94 @@ pub enum WireClusterAction {
         /// Behavior level requested for the frozen inventory.
         target_level: u32,
     },
+    /// Freeze the catalog and begin exporting to an independent cluster.
+    BeginMigration {
+        /// Public key of the verifier for this transfer.
+        verifier: Option<[u8; 32]>,
+        /// Nonzero identity of the migration, never reused.
+        migration_id: u128,
+        /// Attempt of the migration, above every finished attempt of this cluster.
+        generation: u64,
+        /// Cluster UID of the destination.
+        target_cluster: u128,
+    },
+    /// Close application admission and seal every frozen partition.
+    SealMigration {
+        /// Id of the export operation.
+        operation_id: u64,
+        /// Absolute pause deadline in Unix microseconds for a supervised transfer.
+        deadline_us: Option<u64>,
+    },
+    /// Commit the one decision of an export.
+    DecideMigration {
+        /// Signed destination preparation, absent on a source abort.
+        proof: Option<[u8; 64]>,
+        /// Id of the export operation.
+        operation_id: u64,
+        /// Grant to the destination or abort.
+        decision: WireMigrationDecision,
+    },
+    /// Commit a migration decision under the signed-preparation rule.
+    DecideSignedMigration {
+        /// Signed destination preparation, absent on a source abort.
+        proof: Option<[u8; 64]>,
+        /// Id of the export or import operation.
+        operation_id: u64,
+        /// Grant to the destination or abort.
+        decision: WireMigrationDecision,
+    },
+    /// Open a closed import into this empty cluster.
+    BeginImport {
+        /// Identity of the migration the source began.
+        migration_id: u128,
+        /// Attempt of the migration the source began.
+        generation: u64,
+        /// Cluster UID of the source.
+        source_cluster: u128,
+        /// Digest of the transfer manifest.
+        manifest: [u8; MIGRATION_DIGEST_SIZE],
+        /// Ed25519 public key for authorizing this import.
+        verification_key: [u8; MIGRATION_DIGEST_SIZE],
+    },
+    /// Record the target root recomputed from native readback.
+    PrepareImport {
+        /// Id of the import operation.
+        operation_id: u64,
+        /// Digest of the installed state.
+        target_root: [u8; MIGRATION_DIGEST_SIZE],
+    },
+    /// Open a prepared import to application traffic.
+    OpenImport {
+        /// Id of the import operation.
+        operation_id: u64,
+        /// Digest of the archived grant evidence.
+        evidence: [u8; MIGRATION_DIGEST_SIZE],
+        /// Signature over the prepared import and grant evidence.
+        signature: [u8; 64],
+    },
+    /// Install one step of the catalog of a closed import at the source's ids.
+    ImportCatalog(WireImportCatalog),
 }
+
+/// The decision a `DecideMigration` action commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireMigrationDecision {
+    /// Code 1: hand authority to the prepared destination.
+    Grant {
+        /// Digest of the archived pre-grant evidence.
+        evidence: [u8; MIGRATION_DIGEST_SIZE],
+        /// Final manifest digest the source recorded when it sealed.
+        final_manifest: [u8; MIGRATION_DIGEST_SIZE],
+        /// Root the destination recomputed from its own readback.
+        target_root: [u8; MIGRATION_DIGEST_SIZE],
+    },
+    /// Code 2: keep authority on the source and unseal it.
+    Abort,
+}
+
+const GRANT_DECISION: u8 = 1;
+const ABORT_DECISION: u8 = 2;
+const GRANT_SIZE: usize = 3 * MIGRATION_DIGEST_SIZE;
 
 /// Admit a node that joins as a nonvoting learner.
 #[derive(Clone, PartialEq, Eq)]
@@ -171,6 +276,7 @@ impl WireClusterAction {
         match self {
             Self::AdmitNode(_) => WireClusterActionKind::AdmitNode,
             Self::CancelAdmission { .. } => WireClusterActionKind::CancelAdmission,
+            Self::CancelOperation { .. } => WireClusterActionKind::CancelOperation,
             Self::MovePartition(_) => WireClusterActionKind::MovePartition,
             Self::EvacuateNode { .. } => WireClusterActionKind::EvacuateNode,
             Self::RedistributeNodes { .. } => WireClusterActionKind::RedistributeNodes,
@@ -179,6 +285,64 @@ impl WireClusterAction {
             Self::PromoteMetadataVoters(_) => WireClusterActionKind::PromoteMetadataVoters,
             Self::RemoveMetadataVoter { .. } => WireClusterActionKind::RemoveMetadataVoter,
             Self::ActivateRelease { .. } => WireClusterActionKind::ActivateRelease,
+            Self::BeginMigration { .. } => WireClusterActionKind::BeginMigration,
+            Self::SealMigration { .. } => WireClusterActionKind::SealMigration,
+            Self::DecideMigration { .. } => WireClusterActionKind::DecideMigration,
+            Self::DecideSignedMigration { .. } => WireClusterActionKind::DecideSignedMigration,
+            Self::BeginImport { .. } => WireClusterActionKind::BeginImport,
+            Self::PrepareImport { .. } => WireClusterActionKind::PrepareImport,
+            Self::OpenImport { .. } => WireClusterActionKind::OpenImport,
+            Self::ImportCatalog(_) => WireClusterActionKind::ImportCatalog,
+        }
+    }
+
+    /// Whether the action controls a migration export or import.
+    #[must_use]
+    pub const fn is_migration(&self) -> bool {
+        self.kind().is_migration()
+    }
+}
+
+impl WireMigrationDecision {
+    const fn encoded_size(&self) -> usize {
+        match self {
+            Self::Grant { .. } => 1 + GRANT_SIZE,
+            Self::Abort => 1,
+        }
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Grant {
+                evidence,
+                final_manifest,
+                target_root,
+            } => {
+                buf.put_u8(GRANT_DECISION);
+                buf.put_slice(evidence);
+                buf.put_slice(final_manifest);
+                buf.put_slice(target_root);
+            }
+            Self::Abort => buf.put_u8(ABORT_DECISION),
+        }
+    }
+
+    fn decode(buf: &[u8], offset: usize) -> Result<(Self, usize), WireError> {
+        match read_u8(buf, offset)? {
+            GRANT_DECISION => Ok((
+                Self::Grant {
+                    evidence: read_digest(buf, offset + 1)?,
+                    final_manifest: read_digest(buf, offset + 1 + MIGRATION_DIGEST_SIZE)?,
+                    target_root: read_digest(buf, offset + 1 + 2 * MIGRATION_DIGEST_SIZE)?,
+                },
+                1 + GRANT_SIZE,
+            )),
+            ABORT_DECISION => Ok((Self::Abort, 1)),
+            value => Err(WireError::UnknownDiscriminant {
+                type_name: "WireMigrationDecision",
+                value,
+                offset,
+            }),
         }
     }
 }
@@ -329,7 +493,15 @@ impl WireEncode for ManageClusterRequest {
             + match &self.action {
                 WireClusterAction::AdmitNode(admit) => admit.encoded_size(),
                 WireClusterAction::CancelAdmission { .. }
+                | WireClusterAction::CancelOperation { .. }
                 | WireClusterAction::ActivateRelease { .. } => 8,
+                WireClusterAction::SealMigration { deadline_us, .. } => {
+                    if deadline_us.is_some() {
+                        16
+                    } else {
+                        8
+                    }
+                }
                 WireClusterAction::MovePartition(movement) => movement.encoded_size(),
                 WireClusterAction::EvacuateNode { .. } | WireClusterAction::MaintainNode { .. } => {
                     1
@@ -338,6 +510,19 @@ impl WireEncode for ManageClusterRequest {
                 WireClusterAction::ReplaceNode { .. }
                 | WireClusterAction::RemoveMetadataVoter { .. } => 2,
                 WireClusterAction::PromoteMetadataVoters(promotion) => promotion.encoded_size(),
+                WireClusterAction::BeginMigration { verifier, .. } => {
+                    40 + usize::from(verifier.is_some()) * 32
+                }
+                WireClusterAction::DecideMigration {
+                    decision, proof, ..
+                }
+                | WireClusterAction::DecideSignedMigration {
+                    decision, proof, ..
+                } => 8 + decision.encoded_size() + usize::from(proof.is_some()) * 64,
+                WireClusterAction::BeginImport { .. } => 16 + 8 + 16 + 2 * MIGRATION_DIGEST_SIZE,
+                WireClusterAction::PrepareImport { .. } => 8 + MIGRATION_DIGEST_SIZE,
+                WireClusterAction::OpenImport { .. } => 8 + MIGRATION_DIGEST_SIZE + 64,
+                WireClusterAction::ImportCatalog(import) => import.encoded_size(),
             }
     }
 
@@ -347,7 +532,17 @@ impl WireEncode for ManageClusterRequest {
         buf.put_u8(self.action.kind().as_u8());
         match &self.action {
             WireClusterAction::AdmitNode(admit) => admit.encode(buf),
-            WireClusterAction::CancelAdmission { operation_id } => buf.put_u64_le(*operation_id),
+            WireClusterAction::CancelAdmission { operation_id }
+            | WireClusterAction::CancelOperation { operation_id } => buf.put_u64_le(*operation_id),
+            WireClusterAction::SealMigration {
+                operation_id,
+                deadline_us,
+            } => {
+                buf.put_u64_le(*operation_id);
+                if let Some(deadline) = deadline_us {
+                    buf.put_u64_le(*deadline);
+                }
+            }
             WireClusterAction::MovePartition(movement) => movement.encode(buf),
             WireClusterAction::EvacuateNode { node } | WireClusterAction::MaintainNode { node } => {
                 buf.put_u8(*node);
@@ -369,12 +564,75 @@ impl WireEncode for ManageClusterRequest {
                 buf.put_u32_le(*source_level);
                 buf.put_u32_le(*target_level);
             }
+            WireClusterAction::BeginMigration {
+                migration_id,
+                generation,
+                target_cluster,
+                verifier,
+            } => {
+                buf.put_u128_le(*migration_id);
+                buf.put_u64_le(*generation);
+                buf.put_u128_le(*target_cluster);
+                if let Some(key) = verifier {
+                    buf.put_slice(key);
+                }
+            }
+            WireClusterAction::DecideMigration {
+                operation_id,
+                decision,
+                proof,
+            }
+            | WireClusterAction::DecideSignedMigration {
+                operation_id,
+                decision,
+                proof,
+            } => {
+                buf.put_u64_le(*operation_id);
+                decision.encode(buf);
+                if let Some(signature) = proof {
+                    buf.put_slice(signature);
+                }
+            }
+            WireClusterAction::BeginImport {
+                migration_id,
+                generation,
+                source_cluster,
+                manifest,
+                verification_key,
+            } => {
+                buf.put_u128_le(*migration_id);
+                buf.put_u64_le(*generation);
+                buf.put_u128_le(*source_cluster);
+                buf.put_slice(manifest);
+                buf.put_slice(verification_key);
+            }
+            WireClusterAction::PrepareImport {
+                operation_id,
+                target_root,
+            } => {
+                buf.put_u64_le(*operation_id);
+                buf.put_slice(target_root);
+            }
+            WireClusterAction::OpenImport {
+                operation_id,
+                evidence,
+                signature,
+            } => {
+                buf.put_u64_le(*operation_id);
+                buf.put_slice(evidence);
+                buf.put_slice(signature);
+            }
+            WireClusterAction::ImportCatalog(import) => import.encode(buf),
         }
     }
 }
 
-impl WireDecode for ManageClusterRequest {
-    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+impl ManageClusterRequest {
+    /// Read the fixed part before allocating any action-specific data.
+    ///
+    /// # Errors
+    /// Returns an error on a short header or unknown action.
+    pub fn decode_header(buf: &[u8]) -> Result<(u128, u64, WireClusterActionKind), WireError> {
         let request_id = read_u128_le(buf, 0)?;
         let expected_revision = read_u64_le(buf, 16)?;
         let code = read_u8(buf, 24)?;
@@ -384,6 +642,17 @@ impl WireDecode for ManageClusterRequest {
                 value: code,
                 offset: 24,
             })?;
+        Ok((request_id, expected_revision, kind))
+    }
+}
+
+impl WireDecode for ManageClusterRequest {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The wire discriminants are enumerated together to preserve the existing encodings"
+    )]
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let (request_id, expected_revision, kind) = Self::decode_header(buf)?;
         let (action, action_size) = match kind {
             WireClusterActionKind::AdmitNode => {
                 let (admit, size) = WireAdmitNode::decode(buf, HEAD_SIZE)?;
@@ -391,6 +660,12 @@ impl WireDecode for ManageClusterRequest {
             }
             WireClusterActionKind::CancelAdmission => (
                 WireClusterAction::CancelAdmission {
+                    operation_id: read_u64_le(buf, HEAD_SIZE)?,
+                },
+                8,
+            ),
+            WireClusterActionKind::CancelOperation => (
+                WireClusterAction::CancelOperation {
                     operation_id: read_u64_le(buf, HEAD_SIZE)?,
                 },
                 8,
@@ -440,6 +715,88 @@ impl WireDecode for ManageClusterRequest {
                 },
                 8,
             ),
+            WireClusterActionKind::BeginMigration => (
+                WireClusterAction::BeginMigration {
+                    migration_id: read_u128_le(buf, HEAD_SIZE)?,
+                    generation: read_u64_le(buf, HEAD_SIZE + 16)?,
+                    target_cluster: read_u128_le(buf, HEAD_SIZE + 24)?,
+                    verifier: if buf.len() == HEAD_SIZE + 40 {
+                        None
+                    } else {
+                        Some(read_digest(buf, HEAD_SIZE + 40)?)
+                    },
+                },
+                if buf.len() == HEAD_SIZE + 40 { 40 } else { 72 },
+            ),
+            WireClusterActionKind::SealMigration => {
+                let deadline_us = if buf.len() == HEAD_SIZE + 8 {
+                    None
+                } else {
+                    Some(read_u64_le(buf, HEAD_SIZE + 8)?)
+                };
+                (
+                    WireClusterAction::SealMigration {
+                        operation_id: read_u64_le(buf, HEAD_SIZE)?,
+                        deadline_us,
+                    },
+                    if deadline_us.is_some() { 16 } else { 8 },
+                )
+            }
+            WireClusterActionKind::DecideMigration
+            | WireClusterActionKind::DecideSignedMigration => {
+                let operation_id = read_u64_le(buf, HEAD_SIZE)?;
+                let (decision, size) = WireMigrationDecision::decode(buf, HEAD_SIZE + 8)?;
+                let proof = if buf.len() == HEAD_SIZE + 8 + size {
+                    None
+                } else {
+                    Some(read_array(buf, HEAD_SIZE + 8 + size)?)
+                };
+                let encoded = 8 + size + usize::from(proof.is_some()) * 64;
+                let action = if kind == WireClusterActionKind::DecideSignedMigration {
+                    WireClusterAction::DecideSignedMigration {
+                        operation_id,
+                        decision,
+                        proof,
+                    }
+                } else {
+                    WireClusterAction::DecideMigration {
+                        operation_id,
+                        decision,
+                        proof,
+                    }
+                };
+                (action, encoded)
+            }
+            WireClusterActionKind::BeginImport => (
+                WireClusterAction::BeginImport {
+                    migration_id: read_u128_le(buf, HEAD_SIZE)?,
+                    generation: read_u64_le(buf, HEAD_SIZE + 16)?,
+                    source_cluster: read_u128_le(buf, HEAD_SIZE + 24)?,
+                    manifest: read_digest(buf, HEAD_SIZE + 40)?,
+                    verification_key: read_digest(buf, HEAD_SIZE + 40 + MIGRATION_DIGEST_SIZE)?,
+                },
+                16 + 8 + 16 + 2 * MIGRATION_DIGEST_SIZE,
+            ),
+            WireClusterActionKind::PrepareImport => (
+                WireClusterAction::PrepareImport {
+                    operation_id: read_u64_le(buf, HEAD_SIZE)?,
+                    target_root: read_digest(buf, HEAD_SIZE + 8)?,
+                },
+                8 + MIGRATION_DIGEST_SIZE,
+            ),
+            WireClusterActionKind::OpenImport => (
+                WireClusterAction::OpenImport {
+                    operation_id: read_u64_le(buf, HEAD_SIZE)?,
+                    evidence: read_digest(buf, HEAD_SIZE + 8)?,
+                    signature: read_array(buf, HEAD_SIZE + 8 + MIGRATION_DIGEST_SIZE)?,
+                },
+                8 + MIGRATION_DIGEST_SIZE + 64,
+            ),
+            WireClusterActionKind::ImportCatalog => {
+                let (import, size) =
+                    WireImportCatalog::decode(buf.get(HEAD_SIZE..).unwrap_or_default())?;
+                (WireClusterAction::ImportCatalog(import), size)
+            }
         };
         let end = HEAD_SIZE + action_size;
         if end != buf.len() {
@@ -517,7 +874,61 @@ mod tests {
         }
     }
 
-    fn requests() -> [ManageClusterRequest; 10] {
+    fn migrations() -> [WireClusterAction; 8] {
+        [
+            WireClusterAction::BeginMigration {
+                verifier: None,
+                migration_id: 0x11,
+                generation: 2,
+                target_cluster: 0x33,
+            },
+            WireClusterAction::SealMigration {
+                operation_id: 40,
+                deadline_us: None,
+            },
+            WireClusterAction::DecideMigration {
+                proof: None,
+                operation_id: 40,
+                decision: WireMigrationDecision::Grant {
+                    evidence: [1; MIGRATION_DIGEST_SIZE],
+                    final_manifest: [2; MIGRATION_DIGEST_SIZE],
+                    target_root: [3; MIGRATION_DIGEST_SIZE],
+                },
+            },
+            WireClusterAction::DecideMigration {
+                proof: None,
+                operation_id: 40,
+                decision: WireMigrationDecision::Abort,
+            },
+            WireClusterAction::BeginImport {
+                migration_id: 0x11,
+                generation: 2,
+                source_cluster: 0x22,
+                manifest: [4; MIGRATION_DIGEST_SIZE],
+                verification_key: [7; MIGRATION_DIGEST_SIZE],
+            },
+            WireClusterAction::PrepareImport {
+                operation_id: 7,
+                target_root: [5; MIGRATION_DIGEST_SIZE],
+            },
+            WireClusterAction::OpenImport {
+                operation_id: 7,
+                evidence: [6; MIGRATION_DIGEST_SIZE],
+                signature: [8; 64],
+            },
+            WireClusterAction::DecideSignedMigration {
+                proof: None,
+                operation_id: 40,
+                decision: WireMigrationDecision::Grant {
+                    evidence: [1; MIGRATION_DIGEST_SIZE],
+                    final_manifest: [2; MIGRATION_DIGEST_SIZE],
+                    target_root: [3; MIGRATION_DIGEST_SIZE],
+                },
+            },
+        ]
+    }
+
+    fn requests() -> [ManageClusterRequest; 11] {
         [
             admit(),
             ManageClusterRequest {
@@ -536,6 +947,11 @@ mod tests {
                 source_level: 1,
                 target_level: 2,
             }),
+            ManageClusterRequest {
+                request_id: 5,
+                expected_revision: 10,
+                action: WireClusterAction::CancelOperation { operation_id: 12 },
+            },
         ]
     }
 
@@ -547,6 +963,59 @@ mod tests {
         expected.extend_from_slice(&[0; 15]);
         expected.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0, 18, 1, 0, 0, 0, 2, 0, 0, 0]);
         assert_eq!(&encoded[..], expected);
+    }
+
+    #[test]
+    fn given_each_migration_action_when_encoding_should_pin_the_kind_and_size() {
+        for (action, (kind, size)) in migrations().into_iter().zip([
+            (19, 40),
+            (20, 8),
+            (21, 8 + 1 + 96),
+            (21, 8 + 1),
+            (22, 104),
+            (23, 40),
+            (24, 104),
+            (27, 8 + 1 + 96),
+        ]) {
+            let request = placement(action);
+            let bytes = request.to_bytes();
+            assert_eq!(bytes[HEAD_SIZE - 1], kind, "{request:?}");
+            assert_eq!(bytes.len(), HEAD_SIZE + size, "{request:?}");
+            assert_eq!(
+                ManageClusterRequest::decode(&bytes).unwrap(),
+                (request, bytes.len())
+            );
+            for length in 0..bytes.len() {
+                assert!(ManageClusterRequest::decode(&bytes[..length]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn given_an_abort_when_encoding_should_write_the_operation_and_decision_code() {
+        let bytes = placement(WireClusterAction::DecideMigration {
+            proof: None,
+            operation_id: 0x0102,
+            decision: WireMigrationDecision::Abort,
+        })
+        .to_bytes();
+        assert_eq!(&bytes[HEAD_SIZE - 1..], &[21, 2, 1, 0, 0, 0, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn given_an_unknown_migration_decision_when_decoding_should_refuse() {
+        let mut bytes = placement(WireClusterAction::DecideMigration {
+            proof: None,
+            operation_id: 1,
+            decision: WireMigrationDecision::Abort,
+        })
+        .to_bytes()
+        .to_vec();
+        let last = bytes.len() - 1;
+        for code in [0, 3, u8::MAX] {
+            bytes[last] = code;
+            assert!(ManageClusterRequest::decode(&bytes).is_err());
+        }
     }
 
     #[test]
@@ -680,7 +1149,7 @@ mod tests {
 
     #[test]
     fn given_an_unknown_action_or_a_slot_of_32_when_decoding_should_refuse() {
-        for unknown in [4, 7, 12] {
+        for unknown in [4, 7, 12, 26] {
             let mut unknown_action = admit().to_bytes().to_vec();
             unknown_action[24] = unknown;
             assert!(ManageClusterRequest::decode(&unknown_action).is_err());

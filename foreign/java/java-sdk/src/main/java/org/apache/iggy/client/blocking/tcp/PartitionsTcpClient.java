@@ -45,6 +45,11 @@ final class PartitionsTcpClient implements PartitionsClient {
     }
 
     @Override
+    public void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount) {
+        FutureUtil.resolve(delegate.deleteSegments(streamId, topicId, partitionId, segmentsCount));
+    }
+
+    @Override
     public Page<Partition> getPartitionsPage(StreamId streamId, TopicId topicId, PageQuery query) {
         return FutureUtil.resolve(delegate.getPartitionsPage(streamId, topicId, query));
     }

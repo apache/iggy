@@ -24,8 +24,10 @@ use Iggy\Client;
 use Iggy\Consumer;
 use Iggy\MetadataChangeGroup;
 use Iggy\OptionsScope;
+use Iggy\PageOrder;
 use Iggy\PartitionReader;
 use Iggy\PendingPoll;
+use Iggy\PolledMessages;
 use Iggy\PollOptions;
 use Iggy\SendMessage;
 
@@ -33,14 +35,14 @@ use Iggy\SendMessage;
  * Calls a method of the protocol on a client. A method that the SDK has is a public method of
  * ClientMethods, such as getStream() for get_stream.
  */
-function client_call(Client $client, string $method, array $arguments): mixed
+function client_call(Client $client, string $method, array $arguments, ?PolledMessages $lastPoll): mixed
 {
     $name = lcfirst(str_replace('_', '', ucwords($method, '_')));
     if (!method_exists(ClientMethods::class, $name)) {
         throw new Unsupported("the SDK has no {$method}");
     }
 
-    return (new ClientMethods($client))->$name(...$arguments);
+    return (new ClientMethods($client, $lastPoll))->$name(...$arguments);
 }
 
 /** Starts a poll that runs on the runtime of the SDK while the agent reads on. */
@@ -56,7 +58,8 @@ function start_poll(Client $client, array $arguments): PendingPoll
  */
 final readonly class ClientMethods
 {
-    public function __construct(private Client $client)
+    /** @param ?PolledMessages $lastPoll the SDK result of the last poll_messages of the client */
+    public function __construct(private Client $client, private ?PolledMessages $lastPoll)
     {
     }
 
@@ -97,6 +100,18 @@ final readonly class ClientMethods
         return array_map(stream(...), $this->client->getStreams());
     }
 
+    public function getStreamsPage(
+        string $order = 'id',
+        bool $descending = false,
+        ?int $limit = null,
+        ?string $cursor = null,
+        ?string $name = null,
+    ): array {
+        $page = $this->client->getStreamsPage(PageOrder::from($order), $descending, $limit, $cursor, $name);
+
+        return page($page, stream(...));
+    }
+
     public function createStream(string $name, ?string $encryption_key_hex = null): array
     {
         $key = $encryption_key_hex === null ? null : base64_encode(hex_bytes($encryption_key_hex));
@@ -124,6 +139,19 @@ final readonly class ClientMethods
     public function getTopics(int|string $stream_id): array
     {
         return array_map(topic(...), $this->client->getTopics($stream_id));
+    }
+
+    public function getTopicsPage(
+        int|string $stream_id,
+        string $order = 'id',
+        bool $descending = false,
+        ?int $limit = null,
+        ?string $cursor = null,
+        ?string $name = null,
+    ): array {
+        $page = $this->client->getTopicsPage($stream_id, PageOrder::from($order), $descending, $limit, $cursor, $name);
+
+        return page($page, topic(...));
     }
 
     public function createTopic(
@@ -165,6 +193,26 @@ final readonly class ClientMethods
         $this->client->deleteTopic($stream_id, $topic_id);
     }
 
+    public function getPartitionsPage(
+        int|string $stream_id,
+        int|string $topic_id,
+        string $order = 'id',
+        bool $descending = false,
+        ?int $limit = null,
+        ?string $cursor = null,
+    ): array {
+        $page = $this->client->getPartitionsPage(
+            $stream_id,
+            $topic_id,
+            PageOrder::from($order),
+            $descending,
+            $limit,
+            $cursor,
+        );
+
+        return page($page, partition(...));
+    }
+
     public function sendMessages(
         int|string $stream_id,
         int|string $topic_id,
@@ -194,6 +242,100 @@ final readonly class ClientMethods
     public function deleteConsumerGroup(int|string $stream_id, int|string $topic_id, int|string $group_id): void
     {
         $this->client->deleteConsumerGroup($stream_id, $topic_id, $group_id);
+    }
+
+    public function getConsumerGroupsPage(
+        int|string $stream_id,
+        int|string $topic_id,
+        string $order = 'id',
+        bool $descending = false,
+        ?int $limit = null,
+        ?string $cursor = null,
+        ?string $name = null,
+    ): array {
+        $page = $this->client->getConsumerGroupsPage(
+            $stream_id,
+            $topic_id,
+            PageOrder::from($order),
+            $descending,
+            $limit,
+            $cursor,
+            $name,
+        );
+
+        return page($page, consumer_group_summary(...));
+    }
+
+    public function storeConsumerOffset(
+        array $consumer,
+        int|string $stream_id,
+        int|string $topic_id,
+        int $partition_id,
+        string $offset,
+    ): void {
+        [$id, $isGroup] = consumer_identity($consumer);
+        $this->client->storeConsumerOffset(
+            $stream_id,
+            $topic_id,
+            $id,
+            $partition_id,
+            u64_as_int($offset, 'offset'),
+            $isGroup,
+        );
+    }
+
+    public function getConsumerOffset(
+        array $consumer,
+        int|string $stream_id,
+        int|string $topic_id,
+        int $partition_id,
+    ): ?array {
+        [$id, $isGroup] = consumer_identity($consumer);
+        $offset = $this->client->getConsumerOffset($stream_id, $topic_id, $id, $partition_id, $isGroup);
+
+        return $offset === null ? null : consumer_offset($offset);
+    }
+
+    public function deleteConsumerOffset(
+        array $consumer,
+        int|string $stream_id,
+        int|string $topic_id,
+        int $partition_id,
+    ): void {
+        [$id, $isGroup] = consumer_identity($consumer);
+        $this->client->deleteConsumerOffset($stream_id, $topic_id, $id, $partition_id, $isGroup);
+    }
+
+    public function storeConsumerPosition(
+        array $consumer,
+        int|string $stream_id,
+        int|string $topic_id,
+        array $checkpoint,
+    ): void {
+        [$id, $isGroup] = consumer_identity($consumer);
+        $this->client->storeConsumerPosition(
+            $stream_id,
+            $topic_id,
+            $id,
+            checkpoint($this->lastPoll, ...$checkpoint),
+            $isGroup,
+        );
+    }
+
+    public function deleteConsumerPosition(
+        array $consumer,
+        int|string $stream_id,
+        int|string $topic_id,
+        array $checkpoint,
+    ): void {
+        [$id, $isGroup] = consumer_identity($consumer);
+        $this->client->deleteConsumerPosition(
+            $stream_id,
+            $topic_id,
+            $id,
+            checkpoint($this->lastPoll, ...$checkpoint),
+            $isGroup,
+        );
     }
 
     public function buildReader(
@@ -289,6 +431,18 @@ final readonly class ClientMethods
         $this->client->deleteUser($user_id);
     }
 
+    public function getUsersPage(
+        string $order = 'id',
+        bool $descending = false,
+        ?int $limit = null,
+        ?string $cursor = null,
+        ?string $name = null,
+    ): array {
+        $page = $this->client->getUsersPage(PageOrder::from($order), $descending, $limit, $cursor, $name);
+
+        return page($page, user(...));
+    }
+
     public function getConnectionInfo(): array
     {
         return ['server_address' => $this->client->getConnectionInfo()->server_address];
@@ -297,6 +451,174 @@ final readonly class ClientMethods
     public function getClusterMetadata(): array
     {
         return cluster_metadata($this->client->getClusterMetadata());
+    }
+
+    public function retireGeoOrigin(string $origin): void
+    {
+        $this->client->retireGeoOrigin($origin);
+    }
+
+    public function getClusterIdentity(): array
+    {
+        return cluster_view($this->client->getClusterIdentity());
+    }
+
+    public function getClusterMembersPage(string $order = 'id', bool $descending = false, int $limit = 100, ?string $cursor = null): array
+    {
+        $page = $this->client->getClusterMembersPage(\Iggy\PageOrder::from($order), $descending, $limit, $cursor);
+
+        return cluster_view($page);
+    }
+
+    public function getClusterOperation(array|string $selector, string $order = 'id', bool $descending = false, int $limit = 100, ?string $cursor = null): array
+    {
+        $status = $this->client->getClusterOperation($selector, \Iggy\PageOrder::from($order), $descending, $limit, $cursor);
+
+        return cluster_view($status);
+    }
+
+    public function admitClusterNode(
+        string $request_id,
+        string $expected_revision,
+        array $endpoint,
+        string $grant_verifier,
+        string $expires_at_us,
+        ?int $requested_slot = null,
+        ?string $rack = null,
+    ): array {
+        return cluster_view($this->client->admitClusterNode(
+            $request_id,
+            $expected_revision,
+            $endpoint,
+            $grant_verifier,
+            $expires_at_us,
+            $requested_slot,
+            $rack,
+        ));
+    }
+
+    public function cancelClusterOperation(
+        string $request_id,
+        string $expected_revision,
+        string $operation_id,
+    ): array {
+        return cluster_view($this->client->cancelClusterOperation(
+            $request_id,
+            $expected_revision,
+            $operation_id,
+        ));
+    }
+
+    public function moveClusterPartition(
+        string $request_id,
+        string $expected_revision,
+        int $stream_id,
+        int $topic_id,
+        int $partition_id,
+        array $target_nodes,
+        int $primary_node,
+    ): array {
+        return cluster_view($this->client->moveClusterPartition(
+            $request_id,
+            $expected_revision,
+            $stream_id,
+            $topic_id,
+            $partition_id,
+            $target_nodes,
+            $primary_node,
+        ));
+    }
+
+    public function evacuateClusterNode(
+        string $request_id,
+        string $expected_revision,
+        int $node_id,
+    ): array {
+        return cluster_view($this->client->evacuateClusterNode(
+            $request_id,
+            $expected_revision,
+            $node_id,
+        ));
+    }
+
+    public function redistributeClusterNodes(
+        string $request_id,
+        string $expected_revision,
+        array $node_ids,
+    ): array {
+        return cluster_view($this->client->redistributeClusterNodes(
+            $request_id,
+            $expected_revision,
+            $node_ids,
+        ));
+    }
+
+    public function replaceClusterNode(
+        string $request_id,
+        string $expected_revision,
+        int $node_id,
+        int $spare_node_id,
+    ): array {
+        return cluster_view($this->client->replaceClusterNode(
+            $request_id,
+            $expected_revision,
+            $node_id,
+            $spare_node_id,
+        ));
+    }
+
+    public function maintainClusterNode(
+        string $request_id,
+        string $expected_revision,
+        int $node_id,
+    ): array {
+        return cluster_view($this->client->maintainClusterNode(
+            $request_id,
+            $expected_revision,
+            $node_id,
+        ));
+    }
+
+    public function promoteMetadataVoters(
+        string $request_id,
+        string $expected_revision,
+        array $nodes,
+        int $primary_node,
+    ): array {
+        return cluster_view($this->client->promoteMetadataVoters(
+            $request_id,
+            $expected_revision,
+            $nodes,
+            $primary_node,
+        ));
+    }
+
+    public function removeMetadataVoter(
+        string $request_id,
+        string $expected_revision,
+        int $node,
+        int $primary_node,
+    ): array {
+        return cluster_view($this->client->removeMetadataVoter(
+            $request_id,
+            $expected_revision,
+            $node,
+            $primary_node,
+        ));
+    }
+
+    public function activateRelease(
+        string $request_id,
+        string $expected_revision,
+        int $source_level,
+        int $target_level,
+    ): array {
+        return cluster_view($this->client->activateRelease(
+            $request_id,
+            $expected_revision,
+            $source_level,
+            $target_level,
+        ));
     }
 
     public function describeOptions(string $scope): array

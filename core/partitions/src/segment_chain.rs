@@ -28,28 +28,30 @@
 //! decode refuses the whole file: read as absent, it would drop a segment from
 //! the chain without a trace.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_set};
 use std::fmt;
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 
-use compio::io::AsyncWriteAtExt;
 use consensus::state_artifact_checksum;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_common::IggyByteSize;
 pub use iggy_object_store::ObjectPrefix;
 use iggy_object_store::SEGMENT_HASH_LEN;
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::sharding::IggyNamespace;
 use tracing::warn;
 
-use crate::IggyPartition;
 use crate::segment::{Segment, SegmentLocation};
+use crate::segment_verify_job::FloorRepair;
 use crate::state_transfer::{
-    ChunkHasher, OFFER_HASH_CHUNK_LEN, STAGING_SUFFIX, fsync_dir, hash_segment_range,
+    ChunkHasher, OFFER_HASH_CHUNK_LEN, STAGING_SUFFIX, hash_segment_range, remove_if_present,
 };
 use crate::tiered_floor::AdvanceTieredFloor;
+use crate::{IggyPartition, WalStorage};
 
 #[cfg(test)]
 mod tests;
@@ -146,7 +148,7 @@ pub enum HashSource {
 }
 
 /// The two hashes of a segment's bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SegmentHashes {
     /// What a replica compares before it trusts a segment it did not write.
     pub blake3: [u8; SEGMENT_HASH_SIZE],
@@ -417,19 +419,33 @@ impl Chain {
 
     /// The latest record of every segment the trim point has not retired, by
     /// start offset.
+    ///
+    /// The trim point retires a segment by its latest record: a shorter one
+    /// that replaced an earlier record may sit at or below the trim point,
+    /// and the record it replaced must not come back.
     #[must_use]
     pub fn live_segments(&self) -> BTreeMap<u64, ChainRecord> {
-        let trim_point = self.trim_point();
-        let mut live = BTreeMap::new();
-        for record in &self.records {
-            if let Some(segment) = record.segment()
-                && trim_point.is_none_or(|trim_point| segment.end_offset > trim_point)
-            {
-                let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
-            }
-        }
-        live
+        live_records(&self.records, self.trim_point())
     }
+}
+
+/// The latest record of every segment of `records` that `trim_point` has not
+/// retired, by start offset, see [`Chain::live_segments`]. One forward scan:
+/// a retired record also drops the earlier record of its segment, so neither
+/// a retired segment nor the record it replaced is kept on the way.
+fn live_records(records: &[ChainRecord], trim_point: Option<u64>) -> BTreeMap<u64, ChainRecord> {
+    let mut live = BTreeMap::new();
+    for record in records {
+        let Some(segment) = record.segment() else {
+            continue;
+        };
+        if trim_point.is_none_or(|trim_point| segment.end_offset > trim_point) {
+            let _: Option<ChainRecord> = live.insert(segment.start_offset, *record);
+        } else {
+            let _: Option<ChainRecord> = live.remove(&segment.start_offset);
+        }
+    }
+    live
 }
 
 /// Why a chain file cannot be read.
@@ -535,8 +551,16 @@ pub fn chain_path(partition_dir: &str) -> String {
 /// # Errors
 /// Any I/O failure, after which no chain exists under the final name.
 pub async fn create_chain(partition_dir: &str, prefix: &ObjectPrefix) -> io::Result<()> {
-    replace_chain(partition_dir, encode_header(prefix).to_vec()).await?;
-    crate::state_transfer::fsync_dir(partition_dir).await
+    create_chain_with_storage(&WalStorage::default(), partition_dir, prefix).await
+}
+
+async fn create_chain_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    prefix: &ObjectPrefix,
+) -> io::Result<()> {
+    replace_chain(storage, partition_dir, encode_header(prefix).to_vec()).await?;
+    storage.sync_directory(Path::new(partition_dir)).await
 }
 
 /// Put `chain` in place as the chain of `partition_dir`, whole or not at all,
@@ -546,8 +570,20 @@ pub async fn create_chain(partition_dir: &str, prefix: &ObjectPrefix) -> io::Res
 /// Any I/O failure, after which the previous chain, if any, may still be in
 /// place.
 pub async fn write_chain(partition_dir: &str, chain: &Chain) -> io::Result<()> {
-    replace_chain(partition_dir, chain.encode()).await?;
-    fsync_dir(partition_dir).await
+    write_chain_with_storage(&WalStorage::default(), partition_dir, chain).await
+}
+
+/// Atomically replace the chain and sync its parent on the supplied filesystem.
+///
+/// # Errors
+/// Returns any failure writing the chain or making the new name durable.
+pub async fn write_chain_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    chain: &Chain,
+) -> io::Result<()> {
+    replace_chain(storage, partition_dir, chain.encode()).await?;
+    storage.sync_directory(Path::new(partition_dir)).await
 }
 
 /// Put `bytes` in place as the chain of `partition_dir`, whole or not at all.
@@ -555,17 +591,21 @@ pub async fn write_chain(partition_dir: &str, chain: &Chain) -> io::Result<()> {
 ///
 /// # Errors
 /// Any I/O failure, after which the previous chain, if any, is still in place.
-pub(crate) async fn replace_chain(partition_dir: &str, bytes: Vec<u8>) -> io::Result<()> {
+pub(crate) async fn replace_chain(
+    storage: &WalStorage,
+    partition_dir: &str,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
     let path = chain_path(partition_dir);
     // A staging file every sweep already removes, renamed into place, so a
     // crash never leaves a torn header under the chain's name.
     let staging = format!("{path}{STAGING_SUFFIX}");
-    let mut file = compio::fs::File::create(&staging)
-        .await
-        .note_descriptor_exhaustion(|| format!("creating {staging}"))?;
-    file.write_all_at(bytes, 0).await.0?;
+    let mut file = storage
+        .open(Path::new(&staging), OpenMode::CreateWriteOnly)
+        .await?;
+    file.write(0, bytes).await?;
     file.sync_all().await?;
-    compio::fs::rename(&staging, &path).await
+    storage.rename(Path::new(&staging), Path::new(&path)).await
 }
 
 /// Read the chain in `partition_dir`, `None` when there is none.
@@ -574,11 +614,26 @@ pub(crate) async fn replace_chain(partition_dir: &str, bytes: Vec<u8>) -> io::Re
 /// An I/O failure other than the file being absent, or a file
 /// [`decode_chain`] refuses.
 pub async fn read_chain(partition_dir: &str) -> Result<Option<Chain>, ChainError> {
-    match compio::fs::read(chain_path(partition_dir)).await {
-        Ok(bytes) => decode_chain(&bytes).map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    read_chain_with_storage(&WalStorage::default(), partition_dir).await
+}
+
+/// Read a chain on the partition's filesystem.
+///
+/// # Errors
+/// As for [`read_chain`].
+pub async fn read_chain_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+) -> Result<Option<Chain>, ChainError> {
+    let path = chain_path(partition_dir);
+    let file = match storage.open(Path::new(&path), OpenMode::Read).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let length = usize::try_from(file.length().await?)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    decode_chain(&file.read(0, length).await?).map(Some)
 }
 
 /// Cut the chain at `valid_len`, dropping the record a crash tore.
@@ -586,13 +641,21 @@ pub async fn read_chain(partition_dir: &str) -> Result<Option<Chain>, ChainError
 /// # Errors
 /// Any I/O failure, after which the torn bytes may remain.
 pub async fn truncate_chain(partition_dir: &str, valid_len: u64) -> io::Result<()> {
+    truncate_chain_with_storage(&WalStorage::default(), partition_dir, valid_len).await
+}
+
+/// Discard a torn tail on the partition's filesystem.
+///
+/// # Errors
+/// As for [`truncate_chain`].
+pub async fn truncate_chain_with_storage(
+    storage: &WalStorage,
+    partition_dir: &str,
+    valid_len: u64,
+) -> io::Result<()> {
     let path = chain_path(partition_dir);
-    let file = compio::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {path}"))?;
-    file.set_len(valid_len).await?;
+    let file = storage.open(Path::new(&path), OpenMode::WriteOnly).await?;
+    file.truncate(valid_len).await?;
     file.sync_all().await
 }
 
@@ -604,13 +667,27 @@ pub async fn truncate_chain(partition_dir: &str, valid_len: u64) -> io::Result<(
 /// # Errors
 /// Any I/O failure, after which the record may be torn in place.
 pub async fn append_record(path: &str, at: u64, record: &ChainRecord) -> io::Result<()> {
-    let mut file = compio::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .await
-        .note_descriptor_exhaustion(|| format!("opening {path}"))?;
-    file.write_all_at(record.encode(), at).await.0?;
+    append_record_with_storage(&WalStorage::default(), path, at, record).await
+}
+
+async fn append_record_with_storage(
+    storage: &WalStorage,
+    path: &str,
+    at: u64,
+    record: &ChainRecord,
+) -> io::Result<()> {
+    let mut file = storage.open(Path::new(path), OpenMode::WriteOnly).await?;
+    file.write(at, record.encode().to_vec()).await?;
     file.sync_all().await
+}
+
+/// Make a complete record durable before publishing a WAL or unlinking a segment.
+pub(crate) async fn sync_chain_file(storage: &WalStorage, path: &str) -> io::Result<()> {
+    storage
+        .open(Path::new(path), OpenMode::WriteOnly)
+        .await?
+        .sync_all()
+        .await
 }
 
 /// The hashes of the first `size` bytes of the segment file at `log_path`,
@@ -618,9 +695,13 @@ pub async fn append_record(path: &str, at: u64, record: &ChainRecord) -> io::Res
 ///
 /// # Errors
 /// Any I/O failure, including a file shorter than `size`.
-pub async fn hash_segment_file(log_path: &str, size: u64) -> io::Result<SegmentHashes> {
+pub async fn hash_segment_file(
+    log_path: &str,
+    size: u64,
+    storage: impl Into<WalStorage>,
+) -> io::Result<SegmentHashes> {
     let mut hasher = SegmentHasher::default();
-    hash_segment_range(log_path, 0, size, &mut hasher, None).await?;
+    hash_segment_range(log_path, 0, size, &mut hasher, None, storage).await?;
     Ok(hasher.finalize())
 }
 
@@ -654,6 +735,7 @@ pub struct SegmentDigest {
     start_offset: u64,
     hashed_len: u64,
     hasher: SegmentHasher,
+    timestamps: Option<BatchTimestamps>,
 }
 
 impl SegmentDigest {
@@ -665,7 +747,30 @@ impl SegmentDigest {
             start_offset,
             hashed_len: 0,
             hasher: SegmentHasher::default(),
+            timestamps: None,
         }
+    }
+
+    /// A digest for a hash from disk, which also reads the largest timestamp
+    /// of the segment's batches from their headers as the bytes pass. Boot
+    /// does not always recover that timestamp exactly, and every replica
+    /// evicts the segment on an advance that matches its hash, keeping only
+    /// the record.
+    pub(crate) fn from_disk(start_offset: u64) -> Self {
+        Self {
+            timestamps: Some(BatchTimestamps::default()),
+            ..Self::new(start_offset)
+        }
+    }
+
+    /// The largest timestamp of the batches hashed so far, `None` for a
+    /// digest that does not read them or a segment whose batch header did
+    /// not decode.
+    pub(crate) fn largest_timestamp(&self) -> Option<u64> {
+        self.timestamps
+            .as_ref()
+            .filter(|timestamps| timestamps.next_batch != u64::MAX)
+            .map(|timestamps| timestamps.largest)
     }
 
     /// Whether the digest covers exactly the first `size` bytes of the segment
@@ -703,7 +808,67 @@ impl SegmentDigest {
 impl ChunkHasher for SegmentDigest {
     fn update(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
+        if let Some(timestamps) = &mut self.timestamps {
+            timestamps.update(self.hashed_len, bytes);
+        }
         self.hashed_len += bytes.len() as u64;
+    }
+}
+
+/// The largest `base_timestamp` of the batches of a segment, taken from each
+/// batch header as the segment's bytes pass in any pieces.
+#[derive(Clone)]
+struct BatchTimestamps {
+    /// Where the header of the next batch starts, `u64::MAX` after a header
+    /// that did not decode.
+    next_batch: u64,
+    header: [u8; BATCH_HEADER_SIZE],
+    header_len: usize,
+    largest: u64,
+}
+
+impl Default for BatchTimestamps {
+    fn default() -> Self {
+        Self {
+            next_batch: 0,
+            header: [0; BATCH_HEADER_SIZE],
+            header_len: 0,
+            largest: 0,
+        }
+    }
+}
+
+impl BatchTimestamps {
+    /// Read the headers in `bytes`, which start at `position` in the segment.
+    fn update(&mut self, mut position: u64, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if position < self.next_batch {
+                let body = usize::try_from(self.next_batch - position)
+                    .map_or(bytes.len(), |body| body.min(bytes.len()));
+                position += body as u64;
+                bytes = &bytes[body..];
+                continue;
+            }
+            let take = (BATCH_HEADER_SIZE - self.header_len).min(bytes.len());
+            self.header[self.header_len..self.header_len + take].copy_from_slice(&bytes[..take]);
+            self.header_len += take;
+            position += take as u64;
+            bytes = &bytes[take..];
+            if self.header_len < BATCH_HEADER_SIZE {
+                return;
+            }
+            self.header_len = 0;
+            // Boot takes the timestamp of batches that hold a message only.
+            self.next_batch = match BatchHeader::decode(&self.header) {
+                Ok(header) => {
+                    if header.message_count > 0 {
+                        self.largest = self.largest.max(header.base_timestamp);
+                    }
+                    self.next_batch.saturating_add(header.batch_length)
+                }
+                Err(_) => u64::MAX,
+            };
+        }
     }
 }
 
@@ -724,36 +889,21 @@ pub(crate) struct LiveChain {
 impl LiveChain {
     pub(crate) fn new(chain: &Chain) -> Self {
         let trim_point = chain.trim_point();
-        let mut latest: Vec<(&SegmentRecord, bool)> = chain
-            .records
-            .iter()
-            .filter_map(|record| {
-                let segment = record.segment()?;
-                trim_point
-                    .is_none_or(|trim_point| segment.end_offset > trim_point)
-                    .then_some((segment, matches!(record, ChainRecord::Remote(_))))
-            })
-            .collect();
-        // Sorted and deduplicated up front, so both collections below are
-        // built in one linear pass instead of an insert per record. The sort
-        // is stable and the walk is reversed, so the record kept for a start
-        // offset is the last the chain holds for it.
-        latest.sort_by_key(|(segment, _)| segment.start_offset);
-        latest.reverse();
-        latest.dedup_by_key(|(segment, _)| segment.start_offset);
-        latest.reverse();
+        let live = live_records(&chain.records, trim_point);
         Self {
             prefix: chain.prefix,
             valid_len: chain.valid_len,
             trim_point,
-            sealed: latest
+            remote: live
                 .iter()
-                .map(|(segment, _)| (segment.start_offset, **segment))
+                .filter(|(_, record)| matches!(record, ChainRecord::Remote(_)))
+                .map(|(start_offset, _)| *start_offset)
                 .collect(),
-            remote: latest
-                .iter()
-                .filter(|(_, remote)| *remote)
-                .map(|(segment, _)| segment.start_offset)
+            sealed: live
+                .into_iter()
+                .filter_map(|(start_offset, record)| {
+                    record.segment().map(|segment| (start_offset, *segment))
+                })
                 .collect(),
             advances: chain
                 .records
@@ -772,14 +922,26 @@ impl LiveChain {
         self.trim_point
     }
 
+    pub(crate) fn sealed_record(&self, start_offset: u64) -> Option<&SegmentRecord> {
+        self.sealed.get(&start_offset)
+    }
+
+    /// Live seals in offset order, with a flag for those that are remote.
+    pub(crate) fn seals(&self) -> impl Iterator<Item = (&SegmentRecord, bool)> {
+        let mut remote = self.remote.iter().peekable();
+        self.sealed.iter().map(move |(start_offset, segment)| {
+            (segment, remote.next_if_eq(&start_offset).is_some())
+        })
+    }
+
     /// The segments whose latest record is remote, in offset order.
     pub(crate) fn remote_segments(&self) -> Vec<SegmentRecord> {
-        let mut remote = self.remote.iter().peekable();
-        self.sealed
-            .iter()
-            .filter(|(start_offset, _)| remote.next_if_eq(start_offset).is_some())
-            .map(|(_, segment)| *segment)
-            .collect()
+        let mut segments = Vec::with_capacity(self.remote.len());
+        segments.extend(
+            self.seals()
+                .filter_map(|(segment, remote)| remote.then_some(*segment)),
+        );
+        segments
     }
 }
 
@@ -798,18 +960,48 @@ pub(crate) struct SegmentChain {
     remote: BTreeSet<u64>,
     /// The sealed segments whose recorded hash a floor advance matched.
     confirmed: BTreeSet<u64>,
+    /// The sealed segments neither confirmed nor remote, which
+    /// [`Self::unconfirmed_through`] looks among, so that a confirmed
+    /// history costs it nothing.
+    unconfirmed: BTreeSet<u64>,
     /// The hash of each recorded advance that no sealed record settled yet, by
     /// the last offset it covers. The segment has not sealed here, or its
     /// record from disk is still to come.
     advances: BTreeMap<u64, [u8; SEGMENT_HASH_SIZE]>,
-    /// The advances that this replica's own segment contradicts, by the last
-    /// offset they cover: its bytes hash to something else, or it ends
-    /// elsewhere. Such a segment never leaves the disk.
-    diverged: BTreeSet<u64>,
+    /// The hash of each advance that this replica's own segment contradicts,
+    /// by the last offset it covers: its bytes hash to something else, or it
+    /// ends elsewhere. Such a segment never leaves the disk.
+    diverged: BTreeMap<u64, [u8; SEGMENT_HASH_SIZE]>,
     trim_point: Option<u64>,
     /// The digest of the active segment, `None` once any of its bytes reached
     /// the segment without passing through it.
     digest: Option<Box<SegmentDigest>>,
+    /// What the floor repair learned of the store's copy of the segments
+    /// that wait for a proof, see [`Self::unconfirmed_through`]. `None` until
+    /// its first job.
+    pub(crate) floor_repair: Option<Box<FloorRepair>>,
+    /// The larger largest timestamp the store holds a sealed segment with, by
+    /// start offset, until a record of the segment carries it. Boot can
+    /// recover a smaller one for the same bytes, and a segment that leaves
+    /// the disk keeps only its record, so the record takes the store's first.
+    raises: BTreeMap<u64, StoredMaxTimestamp>,
+}
+
+/// The largest timestamp the store holds the bytes of a sealed segment with,
+/// see [`SegmentChain::note_stored_max_timestamp`].
+#[derive(Debug, Clone, Copy)]
+struct StoredMaxTimestamp {
+    /// The hash of the bytes the store holds, which the record must carry.
+    hash: [u8; SEGMENT_HASH_SIZE],
+    max_timestamp: u64,
+}
+
+impl StoredMaxTimestamp {
+    /// Whether `record` describes the stored bytes with a smaller largest
+    /// timestamp.
+    fn raises(&self, record: &SegmentRecord) -> bool {
+        record.hash == self.hash && record.max_timestamp < self.max_timestamp
+    }
 }
 
 /// A record the rotation job appends before it creates the next segment, so the
@@ -821,9 +1013,17 @@ pub struct ChainAppend {
 }
 
 impl ChainAppend {
-    pub(crate) async fn execute(&self) -> io::Result<()> {
-        append_record(&self.path, self.at, &self.record).await
+    pub(crate) async fn execute(&self, storage: &WalStorage) -> io::Result<()> {
+        append_record_with_storage(storage, &self.path, self.at, &self.record).await
     }
+}
+
+pub(crate) enum EmptyFrontTrim {
+    /// The chain has no trim and no history contradicting the move.
+    Untracked,
+    /// The chain already covers the new start, but may not have been synced.
+    Covered,
+    Append(ChainAppend),
 }
 
 /// The prefix of the partition `namespace` names in the incarnation that
@@ -847,13 +1047,17 @@ pub enum TieringJob {
         directory: String,
         /// The prefix a new chain holds.
         prefix: ObjectPrefix,
+        /// The trim point a new chain holds: the last offset retention
+        /// removed before the partition's first segment.
+        trim_point: Option<u64>,
     },
     /// Record the front that retention had left before tiering was enabled,
     /// or a floor advance the replica applied.
     Append(ChainAppend),
     /// Hash the next `HASH_STEP_LEN` bytes of a sealed segment that has no
     /// record from its `.log`, and record the segment once `digest` holds all
-    /// of it. `append` holds the record with a zero hash.
+    /// of it, with the largest batch timestamp the hash read when that is
+    /// larger. `append` holds the record with a zero hash.
     Hash {
         /// The segment's `.log`.
         log_path: String,
@@ -880,19 +1084,21 @@ pub enum TieringResult {
 }
 
 impl TieringJob {
-    pub(crate) async fn execute(self) -> TieringResult {
+    pub(crate) async fn execute(self, storage: &WalStorage) -> TieringResult {
         match self {
-            Self::Open { directory, prefix } => {
-                TieringResult::Opened(open(&directory, prefix).await)
-            }
+            Self::Open {
+                directory,
+                prefix,
+                trim_point,
+            } => TieringResult::Opened(open(storage, &directory, prefix, trim_point).await),
             Self::Append(append) => {
-                TieringResult::Appended(append.execute().await.map(|()| append.record))
+                TieringResult::Appended(append.execute(storage).await.map(|()| append.record))
             }
             Self::Hash {
                 log_path,
                 append,
                 digest,
-            } => hash_step(&log_path, append, digest)
+            } => hash_step(&log_path, append, digest, storage)
                 .await
                 .unwrap_or_else(|error| TieringResult::Appended(Err(error))),
         }
@@ -903,6 +1109,7 @@ async fn hash_step(
     log_path: &str,
     mut append: ChainAppend,
     mut digest: Box<SegmentDigest>,
+    storage: &WalStorage,
 ) -> io::Result<TieringResult> {
     let ChainRecord::Sealed(segment) = &mut append.record else {
         return Err(io::Error::other(
@@ -911,20 +1118,29 @@ async fn hash_step(
     };
     let from = digest.hashed_len;
     let to = from + digest.step_len(segment.size) as u64;
-    hash_segment_range(log_path, from, to, &mut *digest, None).await?;
+    hash_segment_range(log_path, from, to, &mut *digest, None, storage.to_owned()).await?;
     if !digest.covers(segment.start_offset, segment.size) {
         return Ok(TieringResult::Hashed(digest));
     }
     let hashes = digest.finalize();
     segment.hash = hashes.blake3;
     segment.crc32c = hashes.crc32c;
-    append.execute().await?;
+    if let Some(largest) = digest.largest_timestamp() {
+        segment.max_timestamp = segment.max_timestamp.max(largest);
+    }
+    append.execute(storage).await?;
     Ok(TieringResult::Appended(Ok(append.record)))
 }
 
-/// The chain in `directory`, created holding `prefix` when there is none.
-async fn open(directory: &str, prefix: ObjectPrefix) -> Result<Chain, ChainError> {
-    if let Some(chain) = read_chain(directory).await? {
+/// The chain in `directory`, created holding `prefix` and `trim_point` when
+/// there is none.
+async fn open(
+    storage: &WalStorage,
+    directory: &str,
+    prefix: ObjectPrefix,
+    trim_point: Option<u64>,
+) -> Result<Chain, ChainError> {
+    if let Some(chain) = read_chain_with_storage(storage, directory).await? {
         if chain.prefix != prefix {
             return Err(ChainError::Prefix {
                 recorded: chain.prefix,
@@ -932,16 +1148,20 @@ async fn open(directory: &str, prefix: ObjectPrefix) -> Result<Chain, ChainError
         }
         // The chain may be here by a rename no directory sync followed, and
         // a record appended to a name a power loss takes back is lost.
-        fsync_dir(directory).await?;
+        storage.sync_directory(Path::new(directory)).await?;
         return Ok(chain);
     }
-    create_chain(directory, &prefix).await?;
-    Ok(Chain {
+    // With the header, so no crash leaves a chain without the trim point its
+    // front needs, which boot refuses on a copy with peers.
+    let records: Vec<ChainRecord> = trim_point.map(ChainRecord::TrimPoint).into_iter().collect();
+    let chain = Chain {
         prefix,
-        records: Vec::new(),
-        valid_len: HEADER_SIZE as u64,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
         torn_tail: false,
-    })
+    };
+    write_chain_with_storage(storage, directory, &chain).await?;
+    Ok(chain)
 }
 
 /// Evicts one sealed segment: a durable remote record first, so no crash
@@ -974,14 +1194,14 @@ pub enum EvictionFailure {
 }
 
 impl EvictionJob {
-    pub(crate) async fn execute(self) -> EvictionResult {
+    pub(crate) async fn execute(self, storage: &WalStorage) -> EvictionResult {
         let Self {
             start_offset,
             append,
             messages_path,
         } = self;
         if let Some(append) = &append
-            && let Err(error) = append.execute().await
+            && let Err(error) = append.execute(storage).await
         {
             warn!(path = append.path, start_offset, %error, "cannot append the evicted segment's remote record");
             return EvictionResult {
@@ -991,7 +1211,7 @@ impl EvictionJob {
             };
         }
         let outcome = match &messages_path {
-            Some(path) => unlink_log(path, start_offset).await,
+            Some(path) => unlink_log(storage, path, start_offset).await,
             None => Ok(()),
         };
         EvictionResult {
@@ -1006,32 +1226,38 @@ impl EvictionJob {
 /// eviction may start. Without the sync a power loss could bring this `.log`
 /// back while a later one stays gone, and boot refuses a local segment in
 /// front of a remote one.
-async fn unlink_log(path: &str, start_offset: u64) -> Result<(), EvictionFailure> {
-    match compio::fs::remove_file(path).await {
-        Ok(()) => {}
-        // Gone already, by an unlink no directory sync is known to cover.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
+async fn unlink_log(
+    storage: &WalStorage,
+    path: &str,
+    start_offset: u64,
+) -> Result<(), EvictionFailure> {
+    remove_if_present(storage, Path::new(path))
+        .await
+        .map_err(|error| {
             warn!(%path, start_offset, %error, "cannot unlink the evicted segment's log");
-            return Err(EvictionFailure::Unlink);
-        }
-    }
-    let directory = Path::new(path)
-        .parent()
-        .and_then(Path::to_str)
-        .ok_or(EvictionFailure::Sync)?;
-    fsync_dir(directory).await.map_err(|error| {
+            EvictionFailure::Unlink
+        })?;
+    let directory = Path::new(path).parent().ok_or(EvictionFailure::Sync)?;
+    storage.sync_directory(directory).await.map_err(|error| {
         warn!(%path, start_offset, %error, "cannot sync the directory after unlinking the evicted segment's log");
         EvictionFailure::Sync
     })
 }
 
 impl SegmentChain {
-    fn load(path: String, chain: LiveChain, active: Option<&Segment>) -> Self {
+    /// The chain in `chain`, and the last offsets of the advances its sealed
+    /// segments contradict.
+    fn load(path: String, chain: LiveChain, active: Option<&Segment>) -> (Self, Vec<u64>) {
         let digest = active
             .filter(|active| active.size.as_bytes_u64() == 0)
             .map(|active| Box::new(SegmentDigest::new(active.start_offset)));
         let advances = chain.advances;
+        let unconfirmed = chain
+            .sealed
+            .keys()
+            .filter(|start_offset| !chain.remote.contains(start_offset))
+            .copied()
+            .collect();
         let mut loaded = Self {
             path,
             prefix: chain.prefix,
@@ -1041,16 +1267,20 @@ impl SegmentChain {
             // remote record is the proof on its own. A replica rebuilt by a
             // state transfer holds such records without their advances.
             confirmed: chain.remote.clone(),
+            unconfirmed,
             remote: chain.remote,
             advances: BTreeMap::new(),
-            diverged: BTreeSet::new(),
+            diverged: BTreeMap::new(),
             trim_point: chain.trim_point,
             digest,
+            floor_repair: None,
+            raises: BTreeMap::new(),
         };
+        let mut diverged = Vec::new();
         for (up_to, hash) in advances {
-            loaded.take_advance(up_to, hash, &mut Vec::new());
+            loaded.take_advance(up_to, hash, &mut diverged);
         }
-        loaded
+        (loaded, diverged)
     }
 
     /// Compare the advance ending at `up_to` with this replica's own sealed
@@ -1069,7 +1299,7 @@ impl SegmentChain {
         {
             return true;
         }
-        let Some((start_offset, record)) = self
+        let Some((&start_offset, record)) = self
             .sealed
             .range(..=up_to)
             .next_back()
@@ -1078,12 +1308,17 @@ impl SegmentChain {
             return false;
         };
         if record.end_offset == up_to && record.hash == *hash {
-            let _: bool = self.confirmed.insert(*start_offset);
+            self.confirm(start_offset);
         } else {
-            let _: bool = self.diverged.insert(up_to);
+            let _: Option<[u8; SEGMENT_HASH_SIZE]> = self.diverged.insert(up_to, *hash);
             diverged.push(up_to);
         }
         true
+    }
+
+    fn confirm(&mut self, start_offset: u64) {
+        let _: bool = self.confirmed.insert(start_offset);
+        let _: bool = self.unconfirmed.remove(&start_offset);
     }
 
     /// Settle a recorded advance, or keep it until its segment seals.
@@ -1113,7 +1348,7 @@ impl SegmentChain {
     /// no segment settled it.
     pub(crate) fn lacks_advance(&self, advance: &AdvanceTieredFloor) -> bool {
         let settled = self.advances.contains_key(&advance.up_to)
-            || self.diverged.contains(&advance.up_to)
+            || self.diverged.contains_key(&advance.up_to)
             || self
                 .trim_point
                 .is_some_and(|trim_point| advance.up_to <= trim_point)
@@ -1132,8 +1367,9 @@ impl SegmentChain {
             .then(|| self.append(ChainRecord::Advanced(*advance)))
     }
 
-    /// The last offsets of the advances this replica's segments contradict.
-    pub(crate) const fn diverged(&self) -> &BTreeSet<u64> {
+    /// The advances this replica's segments contradict, by the last offset
+    /// they cover, with the hash each one carried.
+    pub(crate) const fn diverged(&self) -> &BTreeMap<u64, [u8; SEGMENT_HASH_SIZE]> {
         &self.diverged
     }
 
@@ -1189,15 +1425,18 @@ impl SegmentChain {
     fn snapshot<'a>(
         &self,
         without_log: &[u64],
+        next_offset: u64,
         applied: impl Iterator<Item = &'a AdvanceTieredFloor>,
     ) -> Chain {
         let mut records = Vec::with_capacity(self.sealed.len() + 1);
         records.extend(self.trim_point.map(ChainRecord::TrimPoint));
-        records.extend(self.sealed.values().map(|segment| {
+        // Recovery can keep seals for local logs beyond the pinned frontier
+        // so WAL replay can restore them. Those logs do not travel yet.
+        records.extend(self.sealed.values().filter_map(|segment| {
             if without_log.binary_search(&segment.start_offset).is_ok() {
-                ChainRecord::Remote(*segment)
+                Some(ChainRecord::Remote(*segment))
             } else {
-                ChainRecord::Sealed(*segment)
+                (segment.end_offset < next_offset).then_some(ChainRecord::Sealed(*segment))
             }
         }));
         // The receiver holds the sender's segments, so what an advance proved
@@ -1211,6 +1450,7 @@ impl SegmentChain {
                 .iter()
                 .filter(|start_offset| without_log.binary_search(start_offset).is_err())
                 .filter_map(|start_offset| self.sealed.get(start_offset))
+                .filter(|segment| segment.end_offset < next_offset)
                 .map(|segment| {
                     ChainRecord::Advanced(AdvanceTieredFloor {
                         start: segment.start_offset,
@@ -1228,6 +1468,23 @@ impl SegmentChain {
                 hash: *hash,
             })
         }));
+        // The receiver takes the bytes that contradict an advance here, so it
+        // has to know the advance to find the same contradiction.
+        records.extend(
+            self.diverged
+                .iter()
+                .filter(|(up_to, _)| {
+                    self.trim_point
+                        .is_none_or(|trim_point| **up_to > trim_point)
+                })
+                .map(|(up_to, hash)| {
+                    ChainRecord::Advanced(AdvanceTieredFloor {
+                        start: *up_to,
+                        up_to: *up_to,
+                        hash: *hash,
+                    })
+                }),
+        );
         // The receiver starts from a floor that covers every applied advance,
         // whether or not its record reached this chain before the capture.
         records.extend(
@@ -1250,6 +1507,118 @@ impl SegmentChain {
         self.sealed
             .values()
             .take_while(|segment| self.confirmed.contains(&segment.start_offset))
+    }
+
+    /// The sealed segments ending at or below `floor` that wait for a proof
+    /// that the store holds them, see [`Self::lacks_confirmation`]: in offset
+    /// order from the first one after the segment starting at `after`, then
+    /// from the front up to that segment, so a caller that takes a few at a
+    /// time reaches every one.
+    pub(crate) fn unconfirmed_through(
+        &self,
+        floor: u64,
+        after: Option<u64>,
+    ) -> impl Iterator<Item = &SegmentRecord> + '_ {
+        let later = (
+            after.map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+        );
+        let earlier = (
+            Bound::Unbounded,
+            after.map_or(Bound::Excluded(0), Bound::Included),
+        );
+        let (later, earlier) = (
+            self.unconfirmed.range(later),
+            self.unconfirmed.range(earlier),
+        );
+        self.sealed_through(later, floor)
+            .chain(self.sealed_through(earlier, floor))
+            .filter(move |segment| self.lacks_confirmation(segment))
+    }
+
+    /// The records of the sealed segments starting at `starts`, up to the
+    /// first one that ends above `floor`.
+    fn sealed_through<'a>(
+        &'a self,
+        starts: btree_set::Range<'a, u64>,
+        floor: u64,
+    ) -> impl Iterator<Item = &'a SegmentRecord> + 'a {
+        starts
+            .filter_map(|start_offset| self.sealed.get(start_offset))
+            .take_while(move |segment| segment.end_offset <= floor)
+    }
+
+    /// Whether `segment` is the latest record of a sealed segment whose hash
+    /// no advance matched, and that no recorded advance contradicts or waits
+    /// for. A remote segment needs no match, since it left the disk.
+    pub(crate) fn lacks_confirmation(&self, segment: &SegmentRecord) -> bool {
+        let (start_offset, end_offset) = (segment.start_offset, segment.end_offset);
+        self.sealed.get(&start_offset) == Some(segment)
+            && !self.confirmed.contains(&start_offset)
+            && !self.remote.contains(&start_offset)
+            && self
+                .diverged
+                .range(start_offset..=end_offset)
+                .next()
+                .is_none()
+            && self
+                .advances
+                .range(start_offset..=end_offset)
+                .next()
+                .is_none()
+    }
+
+    /// Have the record of the sealed segment in `record` take
+    /// `max_timestamp`, the largest timestamp the store holds its bytes with,
+    /// when it is larger than the recorded one. [`Self::pending_raise`]
+    /// offers the new record until it is durable, as long as the latest
+    /// record still describes those bytes.
+    pub(crate) fn note_stored_max_timestamp(&mut self, record: &SegmentRecord, max_timestamp: u64) {
+        let stored = StoredMaxTimestamp {
+            hash: record.hash,
+            max_timestamp,
+        };
+        let raise = self.raises.entry(record.start_offset).or_insert(stored);
+        if raise.hash != stored.hash || raise.max_timestamp < stored.max_timestamp {
+            *raise = stored;
+        }
+    }
+
+    /// The next record that gives a sealed segment the larger largest
+    /// timestamp the store holds it with, see
+    /// [`Self::note_stored_max_timestamp`].
+    pub(crate) fn pending_raise(&self) -> Option<ChainAppend> {
+        self.raises
+            .iter()
+            .find_map(|(start_offset, raise)| self.raise_max_timestamp(*start_offset, raise))
+    }
+
+    /// Whether the record of the sealed segment starting at `start_offset`
+    /// waits to take a larger largest timestamp from the store.
+    pub(crate) fn awaits_raise(&self, start_offset: u64) -> bool {
+        self.raises
+            .get(&start_offset)
+            .is_some_and(|raise| self.raise_max_timestamp(start_offset, raise).is_some())
+    }
+
+    /// The record that gives the sealed segment starting at `start_offset`
+    /// the larger largest timestamp `raise` holds, `None` when its latest
+    /// record holds one at least as large or other bytes, or it left the
+    /// disk.
+    fn raise_max_timestamp(
+        &self,
+        start_offset: u64,
+        raise: &StoredMaxTimestamp,
+    ) -> Option<ChainAppend> {
+        let record = self
+            .sealed
+            .get(&start_offset)
+            .filter(|record| raise.raises(record))
+            .filter(|_| !self.remote.contains(&start_offset))?;
+        Some(self.append(ChainRecord::Sealed(SegmentRecord {
+            max_timestamp: raise.max_timestamp,
+            ..*record
+        })))
     }
 
     /// The sealed segments from `start_offset` on whose hash a floor advance
@@ -1290,6 +1659,65 @@ impl SegmentChain {
             .then(|| self.append(ChainRecord::TrimPoint(end_offset)))
     }
 
+    /// Extend a trim over a reservation gap, but not over live history that
+    /// was absent from the recovered local log (e.g. past the WAL cursor).
+    pub(crate) fn prepare_empty_front_trim(
+        &self,
+        old_start: u64,
+        new_start: u64,
+        tiered_floor: Option<u64>,
+    ) -> io::Result<EmptyFrontTrim> {
+        self.check_empty_front_trim(old_start, new_start, tiered_floor)?;
+        if self.trim_point.is_none() {
+            return Ok(EmptyFrontTrim::Untracked);
+        }
+        Ok(self
+            .trim(new_start - 1)
+            .map_or(EmptyFrontTrim::Covered, EmptyFrontTrim::Append))
+    }
+
+    pub(crate) fn inspect_empty_front_trim(
+        directory: &str,
+        chain: &Chain,
+        old_start: u64,
+        new_start: u64,
+        tiered_floor: Option<u64>,
+    ) -> io::Result<()> {
+        Self::load(chain_path(directory), LiveChain::new(chain), None)
+            .0
+            .check_empty_front_trim(old_start, new_start, tiered_floor)
+    }
+
+    fn check_empty_front_trim(
+        &self,
+        old_start: u64,
+        new_start: u64,
+        tiered_floor: Option<u64>,
+    ) -> io::Result<()> {
+        if !self.sealed.is_empty()
+            || !self.advances.is_empty()
+            || tiered_floor.is_some_and(|floor| self.trim_point.is_none_or(|trim| floor > trim))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "live segment or tiered floor remains beyond the trim",
+            ));
+        }
+        if self.trim_point.is_some_and(|trim_point| {
+            old_start > trim_point.saturating_add(1) || new_start <= trim_point
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty re-anchor would cross an unverified or retired offset range",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn sync_file(&self, storage: &WalStorage) -> io::Result<()> {
+        sync_chain_file(storage, &self.path).await
+    }
+
     /// Whether the segment from `start_offset` to `end_offset` may leave the
     /// local disk: the chain records it and a floor advance matched its hash.
     pub(crate) fn evictable(&self, start_offset: u64, end_offset: u64) -> bool {
@@ -1318,12 +1746,30 @@ impl SegmentChain {
     }
 
     /// Whether the chain holds neither a record of `segment` nor a trim point
-    /// that retires it.
+    /// that retires it. A record that [`Self::outdated`] calls outdated is no
+    /// record, so the segment is hashed from disk again and its new record
+    /// replaces the old one.
     pub(crate) fn lacks_record(&self, segment: &Segment) -> bool {
-        !self.sealed.contains_key(&segment.start_offset)
+        self.sealed
+            .get(&segment.start_offset)
+            .is_none_or(|record| self.outdated(record, segment))
             && self
                 .trim_point
                 .is_none_or(|trim_point| segment.end_offset > trim_point)
+    }
+
+    /// Whether `record` describes other bytes than `segment` holds, while
+    /// neither an advance nor an eviction vouches for it. A seal syncs the
+    /// record before the segment's bytes, so a power loss can cut a segment
+    /// that boot then seals again shorter. The largest timestamp is left
+    /// out, since boot does not always recover it exactly. The fields go
+    /// first: a scan asks about every sealed segment, and nearly all match.
+    pub(crate) fn outdated(&self, record: &SegmentRecord, segment: &Segment) -> bool {
+        (record.end_offset != segment.end_offset
+            || record.size != segment.size.as_bytes_u64()
+            || record.end_timestamp != segment.end_timestamp)
+            && !self.confirmed.contains(&record.start_offset)
+            && !self.remote.contains(&record.start_offset)
     }
 
     /// The record of `segment` hashed from disk, with the hash still to fill
@@ -1362,12 +1808,25 @@ impl SegmentChain {
         let mut diverged = Vec::new();
         match record {
             ChainRecord::Sealed(segment) => {
-                let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
+                let start_offset = segment.start_offset;
+                let _: Option<SegmentRecord> = self.sealed.insert(start_offset, *segment);
+                if !self.confirmed.contains(&start_offset) && !self.remote.contains(&start_offset) {
+                    let _: bool = self.unconfirmed.insert(start_offset);
+                }
+                if self
+                    .raises
+                    .get(&start_offset)
+                    .is_some_and(|raise| !raise.raises(segment))
+                {
+                    let _: Option<StoredMaxTimestamp> = self.raises.remove(&start_offset);
+                }
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Remote(segment) => {
                 let _: Option<SegmentRecord> = self.sealed.insert(segment.start_offset, *segment);
                 let _: bool = self.remote.insert(segment.start_offset);
+                let _: bool = self.unconfirmed.remove(&segment.start_offset);
+                let _: Option<StoredMaxTimestamp> = self.raises.remove(&segment.start_offset);
                 self.settle_advances_in(segment, &mut diverged);
             }
             ChainRecord::Advanced(advance) => {
@@ -1378,19 +1837,40 @@ impl SegmentChain {
                     .trim_point
                     .map_or(*offset, |trim_point| trim_point.max(*offset));
                 self.trim_point = Some(trim_point);
-                self.sealed
-                    .retain(|_, segment| segment.end_offset > trim_point);
-                let sealed = &self.sealed;
-                self.remote
-                    .retain(|start_offset| sealed.contains_key(start_offset));
-                self.confirmed
-                    .retain(|start_offset| sealed.contains_key(start_offset));
-                self.advances = trim_point
-                    .checked_add(1)
-                    .map_or_default(|kept| self.advances.split_off(&kept));
+                self.retire_through(trim_point);
             }
         }
         diverged
+    }
+
+    /// Forget the segments that end at or below `trim_point`, and the
+    /// advances that cover only such offsets. Each set drops the start
+    /// offsets the trim retires as it retires them, so a trim costs a lookup
+    /// in each set per retired segment, not a search of `sealed` for every
+    /// entry of the sets.
+    fn retire_through(&mut self, trim_point: u64) {
+        let Self {
+            sealed,
+            remote,
+            confirmed,
+            unconfirmed,
+            raises,
+            advances,
+            ..
+        } = self;
+        sealed.retain(|start_offset, segment| {
+            let kept = segment.end_offset > trim_point;
+            if !kept {
+                let _: bool = remote.remove(start_offset);
+                let _: bool = confirmed.remove(start_offset);
+                let _: bool = unconfirmed.remove(start_offset);
+                let _: Option<StoredMaxTimestamp> = raises.remove(start_offset);
+            }
+            kept
+        });
+        *advances = trim_point
+            .checked_add(1)
+            .map_or_default(|kept| advances.split_off(&kept));
     }
 
     fn append(&self, record: ChainRecord) -> ChainAppend {
@@ -1415,8 +1895,17 @@ where
     /// Returns an error when the partition has no directory, the chain cannot
     /// be created or read, or it records another prefix.
     pub async fn open_segment_chain(&mut self, prefix: ObjectPrefix) -> Result<(), ChainError> {
+        if self.local_expiry_pending() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
         let directory = self.partition_dir.clone().ok_or(ChainError::NoDirectory)?;
-        let chain = open(&directory, prefix).await?;
+        let chain = open(
+            &self.storage(),
+            &directory,
+            prefix,
+            self.recordable_trim_point(),
+        )
+        .await?;
         self.adopt_segment_chain(&chain)
     }
 
@@ -1430,8 +1919,13 @@ where
         self.adopt_live_chain(LiveChain::new(chain))
     }
 
-    /// [`Self::adopt_segment_chain`] of a chain already reduced.
+    /// [`Self::adopt_segment_chain`] of a chain already reduced. Each advance
+    /// that its segments contradict is reported again, as nothing else
+    /// repeats that alarm after a restart or a state transfer.
     pub(crate) fn adopt_live_chain(&mut self, chain: LiveChain) -> Result<(), ChainError> {
+        if self.local_expiry_pending() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
         let directory = self
             .partition_dir
             .as_deref()
@@ -1442,11 +1936,12 @@ where
             });
         }
         let active = self.log.segments().last();
-        self.segment_chain = Some(Box::new(SegmentChain::load(
-            chain_path(directory),
-            chain,
-            active,
-        )));
+        let (live, diverged) = SegmentChain::load(chain_path(directory), chain, active);
+        if self.segment_chain.is_none() {
+            self.discard_local_retention_cutoff();
+        }
+        self.segment_chain = Some(Box::new(live));
+        self.report_divergences(&diverged);
         Ok(())
     }
 
@@ -1505,10 +2000,14 @@ where
     /// What a state transfer carries of the chain, `None` without one.
     /// `without_log` holds the start offsets of the segments the same transfer
     /// sends no bytes for, ascending.
-    pub(crate) fn segment_chain_snapshot(&self, without_log: &[u64]) -> Option<Chain> {
+    pub(crate) fn segment_chain_snapshot(
+        &self,
+        without_log: &[u64],
+        next_offset: u64,
+    ) -> Option<Chain> {
         self.segment_chain
             .as_ref()
-            .map(|chain| chain.snapshot(without_log, self.pending_advances.iter()))
+            .map(|chain| chain.snapshot(without_log, next_offset, self.pending_advances.iter()))
     }
 
     /// The object prefix the chain records, `None` without a chain.
@@ -1554,7 +2053,7 @@ where
             .get(&start_offset)
             .is_some_and(|record| record.end_offset == end_offset && record.hash == *hash);
         if matched {
-            let _: bool = chain.confirmed.insert(start_offset);
+            chain.confirm(start_offset);
         }
         matched
     }

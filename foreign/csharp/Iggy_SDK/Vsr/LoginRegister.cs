@@ -35,7 +35,15 @@ internal static class LoginRegister
     internal const int PROTOCOL_VERSION_MAJOR = 0;
 
     internal const int PROTOCOL_VERSION_MINOR = 12;
-    internal const int PROTOCOL_VERSION_PATCH = 4;
+    internal const int PROTOCOL_VERSION_PATCH = 5;
+    internal const uint PROTOCOL_VERSION_MIN = (12u << 10) | 3;
+    internal const uint PLACEMENT_STATUS_PROTOCOL = (12u << 10) | 4;
+    internal const uint ROUTES_BY_EPOCH = 1u << 30;
+
+    internal static uint Negotiate(uint serverProtocol) =>
+        serverProtocol < PLACEMENT_STATUS_PROTOCOL
+            ? PROTOCOL_VERSION_MIN
+            : Math.Min(serverProtocol, PROTOCOL_VERSION) | ROUTES_BY_EPOCH;
 
     /// <summary>Packed protocol version: <c>major &lt;&lt; 20 | minor &lt;&lt; 10 | patch</c>, 10 bits each.</summary>
     internal const uint PROTOCOL_VERSION =
@@ -83,7 +91,8 @@ internal static class LoginRegister
     internal static byte[] ReadBindSecret(ReadOnlySpan<byte> body) =>
         body.Slice(VersionInfoLength, BIND_SECRET_BYTES).ToArray();
 
-    internal static byte[] SerializeBindSession(ReadOnlySpan<byte> identity, ReadOnlySpan<byte> bindSecret)
+    internal static byte[] SerializeBindSession(ReadOnlySpan<byte> identity, ReadOnlySpan<byte> bindSecret,
+        uint protocol = PROTOCOL_VERSION_MIN)
     {
         ValidateBindSecret(bindSecret);
         if (identity.Length != SESSION_IDENTITY_BYTES)
@@ -91,7 +100,7 @@ internal static class LoginRegister
             throw new ArgumentException("Session identity must be 32 bytes.", nameof(identity));
         }
         var writer = new BodyWriter(VersionInfoLength + SESSION_IDENTITY_BYTES + BIND_SECRET_BYTES);
-        writer.WriteVersionInfo();
+        writer.WriteVersionInfo(protocol);
         writer.WriteBytes(identity);
         writer.WriteBytes(bindSecret);
         return writer.Buffer;
@@ -159,9 +168,9 @@ internal static class LoginRegister
 
         internal byte[] Buffer { get; }
 
-        internal void WriteVersionInfo()
+        internal void WriteVersionInfo(uint protocol = PROTOCOL_VERSION_MIN)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.AsSpan(_position, 4), PROTOCOL_VERSION);
+            BinaryPrimitives.WriteUInt32LittleEndian(Buffer.AsSpan(_position, 4), protocol);
             _position += 4;
             WriteName(SDK_NAME, nameof(SDK_NAME));
             WriteName(SdkVersion.Value, nameof(SdkVersion));

@@ -22,7 +22,9 @@ use crate::vsr::{decode_reply, encode_request_header};
 use bytes::Bytes;
 use iggy_binary_protocol::MAX_RECORD_SIZE;
 use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::codes::{FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE};
+use iggy_binary_protocol::codes::{
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, POLL_MESSAGES_DEFERRED_CODE,
+};
 use iggy_binary_protocol::consensus::{HEADER_SIZE, RequestHeader};
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::responses::messages::FetchMessagesResponse;
@@ -30,9 +32,11 @@ use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEAD
 #[cfg(test)]
 use iggy_common::DiagnosticEvent;
 use iggy_common::IggyError;
+use iggy_common::transient_retries_off;
 use mux::MuxLink;
 use quic::QuicLink;
 use rustls::crypto::CryptoProvider;
+use std::fmt;
 use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,6 +48,8 @@ pub mod connect;
 mod dial;
 #[cfg(test)]
 pub mod fake_cluster;
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+pub mod ipc;
 pub mod mux;
 pub mod quic;
 mod replicas;
@@ -111,7 +117,41 @@ pub enum Link {
     Quic(QuicLink),
 }
 
+/// What carries a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A TCP connection to `peer`, plain or TLS.
+    Tcp {
+        peer: SocketAddr,
+    },
+    WebSocket,
+    Quic,
+    #[cfg_attr(
+        not(any(test, all(feature = "ipc", target_os = "linux"))),
+        expect(dead_code, reason = "only the ipc feature on Linux opens one")
+    )]
+    SharedMemory,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp { .. } => "TCP",
+            Self::WebSocket => "WebSocket",
+            Self::Quic => "QUIC",
+            Self::SharedMemory => "shared memory",
+        })
+    }
+}
+
 impl Link {
+    pub(crate) const fn transport(&self) -> Transport {
+        match self {
+            Self::Mux(link) => link.transport(),
+            Self::Quic(_) => Transport::Quic,
+        }
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         match self {
             Self::Mux(link) => link.no_session_eviction(),
@@ -140,12 +180,21 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Reply, IggyError> {
-        self.send_settled(frame, deadline, sent, None).await
+        self.send_settled(frame, deadline, sent, None)
+            .await
+            .map_err(|error| {
+                if matches!(error, IggyError::StaleClient) {
+                    IggyError::Disconnected
+                } else {
+                    error
+                }
+            })
     }
 
     /// [`Self::send`] of a committing deferred request. When its caller leaves after the send,
     /// the link cancels it, and the one reply that the server sends for the cancel goes to
-    /// `late`, or the error that ends the link first.
+    /// `late`, or the error that ends the link first. A `StaleClient` eviction ends the frame
+    /// as `StaleClient`, so its caller can tell a detached session from a lost link.
     pub(crate) async fn send_settled(
         &self,
         frame: Frame,
@@ -156,17 +205,10 @@ impl Link {
         if Instant::now() >= deadline {
             return Err(IggyError::NotConnected);
         }
-        let result = match self {
+        match self {
             Self::Mux(link) => link.send(frame, deadline, sent, late).await,
             Self::Quic(link) => link.send(frame, deadline, sent, late).await,
-        };
-        result.map_err(|error| {
-            if matches!(error, IggyError::StaleClient) {
-                IggyError::Disconnected
-            } else {
-                error
-            }
-        })
+        }
     }
 
     /// Returns when the link closes, for any reason.
@@ -174,6 +216,14 @@ impl Link {
         match self {
             Self::Mux(link) => link.closed().await,
             Self::Quic(link) => link.closed().await,
+        }
+    }
+
+    /// Drops any late-reply state held for an abandoned committing request.
+    pub(crate) fn forget_cancelled(&self, request: u64) {
+        match self {
+            Self::Mux(link) => link.forget_cancelled(request),
+            Self::Quic(link) => link.forget_cancelled(request),
         }
     }
 
@@ -242,11 +292,11 @@ pub fn backoff(attempt: u32, base: Duration, cap: Duration, draw: f64) -> Durati
 }
 
 /// Sleeps the [`backoff`] pause before retry `retry` of a request. Returns
-/// false instead if the retry cannot start before `deadline`. `draw` is the
-/// random fraction of the pause.
+/// false instead if the retry cannot start before `deadline`, or if the caller
+/// turned such retries off. `draw` is the random fraction of the pause.
 pub async fn pause_before_retry(retry: u32, deadline: Instant, draw: f64) -> bool {
     let pause = backoff(retry, RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, draw);
-    if Instant::now() + pause >= deadline {
+    if transient_retries_off() || Instant::now() + pause >= deadline {
         return false;
     }
     sleep(pause).await;
@@ -273,7 +323,7 @@ impl Frame {
                 .map(|request| {
                     (request.max_bytes as usize).max(POLL_RESPONSE_HEADER_SIZE + MAX_RECORD_SIZE)
                 }),
-            FETCH_MESSAGES_CODE => {
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
                 FetchMessagesRequest::decode_from(&self.body)
                     .ok()
                     .map(|request| {
@@ -342,6 +392,11 @@ pub mod test_support {
 
     /// A reply that refuses the request with the status `error`.
     pub fn refusal(request: u64, error: &IggyError) -> Vec<u8> {
+        refusal_in_view(request, error, 0)
+    }
+
+    /// [`refusal`] from a replica in `view`.
+    pub fn refusal_in_view(request: u64, error: &IggyError, view: u32) -> Vec<u8> {
         let header = ReplyHeader {
             command: Command::Reply,
             operation: Operation::NonReplicated,
@@ -349,6 +404,7 @@ pub mod test_support {
             request,
             size: u32::try_from(HEADER_SIZE).unwrap(),
             status: error.as_code(),
+            view,
             ..Default::default()
         };
         bytemuck::bytes_of(&header).to_vec()
@@ -360,6 +416,11 @@ pub mod test_support {
 
     /// A QUIC server on a free local port, and the certificate it presents.
     pub fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
+        quic_server_on(LOCALHOST)
+    }
+
+    /// A [`quic_server`] on `address`.
+    pub fn quic_server_on(address: SocketAddr) -> (quinn::Endpoint, CertificateDer<'static>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
         let certificate = certified.cert.der().clone();
@@ -367,7 +428,7 @@ pub mod test_support {
         let config =
             quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
         (
-            quinn::Endpoint::server(config, LOCALHOST).unwrap(),
+            quinn::Endpoint::server(config, address).unwrap(),
             certificate,
         )
     }

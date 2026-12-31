@@ -170,7 +170,7 @@ pub fn stage_owned_partitions(
             // was read for.
             let Some((created_revision, committed_up_to)) = streams
                 .with_committed_partition(namespace, |partition| {
-                    (partition.created_revision, partition.deleted_up_to_offset)
+                    (partition.created_revision, partition.delete_watermark())
                 })
             else {
                 continue;
@@ -218,6 +218,9 @@ pub fn stage_owned_partitions(
         // places its batches.
         if long_term.is_none() {
             stage_active_segment_roll(shard, namespace, now, message_expiry);
+            if stage_link_origin(shard, streams, namespace, now, (message_expiry, max_bytes)) {
+                continue;
+            }
             shard.request_clean_partition(namespace, now, message_expiry, max_bytes);
         }
     }
@@ -262,6 +265,44 @@ fn placing_incarnation(shard: &ServerShard, namespace: IggyNamespace) -> Option<
         .mux_stm
         .streams()
         .with_committed_partition(namespace, |partition| partition.created_revision)
+}
+
+/// Stage the retention of `namespace` when it is a partition of a `geo_link`
+/// topic of this cluster that does not tier. Its peers hold its retention, so
+/// its primary decides it, as for a tiered one. Returns whether it is.
+fn stage_link_origin(
+    shard: &ServerShard,
+    streams: &Streams,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
+) -> bool {
+    let Some((created_revision, committed_up_to)) = link_origin(streams, namespace) else {
+        return false;
+    };
+    shard.request_retain_partition(
+        namespace,
+        created_revision,
+        now,
+        message_expiry,
+        max_bytes,
+        committed_up_to,
+    );
+    true
+}
+
+/// The incarnation and the committed truncation watermark of the partition
+/// of `namespace` when its topic is a `geo_link` topic of this cluster.
+fn link_origin(streams: &Streams, namespace: IggyNamespace) -> Option<(u64, Option<u64>)> {
+    streams.read(|inner| {
+        let stream = inner.items.get(namespace.stream_id())?;
+        let topic = stream.topics.get(namespace.topic_id())?;
+        if !topic.resolved.runtime.geo_link_origin {
+            return None;
+        }
+        let partition = inner.committed_partition(namespace)?;
+        Some((partition.created_revision, partition.delete_watermark()))
+    })
 }
 
 /// Say that `budget` enforces more than the topic's cap gives a partition.
@@ -310,7 +351,7 @@ fn stage_long_term_passes(
     }
     shard.request_publish_manifest(namespace, created_revision, now);
     // The long-term log alone bounds these deletes, so no watermark.
-    shard.request_delete_objects(namespace, created_revision, now, 0);
+    shard.request_delete_objects(namespace, created_revision, now, None);
 }
 
 /// What one partition of a topic that keeps the long-term log keeps on local

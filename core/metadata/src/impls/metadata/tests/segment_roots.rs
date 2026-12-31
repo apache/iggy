@@ -15,7 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#[cfg(feature = "simulator")]
+use journal::read_only_storage::ReadOnlyStorage;
+
 use super::*;
+#[cfg(feature = "simulator")]
+use crate::impls::recovery::remove_unlisted_segment_files_with_storage;
 
 fn segment_refusal(refusal: SnapshotError, expected_path: &Path) -> SnapshotError {
     let SnapshotError::ReferencedSegment { path, source } = refusal else {
@@ -80,6 +85,43 @@ async fn given_a_root_that_lists_segment_files_when_loading_should_restore_the_i
         state_bytes(&TestMux::restore_snapshot(snapshot.snapshot()).unwrap())
     };
     assert_eq!(restored(&loaded), restored(&checkpoint.inline));
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_an_injected_disk_when_recovering_should_read_and_sweep_only_that_disk() {
+    let checkpoint = SegmentedCheckpoint::write().await;
+    let unlisted = checkpoint.write_unlisted_files();
+    let root = checkpoint.root_path();
+    let metadata_dir = root.parent().unwrap();
+    let storage = ReadOnlyStorage::new(metadata_dir).unwrap();
+    let original = checkpoint.files();
+
+    let (loaded, checksum) = IggySnapshot::load_with_storage(&root, &storage)
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded.encode().unwrap(),
+        checkpoint.inline.encode().unwrap()
+    );
+    assert_eq!(checksum, checkpoint.root_checksum);
+    remove_unlisted_segment_files_with_storage(metadata_dir, loaded.segments(), &storage)
+        .await
+        .unwrap();
+    for name in unlisted {
+        assert!(!storage.exists(&metadata_dir.join(name)).await.unwrap());
+    }
+
+    let missing = checkpoint.segment_path(0);
+    storage.remove_file(&missing).await.unwrap();
+    let error = IggySnapshot::load_with_storage(&root, &storage)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        segment_refusal(error, &missing),
+        SnapshotError::Io(error) if error.kind() == io::ErrorKind::NotFound
+    ));
+    assert_eq!(checkpoint.files(), original);
 }
 
 #[compio::test]

@@ -140,6 +140,11 @@ async fn given_a_rebooted_voter_cut_off_from_its_peers_when_reading_should_refus
         StatusCode::OK,
         "the refusals come from a running node"
     );
+    assert_eq!(
+        http.get_anonymous("/ready").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an unproven voter must stay out of client traffic"
+    );
     client
         .create_stream(STREAM_WHILE_UNPROVEN, &StreamCreateOptions::default())
         .await
@@ -172,6 +177,10 @@ async fn given_a_rebooted_voter_cut_off_from_its_peers_when_reading_should_refus
         StatusCode::OK
     );
     assert_eq!(relogged.get("/metrics").await.status(), StatusCode::OK);
+    assert_eq!(
+        relogged.get_anonymous("/ready").await.status(),
+        StatusCode::OK
+    );
     assert_eq!(
         relogged.post_json("/snapshot", &snapshot).await.status(),
         StatusCode::OK

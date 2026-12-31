@@ -28,8 +28,9 @@ use futures::FutureExt;
 use iggy_binary_protocol::PartitionContext;
 use iggy_object_store::{
     KeyLayout, ManifestSegment, MemoryStore, ObjectPrefix, ObjectStore, PartitionManifest, PutBody,
-    PutOptions, SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
+    PutOptions, ReadOnlyStore, SegmentKey, SegmentMetadata, SegmentObject, UserMetadata,
 };
+use message_bus::IggyMessageBus;
 use peer_link::FetchedPartition;
 
 use super::bucket::{BucketReadError, read_manifest, read_segment};
@@ -39,7 +40,8 @@ use super::catch_up::{
 };
 use super::tests::{piece_of, record};
 use super::{HandoverGap, PeerBucket, PullState};
-use crate::peers::{PeerIdentity, PeerStatus, SharedPeerStatus};
+use crate::peers::{PeerIdentity, PeerStatus, PeerStore, SharedPeerStatus};
+use crate::tier_service::TierServiceConfig;
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const READ_BYTES: u32 = 1 << 20;
@@ -431,10 +433,9 @@ fn prefix() -> ObjectPrefix {
     manifest(Vec::new()).prefix
 }
 
-/// A bucket that this node reads as `reads_as`, holding one segment from
-/// offset 100 of the batches of `starts`, its `.index` naming each batch,
-/// and a manifest of it.
-fn bucket(starts: &[(u64, u32)], after_gap: bool, reads_as: u128) -> (PeerBucket, ManifestSegment) {
+/// A store that holds one segment of the batches of `starts`, its `.index`
+/// naming each batch, and a manifest of it.
+fn stored_segment(starts: &[(u64, u32)], after_gap: bool) -> (MemoryStore, ManifestSegment) {
     let store = MemoryStore::new();
     let layout = KeyLayout::new("iggy").unwrap();
     let bytes = log(starts);
@@ -486,6 +487,10 @@ fn bucket(starts: &[(u64, u32)], after_gap: bool, reads_as: u128) -> (PeerBucket
         manifest(vec![segment(0, start_offset - 1), stored]).encode(),
         UserMetadata::default(),
     );
+    (store, stored)
+}
+
+fn read_as(reads_as: u128) -> SharedPeerStatus {
     let status = SharedPeerStatus::default();
     status.set(PeerStatus {
         identity: PeerIdentity::Verified {
@@ -493,10 +498,17 @@ fn bucket(starts: &[(u64, u32)], after_gap: bool, reads_as: u128) -> (PeerBucket
         },
         ..PeerStatus::default()
     });
+    status
+}
+
+/// A bucket that this node reads as `reads_as`, holding what
+/// [`stored_segment`] stored.
+fn bucket(starts: &[(u64, u32)], after_gap: bool, reads_as: u128) -> (PeerBucket, ManifestSegment) {
+    let (store, stored) = stored_segment(starts, after_gap);
     let bucket = PeerBucket {
         objects: Rc::new(store),
-        layout,
-        status,
+        layout: KeyLayout::new("iggy").unwrap(),
+        status: read_as(reads_as),
     };
     (bucket, stored)
 }
@@ -559,6 +571,40 @@ fn given_a_segment_after_a_hole_when_its_object_marks_the_gap_should_take_it_and
             other => panic!("marked {marked}: {other:?}"),
         }
     }
+}
+
+/// The reads a pull gets from [`PeerStore::manifest_objects`], as the shard
+/// hands them out.
+#[compio::test]
+async fn given_a_segment_after_a_marked_gap_when_reading_through_the_peers_tier_service_should_take_it()
+ {
+    let (store, stored) = stored_segment(&[(150, 10)], true);
+    let layout = KeyLayout::new("iggy").unwrap();
+    let status = read_as(CLUSTER);
+    let peer = PeerStore::new(
+        "dc-b".to_owned(),
+        layout.clone(),
+        ReadOnlyStore::new(store),
+        Rc::new(IggyMessageBus::new(0)),
+        &TierServiceConfig::default(),
+        status.clone(),
+    );
+    let bucket = PeerBucket {
+        objects: peer.manifest_objects(),
+        layout,
+        status,
+    };
+    let read = SegmentRead {
+        after_gap: Some(100),
+        ..read_of(stored, 150, SegmentStart::Position(0))
+    };
+
+    let chunk = read_segment(bucket, CLUSTER, prefix(), read, 1 << 20)
+        .await
+        .expect("a read across the marked gap");
+
+    assert_eq!(chunk.batches.len(), 1);
+    assert_eq!(chunk.batches[0].first_offset(), 150);
 }
 
 #[test]

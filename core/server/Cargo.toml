@@ -17,7 +17,7 @@
 
 [package]
 name = "server"
-version = "0.10.1-edge.4"
+version = "0.10.1-edge.17"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -42,6 +42,7 @@ ahash = { workspace = true }
 arc-swap = { workspace = true }
 async-channel = { workspace = true }
 async_zip = { workspace = true }
+aws-lc-rs = { workspace = true }
 axum = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
@@ -79,7 +80,6 @@ partitions = { workspace = true }
 peer_link = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }
-ring = { workspace = true }
 rust-embed = { workspace = true, optional = true }
 rustls = { workspace = true }
 sd-notify = { workspace = true, optional = true }
@@ -97,6 +97,7 @@ tokio = { workspace = true }
 toml = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(not(target_env = "musl"))'.dependencies]
@@ -104,6 +105,9 @@ hwlocality = { workspace = true }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 hwlocality = { workspace = true, features = ["vendored"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iggy_ipc = { workspace = true }
 
 [build-dependencies]
 vergen-git2 = { workspace = true }
@@ -116,15 +120,13 @@ metadata = { workspace = true, features = ["simulator"] }
 # `extended` adds `MiMalloc::usable_size`, which the buffer test compares with
 # the journal charge. The resolver keeps it out of non-test targets.
 mimalloc = { workspace = true, features = ["extended"] }
+partitions = { workspace = true, features = ["test-fixtures"] }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 semver = { workspace = true }
-# Reconciler unit tests assert on `ShardMetrics` snapshots and
-# `IggyShard::parked_frame_count`, gated to test/simulator so they cannot grow
-# production callers. `shard`'s own `cfg(test)` is false when compiled as our
-# dependency, so the feature is how those accessors become visible. The resolver
-# keeps a dev-dependency's features out of non-test targets, so a production
-# build still links `shard` without `simulator`.
+# Reconciler tests need ShardMetrics snapshots and IggyShard::parked_frame_count.
+# A workspace build with --bin iggy-server can also enable this feature
+# through the simulator. The server still uses disk storage.
 shard = { workspace = true, features = ["simulator"] }
 syn = { workspace = true }
 tempfile = { workspace = true }

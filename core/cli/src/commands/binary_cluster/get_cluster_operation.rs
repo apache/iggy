@@ -143,24 +143,7 @@ impl CliCommand for GetClusterOperationCmd {
 }
 
 fn print_operation(operation: &ClusterOperation) {
-    if operation.activation.is_some() {
-        event!(target: PRINT_TARGET, Level::INFO,
-            "Operation {} ({}), {}, revision {}, request id {}",
-            operation.operation_id, operation.kind, operation.state, operation.revision, operation.request_id,
-        );
-    } else {
-        event!(target: PRINT_TARGET, Level::INFO,
-            "Operation {} ({}) of node {}: {}, blocked by: {}, revision: {}, expires at: {}, request id: {}",
-            operation.operation_id,
-            operation.kind,
-            operation.node_id,
-            operation.state,
-            operation.blocker,
-            operation.revision,
-            operation.expires_at,
-            operation.request_id
-        );
-    }
+    print_summary(operation);
     if let Some(placement) = &operation.placement {
         event!(target: PRINT_TARGET, Level::INFO,
             "Placement {}: operation revision {}, groups remaining {}, moves in flight {}, started {}, completed {}, abandoned {}, last progress op {}, blocked group {:?}, blocked node {:?}, awaiting voters {:?}, choices {:?}, cancellable {}",
@@ -214,6 +197,13 @@ fn print_operation(operation: &ClusterOperation) {
             metadata.cut_op,
             metadata.confirm_op
         );
+        if let Some(quorum) = &metadata.quorum {
+            event!(target: PRINT_TARGET, Level::INFO,
+                "Metadata target quorum requires {} live voters, missing voters {:?}",
+                quorum.required_voters,
+                quorum.missing_voters
+            );
+        }
     }
     if let Some(activation) = &operation.activation {
         event!(target: PRINT_TARGET, Level::INFO,
@@ -239,6 +229,57 @@ fn print_operation(operation: &ClusterOperation) {
                 "Waiting for {reason} from node {} disk {} for group {} incarnation {} at epoch {}",
                 blocker.node_id, blocker.storage_incarnation, blocker.namespace,
                 blocker.incarnation, blocker.configuration_epoch,
+            );
+        }
+    }
+}
+
+fn print_summary(operation: &ClusterOperation) {
+    if operation.activation.is_some() || operation.migration.is_some() {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Operation {} ({}), {}, revision {}, request id {}",
+            operation.operation_id, operation.kind, operation.state, operation.revision, operation.request_id,
+        );
+    } else {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Operation {} ({}) of node {}: {}, blocked by: {}, revision: {}, expires at: {}, request id: {}",
+            operation.operation_id,
+            operation.kind,
+            operation.node_id,
+            operation.state,
+            operation.blocker,
+            operation.revision,
+            operation.expires_at,
+            operation.request_id
+        );
+    }
+    if let Some(migration) = &operation.migration {
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Migration {}, generation {}, peer {}, phase {}, catalog revision {}",
+            migration.migration_id, migration.generation, migration.peer_cluster,
+            migration.phase, migration.catalog_revision
+        );
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Groups sealed {} of {}, unsealed {}, receipts {} of {}",
+            migration.groups_sealed, migration.groups_total, migration.groups_unsealed,
+            migration.receipts_present, migration.receipts_total
+        );
+        event!(target: PRINT_TARGET, Level::INFO,
+            "Manifest {}, target root {}, evidence {}",
+            migration.manifest, migration.target_root, migration.evidence
+        );
+        if let Some(decision) = migration.decision {
+            event!(target: PRINT_TARGET, Level::INFO,
+                "Decision {} at op {}, checksum {:032x}, digest {}",
+                if decision.grant { "grant" } else { "abort" },
+                decision.op, decision.checksum, decision.digest
+            );
+        }
+        if let Some(blocker) = migration.blocker {
+            event!(target: PRINT_TARGET, Level::INFO,
+                "Waiting for {:?} receipt from node {} on disk {}, group {}, incarnation {}, configuration epoch {}",
+                blocker.reason, blocker.node_id, blocker.storage_incarnation,
+                blocker.namespace, blocker.incarnation, blocker.configuration_epoch
             );
         }
     }

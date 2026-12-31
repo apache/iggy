@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{PipelineEntry, Sequencer, Status, VsrConsensus};
+use super::{LocalDvcSuffixTag, PipelineEntry, Sequencer, Status, VsrConsensus};
 use crate::{
     ConfigurationEpoch, DvcSuffix, HistoryCertificate, HistoryRecovery, Pipeline,
     RecordedConfiguration, VsrState,
@@ -257,15 +257,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Installing twice for one view overwrites: the shard refreshes before each
     /// handler, and a later suffix is at least as complete (repair only adds).
     pub fn set_local_dvc_suffix(&self, suffix: DvcSuffix) {
-        let (op, commit, mutations) = self.local_dvc_suffix_tag();
-        *self.local_dvc_suffix.borrow_mut() = Some((op, commit, mutations, suffix));
+        *self.local_dvc_suffix.borrow_mut() = Some((self.local_dvc_suffix_tag(), suffix));
     }
 
     /// Drop the cached suffix snapshot.
     ///
     /// For a change the journal counter cannot see: `start_pending_view` takes the
-    /// parked log the snapshot was stitched over, which alters the suffix while
-    /// every journal entry stays put.
+    /// parked log the snapshot was stitched over, and an adopted `StartView` can
+    /// replace the log at the same head and commit point. Both alter the suffix
+    /// while every journal entry stays put.
     pub fn invalidate_local_dvc_suffix(&self) {
         *self.local_dvc_suffix.borrow_mut() = None;
     }
@@ -285,30 +285,33 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .set(self.journal_mutations.get().wrapping_add(1));
     }
 
-    /// The `(op, commit, journal_mutations)` a snapshot must match to still
-    /// describe this log. `commit` is clamped to `op` exactly as the outgoing DVC
-    /// clamps it.
-    fn local_dvc_suffix_tag(&self) -> (u64, u64, u64) {
+    /// What a snapshot must match to still describe this log. `commit` is
+    /// clamped to `op` exactly as the outgoing DVC clamps it.
+    ///
+    /// `log_view` is the view whose log the snapshot describes, and it moves only
+    /// where a new log is installed. The claim a vote presents can change inside
+    /// one handler (`unprove_superseded_merge`) under a snapshot that
+    /// `note_uncertified_merge` already shaped for it, so it is no part of the tag.
+    fn local_dvc_suffix_tag(&self) -> LocalDvcSuffixTag {
         let op = self.sequencer.current_sequence();
-        (
+        LocalDvcSuffixTag {
             op,
-            self.commit_max.get().min(op),
-            self.journal_mutations.get(),
-        )
+            commit: self.commit_max.get().min(op),
+            journal_mutations: self.journal_mutations.get(),
+            log_view: self.log_view.get(),
+        }
     }
 
     /// This replica's suffix snapshot, or an empty one when none matches the log's
-    /// current head and commit point. Empty nacks nothing and offers no bodies,
-    /// but it does not abstain either. From a canonical sender it lets every
-    /// lower-`log_view` copy of an op count as a nack (`tally_op`), which can
-    /// truncate. So the shard refreshes the snapshot before every vote.
+    /// current head, commit point, journal and log view. Empty nacks nothing and
+    /// offers no bodies, but it does not abstain either. From a canonical sender
+    /// it lets every lower-`log_view` copy of an op count as a nack (`tally_op`),
+    /// which can truncate. So the shard refreshes the snapshot before every vote.
     #[must_use]
     pub fn local_dvc_suffix(&self) -> DvcSuffix {
         let tag = self.local_dvc_suffix_tag();
         match &*self.local_dvc_suffix.borrow() {
-            Some((op, commit, mutations, suffix)) if (*op, *commit, *mutations) == tag => {
-                suffix.clone()
-            }
+            Some((cached, suffix)) if *cached == tag => suffix.clone(),
             _ => DvcSuffix::empty(),
         }
     }
@@ -320,7 +323,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let tag = self.local_dvc_suffix_tag();
         !matches!(
             &*self.local_dvc_suffix.borrow(),
-            Some((op, commit, mutations, _)) if (*op, *commit, *mutations) == tag
+            Some((cached, _)) if *cached == tag
         )
     }
 
@@ -335,7 +338,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// the durable certificate still names.
     #[must_use]
     pub const fn needs_superblock_persist(&self) -> bool {
-        self.view.get() != self.view_durable.get()
+        self.configuration_epoch.get() != self.configuration_epoch_durable.get()
+            || self.view.get() != self.view_durable.get()
             || self.persisted_log_view() != self.log_view_durable.get()
             || self.history_certificate_needs_persist()
             || self.storage_recovering_needs_persist()
@@ -345,7 +349,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Only the metadata replica records its recovery: a partition copy is fenced
     /// again from its own files on every load, so the record would cost two
     /// superblock writes per restarted copy and change nothing.
-    pub(super) const fn storage_recovering_needs_persist(&self) -> bool {
+    #[must_use]
+    pub const fn storage_recovering_needs_persist(&self) -> bool {
         self.group == METADATA_GROUP
             && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }
@@ -370,6 +375,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.view.get(),
             self.log_view.get(),
         );
+        self.configuration_epoch_durable
+            .set(self.configuration_epoch.get());
         self.view_durable.set(view);
         self.log_view_durable.set(log_view);
     }

@@ -48,12 +48,11 @@ use crate::protocol::api::{
 use crate::protocol::bounds_guard::validate_create_topics_shape;
 use crate::protocol::handlers::topic_config::keys::{ConfigContext, topic_entries};
 use crate::protocol::handlers::topic_config::{
-    MAX_CONFIG_TOPICS, find_duplicate_names, log_compaction, log_retention_below_segment,
-    plan_create, topic_cap_message,
+    RequestedNames, log_compaction, log_retention_below_segment, plan_create, topic_cap_message,
 };
 use crate::protocol::handlers::{
-    another_controller, clamp_request_timeout, decode_guarded, encode_message,
-    handle_versioned_request, is_supported_version, may_manage_topics, respond_or_close,
+    clamp_request_timeout, decode_guarded, encode_message, handle_versioned_request, is_controller,
+    is_supported_version, log_undecoded_admin_request, may_manage_topics, respond_or_close,
     unsupported_version_response,
 };
 
@@ -102,43 +101,47 @@ pub async fn handle(
     }) {
         Ok(req) => req,
         Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, "Failed to decode CreateTopics request");
+            log_undecoded_admin_request(
+                "CreateTopics",
+                "one INVALID_REQUEST result for a topic with an empty name",
+                &error,
+            );
             return respond_or_close(
                 encode_error_response(api_version, ERROR_INVALID_REQUEST),
                 "CreateTopics",
             );
         }
     };
-    if another_controller(state, &connection.brokers) {
+    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
+    if !is_controller(state, &connection.brokers, deadline).await {
         return respond_or_close(
             encode_inner(api_version, &req.topics, ERROR_NOT_CONTROLLER),
             "CreateTopics",
         );
     }
 
-    if let Some(results) = authorize(principal, &req.topics) {
+    let names: RequestedNames = req.topics.iter().map(|topic| topic.name.as_str()).collect();
+
+    // Kafka's `ControllerApis.createTopics` order: a repeated name is answered before the
+    // authorization looks at the rest.
+    if let Some(results) = authorize(principal, &req.topics, &names.duplicates) {
         let resp = CreateTopicsResponse::default().with_topics(results);
         return respond_or_close(encode_message(&resp, api_version, 256), "CreateTopics");
     }
 
-    let topic_names: Vec<&str> = req.topics.iter().map(|topic| topic.name.as_str()).collect();
-    let duplicate_names = find_duplicate_names(topic_names.iter().copied());
-
-    let distinct_bridge_backed: HashSet<&str> = topic_names
-        .iter()
-        .copied()
-        .filter(|name| !duplicate_names.contains(name))
-        .collect();
-    if distinct_bridge_backed.len() > MAX_CONFIG_TOPICS {
+    // A repeated name counts once, as in the other admin APIs, so a request over the cap
+    // creates nothing even when the names it repeats are left out.
+    let cap = state.max_topics_per_admin_request;
+    if names.distinct > cap {
         tracing::warn!(
-            distinct_topics = distinct_bridge_backed.len(),
-            max = MAX_CONFIG_TOPICS,
-            "CreateTopics request addresses too many distinct topics; rejecting"
+            distinct_topics = names.distinct,
+            max = cap,
+            "CreateTopics request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         // A server-imposed limit, not a malformed request. INVALID_REQUEST would blame the
         // client for a request Kafka itself would accept.
-        let message = StrBytes::from(topic_cap_message("CreateTopics"));
+        let message = StrBytes::from(topic_cap_message("CreateTopics", cap));
         let results = req
             .topics
             .iter()
@@ -153,7 +156,6 @@ pub async fn handle(
         return respond_or_close(encode_message(&resp, api_version, 256), "CreateTopics");
     }
 
-    let deadline = Instant::now() + clamp_request_timeout(req.timeout_ms);
     let request = TopicsRequest {
         api_version,
         validate_only: req.validate_only,
@@ -164,7 +166,7 @@ pub async fn handle(
         bridge,
         &state.partition_growth,
         &req.topics,
-        &duplicate_names,
+        &names.duplicates,
         &request,
         deadline,
     )
@@ -202,12 +204,7 @@ async fn create_all_topics(
     let mut deadline_exceeded = false;
     for topic in topics {
         if duplicate_names.contains(topic.name.as_str()) {
-            results.push(
-                CreatableTopicResult::default()
-                    .with_name(topic.name.clone())
-                    .with_error_code(ERROR_INVALID_REQUEST)
-                    .with_error_message(None),
-            );
+            results.push(duplicate_result(topic));
             continue;
         }
         if deadline_exceeded || Instant::now() >= deadline {
@@ -572,7 +569,6 @@ fn bridge_error_result(
         other @ (BridgeError::InvalidConfig(_)
         | BridgeError::Iggy(_)
         | BridgeError::Timeout
-        | BridgeError::SendLost(_)
         | BridgeError::PartitionOutOfRange { .. }
         | BridgeError::PartitionLoading { .. }
         | BridgeError::PartitionCountMismatch { .. }
@@ -691,9 +687,12 @@ fn assignment_replicas_are_valid(assignments: &[CreatableReplicaAssignment], nod
 /// or when its permissions could not be read. `None` means SASL is off, which this gateway
 /// treats as no principal to enforce against - the same choice `DeleteTopics` and
 /// `AlterConfigs` make when authentication itself is not configured.
+///
+/// A name in `duplicate_names` gets `INVALID_REQUEST`, as for a principal that is allowed to.
 fn authorize(
     principal: Option<&AuthenticatedPrincipal>,
     topics: &[CreatableTopic],
+    duplicate_names: &HashSet<&str>,
 ) -> Option<Vec<CreatableTopicResult>> {
     if may_manage_topics(principal, "CreateTopics") {
         return None;
@@ -704,6 +703,9 @@ fn authorize(
         topics
             .iter()
             .map(|topic| {
+                if duplicate_names.contains(topic.name.as_str()) {
+                    return duplicate_result(topic);
+                }
                 CreatableTopicResult::default()
                     .with_name(topic.name.clone())
                     .with_error_code(ERROR_TOPIC_AUTHORIZATION_FAILED)
@@ -711,6 +713,14 @@ fn authorize(
             })
             .collect(),
     )
+}
+
+/// The answer to each occurrence of a topic name that the request repeats.
+fn duplicate_result(topic: &CreatableTopic) -> CreatableTopicResult {
+    CreatableTopicResult::default()
+        .with_name(topic.name.clone())
+        .with_error_code(ERROR_INVALID_REQUEST)
+        .with_error_message(None)
 }
 
 /// Well-formed `CreateTopics` response with a single placeholder topic.
@@ -1085,15 +1095,15 @@ mod tests {
     }
 
     #[test]
-    fn find_duplicate_names_finds_a_name_repeated_across_two_requested_topics() {
+    fn requested_names_count_a_name_repeated_across_two_requested_topics_once() {
         let topics = [creatable_topic(1, 1), creatable_topic(1, 1)];
-        let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
-        let duplicates = find_duplicate_names(names);
-        assert_eq!(duplicates, HashSet::from(["orders"]));
+        let names: RequestedNames = topics.iter().map(|topic| topic.name.as_str()).collect();
+        assert_eq!(names.distinct, 1);
+        assert_eq!(names.duplicates, HashSet::from(["orders"]));
     }
 
     #[test]
-    fn find_duplicate_names_is_empty_when_every_name_is_unique() {
+    fn requested_names_hold_no_duplicate_when_every_name_is_unique() {
         let topics = [
             creatable_topic(1, 1),
             CreatableTopic::default()
@@ -1101,20 +1111,21 @@ mod tests {
                 .with_num_partitions(1)
                 .with_replication_factor(1),
         ];
-        let names: Vec<&str> = topics.iter().map(|topic| topic.name.as_str()).collect();
-        assert!(find_duplicate_names(names).is_empty());
+        let names: RequestedNames = topics.iter().map(|topic| topic.name.as_str()).collect();
+        assert_eq!(names.distinct, 2);
+        assert!(names.duplicates.is_empty());
     }
 
     #[test]
     fn no_principal_is_not_gated() {
-        assert!(authorize(None, &[creatable_topic(1, 1)]).is_none());
+        assert!(authorize(None, &[creatable_topic(1, 1)], &HashSet::new()).is_none());
     }
 
     #[test]
     fn a_principal_with_manage_topics_is_allowed() {
         let mut principal = AuthenticatedPrincipal::anonymous();
         principal.permissions.manage_topics = true;
-        assert!(authorize(Some(&principal), &[creatable_topic(1, 1)]).is_none());
+        assert!(authorize(Some(&principal), &[creatable_topic(1, 1)], &HashSet::new()).is_none());
     }
 
     #[test]
@@ -1126,6 +1137,7 @@ mod tests {
                 CreatableTopic::default().with_name(topic_name("orders")),
                 CreatableTopic::default().with_name(topic_name("payments")),
             ],
+            &HashSet::new(),
         )
         .expect("denied");
         assert_eq!(results.len(), 2);
@@ -1142,7 +1154,8 @@ mod tests {
     fn a_principal_whose_permissions_were_never_read_is_denied() {
         let mut principal = AuthenticatedPrincipal::anonymous();
         principal.permissions_known = false;
-        let results = authorize(Some(&principal), &[creatable_topic(1, 1)]).expect("denied");
+        let results =
+            authorize(Some(&principal), &[creatable_topic(1, 1)], &HashSet::new()).expect("denied");
         assert_eq!(results[0].error_code, ERROR_TOPIC_AUTHORIZATION_FAILED);
         assert_eq!(
             results[0].error_message.as_deref(),

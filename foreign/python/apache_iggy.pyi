@@ -36,6 +36,38 @@ __all__ = [
     "Checkpoint",
     "ClientInfo",
     "ClientInfoDetails",
+    "ClusterActivationBlocker",
+    "ClusterActivationBlockerReason",
+    "ClusterActivationStatus",
+    "ClusterCommittedRole",
+    "ClusterGroupActivation",
+    "ClusterGroupMovePhase",
+    "ClusterGroupMovement",
+    "ClusterGroupProgress",
+    "ClusterIdentity",
+    "ClusterMember",
+    "ClusterMemberIntent",
+    "ClusterMembers",
+    "ClusterMetadata",
+    "ClusterMetadataTransition",
+    "ClusterMutation",
+    "ClusterNode",
+    "ClusterNodeEndpoint",
+    "ClusterNodeRole",
+    "ClusterNodeStatus",
+    "ClusterNodeStop",
+    "ClusterObservation",
+    "ClusterObserverRole",
+    "ClusterOperation",
+    "ClusterOperationBlocker",
+    "ClusterOperationChoice",
+    "ClusterOperationKind",
+    "ClusterOperationSelector",
+    "ClusterOperationState",
+    "ClusterPlacementPhase",
+    "ClusterPlacementStatus",
+    "ClusterReachability",
+    "ClusterStoreBlocker",
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
@@ -49,6 +81,10 @@ __all__ = [
     "ConsumerOffsetInfo",
     "DirectProducerConfig",
     "GeoMode",
+    "GeoOrigin",
+    "GeoReadError",
+    "GeoReceivedMessage",
+    "GeoSources",
     "GlobalPermissions",
     "HeaderKey",
     "HeaderValue",
@@ -58,8 +94,12 @@ __all__ = [
     "IggyConsumer",
     "IggyError",
     "IggyExpiry",
+    "IggyGeoConsumer",
     "IggyProducer",
+    "JoinGrantSecret",
+    "JoinGrantVerifier",
     "MaxTopicSize",
+    "MemberObservation",
     "MetadataChangeCursor",
     "MetadataChangeGroup",
     "MetadataChangeKind",
@@ -105,6 +145,7 @@ __all__ = [
     "PartitionContext",
     "PartitionReader",
     "PartitionResizePolicy",
+    "PartitionStoreBlocker",
     "Partitioning",
     "PartitionsPage",
     "PendingOperationError",
@@ -140,6 +181,7 @@ __all__ = [
     "TopicPermissions",
     "TopicType",
     "TopicsPage",
+    "TransportEndpoints",
     "UserHeaders",
     "UserInfo",
     "UserInfoDetails",
@@ -150,6 +192,7 @@ __all__ = [
     "WebSocketFramingConfig",
     "WebSocketReconnectionConfig",
     "encryption_key_fingerprint",
+    "generate_cluster_request_id",
 ]
 
 @typing.final
@@ -283,13 +326,13 @@ class BackgroundProducerConfig:
     def max_in_flight(self) -> builtins.int:
         r"""
         Maximum number of requests written concurrently across all workers.
-        A value of zero uses the runtime's maximum semaphore permit count.
+        A value of zero, the default, uses the runtime's maximum semaphore permit count.
         """
     @property
     def sharding(self) -> ProducerSharding:
         r"""
         Strategy used to assign each send to a worker shard.
-        Ordered sharding preserves per-destination dispatch order, while balanced
+        Ordered sharding preserves the dispatch order of each partition, while balanced
         sharding distributes sends round-robin and may reorder them.
         """
     def __new__(
@@ -301,7 +344,7 @@ class BackgroundProducerConfig:
         batch_length: builtins.int = 1000,
         max_buffer_size: builtins.int = 33554432,
         failure_mode: BackpressureMode = ...,
-        max_in_flight: builtins.int = 1,
+        max_in_flight: builtins.int = 0,
         sharding: ProducerSharding = ...,
     ) -> BackgroundProducerConfig:
         r"""
@@ -397,8 +440,11 @@ class Checkpoint:
 
     Get it from `ReceiveMessage.checkpoint()` or `PolledMessages.checkpoint()`, and commit it
     with `PartitionReader.commit()` or `IggyConsumer.commit()`. A commit after the partition was
-    deleted and created again, or after its consumer group owner changed, is refused instead of
-    landing on the new partition.
+    deleted and created again is refused instead of landing on the new partition. If the consumer
+    group owner changed while the partition stayed assigned, the reader or consumer checks the
+    server's stored offset against its own progress and retries under the installed owner only
+    when the offset is consistent; conflicting progress ends the assignment and fails with
+    `ConsumerGroupPartitionNotOwned` (5009).
     """
     @property
     def partition_id(self) -> builtins.int:
@@ -497,6 +543,1110 @@ class ClientInfoDetails:
         `__eq__`, so `==` between groups from two reads is `False`. Compare
         their ids instead.
         """
+
+@typing.final
+class ClusterActivationBlocker:
+    r"""
+    Participant and group that release activation is waiting on.
+    """
+    @property
+    def reason(self) -> ClusterActivationBlockerReason:
+        r"""
+        Evidence still required from this participant.
+        """
+    @property
+    def namespace(self) -> builtins.int:
+        r"""
+        Namespace of the group awaiting evidence.
+        """
+    @property
+    def incarnation(self) -> builtins.int:
+        r"""
+        Incarnation of the group in the frozen inventory.
+        """
+    @property
+    def configuration_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch captured for the group.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Slot of the participant whose evidence is missing.
+        """
+    @property
+    def storage_incarnation(self) -> builtins.str:
+        r"""
+        Disk bound to that participant as 32 lowercase hex characters.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterActivationBlockerReason:
+    r"""
+    Evidence still required from a participant for release activation.
+    """
+
+    Readiness: typing.ClassVar[ClusterActivationBlockerReason]
+    r"""
+    Participant has not confirmed readiness yet.
+    """
+    DurableCrossing: typing.ClassVar[ClusterActivationBlockerReason]
+    r"""
+    Participant has not reported a durable barrier crossing yet.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterActivationStatus:
+    r"""
+    Progress and history capacity for a release activation operation.
+    """
+    @property
+    def source_level(self) -> builtins.int:
+        r"""
+        Release level at the start of the operation.
+        """
+    @property
+    def target_level(self) -> builtins.int:
+        r"""
+        Release level the operation will publish.
+        """
+    @property
+    def groups_total(self) -> builtins.int:
+        r"""
+        Total groups in the frozen inventory.
+        """
+    @property
+    def groups_crossed(self) -> builtins.int:
+        r"""
+        Groups where every participant has crossed the barrier.
+        """
+    @property
+    def used_entries(self) -> builtins.int:
+        r"""
+        Activation history entries already occupied.
+        """
+    @property
+    def reserved_entries(self) -> builtins.int:
+        r"""
+        Entries reserved for outstanding activation work.
+        """
+    @property
+    def remaining_entries(self) -> builtins.int:
+        r"""
+        History entries still available.
+        """
+    @property
+    def used_bytes(self) -> builtins.int:
+        r"""
+        Upper bound on bytes occupied by activation history.
+        """
+    @property
+    def reserved_bytes(self) -> builtins.int:
+        r"""
+        Upper bound on bytes reserved for outstanding work.
+        """
+    @property
+    def remaining_bytes(self) -> builtins.int:
+        r"""
+        Available history capacity in bytes.
+        """
+    @property
+    def blocker(self) -> ClusterActivationBlocker | None:
+        r"""
+        Outstanding participant blocker, if any.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterCommittedRole:
+    r"""
+    Committed metadata group membership of a cluster node. `str()` returns `"none"`, `"voter"`, or `"learner"`.
+    """
+
+    None_: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Not a committed member. `str()` returns `"none"`.
+    """
+    Voter: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Committed as a voter.
+    """
+    Learner: typing.ClassVar[ClusterCommittedRole]
+    r"""
+    Committed as a learner.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupActivation:
+    r"""
+    Durable release activation progress for one frozen partition group.
+    """
+    @property
+    def barrier_op(self) -> builtins.int:
+        r"""
+        Group barrier op, or 0 until a barrier is recorded.
+        """
+    @property
+    def crossed(self) -> builtins.bool:
+        r"""
+        Whether every frozen participant has crossed the barrier.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupMovePhase:
+    r"""
+    Phase of one group move or metadata voter transition.
+    """
+
+    Planned: typing.ClassVar[ClusterGroupMovePhase]
+    Staging: typing.ClassVar[ClusterGroupMovePhase]
+    CutCommitted: typing.ClassVar[ClusterGroupMovePhase]
+    Confirmed: typing.ClassVar[ClusterGroupMovePhase]
+    Completed: typing.ClassVar[ClusterGroupMovePhase]
+    Abandoned: typing.ClassVar[ClusterGroupMovePhase]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupMovement:
+    r"""
+    Move state of one partition group.
+    """
+    @property
+    def phase(self) -> ClusterGroupMovePhase:
+        r"""
+        Step the move is on.
+        """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Move operation id, or 0 before the move starts.
+        """
+    @property
+    def target_epoch(self) -> builtins.int:
+        r"""
+        Target configuration epoch, or 0 before the move starts.
+        """
+    @property
+    def primary_node(self) -> builtins.int | None:
+        r"""
+        Target node slot that leads first, or `None` before the move starts.
+        """
+    @property
+    def cut_op(self) -> builtins.int:
+        r"""
+        Last op of the source configuration, 0 before cut commits.
+        """
+    @property
+    def confirm_op(self) -> builtins.int:
+        r"""
+        First op of the target configuration, 0 before confirmation.
+        """
+    @property
+    def witnesses_needed(self) -> builtins.int:
+        r"""
+        Target witnesses required for the next step.
+        """
+    @property
+    def store_blocker(self) -> ClusterStoreBlocker | None:
+        r"""
+        Store check blocker holding the move back, if any.
+        """
+    @property
+    def target_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Target node slots in ascending order.
+        """
+    @property
+    def witnesses_present(self) -> builtins.list[builtins.int]:
+        r"""
+        Target nodes that acknowledged or were waived.
+        """
+    @property
+    def missing_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Target nodes still missing for the next step.
+        """
+    @property
+    def released_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Source-only nodes that released their copy.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterGroupProgress:
+    r"""
+    Progress of one partition group within a `ClusterOperation`.
+    """
+    @property
+    def namespace(self) -> builtins.int:
+        r"""
+        Packed stream, topic and partition key of the group.
+        """
+    @property
+    def created_revision(self) -> builtins.int:
+        r"""
+        Metadata creation revision of the partition.
+        """
+    @property
+    def view(self) -> builtins.int:
+        r"""
+        View led by the reporting partition primary.
+        """
+    @property
+    def commit(self) -> builtins.int:
+        r"""
+        Commit op reported by the partition primary.
+        """
+    @property
+    def age(self) -> builtins.int:
+        r"""
+        Report age in microseconds.
+        """
+    @property
+    def stale(self) -> builtins.bool:
+        r"""
+        Whether the report is past the metadata primary's stale cutoff.
+        """
+    @property
+    def movement(self) -> ClusterGroupMovement | None:
+        r"""
+        Group movement state, if any.
+        """
+    @property
+    def activation(self) -> ClusterGroupActivation | None:
+        r"""
+        Release activation barrier progress, if the group is in the activation inventory.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterIdentity:
+    r"""
+    Stable cluster identity returned by `IggyClient.get_cluster_identity`.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Configured `cluster.name` of the answering node.
+        """
+    @property
+    def geo_origin(self) -> builtins.str | None:
+        r"""
+        Configured `geo.origin` of the answering node, or `None` when unset.
+        """
+    @property
+    def cluster_uid(self) -> builtins.str | None:
+        r"""
+        Cluster uid as 32 lowercase hex characters, or `None` before op 1 commits.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMember:
+    r"""
+    One member in a `ClusterMembers` page.
+    """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Node slot in `0..32`.
+        """
+    @property
+    def endpoint(self) -> ClusterNodeEndpoint:
+        r"""
+        Network addresses of the node.
+        """
+    @property
+    def rack(self) -> builtins.str | None:
+        r"""
+        Rack name of the node, or `None`.
+        """
+    @property
+    def intent(self) -> ClusterMemberIntent:
+        r"""
+        Intended metadata group membership.
+        """
+    @property
+    def committed_role(self) -> ClusterCommittedRole:
+        r"""
+        Committed metadata group membership.
+        """
+    @property
+    def storage_incarnation(self) -> builtins.str:
+        r"""
+        Bound disk incarnation as 32 lowercase hex characters (`00...00` when unbound).
+        """
+    @property
+    def observation(self) -> MemberObservation:
+        r"""
+        What the observer saw of this node.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMemberIntent:
+    r"""
+    Intended metadata group membership of a cluster node.
+    """
+
+    Voter: typing.ClassVar[ClusterMemberIntent]
+    r"""
+    Voting member of the metadata group.
+    """
+    Learner: typing.ClassVar[ClusterMemberIntent]
+    r"""
+    Nonvoting learner of the metadata group.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMembers:
+    r"""
+    One page of cluster members returned by `IggyClient.get_cluster_members_page`.
+    """
+    @property
+    def cluster_id(self) -> builtins.str:
+        r"""
+        Cluster id as 32 lowercase hex characters, used as the domain for join grant verifiers.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Membership revision to pass as `expected_revision` in subsequent mutations.
+        """
+    @property
+    def observation(self) -> ClusterObservation:
+        r"""
+        Observation metadata for this read.
+        """
+    @property
+    def active_operation(self) -> builtins.int | None:
+        r"""
+        Active cluster operation id, if any.
+        """
+    @property
+    def members(self) -> builtins.list[ClusterMember]:
+        r"""
+        Members on this page, in node id order.
+        """
+    @property
+    def next(self) -> builtins.str | None:
+        r"""
+        Cursor for the next page, or `None` on the last page.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMetadata:
+    r"""
+    Metadata of all nodes in the cluster, as `IggyClient.get_cluster_metadata` returns it.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Name of the cluster.
+        """
+    @property
+    def nodes(self) -> builtins.list[ClusterNode]:
+        r"""
+        Nodes in the cluster with their client transport endpoints.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMetadataTransition:
+    r"""
+    Progress of a metadata voter transition.
+    """
+    @property
+    def phase(self) -> ClusterGroupMovePhase:
+        r"""
+        Staging, cut committed, or confirmed phase.
+        """
+    @property
+    def target_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch installed by the transition.
+        """
+    @property
+    def primary_node(self) -> builtins.int:
+        r"""
+        Target voter leading the new configuration first.
+        """
+    @property
+    def cut_op(self) -> builtins.int:
+        r"""
+        Last op of the source configuration, 0 before cut commits.
+        """
+    @property
+    def confirm_op(self) -> builtins.int:
+        r"""
+        First op of the target configuration, 0 before confirmation.
+        """
+    @property
+    def source_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Voters before the transition, in ascending order.
+        """
+    @property
+    def target_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Voters after the transition, in ascending order.
+        """
+    @property
+    def staged_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Promoted nodes that stored authorization.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterMutation:
+    r"""
+    Result of a committed cluster scaling mutation.
+    """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Operation id started or referenced by the mutation.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Membership revision after the mutation.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Node slot of the operation.
+        """
+    @property
+    def existing(self) -> builtins.bool:
+        r"""
+        `True` when this was an idempotent retry of an already-applied request.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNode:
+    r"""
+    One node of `ClusterMetadata`: its replica id, client address, endpoints, role and health.
+    """
+    @property
+    def replica_id(self) -> builtins.int:
+        r"""
+        Configured VSR replica id of the node.
+        """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Node name.
+        """
+    @property
+    def ip(self) -> builtins.str:
+        r"""
+        Host that clients connect to.
+        """
+    @property
+    def endpoints(self) -> TransportEndpoints:
+        r"""
+        Client transport ports.
+        """
+    @property
+    def role(self) -> ClusterNodeRole:
+        r"""
+        Leader or follower role.
+        """
+    @property
+    def status(self) -> ClusterNodeStatus:
+        r"""
+        Reported node health.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeEndpoint:
+    r"""
+    Addresses of a cluster node. A port of 0 is not served.
+    """
+    @property
+    def name(self) -> builtins.str:
+        r"""
+        Node name, 1 to 255 bytes.
+        """
+    @property
+    def ip(self) -> builtins.str:
+        r"""
+        Replica address as an IP literal or DNS name.
+        """
+    @property
+    def tcp(self) -> builtins.int:
+        r"""
+        TCP client port.
+        """
+    @property
+    def quic(self) -> builtins.int:
+        r"""
+        QUIC client port.
+        """
+    @property
+    def http(self) -> builtins.int:
+        r"""
+        HTTP client port.
+        """
+    @property
+    def websocket(self) -> builtins.int:
+        r"""
+        WebSocket client port.
+        """
+    @property
+    def replica(self) -> builtins.int:
+        r"""
+        Replica plane port.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        name: builtins.str,
+        ip: builtins.str,
+        tcp: builtins.int = 0,
+        quic: builtins.int = 0,
+        http: builtins.int = 0,
+        websocket: builtins.int = 0,
+        replica: builtins.int = 0,
+    ) -> ClusterNodeEndpoint: ...
+    def replica_endpoint(self) -> builtins.str | None:
+        r"""
+        Canonical `ip:replica` socket address, or `None` if `ip` is not a literal IP or `replica` is 0.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeRole:
+    r"""
+    Role of a node in cluster metadata. `str()` returns the lowercase wire name.
+    """
+
+    Leader: typing.ClassVar[ClusterNodeRole]
+    r"""
+    Primary leader node.
+    """
+    Follower: typing.ClassVar[ClusterNodeRole]
+    r"""
+    Secondary follower node.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterNodeStatus:
+    r"""
+    Health status of a node in cluster metadata. `str()` returns the lowercase wire name.
+    """
+
+    Healthy: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is healthy and responsive.
+    """
+    Starting: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is starting up.
+    """
+    Stopping: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is shutting down.
+    """
+    Unreachable: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is unreachable.
+    """
+    Maintenance: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node is in maintenance mode.
+    """
+    Unknown: typing.ClassVar[ClusterNodeStatus]
+    r"""
+    Node status is unknown.
+    """
+    def __str__(self) -> builtins.str: ...
+
+class ClusterNodeStop:
+    r"""
+    Whether a node may stop: durable `Removed` or live `Assessed`.
+    """
+    @property
+    def kind(self) -> builtins.str:
+        r"""
+        Discriminator tag: `"removed"` or `"assessed"`.
+        """
+    @typing.final
+    class Removed(ClusterNodeStop):
+        r"""
+        The node left every group; its disk incarnation is released.
+        """
+
+        __match_args__ = (
+            "node_id",
+            "incarnation",
+            "decided_op",
+        )
+        @property
+        def node_id(self) -> builtins.int: ...
+        @property
+        def incarnation(self) -> builtins.str: ...
+        @property
+        def decided_op(self) -> builtins.int: ...
+        def __new__(
+            cls,
+            node_id: builtins.int,
+            incarnation: builtins.str,
+            decided_op: builtins.int,
+        ) -> ClusterNodeStop.Removed: ...
+
+    @typing.final
+    class Assessed(ClusterNodeStop):
+        r"""
+        Live maintenance assessment valid only for the read's observation.
+        """
+
+        __match_args__ = (
+            "node_id",
+            "safe",
+            "primaries",
+            "revision",
+        )
+        @property
+        def node_id(self) -> builtins.int: ...
+        @property
+        def safe(self) -> builtins.bool: ...
+        @property
+        def primaries(self) -> builtins.int: ...
+        @property
+        def revision(self) -> builtins.int: ...
+        def __new__(
+            cls,
+            node_id: builtins.int,
+            safe: builtins.bool,
+            primaries: builtins.int,
+            revision: builtins.int,
+        ) -> ClusterNodeStop.Assessed: ...
+
+@typing.final
+class ClusterObservation:
+    r"""
+    Who made the observations of a read, in which view, and when.
+    """
+    @property
+    def observer(self) -> builtins.int:
+        r"""
+        Node slot of the observer.
+        """
+    @property
+    def observer_role(self) -> ClusterObserverRole:
+        r"""
+        Metadata role of the observer.
+        """
+    @property
+    def metadata_view(self) -> builtins.int:
+        r"""
+        Metadata view in which the observations were made.
+        """
+    @property
+    def configuration_epoch(self) -> builtins.int:
+        r"""
+        Configuration epoch of the metadata group known to the observer.
+        """
+    @property
+    def served_at(self) -> builtins.int:
+        r"""
+        Observer wall-clock time in Unix microseconds, for display only.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterObserverRole:
+    r"""
+    Metadata role of the node that produced a cluster observation.
+    """
+
+    Unknown: typing.ClassVar[ClusterObserverRole]
+    r"""
+    The observer reports no metadata role.
+    """
+    Primary: typing.ClassVar[ClusterObserverRole]
+    r"""
+    The metadata primary, the only observer with fresh peer evidence.
+    """
+    Backup: typing.ClassVar[ClusterObserverRole]
+    r"""
+    A metadata backup.
+    """
+    Learner: typing.ClassVar[ClusterObserverRole]
+    r"""
+    A metadata learner.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperation:
+    r"""
+    One cluster operation with its durable record, observation, and one page of group progress.
+    """
+    @property
+    def operation_id(self) -> builtins.int:
+        r"""
+        Numeric operation id.
+        """
+    @property
+    def request_id(self) -> builtins.str:
+        r"""
+        Request id as 32 lowercase hex characters.
+        """
+    @property
+    def kind(self) -> ClusterOperationKind:
+        r"""
+        Operation kind.
+        """
+    @property
+    def state(self) -> ClusterOperationState:
+        r"""
+        Operation lifecycle state.
+        """
+    @property
+    def revision(self) -> builtins.int:
+        r"""
+        Current membership revision.
+        """
+    @property
+    def node_id(self) -> builtins.int:
+        r"""
+        Primary or subject node slot of the operation.
+        """
+    @property
+    def created_at(self) -> builtins.int:
+        r"""
+        Prepare timestamp of the starting commit in Unix microseconds.
+        """
+    @property
+    def expires_at(self) -> builtins.int:
+        r"""
+        Admission grant expiry in Unix microseconds, or 0 for non-admission operations.
+        """
+    @property
+    def updated_op(self) -> builtins.int:
+        r"""
+        Metadata op of the operation's last change.
+        """
+    @property
+    def bound_incarnation(self) -> builtins.str:
+        r"""
+        Disk bound by the operation as 32 lowercase hex characters (`00...00` until bound).
+        """
+    @property
+    def blocker(self) -> ClusterOperationBlocker:
+        r"""
+        First condition blocking the operation.
+        """
+    @property
+    def observation(self) -> ClusterObservation:
+        r"""
+        Observation metadata for this read.
+        """
+    @property
+    def placement(self) -> ClusterPlacementStatus | None:
+        r"""
+        Placement status for evacuation, redistribution, replacement, or maintenance operations.
+        """
+    @property
+    def metadata(self) -> ClusterMetadataTransition | None:
+        r"""
+        Metadata voter transition status for metadata membership operations.
+        """
+    @property
+    def activation(self) -> ClusterActivationStatus | None:
+        r"""
+        Release activation progress for release activation operations.
+        """
+    @property
+    def groups(self) -> builtins.list[ClusterGroupProgress]:
+        r"""
+        One page of partition group progress in ascending namespace order.
+        """
+    @property
+    def next(self) -> builtins.str | None:
+        r"""
+        Cursor for the next page of groups, or `None` on the last page.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationBlocker:
+    r"""
+    First condition a cluster operation is waiting on. `str()` returns the `snake_case` wire name.
+    """
+
+    None_: typing.ClassVar[ClusterOperationBlocker]
+    r"""
+    Nothing blocks the operation. `str()` returns `"none"`.
+    """
+    AwaitingJoiner: typing.ClassVar[ClusterOperationBlocker]
+    Expired: typing.ClassVar[ClusterOperationBlocker]
+    NoEligibleDestination: typing.ClassVar[ClusterOperationBlocker]
+    FailureBudget: typing.ClassVar[ClusterOperationBlocker]
+    GroupBusy: typing.ClassVar[ClusterOperationBlocker]
+    AwaitingMetadataMembership: typing.ClassVar[ClusterOperationBlocker]
+    AwaitingMoves: typing.ClassVar[ClusterOperationBlocker]
+    StorageUnknown: typing.ClassVar[ClusterOperationBlocker]
+    HistoryFull: typing.ClassVar[ClusterOperationBlocker]
+    PrimaryDuties: typing.ClassVar[ClusterOperationBlocker]
+    UnavailableVoter: typing.ClassVar[ClusterOperationBlocker]
+    RackLoss: typing.ClassVar[ClusterOperationBlocker]
+    UniqueRepairSource: typing.ClassVar[ClusterOperationBlocker]
+    StoreDuty: typing.ClassVar[ClusterOperationBlocker]
+    ConfigurationEpochExhausted: typing.ClassVar[ClusterOperationBlocker]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationChoice:
+    r"""
+    Action available to an operator for a blocked placement operation.
+    """
+
+    Cancel: typing.ClassVar[ClusterOperationChoice]
+    Wait: typing.ClassVar[ClusterOperationChoice]
+    AddNode: typing.ClassVar[ClusterOperationChoice]
+    RestoreNode: typing.ClassVar[ClusterOperationChoice]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterOperationKind:
+    r"""
+    What a cluster operation does.
+    """
+
+    Admission: typing.ClassVar[ClusterOperationKind]
+    PartitionMove: typing.ClassVar[ClusterOperationKind]
+    Evacuation: typing.ClassVar[ClusterOperationKind]
+    Redistribution: typing.ClassVar[ClusterOperationKind]
+    Replacement: typing.ClassVar[ClusterOperationKind]
+    Maintenance: typing.ClassVar[ClusterOperationKind]
+    MetadataMembership: typing.ClassVar[ClusterOperationKind]
+    ReleaseActivation: typing.ClassVar[ClusterOperationKind]
+    Unknown: typing.ClassVar[ClusterOperationKind]
+    r"""
+    A kind this SDK does not model, such as a migration export or import.
+    """
+    def __str__(self) -> builtins.str: ...
+
+class ClusterOperationSelector:
+    r"""
+    Selector for `IggyClient.get_cluster_operation`.
+    """
+    @typing.final
+    class Active(ClusterOperationSelector):
+        r"""
+        The currently active operation.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> ClusterOperationSelector.Active: ...
+        def __len__(self) -> builtins.int: ...
+        def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+    @typing.final
+    class Operation(ClusterOperationSelector):
+        r"""
+        The operation with this numeric id.
+        """
+
+        __match_args__ = ("operation_id",)
+        @property
+        def operation_id(self) -> builtins.int: ...
+        def __new__(
+            cls, operation_id: builtins.int
+        ) -> ClusterOperationSelector.Operation: ...
+
+    @typing.final
+    class Request(ClusterOperationSelector):
+        r"""
+        The operation started by this 32-hex-character request id.
+        """
+
+        __match_args__ = ("request_id",)
+        @property
+        def request_id(self) -> builtins.str: ...
+        def __new__(
+            cls, request_id: builtins.str
+        ) -> ClusterOperationSelector.Request: ...
+
+    ...
+
+@typing.final
+class ClusterOperationState:
+    r"""
+    Lifecycle state of a cluster operation.
+    """
+
+    Pending: typing.ClassVar[ClusterOperationState]
+    Bound: typing.ClassVar[ClusterOperationState]
+    Cancelled: typing.ClassVar[ClusterOperationState]
+    Expired: typing.ClassVar[ClusterOperationState]
+    InProgress: typing.ClassVar[ClusterOperationState]
+    Completed: typing.ClassVar[ClusterOperationState]
+    Abandoned: typing.ClassVar[ClusterOperationState]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterPlacementPhase:
+    r"""
+    Current step of a placement operation.
+    """
+
+    AwaitingMetadataMembership: typing.ClassVar[ClusterPlacementPhase]
+    Moving: typing.ClassVar[ClusterPlacementPhase]
+    Completed: typing.ClassVar[ClusterPlacementPhase]
+    Cancelled: typing.ClassVar[ClusterPlacementPhase]
+    Maintaining: typing.ClassVar[ClusterPlacementPhase]
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterPlacementStatus:
+    r"""
+    Status of an evacuation, redistribution, replacement, or maintenance operation.
+    """
+    @property
+    def phase(self) -> ClusterPlacementPhase:
+        r"""
+        Current placement phase.
+        """
+    @property
+    def operation_revision(self) -> builtins.int:
+        r"""
+        Metadata op of the record's last change.
+        """
+    @property
+    def groups_remaining(self) -> builtins.int:
+        r"""
+        Groups still holding a copy to move.
+        """
+    @property
+    def moves_in_flight(self) -> builtins.int:
+        r"""
+        Moves currently in flight.
+        """
+    @property
+    def moves_started(self) -> builtins.int:
+        r"""
+        Total moves started.
+        """
+    @property
+    def moves_completed(self) -> builtins.int:
+        r"""
+        Started moves that completed.
+        """
+    @property
+    def moves_abandoned(self) -> builtins.int:
+        r"""
+        Started moves abandoned because their partition was deleted.
+        """
+    @property
+    def last_progress_op(self) -> builtins.int:
+        r"""
+        Metadata op of the last progress step.
+        """
+    @property
+    def blocked_group(self) -> builtins.int | None:
+        r"""
+        Namespace of the blocked group, if any.
+        """
+    @property
+    def blocked_node(self) -> builtins.int | None:
+        r"""
+        Node slot named by the blocker, if any.
+        """
+    @property
+    def choices(self) -> builtins.list[ClusterOperationChoice]:
+        r"""
+        Operator choices for the current blocker.
+        """
+    @property
+    def cancellable(self) -> builtins.bool:
+        r"""
+        Whether cancelling still stops unstarted work.
+        """
+    @property
+    def stop(self) -> ClusterNodeStop | None:
+        r"""
+        Stop verdict for the node, if available.
+        """
+    @property
+    def subject_nodes(self) -> builtins.list[builtins.int]:
+        r"""
+        Node slots acted on, in ascending order.
+        """
+    @property
+    def awaiting_voters(self) -> builtins.list[builtins.int]:
+        r"""
+        Metadata voters awaited by the operation.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterReachability:
+    r"""
+    Whether the observer heard from a node in its current metadata view.
+    """
+
+    Unknown: typing.ClassVar[ClusterReachability]
+    r"""
+    No fresh evidence in the observed metadata view.
+    """
+    Reachable: typing.ClassVar[ClusterReachability]
+    r"""
+    Fresh evidence in the observed metadata view.
+    """
+    Unreachable: typing.ClassVar[ClusterReachability]
+    r"""
+    Observer cannot reach the node.
+    """
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class ClusterStoreBlocker:
+    r"""
+    Failed partition store check blocking a group move.
+    """
+    @property
+    def node(self) -> builtins.int:
+        r"""
+        Node slot that reported the store blocker.
+        """
+    @property
+    def reason(self) -> PartitionStoreBlocker:
+        r"""
+        Reason the store check failed.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class CommitAfter:
@@ -816,8 +1966,105 @@ class GeoMode:
     """
     GeoLink: typing.ClassVar[GeoMode]
     r"""
-    A batch is replicated first, sealed segments are uploaded later, and
-    the other datacenters pull it over a link between the clusters.
+    A batch is replicated first, and the other datacenters pull it over a
+    link between the clusters. Sealed segments are uploaded only with
+    `tiered_storage`.
+    """
+
+@typing.final
+class GeoOrigin:
+    r"""
+    Where a message of an `IggyGeoConsumer` was written: the topic in this cluster, or the
+    shadow topic that serves the log of another datacenter.
+    """
+    @property
+    def name(self) -> builtins.str | None:
+        r"""
+        The origin of the datacenter that wrote the message: the `shadow_origin` of its shadow
+        stream. `None` for the topic in this cluster.
+        """
+    @property
+    def is_local(self) -> builtins.bool:
+        r"""
+        Whether the message comes from the topic in this cluster.
+        """
+    @property
+    def is_shadow(self) -> builtins.bool:
+        r"""
+        Whether the message comes from a shadow topic.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __hash__(self) -> builtins.int: ...
+    def __str__(self) -> builtins.str: ...
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class GeoReadError(ReadError):
+    r"""
+    An error of one topic of an `IggyGeoConsumer`, or of its search for shadow topics. The consumer
+    stays usable after it and the other topics read on.
+    """
+    @property
+    def origin(self) -> GeoOrigin | None:
+        r"""
+        The origin of the topic of the error, to pass to `IggyGeoConsumer.seek()`. `None` for an
+        error of the consumer itself, such as a listing of the streams that failed.
+        """
+    @property
+    def stream(self) -> builtins.str | None:
+        r"""
+        The stream of the topic: the stream of the consumer or a shadow stream. `None` when
+        `origin` is `None`.
+        """
+
+@typing.final
+class GeoReceivedMessage:
+    r"""
+    A message handed over by an `IggyGeoConsumer`, with the origin of the message.
+    """
+    @property
+    def message(self) -> ReceiveMessage:
+        r"""
+        The message itself.
+        """
+    @property
+    def current_offset(self) -> builtins.int:
+        r"""
+        The offset of the newest message in the partition at the time it was polled.
+        """
+    @property
+    def partition_id(self) -> builtins.int:
+        r"""
+        The partition this message was read from, in the topic of its origin.
+        """
+    @property
+    def origin(self) -> GeoOrigin:
+        r"""
+        Where the message was written. Offsets and order hold within one origin and partition.
+        """
+    def checkpoint(self) -> Checkpoint:
+        r"""
+        The position after this message, to commit it and every earlier message of its partition
+        in its log with `IggyGeoConsumer.commit()`.
+        """
+
+@typing.final
+class GeoSources:
+    r"""
+    The topics of a geo topic that an `IggyGeoConsumer` reads.
+    """
+
+    Both: typing.ClassVar[GeoSources]
+    r"""
+    The topic in this cluster and each of its shadow topics.
+    """
+    LocalOnly: typing.ClassVar[GeoSources]
+    r"""
+    Only the topic in this cluster: the messages written in this datacenter.
+    """
+    ShadowsOnly: typing.ClassVar[GeoSources]
+    r"""
+    Only the shadow topics: the messages written in the other datacenters.
     """
 
 @typing.final
@@ -1541,6 +2788,373 @@ class IggyClient:
             `IggyError`: If the user lacks the permission, the server refuses
                 the origin, or the request fails.
         """
+    def get_cluster_metadata(self) -> collections.abc.Awaitable[ClusterMetadata]:
+        r"""
+        Get cluster metadata including node replica ids, endpoints, roles, and statuses.
+
+        Requires authentication.
+
+        Returns:
+            An awaitable that resolves to `ClusterMetadata`.
+
+        Raises:
+            `IggyError`: If the request fails.
+        """
+    def get_cluster_identity(self) -> collections.abc.Awaitable[ClusterIdentity]:
+        r"""
+        Get the stable identity of the cluster: its name, geo origin, and `cluster_uid`.
+
+        Requires authentication, and no special permission.
+
+        Returns:
+            An awaitable that resolves to `ClusterIdentity`.
+
+        Raises:
+            `IggyError`: If the request fails.
+        """
+    def get_cluster_members_page(
+        self,
+        *,
+        order: PageOrder | None = None,
+        descending: builtins.bool = False,
+        limit: builtins.int | None = None,
+        cursor: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterMembers]:
+        r"""
+        Read one page of cluster members in node id order with observer evidence.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            order: Order by node ID.
+            descending: Walk in descending node ID order when `True`.
+            limit: Maximum members per page, or `None` for the server default.
+            cursor: The previous page's `next` value, or `None` for the first page.
+
+        Returns:
+            An awaitable that resolves to `ClusterMembers`.
+
+        Raises:
+            `IggyError`: If the query is invalid or the request fails.
+        """
+    def get_cluster_operation(
+        self,
+        selector: ClusterOperationSelector | None = None,
+        operation_id: builtins.int | None = None,
+        request_id: builtins.str | None = None,
+        *,
+        order: PageOrder | None = None,
+        descending: builtins.bool = False,
+        limit: builtins.int | None = None,
+        cursor: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterOperation]:
+        r"""
+        Read one cluster operation with one page of its partition group progress.
+
+        Requires root or the global `manage_servers` permission.
+
+        Args:
+            `selector` accepts a `ClusterOperationSelector`. Omit it to select by `operation_id` or `request_id`. With no selector or ID, the active operation is returned.
+            `operation_id`: Numeric operation id when selecting by operation.
+            `request_id`: 32-hex-character request id when selecting by request.
+            order: Order by group namespace ID.
+            descending: Must be `False` for group progress.
+            limit: Maximum group progress entries per page, or `None` for the server default.
+            cursor: The previous operation page's `next` value, or `None` for the first page.
+
+        Returns:
+            An awaitable that resolves to `ClusterOperation`.
+
+        Raises:
+            `ValueError`: If the selector arguments or `request_id` are invalid.
+            `IggyError`: If the query is invalid or the request fails.
+        """
+    def admit_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        endpoint: ClusterNodeEndpoint,
+        grant_verifier: JoinGrantVerifier,
+        expires_at: builtins.int,
+        requested_slot: builtins.int | None = None,
+        rack: builtins.str | None = None,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            endpoint: Joining node addresses as `ClusterNodeEndpoint`.
+            `grant_verifier`: A `JoinGrantVerifier` derived from `JoinGrantSecret`.
+            `expires_at`: Grant expiry in Unix microseconds, in the future and at most seven days from server time.
+            `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
+            rack: Optional rack label for the node.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or `requested_slot` is invalid or `endpoint.replica` is zero.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the admission or the request fails.
+        """
+    def cancel_cluster_operation(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        operation_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Cancel a pending or expired admission, or stop a placement or maintenance operation.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `operation_id`: Numeric id of the operation to cancel.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` is invalid.
+            `IggyError`: If the server refuses the cancellation or the request fails.
+        """
+    def move_cluster_partition(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        stream_id: builtins.int,
+        topic_id: builtins.int,
+        partition_id: builtins.int,
+        target_nodes: typing.Sequence[builtins.int],
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Move one partition's consensus group to an ordered list of target nodes.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `target_nodes` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `stream_id`: Numeric stream id.
+            `topic_id`: Numeric topic id.
+            `partition_id`: Numeric partition id.
+            `target_nodes`: Ordered target node slots in `0..32`.
+            `primary_node`: Target node slot that leads the target configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the move or the request fails.
+        """
+    def evacuate_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Evacuate every partition copy off `node_id` and retire it.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_id`: Node slot in `0..32` to evacuate.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or `node_id` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the evacuation or the request fails.
+        """
+    def redistribute_cluster_nodes(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_ids: typing.Sequence[builtins.int],
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Redistribute partition copies onto the given node slots.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `node_ids` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_ids`: Node slots in `0..32` receiving copies (strictly ascending for server validation).
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the redistribution or the request fails.
+        """
+    def replace_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+        spare_node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Replace `node_id` with an empty admitted spare node `spare_node_id`.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_id`: Node slot in `0..32` to replace.
+            `spare_node_id`: Empty spare node slot in `0..32`.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or either node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the replacement or the request fails.
+        """
+    def maintain_cluster_node(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node_id: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Open a maintenance window on `node_id` to drain its primary duties.
+
+        Requires root or the global `manage_servers` permission. Cancel the
+        resulting operation to close the maintenance window.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `node_id`: Node slot in `0..32` to place into maintenance.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or `node_id` is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses maintenance or the request fails.
+        """
+    def promote_metadata_voters(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        nodes: typing.Sequence[builtins.int],
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Promote bound learner nodes to voting members of the metadata group.
+
+        Requires root or the global `manage_servers` permission. The order of
+        `nodes` is preserved verbatim.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            nodes: Ordered learner node slots in `0..32` to promote.
+            `primary_node`: Voter slot in `0..32` that leads the new configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or any node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the promotion or the request fails.
+        """
+    def remove_metadata_voter(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        node: builtins.int,
+        primary_node: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Remove one voter from the metadata group while keeping it a cluster member.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            node: Voter node slot in `0..32` to remove.
+            `primary_node`: Remaining voter slot in `0..32` that leads the new configuration first.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` or either node slot is invalid.
+            `OverflowError` if a node slot is negative or exceeds 255.
+            `IggyError`: If the server refuses the removal or the request fails.
+        """
+    def activate_release(
+        self,
+        request_id: builtins.str,
+        expected_revision: builtins.int,
+        source_level: builtins.int,
+        target_level: builtins.int,
+    ) -> collections.abc.Awaitable[ClusterMutation]:
+        r"""
+        Start a coordinated release activation from `source_level` to `target_level`.
+
+        Requires root or the global `manage_servers` permission.
+
+        On retry, reuse the request ID, expected revision and all other arguments.
+
+        Args:
+            `request_id`: Nonzero 32-hex-character request id.
+            `expected_revision`: Membership revision from `get_cluster_members_page`.
+            `source_level`: Expected current release level.
+            `target_level`: Release level to publish once every group crosses its barrier.
+
+        Returns:
+            An awaitable that resolves to `ClusterMutation`.
+
+        Raises:
+            `ValueError`: If `request_id` is invalid.
+            `IggyError`: If the server refuses the activation or the request fails.
+        """
     def describe_options(
         self, scope: builtins.str
     ) -> collections.abc.Awaitable[list[OptionSpec]]:
@@ -1654,6 +3268,35 @@ class IggyClient:
 
         Raises:
             `RuntimeError`: If no token has this name or the request fails.
+        """
+    def create_personal_access_token(
+        self, name: builtins.str, expiry: IggyExpiry
+    ) -> collections.abc.Awaitable[str]:
+        r"""
+        Create a personal access token for the signed-in user.
+
+        The token is returned once, so store it when the call completes.
+
+        Args:
+            name: Token name as `str`.
+            expiry: Token lifetime as `IggyExpiry`. Use `IggyExpiry.NeverExpire()` for a token that never expires.
+
+        Returns:
+            An awaitable that resolves to the raw token as `str`.
+
+        Raises:
+            `ValueError`: If the expiry is a zero duration or too large to represent. The call is not sent.
+            `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
+                create on its own, so the final answer can be code 51. The token may exist with its value lost.
+                Later metadata writes on this client, such as creating streams or users, raise `lane_blocked`
+                until the operation is resolved or abandoned. Deleting the token does not clear the blocked lane.
+                Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
+                A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
+                operation settles. HTTP never raises this error.
+            `RuntimeError`: If the name is rejected or the server refuses the request. Binary transports reject an
+                empty name or one over 255 bytes with code 4. HTTP rejects a name outside 3 to 30 bytes with code 300.
+                Code 51 (TCP, QUIC, WebSocket) or 300 (HTTP) means the name already exists. On HTTP, a lost reply can return code 57 after the token was
+                created, so check `get_personal_access_tokens()` for the name before calling create again.
         """
     def get_user(
         self, user_id: builtins.str | builtins.int
@@ -1870,16 +3513,20 @@ class IggyClient:
         Replays the exact retained operation until its final result or the deadline.
         A committed rejection raises its original error and frees the lane.
         Uncertainty keeps the operation retained. HTTP does not support this operation.
-        A fetch progress block raises code 14010 without replaying. Only explicit
-        `abandon_operation` releases it, accepting the unknown server outcome.
-        `timeout` must be a positive timedelta; omission or None uses 30 seconds.
+        A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+        the block. Otherwise `abandon_operation` releases it without stopping the server request.
+        If the reply arrived first, abandonment raises `PendingOperationError` with kind
+        `not_retained` (14008).
+        `timeout` must be a positive timedelta. Omission or None uses 30 seconds.
         """
     def abandon_operation(
         self, operation_id: builtins.int
     ) -> collections.abc.Awaitable[None]:
         r"""
         Releases a retained operation without claiming whether it committed.
-        For a fetch, this releases every affected partition without stopping the old request.
+        For a fetch, this releases every affected partition without stopping the old request. If a
+        definitive late binary reply already released the block, this raises
+        `PendingOperationError` with kind `not_retained` (14008).
         """
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
@@ -2507,6 +4154,8 @@ class IggyClient:
 
         This method only registers the current client as a group member. To consume messages
         as a group, use `consumer_group()`, which enables auto-join by default.
+        This call waits for an open of the same group on this client to finish, including
+        initialization retries and cleanup after cancellation.
 
         Args:
             `stream_id`: Stream identifier as `str | int`.
@@ -2528,6 +4177,9 @@ class IggyClient:
     ) -> collections.abc.Awaitable[None]:
         r"""
         Leave a consumer group for a stream and topic.
+
+        This call waits for an open of the same group on this client to finish, including
+        initialization retries and cleanup after cancellation.
 
         Args:
             `stream_id`: Stream identifier as `str | int`.
@@ -2620,10 +4272,14 @@ class IggyClient:
         `options` defaults to `PollOptions()`: at most 1000 messages and 1 MiB, answered at
         once, and no offset stored. With `CommitPolicy.OnRead()`, the server stores the
         offset of the last message as part of the reply. If that reply is lost, the poll raises
-        `PendingOperationError` of kind `fetch_progress_uncertain`, and every later poll of the
-        partition raises it of kind `lane_blocked` until `abandon_operation()` releases it. A
-        cancelled `OnRead` poll that already sent its request blocks the partition the same way,
-        so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
+        `PendingOperationError` of kind `fetch_progress_uncertain`. The block affects `Next` polls,
+        polls that commit offsets and offset writes on this partition. Reads from an explicit
+        offset without auto-commit still work. A definitive late binary reply or
+        `abandon_operation()` releases the block. Cancelling an `OnRead` poll after sending
+        its request blocks the same operations while the outcome stays unknown. If the server
+        committed the batch before cancellation took effect or a late reply settles the
+        request, the block clears with no further error, so a later `Next` poll can skip that
+        batch. `CommitPolicy.Auto` raises `IggyError`
         with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
 
         To read on, pass `polled.continuation()` as the next `polling_strategy`. The poll is
@@ -2721,7 +4377,7 @@ class IggyClient:
         options: PollOptions | None = None,
         prefetch_bytes: builtins.int | None = None,
         prefetch_messages: builtins.int | None = None,
-    ) -> collections.abc.Awaitable[PartitionReader]:
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, PartitionReader]:
         r"""
         Builds a `PartitionReader` of `topic` in `stream` that reads as `consumer`.
 
@@ -2744,6 +4400,10 @@ class IggyClient:
         error of the group join. A join with an unknown outcome raises `PendingOperationError`
         after `reader()` abandoned it on the client, so the next `reader()` joins again. A join
         that landed keeps its member in the group until the session ends.
+
+        The coroutine starts when awaited. After cancellation the open finishes in the
+        background. If it succeeds, the SDK attempts to leave a newly joined group and
+        preserves an existing membership.
         """
     def consumer_group(
         self,
@@ -2761,7 +4421,7 @@ class IggyClient:
         init_retry_interval: datetime.timedelta | None = None,
         offset_drain_timeout: datetime.timedelta | None = None,
         allow_replay: builtins.bool = False,
-    ) -> collections.abc.Awaitable[IggyConsumer]:
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]:
         r"""
         Creates a new consumer group consumer, which joins the group before it returns.
         The member reads the partitions the server assigns to it. `stream` and `topic` are an
@@ -2789,6 +4449,49 @@ class IggyClient:
 
         Consumer groups are not available over HTTP: this call raises `FeatureUnavailable`.
         Use `Consumer.Single(...)` with `poll_messages(...)` or `reader(...)` there.
+
+        The coroutine starts when awaited. After cancellation the open finishes in the
+        background. If it succeeds, the SDK attempts to leave a newly joined group and
+        preserves an existing membership. A lost join reply can leave a member until session end.
+        """
+    def geo_consumer_group(
+        self,
+        name: builtins.str,
+        stream: builtins.str | builtins.int,
+        topic: builtins.str | builtins.int,
+        *,
+        sources: GeoSources | None = None,
+        discovery_interval: datetime.timedelta | None = None,
+        polling_strategy: PollingStrategy | None = None,
+        poll_options: PollOptions | None = None,
+        prefetch_bytes: builtins.int | None = None,
+        prefetch_messages: builtins.int | None = None,
+        create_consumer_group_if_not_exists: builtins.bool = True,
+        polling_retry_interval: datetime.timedelta | None = None,
+        init_retries: builtins.int | None = None,
+        init_retry_interval: datetime.timedelta | None = None,
+        offset_drain_timeout: datetime.timedelta | None = None,
+        allow_replay: builtins.bool = False,
+    ) -> collections.abc.Awaitable[IggyGeoConsumer]:
+        r"""
+        Creates one consumer over a geo topic and its shadow topics, the topics in this cluster
+        that serve the messages written in the other datacenters. `stream` and `topic` name the
+        topic in this cluster, and the consumer joins a group called `name` on each topic.
+
+        `sources` says which of these topics it reads, `GeoSources.Both` by default, and
+        `discovery_interval` how often it looks for shadow topics that appeared or went away,
+        five seconds by default. The other arguments are those of `consumer_group()` and apply to
+        the consumer of each topic. The call waits for the group of the topic in this cluster
+        if selected. The first read starts shadow discovery. The consumer reads each shadow
+        topic as soon as it joins its group. It
+        always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
+        decides about the one on the topic in this cluster.
+        Call `shutdown()` before dropping the consumer.
+
+        Raises `IggyError` with `InvalidConfiguration` (2) when it reads the topic in this
+        cluster and that is not a geo topic or its stream is a shadow stream,
+        `FeatureUnavailable` (5) over HTTP, `ValueError` if
+        `discovery_interval` is negative or zero, and the errors of `consumer_group()`.
         """
     def consumer(
         self,
@@ -2805,15 +4508,17 @@ class IggyClient:
         init_retries: builtins.int | None = None,
         init_retry_interval: datetime.timedelta | None = None,
         allow_replay: builtins.bool = False,
-    ) -> collections.abc.Awaitable[IggyConsumer]:
+    ) -> collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]:
         r"""
         Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it
         stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
         stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
 
         The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
-        Call `shutdown()` before dropping the consumer. Raises `IggyError` with
-        `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
+        Call `shutdown()` before dropping the consumer. Returns a coroutine that starts when
+        awaited, and cleans up in the background if cancelled before completion. Raises
+        `IggyError` with `InvalidCommand` (3) without partitions, and the errors of
+        `poll_options`.
         """
     def send_binary_request(
         self, code: builtins.int, payload: builtins.bytes
@@ -2919,9 +4624,12 @@ class IggyConsumer:
         Stores the offset of a checkpoint that this consumer yielded, taken from
         `ReceiveMessage.checkpoint()`, which covers every earlier message of its partition.
         The write keeps the partition history that delivered the message, so it fails with
-        `HistoryUnavailable` (87) after the partition was deleted and created again, and
-        with `ConsumerGroupPartitionNotOwned` (5009) after its consumer group owner
-        changed, instead of committing the offset to the new partition.
+        `HistoryUnavailable` (87) after the partition was deleted and created again.
+        If the consumer group owner changes while the partition stays assigned, the consumer
+        checks the server's stored offset against its starting position, confirmed progress,
+        and writes or reads that may have committed. If the offset is consistent, it retries
+        under the installed owner; otherwise, conflicting progress ends the assignment and
+        fails with `ConsumerGroupPartitionNotOwned` (5009).
         A checkpoint of an older generation of its partition, after `seek()` or a new
         assignment, or at or below the last commit of its generation, stores nothing.
         Raises `IggyError` with `InvalidCommand` (3) under `CommitPolicy.OnRead()` and for a
@@ -2950,11 +4658,17 @@ class IggyConsumer:
         `ReadError.skip`. After `HistoryUnavailable` (87), the partition reads nothing until
         this call picks a start in its new history.
         Raises `IggyError` with `InvalidCommand` (3) for a partition that the consumer does not
-        read and for a continuation of another partition, `PendingOperationError` under
-        `CommitPolicy.OnRead()` while a read of the partition has an unknown outcome
-        (abandon its operation first), the errors of the read, lookup, store or delete with
-        `OnRead`, and `RuntimeError` while `consume_messages()` runs, also from its callback:
-        seek after the run ends.
+        read and for a continuation of another partition, `ConsumerGroupPartitionNotOwned` (5009;
+        VSR client ID `0` means a local ownership check) when the partition left the assignment or
+        another member advanced its stored offset, `FetchProgressUncertain` (14010) under
+        `CommitPolicy.OnRead()` when a lost read cannot be separated from a retention trim after
+        an owner change, `PendingOperationError` under `CommitPolicy.OnRead()` while a read of the
+        partition has an unknown outcome (resolve any offset write first), the errors of the read,
+        lookup, store or delete with `OnRead`, and `RuntimeError` while `consume_messages()` runs,
+        including from its callback: seek after the run ends. `seek()` can run while another task
+        waits for the next item from `iter_messages()` on an idle topic.
+        Once `shutdown()` starts, `seek()` raises `IggyError` with `InvalidConfiguration` (2).
+        An `OnRead` store or delete already sent can still change the stored position.
         """
     def delete_offset(
         self, partition_id: builtins.int | None
@@ -2968,23 +4682,27 @@ class IggyConsumer:
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
         Shuts the consumer down. Under `CommitPolicy.Auto` it stores the latest counted position
-        of each partition first, then it closes the reader and leaves the consumer group. With
-        `CommitPolicy.OnRead()`, it moves the offset back to the last yielded message, which a
-        dropped consumer does not do.
+        of each partition first within `offset_drain_timeout` (zero skips that wait), then it
+        closes the reader and leaves the consumer group. With `CommitPolicy.OnRead()`, it moves
+        the offset back to the last yielded message, which a dropped consumer does not do.
         It ends a parked iteration at once, which then raises `StopAsyncIteration`, and it waits
-        for a running `consume_messages()` to end. Repeated calls are safe.
-        Raises `IggyError` for the first failed store of the `OnRead` close, or else
-        `PendingOperationError` for a partition with an unknown outcome: abandon its operation
-        before another consumer reads the partition. Raises `RuntimeError` in a
+        for a running `consume_messages()` to end. Concurrent and repeated calls await the same
+        shutdown and share its outcome, including any error. If a call is cancelled or times out,
+        shutdown continues in the background. Await `shutdown()` again to observe completion.
+        Raises `IggyError` for a failed auto-commit drain store (with a non-zero
+        `offset_drain_timeout`) or the first failed store of the `OnRead` close, or else
+        `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another consumer starts. Use `abandon_operation()` for an unresolved poll. Raises `RuntimeError` in a
         `consume_messages()` callback of this consumer, because the run waits for the callback:
         set the shutdown event or cancel the run instead.
         """
     def __aenter__(self) -> collections.abc.Awaitable[IggyConsumer]: ...
     def __aexit__(
-        self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+        self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]:
         r"""
-        Shuts the consumer down as `shutdown()` does, also when the block raised.
+        Shuts the consumer down. If the block raised, log any shutdown failure to
+        `logging.getLogger("apache_iggy")` and propagate the original exception. Otherwise
+        propagate the shutdown failure.
         """
     def iter_messages(self) -> collections.abc.AsyncIterator[ReceiveMessage]:
         r"""
@@ -3015,18 +4733,20 @@ class IggyConsumer:
         ends the run once the running callback returns, with or without an event.
         Under `CommitPolicy.Auto`, a message counts before its callback with
         `CommitAfter.Delivery`, and after its callback returns with `CommitAfter.Processing`.
-        With `CommitAfter.Processing`, a callback that raises ends the run with its exception,
-        and its message stays uncounted, so the next run reads it again. Otherwise a callback
-        that raises is logged and the run goes on.
+        With `CommitAfter.Processing`, a callback exception ends the run and leaves the message uncounted. Continuing on the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit. Other policies log callback errors and continue.
         A failed read is logged, and the consumer retries by itself. The run raises `ReadError`
         if the client cannot go on without the caller, or if a read stops its partition until
         `seek()`: `HistoryUnavailable` (87), six refusals in a row that a retry does not change,
         such as `Unauthorized` (41) or a missing partition, or an unknown outcome under
         `CommitPolicy.OnRead()`. For a stopped partition, `ReadError.partition_id` names it.
-        To resume it, abandon the operation of an unknown outcome, seek the partition and consume
-        again.
+        If `ReadError.revoked` is true or `ReadError.lost` gives a range, call
+        `consume_messages()` again without abandoning or seeking.
+        For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
         Raises `RuntimeError` in a callback of a run of this consumer, because the run waits for
-        the callback.
+        the callback. The callback must return an awaitable. Use `async def` or return a
+        coroutine from a plain function. A plain function runs on a worker thread, so set the
+        shutdown event in the coroutine. Both inherit the active run's context. Tasks started
+        in a callback can call `shutdown()` once that run ends.
         """
 
 class IggyError(builtins.RuntimeError):
@@ -3085,6 +4805,80 @@ class IggyExpiry:
     ...
 
 @typing.final
+class IggyGeoConsumer:
+    r"""
+    Reads a geo topic and its shadow topics as one stream of messages, through one consumer
+    group name. Get one from `IggyClient.geo_consumer_group()`.
+
+    Each topic is a separate log with its own group of that name, its own offsets and its own
+    partition assignment. Order holds within one origin and partition only. The consumer starts
+    reading a shadow topic that appears and stops reading one that is gone while the application
+    iterates. Call `shutdown()` before dropping it, or use it with `async with`.
+    """
+    def name(self) -> builtins.str:
+        r"""
+        Gets the name of the consumer group.
+        """
+    def stream(self) -> builtins.str | builtins.int:
+        r"""
+        Gets the identifier of the stream of the topic in this cluster.
+        """
+    def topic(self) -> builtins.str | builtins.int:
+        r"""
+        Gets the identifier of the topic in this cluster.
+        """
+    def commit(self, checkpoint: Checkpoint) -> collections.abc.Awaitable[None]:
+        r"""
+        Stores the offset of a checkpoint that this consumer yielded, in the log that yielded it,
+        as `IggyConsumer.commit()` does. It works also while an iteration waits for a message.
+        Raises `IggyError` with `InvalidCommand` (3) for a checkpoint that no log of this consumer
+        yielded, also one of a shadow topic that is gone, and the errors of
+        `IggyConsumer.commit()`.
+        """
+    def mark(self, checkpoint: Checkpoint) -> collections.abc.Awaitable[None]:
+        r"""
+        Counts a checkpoint that this consumer yielded under `CommitPolicy.Auto`, in the log that
+        yielded it, as `IggyConsumer.mark()` does. Await it: a running `seek()` finishes first.
+        Raises `IggyError` with `InvalidCommand` (3) without `CommitPolicy.Auto` and for a
+        checkpoint that no log of this consumer yielded.
+        """
+    def seek(
+        self, origin: GeoOrigin, partition_id: builtins.int, start: PollingStrategy
+    ) -> collections.abc.Awaitable[None]:
+        r"""
+        Sets the next read position of `partition_id` in the log of `origin`, as
+        `IggyConsumer.seek()` does. Take `origin` from the `GeoReadError` that stopped the
+        partition.
+        Raises `IggyError` with `InvalidCommand` (3) when the consumer reads no log of `origin`,
+        with `InvalidConfiguration` (2) after `shutdown()`, and the errors of
+        `IggyConsumer.seek()`.
+        """
+    def shutdown(self) -> collections.abc.Awaitable[None]:
+        r"""
+        Shuts down the consumer of each log, as `IggyConsumer.shutdown()` does: each one stores
+        what its commit policy says and leaves its group. It ends a parked iteration at once,
+        which then raises `StopAsyncIteration`. Repeated calls are safe.
+        Raises the first error of the shutdowns. Every log shuts down whatever the others return.
+        """
+    def __aenter__(self) -> collections.abc.Awaitable[IggyGeoConsumer]: ...
+    def __aexit__(
+        self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+    ) -> collections.abc.Awaitable[builtins.bool]:
+        r"""
+        Shuts the consumer down as `shutdown()` does, also when the block raised.
+        If both the block and shutdown fail, logs the shutdown error and propagates the block exception.
+        """
+    def iter_messages(self) -> collections.abc.AsyncIterator[GeoReceivedMessage]:
+        r"""
+        Asynchronously iterate over `GeoReceivedMessage`s of every log.
+        Returns an async iterator that raises `StopAsyncIteration` after `shutdown()`, and a
+        `GeoReadError` for an error of one log or of the search for shadow topics. The consumer
+        stays usable after it and the other logs read on. Under `CommitPolicy.Auto`, a message
+        counts as `IggyConsumer.iter_messages()` says.
+        A cancelled iteration leaves its message for the next one.
+        """
+
+@typing.final
 class IggyProducer:
     r"""
     Python port of the Rust high-level producer API, bound to one stream and topic.
@@ -3134,12 +4928,67 @@ class IggyProducer:
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
         Waits for active sends and closes the producer. Repeated calls are safe.
-        Background shutdown flushes every accepted buffered message before returning.
+        Background shutdown waits for the workers to finish their flush attempts. A failed
+        write can still be discarded. If a call is cancelled or times out, shutdown continues
+        in the background. Await `shutdown()` again to observe the same result.
         """
     def __aenter__(self) -> collections.abc.Awaitable[IggyProducer]: ...
     def __aexit__(
         self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]: ...
+
+@typing.final
+class JoinGrantSecret:
+    r"""
+    Secret minted by an operator for a single node admission.
+
+    The raw secret is redacted in `repr()` and `str()`. Derive the cluster-bound
+    verifier with `verifier(cluster_id)` before sending an admission request.
+    """
+    @classmethod
+    def generate(cls) -> JoinGrantSecret:
+        r"""
+        Generate a fresh 32-byte join grant secret from the system CSPRNG.
+        """
+    @classmethod
+    def from_hex(cls, secret_hex: builtins.str) -> JoinGrantSecret:
+        r"""
+        Parse a join grant secret from exactly 64 hex characters.
+        """
+    @classmethod
+    def from_bytes(cls, secret_bytes: builtins.bytes) -> JoinGrantSecret:
+        r"""
+        Construct a join grant secret from exactly 32 raw bytes.
+        """
+    def verifier(self, cluster_id: builtins.str) -> JoinGrantVerifier:
+        r"""
+        Derive the BLAKE3 verifier bound to `cluster_id`.
+        """
+    def expose_hex(self) -> builtins.str:
+        r"""
+        Return the 64-character lowercase hex secret to hand once to the joining node.
+        """
+    def expose_bytes(self) -> builtins.bytes:
+        r"""
+        Return the 32 raw secret bytes to hand once to the joining node.
+        """
+    def __repr__(self) -> builtins.str: ...
+    def __str__(self) -> builtins.str: ...
+
+@typing.final
+class JoinGrantVerifier:
+    r"""
+    Cluster-bound verifier for a node admission.
+    """
+    @classmethod
+    def from_hex(cls, text: builtins.str) -> JoinGrantVerifier:
+        r"""
+        Restore a verifier from 64 hexadecimal characters.
+        """
+    def expose_hex(self) -> builtins.str:
+        r"""
+        Return the verifier as 64 lowercase hexadecimal characters.
+        """
 
 class MaxTopicSize:
     r"""
@@ -3188,6 +5037,29 @@ class MaxTopicSize:
         def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
 
     ...
+
+@typing.final
+class MemberObservation:
+    r"""
+    What the observer saw of one cluster node in the read's metadata view.
+    """
+    @property
+    def reachability(self) -> ClusterReachability:
+        r"""
+        Reachability of the node in the observed metadata view.
+        """
+    @property
+    def ready(self) -> builtins.bool:
+        r"""
+        Whether the node is ready to take partition primaries.
+        """
+    @property
+    def answer_age(self) -> builtins.int | None:
+        r"""
+        Microseconds since the node last answered, or `None` without an answer.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class MetadataChangeCursor:
@@ -4542,8 +6414,9 @@ class PartitionReader:
       the server stored before the application took them, up to the effective budget, which
       holds at least 32 batches.
     - The reader stays usable after a `ReadError` and retries by itself. `HistoryUnavailable`
-      (87) stops its partition until `seek()`. With `OnRead`, an unknown outcome stops its
-      partition until `IggyClient.abandon_operation()` and `seek()`.
+      (87) stops its partition until `seek()`. With `OnRead`, if `ReadError.lost` gives a range
+      or `ReadError.revoked` is true, call `next()` again without abandoning or seeking.
+      For a blocked partition, call `resolve_operation()` first to settle a retained offset store or delete. A committing poll reports `FetchProgressUncertain` or, over HTTP, `FeatureUnavailable`. Call `abandon_operation()` for that poll. Abandoning an unresolved write discards its outcome. Resume a stopped partition with `seek()` even if a late binary reply freed it and abandonment reports `not_retained`.
     - The calls on one reader run one at a time, so each call waits for the pending ones, and
       `close()` waits for all of them. `next()` is cancel safe. Cancel a pending `next()` or
       `commit()` before `close()`.
@@ -4604,9 +6477,13 @@ class PartitionReader:
         for the end of the committing read in flight, whose reply the new generation drops.
 
         Raises `IggyError` with `InvalidCommand` (3) for a partition that the reader does not read
-        and for a continuation of another partition, `PendingOperationError` with `OnRead` while
-        a read of the partition has an unknown outcome (abandon its operation first), the errors
-        of the read, lookup, store or delete with `OnRead`, and `RuntimeError` after `close()`.
+        and for a continuation of another partition, `ConsumerGroupPartitionNotOwned` (5009; VSR
+        client ID `0` means a local ownership check) when the partition left the assignment or
+        another member advanced its stored offset, `FetchProgressUncertain` (14010) with `OnRead`
+        when a lost read cannot be separated from a retention trim after an owner change,
+        `PendingOperationError` with `OnRead` while a read of the partition has an unknown outcome
+        (resolve any offset write first), the errors of the read, lookup, store or delete with
+        `OnRead`, and `RuntimeError` after `close()`.
         """
     def partitions(self) -> collections.abc.Awaitable[list[builtins.int]]:
         r"""
@@ -4617,19 +6494,25 @@ class PartitionReader:
         """
     def close(self) -> collections.abc.Awaitable[None]:
         r"""
-        Stops the reader. It waits at most until the deadlines of the reads in flight. With
+        Stops the reader. Every close waits for pending `next()` and `commit()` calls, which
+        can wait indefinitely. Cancel them first, including any pending `async for` step.
+        Read deadlines bound only the wait for in-flight `OnRead` replies. Offset writes and
+        leaving the group can take longer. With
         `CommitPolicy.Manual()` it commits nothing. With `CommitPolicy.Auto`, it counts the last
         batch under `CommitAfter.Processing` and stores the latest counted position of each
-        partition. A group reader then leaves its group. Repeated calls are safe.
+        partition. A group reader then leaves its group.
 
         With `CommitPolicy.OnRead()`, it moves the offset of each partition with undelivered
         batches back to its last delivered message. A partition that delivered nothing and
         started at `Next` gets the offset before its first undelivered message, or no offset at
         offset 0.
 
+        Concurrent and repeated calls await the same close and share its outcome, including any
+        error. If a call is cancelled or times out, the close continues in the background.
+        Await `close()` again to observe completion.
+
         Raises `IggyError` for the first failed store of the `OnRead` or the `Auto` close, or else
-        `PendingOperationError` for a partition with an unknown outcome: abandon its operation
-        before a new reader reads the partition.
+        `PendingOperationError` for a blocked partition. Resolve any offset write with `resolve_operation()` before another reader starts. Use `abandon_operation()` for an unresolved poll.
         """
     def __aiter__(self) -> PartitionReader: ...
     def __anext__(self) -> collections.abc.Awaitable[PolledMessages]: ...
@@ -4639,10 +6522,10 @@ class PartitionReader:
         """
     def __aenter__(self) -> collections.abc.Awaitable[PartitionReader]: ...
     def __aexit__(
-        self, _exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
+        self, exc_type: typing.Any, _exc_value: typing.Any, _traceback: typing.Any
     ) -> collections.abc.Awaitable[builtins.bool]:
         r"""
-        Closes the reader as `close()` does, also when the block raised.
+        Closes the reader. If both the block and close fail, logs the close error and propagates the block exception.
         """
 
 @typing.final
@@ -4659,6 +6542,40 @@ class PartitionResizePolicy:
     r"""
     The partition set is fixed at topic creation.
     """
+
+class PartitionStoreBlocker:
+    r"""
+    Reason a partition store check could not complete.
+    """
+    @property
+    def kind(self) -> builtins.str:
+        r"""
+        Wire tag name: `"unverified_root"` or `"unreadable_segment"`.
+        """
+    def __str__(self) -> builtins.str: ...
+    @typing.final
+    class UnverifiedRoot(PartitionStoreBlocker):
+        r"""
+        Node has yet to verify the store root.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> PartitionStoreBlocker.UnverifiedRoot: ...
+        def __len__(self) -> builtins.int: ...
+        def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+    @typing.final
+    class UnreadableSegment(PartitionStoreBlocker):
+        r"""
+        Segment required for the move could not be read.
+        """
+
+        __match_args__ = ("start_offset",)
+        @property
+        def start_offset(self) -> builtins.int: ...
+        def __new__(
+            cls, start_offset: builtins.int
+        ) -> PartitionStoreBlocker.UnreadableSegment: ...
 
 @typing.final
 class Partitioning:
@@ -5022,6 +6939,8 @@ class QuicConfig:
     def max_idle_timeout(self) -> datetime.timedelta: ...
     @property
     def validate_certificate(self) -> builtins.bool: ...
+    @property
+    def client_rack(self) -> builtins.str | None: ...
     def __new__(
         cls,
         *,
@@ -5041,6 +6960,7 @@ class QuicConfig:
         keep_alive_interval: datetime.timedelta | None = None,
         max_idle_timeout: datetime.timedelta | None = None,
         validate_certificate: builtins.bool | None = None,
+        client_rack: builtins.str | None = None,
     ) -> QuicConfig:
         r"""
         Constructs a QUIC configuration.
@@ -5048,10 +6968,10 @@ class QuicConfig:
         Args:
             `server_address`: `host:port` of the Iggy server. Defaults to `127.0.0.1:8080`.
             `client_address`: `host:port` to bind the local UDP socket to. Defaults to
-                `127.0.0.1:0`, which binds to any available port. That exact value,
-                passed or defaulted, binds `[::1]:0` instead when `server_address`
-                resolves to IPv6, so the socket in use may not be the address read
-                back here. Any other value binds as given.
+                `127.0.0.1:0`. That exact value, passed or defaulted, binds any
+                address of the server's family and any available port, so the
+                socket in use is not at the address read back here. Any other
+                value binds as given.
             `server_name`: Server name used for the QUIC/TLS handshake. Defaults to
                 `localhost`.
             `auto_login`: Credentials replayed on every connect. Defaults to `AutoLogin.disabled()`.
@@ -5075,6 +6995,9 @@ class QuicConfig:
                 zero. Defaults to 10 seconds.
             `validate_certificate`: Whether to validate the server certificate. Defaults
                 to disabled; only the TCP transport validates by default.
+            `client_rack`: Rack, or zone, of this client. When set, reads without a
+                stored offset go to an in-sync replica in this rack and balanced
+                sends prefer the partitions led in it. Defaults to `None`.
 
         Raises:
             `ValueError`: If `server_address` or `client_address` is not a valid
@@ -5136,7 +7059,6 @@ class QuicReconnectionConfig:
         """
     def __repr__(self) -> builtins.str: ...
 
-@typing.final
 class ReadError(IggyError):
     r"""
     A failed read of a `PartitionReader` or an `IggyConsumer`. The reader stays usable after
@@ -5148,7 +7070,24 @@ class ReadError(IggyError):
         The partition of the error, or `None` for an error of the whole reader.
         """
     @property
-    def offset(self) -> builtins.int | None: ...
+    def offset(self) -> builtins.int | None:
+        r"""
+        For a message that does not decode: its offset, when its frame decoded and a later step
+        failed. `None` when decoding stopped before the offset or for any other error.
+        """
+    @property
+    def first_missing(self) -> builtins.int | None:
+        r"""
+        For an unresolved `OnRead` read whose partition left or stopped before a later read could
+        bound the gap: the first offset that may be missing. `None` when unknown or for any other
+        error.
+        """
+    @property
+    def revoked(self) -> builtins.bool:
+        r"""
+        True if the unresolved read belongs to an assignment that ended. Resume consumption without
+        abandoning or seeking, even if the partition has returned.
+        """
     @property
     def is_lasting_refusal(self) -> builtins.bool:
         r"""
@@ -5159,12 +7098,7 @@ class ReadError(IggyError):
     @property
     def lost(self) -> tuple[builtins.int, builtins.int] | None:
         r"""
-        For messages that a lost read committed and that the reader could not read again: their
-        first and last offset, as `(first, last)`. The error is then `FetchProgressUncertain`
-        (14010). `None` for every other error. This error stops nothing and needs no `seek()`.
-        A batch that the reader holds after the range comes next, and a `seek()` before the
-        application takes it drops it. If the reader stopped the partition, the error that
-        stopped it comes after that batch.
+        The inclusive range `(first, last)` skipped by this reader after a lost poll, or `None` for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
         """
     @property
     def error(self) -> IggyError:
@@ -5249,7 +7183,7 @@ class SendMessage:
     """
     def __new__(
         cls,
-        data: builtins.str | bytes,
+        data: builtins.str | builtins.bytes,
         user_headers: dict | None = None,
         id: builtins.int | None = None,
     ) -> SendMessage:
@@ -5257,6 +7191,16 @@ class SendMessage:
         Constructs a new `SendMessage` instance from a string or bytes.
         This method allows for the creation of a `SendMessage` instance
         directly from Python using the provided string or bytes data.
+        """
+    @staticmethod
+    def batch(
+        payloads: collections.abc.Sequence[builtins.str | builtins.bytes],
+    ) -> list[SendMessage]:
+        r"""
+        Constructs a list of `SendMessage` instances from a sequence of `bytes` or `str`
+        payloads in a single call, sharing one contiguous backing allocation and one timestamp.
+        Keeping one message keeps the entire batch allocation alive. Sending only part of the
+        batch copies the selected payloads so the queue retains only the bytes it counts.
         """
 
 @typing.final
@@ -5884,6 +7828,8 @@ class TcpConfig:
     def tls_validate_certificate(self) -> builtins.bool: ...
     @property
     def nodelay(self) -> builtins.bool: ...
+    @property
+    def client_rack(self) -> builtins.str | None: ...
     def __new__(
         cls,
         *,
@@ -5897,6 +7843,7 @@ class TcpConfig:
         tls_ca_file: builtins.str | None = None,
         tls_validate_certificate: builtins.bool | None = None,
         nodelay: builtins.bool | None = None,
+        client_rack: builtins.str | None = None,
     ) -> TcpConfig:
         r"""
         Constructs a TCP configuration.
@@ -5921,6 +7868,9 @@ class TcpConfig:
                 only.
             nodelay: Disable the Nagle algorithm for the TCP socket. Defaults to
                 leaving it on.
+            `client_rack`: Rack, or zone, of this client. When set, reads without a
+                stored offset go to an in-sync replica in this rack and balanced
+                sends prefer the partitions led in it. Defaults to `None`.
 
         Raises:
             `ValueError`: If `server_address` is not a valid `host:port` pair, if a
@@ -6362,17 +8312,17 @@ class TopicOptions:
                 same as `None`. The server refuses a size above a finite
                 `max_topic_size`.
             `topic_type`: `TopicType.Geo` also makes the topic's messages
-                readable in the other datacenters, through the object store.
-                `None` creates a normal topic. A geo topic needs an object
-                store on every node of the cluster: while one is not ready,
-                the server refuses `TopicType.Geo` with `FeatureUnavailable`.
+                readable in the other datacenters. `None` creates a normal
+                topic. A geo topic in any mode but `GeoMode.GeoLink` needs an
+                object store on every node of the cluster: while one is not
+                ready, the server refuses it with `FeatureUnavailable`.
                 A geo topic refuses an encrypted stream, and tiered storage
                 outside `GeoMode.GeoLink`, keeps its name and options, and can
                 add partitions but never delete one.
             `geo_mode`: How a geo topic writes its messages, as `GeoMode | None`.
                 `None` resolves to `GeoMode.Geo` on a geo topic.
-                `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
-                fixes `tiered_storage` to on. Every mode fixes both durability
+                `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and an
+                object store only for `tiered_storage`. Every mode fixes both durability
                 policies to `Durability.PERSISTED`. A topic update switches a
                 geo topic between `GeoMode.Geo` and `GeoMode.GeoTiered`. The
                 server refuses any mode on a normal topic.
@@ -6486,8 +8436,8 @@ class TopicType:
     """
     Geo: typing.ClassVar[TopicType]
     r"""
-    Its messages also become readable in the other datacenters, through
-    the object store.
+    Its messages also become readable in the other datacenters. The geo
+    mode says how they get there.
     """
 
 @typing.final
@@ -6506,6 +8456,41 @@ class TopicsPage:
         Pass it as `cursor`, with the same other arguments, to read the
         next page. `None` on the last page.
         """
+
+@typing.final
+class TransportEndpoints:
+    r"""
+    Client transport ports of a cluster node. A port of 0 is not served.
+    """
+    @property
+    def tcp(self) -> builtins.int:
+        r"""
+        TCP client port.
+        """
+    @property
+    def quic(self) -> builtins.int:
+        r"""
+        QUIC client port.
+        """
+    @property
+    def http(self) -> builtins.int:
+        r"""
+        HTTP client port.
+        """
+    @property
+    def websocket(self) -> builtins.int:
+        r"""
+        WebSocket client port.
+        """
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        tcp: builtins.int = 0,
+        quic: builtins.int = 0,
+        http: builtins.int = 0,
+        websocket: builtins.int = 0,
+    ) -> TransportEndpoints: ...
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class UserHeaders(dict):
@@ -6695,6 +8680,8 @@ class WebSocketConfig:
     def tls_ca_file(self) -> builtins.str | None: ...
     @property
     def tls_validate_certificate(self) -> builtins.bool: ...
+    @property
+    def client_rack(self) -> builtins.str | None: ...
     def __new__(
         cls,
         *,
@@ -6708,6 +8695,7 @@ class WebSocketConfig:
         tls_domain: builtins.str | None = None,
         tls_ca_file: builtins.str | None = None,
         tls_validate_certificate: builtins.bool | None = None,
+        client_rack: builtins.str | None = None,
     ) -> WebSocketConfig:
         r"""
         Constructs a WebSocket configuration.
@@ -6732,6 +8720,9 @@ class WebSocketConfig:
                 Disabling this accepts any certificate the server presents,
                 including self-signed and mismatched ones, and takes precedence
                 over `tls_ca_file`.
+            `client_rack`: Rack, or zone, of this client. When set, reads without a
+                stored offset go to an in-sync replica in this rack and balanced
+                sends prefer the partitions led in it. Defaults to `None`.
 
         Raises:
             `ValueError`: If `server_address` is not a valid `host:port` pair, if a
@@ -6865,6 +8856,11 @@ def encryption_key_fingerprint(key: builtins.bytes | builtins.str) -> builtins.s
         `ValueError`: If `key` is not exactly 32 bytes or their canonical base64
             text. The message never contains the key.
         `TypeError`: If `key` is neither `bytes` nor `str`.
+    """
+
+def generate_cluster_request_id() -> builtins.str:
+    r"""
+    Generate a fresh nonzero 128-bit cluster request id as 32 lowercase hex characters.
     """
 
 class Durability(str, enum.Enum):  # noqa: UP042

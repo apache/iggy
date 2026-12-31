@@ -1388,7 +1388,8 @@ class AsyncIggyTcpClientRecoveryTest {
                 if (request.commandCode() == CommandCode.Messages.GET_PARTITION_ROUTE.getValue()) {
                     return Response.success(
                             VsrOperation.NON_REPLICATED,
-                            AsyncIggyTcpClientTransientFailoverTest.pollRoute(request, 42, 1, socket.getLocalPort()));
+                            AsyncIggyTcpClientTransientFailoverTest.pollRoute(
+                                    request, 42, request.metadataOp(), socket.getLocalPort()));
                 }
                 if (request.operation() != VsrOperation.DELETE_STREAM
                         && request.operation() != VsrOperation.STORE_CONSUMER_OFFSET) {

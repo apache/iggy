@@ -376,7 +376,7 @@ async fn given_a_merge_that_commits_when_its_sources_are_deleted_should_report_t
                 std::time::Instant::now() < deadline,
                 "the dead objects were not deleted"
             );
-            owner.request_delete_objects(namespace(), revision, after_the_delay, 0);
+            owner.request_delete_objects(namespace(), revision, after_the_delay, None);
             compio::time::sleep(TASK_POLL_INTERVAL).await;
         }
         until(&owner, |_| metrics.long_term_dead_objects_value() == 0).await;

@@ -1,5 +1,9 @@
 # iggy-php
 
+[apache/iggy-php-sdk](https://github.com/apache/iggy-php-sdk) is a mirror of
+[apache/iggy/foreign/php](https://github.com/apache/iggy/tree/master/foreign/php).
+Open issues and pull requests in [apache/iggy](https://github.com/apache/iggy).
+
 PHP extension bindings for [Apache Iggy](https://iggy.apache.org/), built in Rust with
 [`ext-php-rs`](https://github.com/davidcole1340/ext-php-rs).
 
@@ -8,11 +12,11 @@ this extension exposes `Iggy\Client` as a blocking synchronous PHP API. Each cal
 drives the lazy global Tokio runtime and blocks the calling PHP thread until the
 future resolves; it does not provide fiber-aware or non-blocking I/O.
 
-## Requirements
+## Development requirements
 
 - Rust and Cargo
 - PHP 8.3 or newer with `php-config` (non-thread-safe builds only, no ZTS)
-- `cargo-php`
+- `cargo-php` for manual installation and stub generation
 - Composer, for installing PHPUnit
 - Docker, for running the integration test server
 
@@ -24,7 +28,23 @@ export PHP=/opt/homebrew/opt/php/bin/php
 export PHP_CONFIG=/opt/homebrew/opt/php/bin/php-config
 ```
 
-## Build
+## Install with PIE
+
+On Linux and macOS, [PIE](https://github.com/php/pie) builds this extension from source.
+Install Git, Rust, Cargo, Clang with libclang, the PHP development tools (including
+`phpize` and `php-config`), Autoconf and Make. Use a non-thread-safe PHP build.
+The mirror pins the Rust dependencies to the Iggy commit that supplied the SDK.
+
+Once `apache/iggy-php` is registered on Packagist, use `pie install apache/iggy-php`
+for a stable release or `pie install apache/iggy-php:dev-main` for development.
+To use the mirror directly before registration, add it to PIE first.
+
+```sh
+pie repository:add vcs https://github.com/apache/iggy-php-sdk.git
+pie install apache/iggy-php:dev-main
+```
+
+## Build with Cargo
 
 ```sh
 cargo build --release
@@ -46,7 +66,7 @@ in place of its first line and the `= null` default removed from every `public r
 if the checked-in stubs drift from the Rust signatures, so copy its commands when
 regenerating locally.
 
-## Install
+## Install with Cargo
 
 ```sh
 cargo php install --release --yes
@@ -59,37 +79,48 @@ cargo php remove --yes
 cargo php install --release --yes
 ```
 
-Verify PHP can load it:
+Verify PHP can load it. If you used an earlier build, update runtime checks from
+`iggy-php` to `iggy_php`. The Composer package name stays `apache/iggy-php`.
 
 ```sh
-php -r 'var_dump(extension_loaded("iggy-php"));'
+php -r 'var_dump(extension_loaded("iggy_php"));'
 ```
+
+## Releasing
+
+The [mirror workflow](https://github.com/apache/iggy-php-sdk/actions/workflows/mirror.yml)
+checks `apache/iggy` every 15 minutes. Its `main` branch supplies `dev-main`.
+
+Register the mirror once on Packagist. The submitting account must maintain
+[an existing `apache/*` package](https://packagist.org/packages/apache/).
+
+1. Sign in with GitHub and [submit](https://packagist.org/packages/submit)
+   `https://github.com/apache/iggy-php-sdk`. Confirm the name is `apache/iggy-php`.
+2. Check [your package list](https://packagist.org/profile/) for an auto-update warning.
+   If one appears, follow the [GitHub hook instructions](https://packagist.org/about#how-to-update-packages).
+
+The mirror workflow needs no Packagist credentials.
+
+Use `scripts/bump-version.sh sdk-php --strip-edge` in `apache/iggy` to prepare a stable
+version for a vote. After PMC approval and publication of the signed source release,
+run the Publish workflow on the approved commit with `publish_other=php`.
+Check the dry run first, then set `dry_run=false` and `skip_tag_creation=false`.
+The mirror turns `php-sdk-X.Y.Z` into `vX.Y.Z` at that commit's SDK snapshot.
+Keep published tags in place. Release corrections under a new version.
+Packagist reads versions from Git, so leave `composer.json` without a version field.
 
 ## Run Iggy
 
-Use Iggy 0.9.0. When testing unreleased SDK changes, build the server from the
-same source checkout.
+Build the server from the same `apache/iggy` checkout as the SDK. For a PIE
+installation, check out the `rev` pinned in the mirror's `Cargo.toml` for the
+installed version. Run this command from the root of `apache/iggy`.
 
 ```sh
-docker run --rm --name iggy-php-test \
-  --cap-add=SYS_NICE --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-  -p 8090:8090 \
-  -p 3000:3000 \
-  -e IGGY_TCP_ADDRESS=0.0.0.0:8090 -e IGGY_HTTP_ADDRESS=0.0.0.0:3000 \
-  -e IGGY_NODE_ADVERTISED_ADDRESS=localhost \
-  -e IGGY_ROOT_USERNAME=iggy -e IGGY_ROOT_PASSWORD=iggy \
-  apache/iggy:0.9.0
+cargo run --bin iggy-server -- --with-default-root-credentials
 ```
 
-You can also run a local server from the repository root:
-
-```sh
-cargo run --bin iggy-server -- --fresh --with-default-root-credentials
-```
-
-The root variables bootstrap a new data directory; they do not replace stored
-credentials. Environment credentials override `--with-default-root-credentials`.
-Use `--fresh` only with disposable development data: it deletes local replica state.
+The root variables bootstrap a new data directory and leave stored credentials
+unchanged. Environment credentials override `--with-default-root-credentials`.
 
 The tests assume:
 
@@ -221,7 +252,7 @@ echo $message->id(), ' ', $values['content-type'], ' ', $values['attempt'], PHP_
 
 ## Users
 
-`createUser()`, `getUser()`, `updateUser()` and `deleteUser()` manage users. The [security page](../../docs/server/security.mdx) lists the permissions that they need and grant.
+`createUser()`, `getUser()`, `updateUser()` and `deleteUser()` manage users. The [security page](https://github.com/apache/iggy/blob/master/docs/server/security.mdx) lists the permissions that they need and grant.
 
 ```php
 $stream = $client->createStream('invoices');
@@ -243,6 +274,10 @@ $client->deleteUser('billing');
 - Password changes, permission updates and personal access tokens have no typed method.
 
 ## Tests
+
+Run these commands from `foreign/php` in an `apache/iggy` checkout. Docker builds
+the server from `core/server` and PHPUnit reads fixtures from `core/common` and
+`examples/php`.
 
 Run the Dockerized integration suite:
 
@@ -332,7 +367,7 @@ foreach ($client->describeOptions(Iggy\OptionsScope::Topic) as $spec) {
   topic does not set one.
 - `raw` on create and update sends string-valued keys this build does not know, and `raw_reset` resets keys by name. The server decides whether each one is accepted. A name listed twice across `reset` and `raw_reset` is refused as `Invalid command`.
 - `createTopic()` takes `replication_factor`, how many nodes store each partition: 1 to 32 and at most the cluster's node count. Null lets the server's `[cluster] default_replication_factor` apply. The factor is create-only, and a value out of range is refused as `Invalid replication factor` (code 2018).
-- `createStream()` and `createTopic()` return the details of the new stream or topic, with its id. The counters in this reply are 0, so read the `segments_count` of a partition with `getTopic()`. A stream read's `topics` holds one `Iggy\Topic` per topic.
+- `createStream()` and `createTopic()` return the details of the new stream or topic, with its id. In the `createTopic()` reply, each partition has one empty segment. Its offset, size and message count are zero. A stream read's `topics` holds one `Iggy\Topic` per topic.
 - A topic read's `partitions` holds one `Iggy\Partition` per partition with `id`, `created_at`, `segments_count`, `current_offset`, `size_bytes`, `messages_count`, `members` (the node ids that store the partition) and `in_sync_members` (the members its primary last reported in sync and that are up, empty until it first reports).
 - `describeOptions(Iggy\OptionsScope)` returns the server catalog as `Iggy\OptionSpec` objects with `key`, `kind`, `updatable`, `resettable`, `secret`, `read_only`, `critical`, `default_value` and `description`.
 - SDK exceptions carry the server error code in `getCode()`, for example 4103 (option cannot be updated), 4104 (option cannot be reset), 4105 (read-only option), 4108 (root user cannot be changed by this caller), 4041 (unsupported option key), 4042 (invalid option value) and 2018 (invalid replication factor).
@@ -448,6 +483,10 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   TCP, QUIC and WebSocket connection strings accept `max_pending_operations` and
   `max_pending_operation_bytes`, for example
   `iggy+quic://iggy:iggy@localhost:8080?max_pending_operations=256&max_pending_operation_bytes=67108864`.
+- `new Iggy\Client($address, client_rack: 'eu-west-1a')` names the rack, or zone, of the
+  client, as `client_rack=eu-west-1a` does in a connection string. A partition reader and a
+  consumer without a group then read from an in-sync replica in this rack, and balanced sends
+  prefer the partitions whose primary is in it. A blank rack throws.
 - `Iggy\Exception\PendingOperationException` preserves the read-only `operation_id`
   decimal string and `kind` (`uncertain`, `lane_blocked`, `fetch_progress_uncertain`,
   or `not_retained`).
@@ -469,17 +508,17 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `resolveOperation()` of a proved operation returns the same outcome without a request.
 - Unknown committing fetch progress raises code 14010 with kind `fetch_progress_uncertain`. Its local recovery ID and affected progress blocks survive reconnect and session replacement.
 
-  `resolveOperation()` returns that error without I/O. `abandonOperation()` explicitly releases all its local blocks while accepting the unknown outcome. Abandonment does not stop the old request.
+  `resolveOperation()` returns that error without I/O. A definitive late binary reply releases the block. Otherwise `abandonOperation()` releases all affected partitions without stopping the server request. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
 
   GetOffset and stateless reads remain available for inspection. Raw partial replies keep wire statuses. A later affected progress call raises code 14009 with the partition and recovery ID. Fetch retention uses a separate bounded pool with the configured operation/byte limits and stores target metadata only.
-- Receipt access follows the server's [session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).
+- Receipt access follows the server's [session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
   An unresolved operation cannot recover its receipt after its original session
   ends, even after a new login or account reactivation. A fresh send can duplicate it.
 - Each node counts the messages in its stream, topic and system stats. After a
   successful send, a node that is not the partition primary shows the new count
   only after the next prepare or commit broadcast. When no other write follows,
   this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
-  See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+  See [metadata freshness and counters](https://github.com/apache/iggy/blob/master/core/server/README.md#metadata-freshness-and-counters).
 - Over HTTP a stream, topic, consumer group, user or consumer travels as text in the URL, and the
   server reads text that is a number, such as `"7"` or `"007"`, as the id 7. So an HTTP client refuses a
   name that is a number before it sends anything. Pass the id of such a resource instead.
@@ -510,7 +549,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   shutdown. A message counts as its `CommitAfter` says: after processing (the default),
   at delivery, or when `mark($checkpoint)` marks it. `AutoCommit::default()` stores every
   10,000 messages or 5 seconds after processing. `pollMessages()` refuses `auto()`.
-- With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, also to a `disconnect()` while the poll waits, then throws `FetchProgressUncertain` (14010), and the partition stays blocked until `abandonOperation()`. `disconnect()` closes the connection until the next `connect()`, after which `loginUser()` signs in again.
+- With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, including a disconnect while the poll waits, throws `FetchProgressUncertain` (14010). Progress on that partition stays blocked until a definitive late binary reply or `abandonOperation()` releases it. After `disconnect()`, call `connect()` and `loginUser()` to sign in again.
 - `createConsumerGroup()`, `getConsumerGroup()` and `deleteConsumerGroup()` manage the
   consumer groups of a topic. `getConsumerGroup()` lists the members with their partitions.
 - `consumerGroup()` builds a member of a consumer group, and creates a missing group
@@ -519,6 +558,11 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   create or join with an unknown outcome throws its error, and the next `groupReader()`
   or `consumerGroup()` joins again. A join that landed keeps its member in the group
   until the session ends.
+- `geoConsumerGroup()` reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its
+  shadow topics as one consumer. Each topic has its own group of the same name, with its own
+  offsets. `iterMessages()` yields `Iggy\GeoReceivedMessage` objects with a `message` and an
+  `origin`, and an error of one topic throws `Iggy\Exception\GeoReadException` with its `origin`
+  and its `stream`.
 - `PartitionReader::next()` waits until a batch arrives. Give `timeout_micros` to
   limit the wait. At the timeout, `next()` returns `null`, and the script gets control
   back. A batch that arrives later stays in the reader for the next call.
@@ -534,17 +578,17 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   least 32 full batches: 32 MiB and 32000 messages with the default options.
 - With `CommitPolicy::manual()`, the consumer stores no offset. Commit checkpoints
   after processing, or each restart reads the same messages again.
-- Under `CommitPolicy::auto()`, `consumeMessages()` counts a message after its callback
-  returns with `CommitAfter::Processing`, and before it with `CommitAfter::Delivery`. An
-  exception of the callback ends the run, and under `CommitAfter::Processing` its message
-  stays uncounted, so the next run reads it again.
+- With `CommitPolicy::auto()`, `consumeMessages()` counts a message before calling the callback under `CommitAfter::Delivery` and after it returns under `CommitAfter::Processing`. A callback exception ends the run. Under `CommitAfter::Processing` the message stays uncounted, but the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit.
 - Every received message has a `checkpoint()`: the position after the message, with
   the partition incarnation, which changes when the partition is deleted and recreated,
   and the consumer group owner generation. Commit it with `Iggy\Consumer::commit()` or
   `Iggy\PartitionReader::commit()`, on the consumer or the reader that delivered it. A
-  commit after a recreation or an owner change is refused instead of landing on the newer
-  partition. `storeOffset()` commits under the context of the latest message consumed
-  from that partition. `PolledMessages::checkpoint()` covers the whole batch.
+  commit after a recreation is refused instead of landing on the newer partition. After
+  an owner change, the consumer or reader checks whether the partition history and
+  stored offset still match its known and possible progress and retries under the new
+  owner if they do; otherwise it refuses the commit and ends the assignment.
+  `storeOffset()` commits under the context of the latest message consumed from that
+  partition. `PolledMessages::checkpoint()` covers the whole batch.
 - PHP cannot cancel `commit()` and `seek()` of a reader or a consumer, or `storeOffset()`
   and `deleteOffset()` of a consumer, so each one ends at a deadline 10 s after its start.
 - `PolledMessages::continuation()` continues a poll after the batch, under the
@@ -559,14 +603,22 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `getCode()` is the error code, `getPrevious()` the typed exception that a direct call
   would throw, `partition_id` the partition or `null`, and `skip` the continuation after
   a message that does not decode. The reader retries by itself. `HistoryUnavailable`
-  (87) stops the partition until `seek()`. A lost read can commit messages that the
-  reader cannot read again. Then the reader throws `FetchProgressUncertain` (14010)
-  once. Its `lost` holds the first and last offset of those messages as `[first, last]`.
-  This error stops nothing and needs no seek. A seek after it drops the batch that
-  follows the range. If the reader stopped the partition, the error that stopped it
-  comes after that batch. Earlier versions gave this error a `skip` after the range.
-  Code that handles `FetchProgressUncertain` with `abandonOperation()` and a `seek()`
-  must now check `lost` first and do neither for this error.
+  (87) stops the partition until `seek()`.
+- After a lost poll, `FetchProgressUncertain` (14010) can report the inclusive skipped range in `lost` as `[first, last]`. The gap can include offsets lost to retention or a refusal and offsets another member processed. If `revoked` is also true, the lost poll committed the range before a rebalance moved the partition and no member delivers it automatically. Read again without abandoning or seeking to receive any retained batch and then any error that stopped the partition.
+- If `revoked` is true, the unresolved read belongs to an assignment that ended.
+  Resume consumption without abandoning or seeking. `first_missing` gives the first
+  potentially missing offset when known. For a stopped partition with `first_missing`,
+  after any needed `abandonOperation()`, call
+  `seek($partitionId, PollingStrategy::offset($firstMissing))` to read the range again
+  or `seek($partitionId, PollingStrategy::next())` to skip it. For a blocked partition
+  (`PartitionLaneBlocked`), the operation ID can name an offset store or delete rather
+  than a committing read, and `abandonOperation()` discards an unresolved write without
+  proving its outcome. Call `resolveOperation()` first to prove an offset write and
+  release the block (for a committing read it throws `FetchProgressUncertain` without
+  I/O; over HTTP it throws `FeatureUnavailable`). Call `abandonOperation()` only for a
+  committing read or when you accept dropping an unresolved write, and then call
+  `seek()`. If a late binary reply or resolution released the block first, abandonment
+  throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
 - Call `close()` on a reader and `shutdown()` on a consumer before the script ends.
   Under `CommitPolicy::auto()`, they store the latest counted position first. Under
   `CommitPolicy::onRead()`, they move the offset back to the last delivered

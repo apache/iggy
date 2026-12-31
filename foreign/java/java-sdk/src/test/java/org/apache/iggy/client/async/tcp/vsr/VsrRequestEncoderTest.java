@@ -21,6 +21,7 @@ package org.apache.iggy.client.async.tcp.vsr;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
 import org.apache.iggy.exception.IggyNotConnectedException;
 import org.apache.iggy.partition.PartitionContext;
@@ -72,7 +73,7 @@ class VsrRequestEncoderTest {
 
             // Body starts with the ClientVersionInfo prefix.
             int bodyStart = VsrHeaders.HEADER_SIZE;
-            assertThat(frame.getIntLE(bodyStart)).isEqualTo(VsrLoginCodec.PROTOCOL_VERSION);
+            assertThat(frame.getIntLE(bodyStart)).isEqualTo(VsrLoginCodec.MIN_PROTOCOL_VERSION);
             int sdkNameLength = frame.getUnsignedByte(bodyStart + 4);
             byte[] sdkName = new byte[sdkNameLength];
             frame.getBytes(bodyStart + 5, sdkName);
@@ -348,6 +349,49 @@ class VsrRequestEncoderTest {
             nextRead.release();
             payload.release();
         }
+    }
+
+    @Test
+    void shouldComposeDirectBodyWithoutCopyingAndPreserveWireLayout() {
+        session.bind(42);
+        int bodySize = 4096;
+        ByteBuf directPayload = alloc.directBuffer(bodySize);
+        ByteBuf heapPayload = Unpooled.buffer(bodySize);
+        for (int index = 0; index < bodySize; index++) {
+            byte value = (byte) (index * 31 + 7);
+            directPayload.writeByte(value);
+            heapPayload.writeByte(value);
+        }
+        ByteBuf directFrame = encoder.encode(alloc, SEND_MESSAGES_CODE, directPayload, PartitionContext.EMPTY, 99L);
+        ByteBuf heapFrame = encoder.encode(alloc, SEND_MESSAGES_CODE, heapPayload, PartitionContext.EMPTY, 99L);
+        try {
+            assertThat(directFrame).isInstanceOf(CompositeByteBuf.class);
+            assertThat(directPayload.refCnt()).isEqualTo(2);
+            assertThat(directFrame.readableBytes()).isEqualTo(VsrHeaders.HEADER_SIZE + bodySize);
+            byte[] directBytes = new byte[directFrame.readableBytes()];
+            byte[] heapBytes = new byte[heapFrame.readableBytes()];
+            directFrame.getBytes(directFrame.readerIndex(), directBytes);
+            heapFrame.getBytes(heapFrame.readerIndex(), heapBytes);
+            assertThat(directBytes).isEqualTo(heapBytes);
+
+            directFrame.setLongLE(directFrame.readerIndex() + VsrHeaders.REQUEST_ID_OFFSET, 100L);
+            assertThat(directFrame.getLongLE(directFrame.readerIndex() + VsrHeaders.REQUEST_ID_OFFSET))
+                    .isEqualTo(100L);
+            ByteBuf bodySlice = directFrame.slice(
+                    directFrame.readerIndex() + VsrHeaders.HEADER_SIZE,
+                    directFrame.readableBytes() - VsrHeaders.HEADER_SIZE);
+            byte[] slicedBytes = new byte[bodySize];
+            bodySlice.getBytes(bodySlice.readerIndex(), slicedBytes);
+            byte[] expectedBody = new byte[bodySize];
+            heapPayload.getBytes(heapPayload.readerIndex(), expectedBody);
+            assertThat(slicedBytes).isEqualTo(expectedBody);
+        } finally {
+            directFrame.release();
+            heapFrame.release();
+            directPayload.release();
+            heapPayload.release();
+        }
+        assertThat(directPayload.refCnt()).isZero();
     }
 
     private static ByteBuf loginUserPayload() {

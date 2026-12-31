@@ -46,8 +46,8 @@ use message_bus::IggyMessageBus;
 use partitions::{
     ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
     ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
-    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, ReadCache, ReadCacheSettings,
-    RemoteSegments,
+    ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader, LONG_TERM_SEGMENT_BYTES,
+    ReadCache, ReadCacheSettings, RemoteSegments,
 };
 use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
@@ -185,12 +185,9 @@ pub fn preflight_peer_copies(
 /// work. A ranged read gets an error body where a HEAD gets none, so a store
 /// can tell a missing bucket from a missing object.
 ///
-/// When the object is there, the probe also checks that the store decides
-/// conditional puts, under a key of its own and never over the identity
-/// object, see [`check_conditional_writes`]. A store that fails one
-/// ignores a condition that uploads and partition manifests rely on. A root
-/// that no cluster claimed yet gets the same check from the store identity
-/// check, before any upload.
+/// On a claimed root, [`check_conditional_writes`] tests conditional puts
+/// and deletes on a disposable key. On a new root, the store identity check
+/// runs the same probe after claiming the root and before any upload.
 ///
 /// Returns whether the store answered in time. Only a missing bucket,
 /// rejected credentials or a store that ignores conditional writes stop the
@@ -201,7 +198,7 @@ pub fn preflight_peer_copies(
 /// [`ServerError::TieredStorageProbe`] when the bucket is missing or the
 /// store refuses the credentials.
 /// [`ServerError::TieredStorageConditionalWrites`] when the store ignored a
-/// conditional put. [`ServerError::TieredStorageProbeRuntime`] when the
+/// conditional put or delete. [`ServerError::TieredStorageProbeRuntime`] when the
 /// runtime for the read cannot start.
 pub fn probe(
     config: &TieredStorageConfig,
@@ -234,9 +231,8 @@ pub fn probe(
     })
 }
 
-/// The conditional puts of the boot probe. Only a store that ignored one
-/// stops the boot: any other answer leaves the check to the store identity
-/// check.
+/// A failed condition stops startup. The identity check retries other errors
+/// before allowing uploads.
 async fn probe_conditional_writes<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
@@ -259,16 +255,16 @@ async fn probe_conditional_writes<S: ObjectStore>(
             warn!(
                 key = layout.meta_prefix(),
                 %error,
-                "the object store failed a conditional put of the boot probe, so the store \
-                 identity check sends them again before any upload"
+                "the object store failed the conditional boot probe, so the store \
+                 identity check retries it before any upload"
             );
             Ok(())
         }
         Err(_) => {
             warn!(
                 key = layout.meta_prefix(),
-                "the object store did not answer the conditional puts of the boot probe in \
-                 time, so the store identity check sends them again before any upload"
+                "the object store did not answer the conditional boot probe in \
+                 time, so the store identity check retries it before any upload"
             );
             Ok(())
         }
@@ -278,14 +274,15 @@ async fn probe_conditional_writes<S: ObjectStore>(
 /// What the `[tiered_storage]` settings of `config` say a shard keeps of what
 /// it reads.
 #[must_use]
-pub fn read_cache_settings(config: &TieredStorageConfig) -> ReadCacheSettings {
-    ReadCacheSettings {
+pub fn read_cache(config: &TieredStorageConfig) -> Rc<ReadCache> {
+    let settings = ReadCacheSettings {
         cache_bytes: usize::try_from(config.read_cache_size.as_bytes_u64()).unwrap_or(usize::MAX),
         block_bytes: config.read_cache_block_size.as_bytes_u64(),
         read_ahead: config.read_ahead.as_bytes_u64(),
         read_ahead_fetches: usize::try_from(config.jobs.speculative_fetches).unwrap_or(usize::MAX),
         read_ahead_fetch_bytes: config.jobs.speculative_fetch_bytes.as_bytes_u64(),
-    }
+    };
+    ReadCache::with_demand_limit(settings, config.jobs.demand_fetch_bytes.as_bytes_u64())
 }
 
 /// Give `shard` a tier service over the configured store, and run the store
@@ -306,7 +303,14 @@ pub fn start(
     // `preflight` and `probe` refused the boot already when these fail.
     let backend = store(config, node_store).ok().flatten()?;
     let layout = layout(config).ok()?;
-    let handlers = serve(config, backend, &layout, shard, replica_id);
+    let handlers = serve(
+        config,
+        backend,
+        &layout,
+        shard,
+        replica_id,
+        Rc::new(partitions::DiskIndexFiles::default()),
+    );
     // The check gets a store of its own, outside the service, so no queued
     // job and no retry delays what it finds.
     let checker = if shard.id == 0 {
@@ -362,6 +366,7 @@ pub fn serve<S, B, MJ, SS, SB>(
     layout: &KeyLayout,
     shard: &ShellShard<B, MJ, SS, SB>,
     replica_id: u8,
+    index_files: Rc<dyn partitions::IndexFiles>,
 ) -> TierHandlers
 where
     S: ObjectStore + 'static,
@@ -381,16 +386,34 @@ where
         config.fresh_upload_interval.get_duration(),
         usize::try_from(config.jobs.fresh_uploads).unwrap_or(usize::MAX),
     );
+    // The manifests, the topic objects, the long-term segments and the peer
+    // copies that stream through the node put in the same job class. A paced
+    // upload holds its slot for long, so it leaves them a slot and bytes.
+    shard.set_segment_upload_limits(
+        usize::try_from(config.jobs.uploads)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(1),
+        config
+            .jobs
+            .upload_bytes
+            .as_bytes_u64()
+            .saturating_sub(LONG_TERM_SEGMENT_BYTES as u64),
+    );
     shard.set_long_term_backlog_limit(config.long_term_backlog_limit.as_bytes_u64());
     shard.set_rewrite_store_on_node(config.backend == TieredStorageBackend::Fs);
     shard.set_fresh_pending_bytes(
         config.fresh_pending_bytes.as_bytes_u64(),
         config.fresh_partition_pending_bytes.as_bytes_u64(),
     );
-    let cache = ReadCache::new(read_cache_settings(config));
+    let cache = shard
+        .plane
+        .partitions()
+        .read_cache()
+        .unwrap_or_else(|| read_cache(config));
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
     shard.plane.partitions().set_remote_segments(Rc::new(
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
+            .with_index_files(index_files)
             .with_runtime(Rc::new(shard.bus.clone())),
     ));
     shard.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(
@@ -403,7 +426,10 @@ where
         .applied_frontier()
         .set_tiered_storage_ready(true);
     TierHandlers::new(
-        Rc::new(ExecutorUploader::new(service.clone(), layout.clone())),
+        Rc::new(
+            ExecutorUploader::new(service.clone(), layout.clone())
+                .with_pace(shard.segment_upload_pace()),
+        ),
         Rc::new(ExecutorDeleter::new(service.clone(), layout.clone())),
         Rc::new(ExecutorManifestPublisher::new(
             service.clone(),
@@ -456,6 +482,7 @@ pub fn service_config(config: &TieredStorageConfig) -> TierServiceConfig {
         speculative_fetch: limits(jobs.speculative_fetches, Some(jobs.speculative_fetch_bytes)),
         delete: limits(jobs.deletes, None),
         housekeeping: limits(jobs.housekeeping, None),
+        peer_copy: limits(jobs.peer_copies, None),
         calls: StoreCallPolicy {
             request_timeout: config.request_timeout.get_duration(),
             progress_timeout,
@@ -731,6 +758,20 @@ mod tests {
         assert_eq!(
             service_config(&TieredStorageConfig::default()),
             TierServiceConfig::default()
+        );
+    }
+
+    #[test]
+    fn given_peer_copies_when_mapping_should_give_the_class_of_peer_copies_that_many_jobs() {
+        let mut config = TieredStorageConfig::default();
+        config.jobs.peer_copies = 32;
+
+        assert_eq!(
+            service_config(&config).peer_copy,
+            ClassLimits {
+                jobs: 32,
+                bytes: None
+            }
         );
     }
 

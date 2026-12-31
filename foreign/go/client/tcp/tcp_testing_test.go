@@ -152,9 +152,13 @@ func resultSection(codes ...uint32) []byte {
 
 // registerReplyFrame builds the reply of a successful sign-in.
 func registerReplyFrame(userID uint32, session uint64) []byte {
+	return registerReplyFrameAt(userID, session, vsr.ProtocolVersionMin)
+}
+
+func registerReplyFrameAt(userID uint32, session uint64, protocol uint32) []byte {
 	body := binary.LittleEndian.AppendUint32(resultSection(), userID)
 	body = binary.LittleEndian.AppendUint64(body, session)
-	body = binary.LittleEndian.AppendUint32(body, vsr.ProtocolVersion)
+	body = binary.LittleEndian.AppendUint32(body, protocol)
 	body = append(body, byte(len("0.11.0-edge.1")))
 	body = append(body, "0.11.0-edge.1"...)
 	return replyFrame(vsr.OperationRegister, body)
@@ -314,7 +318,7 @@ func newPipeClient(t testing.TB) (*IggyTcpClient, net.Conn) {
 	client.session.BeginRegister()
 	require.NoError(t, client.session.Bind(100))
 	client.rememberedLogin = NewAutoLogin(NewUsernamePasswordCredentials("iggy", "secret"))
-	client.links.bootstrap.markBound(client.sessionFence)
+	client.links.bootstrap.bindProtocol(client.sessionFence, vsr.ProtocolVersionMin)
 	client.links.slots[0] = &replicaSlot{endpoint: "pipe", link: client.links.bootstrap, cancel: func() {}}
 	client.links.rosterOrder = []uint8{0}
 	client.links.hasRoster.Store(true)

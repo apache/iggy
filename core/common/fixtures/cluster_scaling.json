@@ -1,0 +1,872 @@
+{
+  "join_grant": {
+    "cases": [
+      {
+        "cluster_id_hex": "00000000000000000000000000000007",
+        "verifier_hex": "acab6a8d2ca6ecd02efcc28c8bdee761c031a2b607e9d28b9c946ac31a59186d"
+      },
+      {
+        "cluster_id_hex": "fedcba98765432100123456789abcdef",
+        "verifier_hex": "88337b5d9c76bc67c9f36e80581ca157ee962004979b35ff7c58f4cf83a73ad1"
+      }
+    ],
+    "context": "apache.iggy join grant v1",
+    "secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  },
+  "members": {
+    "http_json": {
+      "active_operation": 9007199254740994,
+      "cluster_id": "fedcba98765432100123456789abcdef",
+      "members": {
+        "items": [
+          {
+            "committed_role": "voter",
+            "endpoint": {
+              "http": 3000,
+              "ip": "10.0.0.1",
+              "name": "node-0",
+              "quic": 8080,
+              "replica": 8091,
+              "tcp": 8090,
+              "websocket": 8092
+            },
+            "intent": "voter",
+            "node_id": 0,
+            "observation": {
+              "answer_age": 0,
+              "reachability": "reachable",
+              "ready": true
+            },
+            "rack": "rack-a",
+            "storage_incarnation": "fedcba98765432100123456789abcdef"
+          },
+          {
+            "committed_role": "learner",
+            "endpoint": {
+              "http": 3100,
+              "ip": "10.0.0.31",
+              "name": "node-31",
+              "quic": 0,
+              "replica": 8191,
+              "tcp": 8190,
+              "websocket": 0
+            },
+            "intent": "learner",
+            "node_id": 31,
+            "observation": {
+              "answer_age": null,
+              "reachability": "unknown",
+              "ready": false
+            },
+            "rack": null,
+            "storage_incarnation": "fffffffffffffffffffffffffffffffe"
+          }
+        ],
+        "next": "pg1_AR8AAAAAAAAA"
+      },
+      "observation": {
+        "configuration_epoch": 9223372036854775808,
+        "metadata_view": 5,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000000
+      },
+      "revision": 9007199254740993
+    },
+    "request_hex": "0000640000000000",
+    "response_hex": "efcdab89674523011032547698badcfe0100000000002000050000000000000000000080000100401e18240a0600020000000000200009011f000000000000000200000000066e6f64652d300831302e302e302e319a1f901fb80b9c1f9b1f067261636b2d610101efcdab89674523011032547698badcfe010100000000000000001f076e6f64652d33310931302e302e302e3331fe1f00001c0c0000ff1f000202feffffffffffffffffffffffffffffff0000ffffffffffffffff"
+  },
+  "mutations": {
+    "activate_release_hex": "efcdab89674523011032547698badcfe0100000000002000120100000002000000",
+    "admit_hex": "efcdab89674523011032547698badcfe0100000000002000011f096a6f696e65722d33310931302e302e302e33319a1f901fb80b9c1f9b1f067261636b2d7a88337b5d9c76bc67c9f36e80581ca157ee962004979b35ff7c58f4cf83a73ad100c7b11b240a0600",
+    "cancel_hex": "efcdab89674523011032547698badcfe0100000000002000020000000000000080",
+    "evacuate_hex": "efcdab89674523011032547698badcfe01000000000020000802",
+    "maintain_hex": "efcdab89674523011032547698badcfe01000000000020000b01",
+    "move_partition_hex": "efcdab89674523011032547698badcfe010000000000200003030000000400000005000000031f01021f",
+    "promote_voters_hex": "efcdab89674523011032547698badcfe010000000000200010021f041f",
+    "redistribute_all_slots_hex": "efcdab89674523011032547698badcfe01000000000020000920000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "redistribute_hex": "efcdab89674523011032547698badcfe01000000000020000902031f",
+    "remove_voter_hex": "efcdab89674523011032547698badcfe0100000000002000110200",
+    "replace_hex": "efcdab89674523011032547698badcfe01000000000020000a021f",
+    "response_hex": "ffffffffffffffff00000000000000801f01",
+    "response_http_json": {
+      "existing": true,
+      "node_id": 31,
+      "operation_id": 18446744073709551615,
+      "revision": 9223372036854775808
+    }
+  },
+  "operations": {
+    "activation_nonempty_0_12_5_hex": "1f00000000002000efcdab89674523011032547698badcfe120824000000000020000000401e18240a06000000000000000000240000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a060000000100000002000000020000000000000001000000000000000a000000000000001400000000000000e27f00000000000000100000000000000020000000000000004000000000000001022a00000000000000090000000000000003000000000000001fefcdab89674523011032547698badcfe09012a000000000000000200000007000000000000000300000000000000020000006300000000000000f40100000000000000000000000000000000000000000000000000000000ff0000000000000000000000000000000000000000000000000000000000ff0000000000000000006500000000000000012a000000000000000900000000000000010000000c00000000000000e80300000000000000000000000000000000000000000000000000000000ff0000000000000000000000000000000000000000000000000000000000ff000000000000000000000000000000000000",
+    "activation_nonempty_http_json": {
+      "activation": {
+        "blocker": {
+          "configuration_epoch": 3,
+          "incarnation": 9,
+          "namespace": 42,
+          "node_id": 31,
+          "reason": "durable_crossing",
+          "storage_incarnation": "fedcba98765432100123456789abcdef"
+        },
+        "groups_crossed": 1,
+        "groups_total": 2,
+        "remaining_bytes": 16384,
+        "remaining_entries": 32738,
+        "reserved_bytes": 8192,
+        "reserved_entries": 20,
+        "source_level": 1,
+        "target_level": 2,
+        "used_bytes": 4096,
+        "used_entries": 10
+      },
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": [
+          {
+            "activation": {
+              "barrier_op": 101,
+              "crossed": true
+            },
+            "age": 500,
+            "commit": 99,
+            "created_revision": 3,
+            "movement": null,
+            "namespace": 7,
+            "stale": false,
+            "view": 2
+          },
+          {
+            "activation": {
+              "barrier_op": 0,
+              "crossed": false
+            },
+            "age": 1000,
+            "commit": 12,
+            "created_revision": 9,
+            "movement": null,
+            "namespace": 42,
+            "stale": false,
+            "view": 1
+          }
+        ],
+        "next": "pg1_ASoAAAAAAAAA"
+      },
+      "kind": "release_activation",
+      "metadata": null,
+      "node_id": 0,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741023,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741028,
+      "state": "in_progress",
+      "updated_op": 9007199254741028
+    },
+    "admission_0_12_3_hex": "0100000000002000efcdab89674523011032547698badcfe010101000000000020001f00401e18240a060000c7b11b240a0600010000000000200000000000000000000000000000000000010400000002000000000000000001f4411e18240a06000000000000",
+    "admission_0_12_5_hex": "0100000000002000efcdab89674523011032547698badcfe010101000000000020001f00401e18240a060000c7b11b240a0600010000000000200000000000000000000000000000000000010400000002000000000000000001f4411e18240a060000000000000000",
+    "admission_http_json": {
+      "blocker": "awaiting_joiner",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 1700000060000000,
+      "groups": {
+        "items": []
+      },
+      "kind": "admission",
+      "metadata": null,
+      "node_id": 31,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254740993,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254740993,
+      "state": "pending",
+      "updated_op": 9007199254740993
+    },
+    "evacuation_removed_0_12_4_hex": "0000000000000080efcdab89674523011032547698badcfe090905000000000000800200401e18240a06000000000000000000050000000000008000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000103050000000000008004000000000000000000000000000000000000000200000000000000020000000000000000000000000000000500000000000080000000000000000000ff0000010201efcdab89674523011032547698badcfe000000000500000000000080000000000000",
+    "evacuation_removed_0_12_5_hex": "0000000000000080efcdab89674523011032547698badcfe090905000000000000800200401e18240a06000000000000000000050000000000008000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000103050000000000008004000000000000000000000000000000000000000200000000000000020000000000000000000000000000000500000000000080000000000000000000ff0000010201efcdab89674523011032547698badcfe000000000500000000000080000000000000",
+    "evacuation_removed_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "evacuation",
+      "metadata": null,
+      "node_id": 2,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9223372036854775808,
+      "placement": {
+        "awaiting_voters": [],
+        "blocked_group": null,
+        "blocked_node": null,
+        "cancellable": false,
+        "choices": [],
+        "groups_remaining": 0,
+        "last_progress_op": 9223372036854775813,
+        "moves_abandoned": 0,
+        "moves_completed": 2,
+        "moves_in_flight": 0,
+        "moves_started": 2,
+        "operation_revision": 9223372036854775813,
+        "phase": "completed",
+        "stop": {
+          "decided_op": 9223372036854775813,
+          "incarnation": "fedcba98765432100123456789abcdef",
+          "kind": "removed",
+          "node_id": 2
+        },
+        "subject_nodes": [
+          2
+        ]
+      },
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9223372036854775813,
+      "state": "completed",
+      "updated_op": 9223372036854775813
+    },
+    "maintenance_assessed_0_12_4_hex": "0b00000000002000efcdab89674523011032547698badcfe0c080d000000000020000100401e18240a060000000000000000000d0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a060001050d0000000000200002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000d00000000002000000000000000000000ff010102010100000000000000000000000000000000000000000d00000000002000000000000000",
+    "maintenance_assessed_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "maintenance",
+      "metadata": null,
+      "node_id": 1,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741003,
+      "placement": {
+        "awaiting_voters": [],
+        "blocked_group": null,
+        "blocked_node": null,
+        "cancellable": true,
+        "choices": [
+          "cancel"
+        ],
+        "groups_remaining": 0,
+        "last_progress_op": 9007199254741005,
+        "moves_abandoned": 0,
+        "moves_completed": 0,
+        "moves_in_flight": 0,
+        "moves_started": 0,
+        "operation_revision": 9007199254741005,
+        "phase": "maintaining",
+        "stop": {
+          "kind": "assessed",
+          "node_id": 1,
+          "primaries": 0,
+          "revision": 9007199254741005,
+          "safe": true
+        },
+        "subject_nodes": [
+          1
+        ]
+      },
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741005,
+      "state": "in_progress",
+      "updated_op": 9007199254741005
+    },
+    "metadata_transition_0_12_4_hex": "1500000000002000efcdab89674523011032547698badcfe100816000000000020001f00401e18240a06000000000000000000160000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a0600000102030000000000000007000000070000801f00000080000000000000000000000000000000000000000000",
+    "metadata_transition_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "metadata_membership",
+      "metadata": {
+        "confirm_op": 0,
+        "cut_op": 0,
+        "phase": "staging",
+        "primary_node": 31,
+        "source_voters": [
+          0,
+          1,
+          2
+        ],
+        "staged_nodes": [
+          31
+        ],
+        "target_epoch": 3,
+        "target_voters": [
+          0,
+          1,
+          2,
+          31
+        ]
+      },
+      "node_id": 31,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741013,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741014,
+      "state": "in_progress",
+      "updated_op": 9007199254741014
+    },
+    "migration_export_aborted_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13032e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe062d000000000020000300000000000000030000000000000003000000000000000900000000000000090000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001022e00000000002000ffffffffffffffffffffffffffffffff5555555555555555555555555555555555555555555555555555555555555555000000000000",
+    "migration_export_aborted_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_export",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 9007199254741037,
+        "decision": {
+          "checksum": "ffffffffffffffffffffffffffffffff",
+          "digest": "5555555555555555555555555555555555555555555555555555555555555555",
+          "grant": false,
+          "op": 9007199254741038
+        },
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 3,
+        "groups_total": 3,
+        "groups_unsealed": 3,
+        "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "aborted",
+        "receipts_present": 9,
+        "receipts_total": 9,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "cancelled",
+      "updated_op": 9007199254741038
+    },
+    "migration_export_aborting_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13082e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe052d000000000020000300000000000000030000000000000001000000000000000900000000000000090000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001022e00000000002000ffffffffffffffffffffffffffffffff5555555555555555555555555555555555555555555555555555555555555555010202000000000020000900000000000000030000000000000011feffffffffffffffffffffffffffffff0000000000",
+    "migration_export_aborting_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_export",
+      "metadata": null,
+      "migration": {
+        "blocker": {
+          "configuration_epoch": 3,
+          "incarnation": 9,
+          "namespace": 9007199254740994,
+          "node_id": 17,
+          "reason": "unseal",
+          "storage_incarnation": "fffffffffffffffffffffffffffffffe"
+        },
+        "catalog_revision": 9007199254741037,
+        "decision": {
+          "checksum": "ffffffffffffffffffffffffffffffff",
+          "digest": "5555555555555555555555555555555555555555555555555555555555555555",
+          "grant": false,
+          "op": 9007199254741038
+        },
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 3,
+        "groups_total": 3,
+        "groups_unsealed": 1,
+        "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "aborting",
+        "receipts_present": 9,
+        "receipts_total": 9,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "migration_export_capturing_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13082e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe012d000000000020000300000000000000000000000000000000000000000000000900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "migration_export_capturing_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_export",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 9007199254741037,
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 0,
+        "groups_total": 3,
+        "groups_unsealed": 0,
+        "manifest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "capturing",
+        "receipts_present": 0,
+        "receipts_total": 9,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "migration_export_granted_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13092e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe042d000000000020000300000000000000030000000000000000000000000000000900000000000000090000000000000011111111111111111111111111111111111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222333333333333333333333333333333333333333333333333333333333333333301012e00000000002000efcdab89674523011032547698badcfe4444444444444444444444444444444444444444444444444444444444444444000000000000",
+    "migration_export_granted_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_export",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 9007199254741037,
+        "decision": {
+          "checksum": "fedcba98765432100123456789abcdef",
+          "digest": "4444444444444444444444444444444444444444444444444444444444444444",
+          "grant": true,
+          "op": 9007199254741038
+        },
+        "evidence": "3333333333333333333333333333333333333333333333333333333333333333",
+        "generation": 9223372036854775808,
+        "groups_sealed": 3,
+        "groups_total": 3,
+        "groups_unsealed": 0,
+        "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "granted",
+        "receipts_present": 9,
+        "receipts_total": 9,
+        "target_root": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "completed",
+      "updated_op": 9007199254741038
+    },
+    "migration_export_sealed_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13082e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe032d000000000020000300000000000000030000000000000000000000000000000900000000000000090000000000000011111111111111111111111111111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "migration_export_sealed_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_export",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 9007199254741037,
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 3,
+        "groups_total": 3,
+        "groups_unsealed": 0,
+        "manifest": "1111111111111111111111111111111111111111111111111111111111111111",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "sealed",
+        "receipts_present": 9,
+        "receipts_total": 9,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "migration_export_sealing_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13082e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe022d000000000020000300000000000000010000000000000000000000000000000900000000000000050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010101000000000020000000000000000080ffffffffffffffff1fefcdab89674523011032547698badcfe0000000000",
+    "migration_export_sealing_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_export",
+      "metadata": null,
+      "migration": {
+        "blocker": {
+          "configuration_epoch": 18446744073709551615,
+          "incarnation": 9223372036854775808,
+          "namespace": 9007199254740993,
+          "node_id": 31,
+          "reason": "seal",
+          "storage_incarnation": "fedcba98765432100123456789abcdef"
+        },
+        "catalog_revision": 9007199254741037,
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 1,
+        "groups_total": 3,
+        "groups_unsealed": 0,
+        "manifest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "sealing",
+        "receipts_present": 5,
+        "receipts_total": 9,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "migration_export_truncated_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe13082e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe022d000000000020000300000000000000010000000000000000000000000000000900000000000000050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010101000000000020000000000000000080ffffffffffffffff1fefcdab89674523011032547698badc",
+    "migration_future_kind_0_12_6_hex": "2900000000002000efcdab89674523011032547698badcfe15082e000000000020000400401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe072d000000000020000300000000000000010000000000000000000000000000000900000000000000050000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010101000000000020000000000000000080ffffffffffffffff1fefcdab89674523011032547698badcfe0000000000",
+    "migration_future_kind_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "future_operation",
+      "metadata": null,
+      "migration": {
+        "blocker": {
+          "configuration_epoch": 18446744073709551615,
+          "incarnation": 9223372036854775808,
+          "namespace": 9007199254740993,
+          "node_id": 31,
+          "reason": "seal",
+          "storage_incarnation": "fedcba98765432100123456789abcdef"
+        },
+        "catalog_revision": 9007199254741037,
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 1,
+        "groups_total": 3,
+        "groups_unsealed": 0,
+        "manifest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "future_phase",
+        "receipts_present": 5,
+        "receipts_total": 9,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 4,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741033,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "migration_import_closed_0_12_6_hex": "3300000000002000efcdab89674523011032547698badcfe14082e000000000020001f00401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000066666666666666666666666666666666666666666666666666666666666666660000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "migration_import_closed_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_import",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 0,
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 0,
+        "groups_total": 0,
+        "groups_unsealed": 0,
+        "manifest": "6666666666666666666666666666666666666666666666666666666666666666",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "closed",
+        "receipts_present": 0,
+        "receipts_total": 0,
+        "target_root": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "node_id": 31,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741043,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "migration_import_opened_0_12_6_hex": "3300000000002000efcdab89674523011032547698badcfe14092e000000000020001f00401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe1200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000066666666666666666666666666666666666666666666666666666666666666667777777777777777777777777777777777777777777777777777777777777777888888888888888888888888888888888888888888888888888888888888888800000000000000",
+    "migration_import_opened_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_import",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 0,
+        "evidence": "8888888888888888888888888888888888888888888888888888888888888888",
+        "generation": 9223372036854775808,
+        "groups_sealed": 0,
+        "groups_total": 0,
+        "groups_unsealed": 0,
+        "manifest": "6666666666666666666666666666666666666666666666666666666666666666",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "opened",
+        "receipts_present": 0,
+        "receipts_total": 0,
+        "target_root": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "node_id": 31,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741043,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "completed",
+      "updated_op": 9007199254741038
+    },
+    "migration_import_prepared_0_12_6_hex": "3300000000002000efcdab89674523011032547698badcfe14082e000000000020001f00401e18240a060000000000000000002e0000000000200000000000000000000000000000000000000400000002000000000000000001f4411e18240a06000000110000000000000000000000000000800000000000000080efcdab89674523011032547698badcfe1100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000066666666666666666666666666666666666666666666666666666666666666667777777777777777777777777777777777777777777777777777777777777777000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "migration_import_prepared_http_json": {
+      "blocker": "none",
+      "bound_incarnation": "00000000000000000000000000000000",
+      "created_at": 1700000000000000,
+      "expires_at": 0,
+      "groups": {
+        "items": []
+      },
+      "kind": "migration_import",
+      "metadata": null,
+      "migration": {
+        "catalog_revision": 0,
+        "evidence": "0000000000000000000000000000000000000000000000000000000000000000",
+        "generation": 9223372036854775808,
+        "groups_sealed": 0,
+        "groups_total": 0,
+        "groups_unsealed": 0,
+        "manifest": "6666666666666666666666666666666666666666666666666666666666666666",
+        "migration_id": "80000000000000000000000000000011",
+        "peer_cluster": "fedcba98765432100123456789abcdef",
+        "phase": "prepared",
+        "receipts_present": 0,
+        "receipts_total": 0,
+        "target_root": "7777777777777777777777777777777777777777777777777777777777777777"
+      },
+      "node_id": 31,
+      "observation": {
+        "configuration_epoch": 2,
+        "metadata_view": 4,
+        "observer": 0,
+        "observer_role": "primary",
+        "served_at": 1700000000000500
+      },
+      "operation_id": 9007199254741043,
+      "placement": null,
+      "request_id": "fedcba98765432100123456789abcdef",
+      "revision": 9007199254741038,
+      "state": "in_progress",
+      "updated_op": 9007199254741038
+    },
+    "selectors": {
+      "active_hex": "000000640000000000",
+      "operation_hex": "0101000000000020000000640000000000",
+      "request_hex": "02efcdab89674523011032547698badcfe0000640000000000"
+    }
+  },
+  "protocol": {
+    "activation": 12293,
+    "commands": {
+      "attest_migration": 703,
+      "cluster_members": 700,
+      "cluster_operation": 701,
+      "epoch_route": 110,
+      "import_partition": 704,
+      "legacy_route": 105,
+      "manage_cluster": 702
+    },
+    "errors": {
+      "activation_cancellation_closed": 15055,
+      "activation_level_mismatch": 15054,
+      "admission_refused": 15007,
+      "attestation_mismatch": 15060,
+      "configuration_epoch_exhausted": 15012,
+      "cut_committed": 15048,
+      "epoch_routes_required": 98,
+      "history_full": 15005,
+      "import_closed": 15058,
+      "import_not_empty": 15062,
+      "import_signature_invalid": 15064,
+      "invalid_admission_expiry": 15008,
+      "metadata_group_too_small": 15042,
+      "metadata_primary_not_in_target": 15043,
+      "metadata_quorum_unavailable": 15047,
+      "metadata_voter_removed": 15049,
+      "migrated": 15057,
+      "migration_producer_state": 15059,
+      "migration_receipt_mismatch": 15063,
+      "migration_unsupported_profile": 15061,
+      "move_primary_not_in_target": 15010,
+      "move_target_unchanged": 15009,
+      "node_conflict": 15004,
+      "node_holds_copies": 15045,
+      "node_storage_unknown": 15011,
+      "node_unknown": 15031,
+      "not_bound_learner": 15041,
+      "not_metadata_voter": 15040,
+      "operation_active": 15002,
+      "operation_finished": 15034,
+      "operation_not_found": 15003,
+      "placement_refused": 15032,
+      "placement_stale": 15030,
+      "reply_needs_newer_protocol": 99,
+      "request_mismatch": 15001,
+      "revision_changed": 15000,
+      "spare_in_use": 15033,
+      "store_authority_unknown": 15056,
+      "store_claim_held": 15051,
+      "store_objects_held": 15052
+    },
+    "migration": 12294,
+    "min": 12291,
+    "placement": 12292,
+    "routes_by_epoch_bit": 1073741824
+  },
+  "routes": {
+    "epoch_110_hex": "0100000000002000ffffffffffffffff000000000000008000000000100000001f",
+    "epoch_110_len": 33,
+    "legacy_105_hex": "0100000000002000000000000000008007000000100000001f",
+    "legacy_105_len": 25
+  }
+}

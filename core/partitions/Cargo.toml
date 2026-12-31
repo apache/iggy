@@ -36,16 +36,17 @@ publish = false
 # on the read path.
 poll-diagnostics = []
 
-# Simulator-only hooks: the dispatch shell's borrow-across-await detector and
-# original-writer file sync barriers for deterministic storage tests. A
-# `-p iggy-server` build excludes them; `cargo build --workspace` unifies
-# features so the shared `partitions` unit compiles them in when the simulator
-# requests it. No production caller.
-simulator = []
+# Inject the simulator filesystem and enable dispatch borrow checks.
+# Workspace builds with --bin iggy-server unify this feature through the
+# simulator. The server constructs only the Disk variant of WalStorage.
+simulator = ["journal/simulator"]
+
+# Journal-only partition fixtures shared by shard and server unit tests.
+test-fixtures = []
 
 # Fault injection for the harness (`IggyPartition::inject_commit_failure`):
 # makes a local commit fail the way a full disk does, so the shard sweep's
-# fence path can be driven over an in-memory partition. Requested ONLY by
+# fence path can be driven deterministically. Requested ONLY by
 # `core/simulator`'s dev-dependencies, which the v3 resolver keeps out of any
 # non-test build, so the branch it gates cannot reach a shipped binary the way
 # a `[dependencies]` feature would through unification.
@@ -65,6 +66,7 @@ iggy_common = { workspace = true }
 iggy_object_store = { workspace = true }
 journal = { workspace = true }
 message_bus = { workspace = true }
+same-file = { workspace = true }
 server_common = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
@@ -75,6 +77,7 @@ tracing = { workspace = true }
 nix = { workspace = true }
 
 [dev-dependencies]
+server_common = { workspace = true, features = ["direct-io-tests"] }
 tempfile = { workspace = true }
 
 [lints]

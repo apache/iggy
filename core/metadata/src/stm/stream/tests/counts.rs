@@ -241,6 +241,7 @@ fn given_descending_topic_deletes_when_round_tripping_a_snapshot_should_keep_vac
             request: make_topic_request(0, 0, name),
             derived_options: WireOptions::empty(),
             partitions: Vec::new(),
+            initial_segments_count: 1,
         };
         assert_eq!(
             StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
@@ -311,6 +312,7 @@ fn given_duplicate_partition_ids_on_topic_create_should_reject() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
     assert_eq!(
@@ -341,6 +343,7 @@ fn given_duplicate_partition_offsets_when_adding_should_reject() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -398,6 +401,7 @@ fn given_distinct_partition_offsets_when_adding_should_admit() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -464,6 +468,7 @@ fn given_descending_partition_ids_on_topic_create_should_reject() {
         request: make_topic_request(0, 2, "t"),
         derived_options: WireOptions::empty(),
         partitions: vec![ordered_assignment(1), ordered_assignment(0)],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
     assert_eq!(
@@ -488,6 +493,7 @@ fn given_descending_partition_offsets_when_adding_should_reject() {
         request: make_topic_request(0, 1, "t"),
         derived_options: WireOptions::empty(),
         partitions: vec![ordered_assignment(0)],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -527,6 +533,7 @@ fn given_partition_ids_that_do_not_ascend_when_restoring_a_snapshot_should_refus
         request: make_topic_request(0, 2, "t"),
         derived_options: WireOptions::empty(),
         partitions: vec![ordered_assignment(0), ordered_assignment(1)],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
@@ -643,6 +650,7 @@ fn given_a_moved_partition_when_reading_its_route_should_require_epoch_routes_an
         request: make_topic_request(0, 3, "t"),
         derived_options: WireOptions::empty(),
         partitions: (0..3).map(ordered_assignment).collect(),
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,

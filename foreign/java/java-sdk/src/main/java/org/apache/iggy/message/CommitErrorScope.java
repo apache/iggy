@@ -47,6 +47,9 @@ public enum CommitErrorScope {
                     TOO_MANY_CONSUMER_OFFSETS,
                     CONSUMER_GROUP_PARTITION_NOT_OWNED -> true;
             case FEATURE_UNAVAILABLE,
+                    CLUSTER_OPERATION_ACTIVE,
+                    CLUSTER_MIGRATED,
+                    CLUSTER_IMPORT_CLOSED,
                     INVALID_IDENTIFIER,
                     DEFERRED_POLL_CAPACITY_EXCEEDED,
                     STREAM_ID_NOT_FOUND,

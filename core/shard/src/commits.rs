@@ -20,9 +20,11 @@ use super::{
     refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, respond_start_view,
     split_local_actions,
 };
+use partitions::IggyPartition;
 use partitions::state_transfer::TransferPeer;
 use server_common::sharding::METADATA_GROUP;
 
+use crate::primary_rebalance::NodeHandoffState;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
@@ -38,7 +40,7 @@ use iggy_binary_protocol::{
     RequestStartViewHeader,
 };
 use journal::superblock::SuperblockStore;
-use journal::{Journal, JournalHandle};
+use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
 use metadata::CommitWalkStop;
 use metadata::impls::metadata::StreamsFrontend;
@@ -67,12 +69,13 @@ where
             return;
         };
         let sender = msg.header().replica;
+        let node = self.node_handoff_state();
         for entry in &entries {
-            self.on_commit_entry(entry, sender).await;
+            self.on_commit_entry(entry, sender, node).await;
         }
     }
 
-    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8, node: NodeHandoffState)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -87,68 +90,8 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            if !self.batch_entry_is_bound(
-                consensus,
-                sender,
-                header.replica,
-                header.configuration_epoch,
-            ) {
-                if header.configuration_epoch > consensus.configuration_epoch() {
-                    self.request_metadata_cut_history(consensus, sender).await;
-                }
-                return;
-            }
-            // Ahead of `handle_commit`, which drops a lower-view heartbeat from
-            // the real primary once this replica's view climbed alone.
-            let outcome = self.apply_heartbeat(consensus, &header).await;
-            if outcome.reply(&header).is_some() {
-                commit_batch::queue_commit_reply(
-                    &self.reply_outbox,
-                    consensus,
-                    &header,
-                    self.is_leaving(),
-                );
-            }
-            match outcome {
-                CommitOutcome::Advanced => {
-                    // Mid-transfer the pre-install STM must not walk: the
-                    // snapshot being installed already contains those ops.
-                    // `commit_max` still advanced inside `handle_commit`, so
-                    // the post-install repair targets the right frontier.
-                    if !consensus.is_transferring() {
-                        let _: CommitWalkStop = planes.0.commit_journal().await;
-                        // A heartbeat is the only signal a behind-but-same-view
-                        // replica gets that the frontier moved: it advances
-                        // `commit_max`, but the walk above cannot cross a gap in
-                        // its own WAL (a late joiner missed the ops below the
-                        // primary's active window; the primary only retransmits
-                        // uncommitted ops, never the committed prefix). Without
-                        // this, such a replica waits out `tick_metadata`'s
-                        // debounced gap detector; this edge is the fast path,
-                        // for the runs where a heartbeat does land as
-                        // `Advanced`. Request repair from the primary; if it
-                        // has checkpointed past the gap the repair floor evicts
-                        // and the handler above converts to state transfer.
-                        // Idempotent: `maybe_request_metadata_repair` no-ops
-                        // when caught up, already transferring, or a session is
-                        // live, so a caught-up replica and a cold-start node
-                        // (commit_max == commit_min == 0) both skip it.
-                        self.maybe_request_metadata_repair(consensus, header.replica)
-                            .await;
-                    }
-                }
-                CommitOutcome::RespondStartView => {
-                    // Durable-before-send: the StartView advertises this replica's
-                    // current view, so persist before answering, as the view-change
-                    // dispatch gate does. Withhold on failure; the stale peer keeps
-                    // heartbeating, so it re-triggers once the tick persists.
-                    if planes.0.persist_superblock_if_needed(consensus).await {
-                        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
-                        respond_start_view::<B, _, MJ>(consensus).await;
-                    }
-                }
-                CommitOutcome::Accepted | CommitOutcome::Ignored => {}
-            }
+            self.on_metadata_commit_entry(consensus, &header, sender)
+                .await;
             return;
         }
 
@@ -176,28 +119,36 @@ where
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
         let outcome = self.apply_heartbeat(consensus, &header).await;
-        if outcome.reply(&header).is_some() {
-            commit_batch::queue_commit_reply(
-                &self.reply_outbox,
-                consensus,
-                &header,
-                self.is_leaving(),
-            );
+        if let Some(reply) = outcome.reply(&header) {
+            if partition.persist_superblock_if_needed().await {
+                commit_batch::queue_commit_reply(
+                    &self.reply_outbox,
+                    consensus,
+                    &reply,
+                    node.partition_reply_flags(partition),
+                );
+            } else {
+                partition.defer_wire_actions(vec![reply]);
+            }
         }
         match outcome {
             CommitOutcome::Advanced => {
                 if !partition.consensus().is_transferring() {
                     partition.commit_journal(config).await;
                     // Same-view late-joiner backstop: a lagging backup drops
-                    // out-of-order prepares silently and StartView adoption
-                    // is otherwise the only repair-arming site, so without
-                    // this a same-view gap wedges until a view change. If
-                    // the primary compacted past the gap, repair answers
-                    // RangeEvicted and the refusal path converts to
-                    // transfer.
-                    let _: bool = self
-                        .maybe_request_partition_repair(partition, header.replica)
-                        .await;
+                    // out-of-order prepares silently, and this arms its
+                    // repair before the debounce of the gap sweep runs out.
+                    // If the primary compacted past the gap, repair answers
+                    // RangeEvicted and the refusal path converts to transfer.
+                    if !self.leaves_gap_to_sweep(
+                        IggyNamespace::from_raw(header.group),
+                        partition,
+                        node.overloaded,
+                    ) {
+                        let _: bool = self
+                            .maybe_request_partition_repair(partition, header.replica)
+                            .await;
+                    }
                 }
             }
             CommitOutcome::RespondStartView => {
@@ -216,11 +167,112 @@ where
         }
     }
 
+    async fn on_metadata_commit_entry(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: &CommitEntry,
+        sender: u8,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+        T: ShardsTable,
+    {
+        let planes = self.plane.inner();
+        if !self.batch_entry_is_bound(
+            consensus,
+            sender,
+            header.replica,
+            header.configuration_epoch,
+        ) {
+            if header.configuration_epoch > consensus.configuration_epoch() {
+                self.request_metadata_cut_history(consensus, sender).await;
+            }
+            return;
+        }
+        // Ahead of `handle_commit`, which drops a lower-view heartbeat from
+        // the real primary once this replica's view climbed alone.
+        let outcome = self.apply_heartbeat(consensus, header).await;
+        if let Some(reply) = outcome.reply(header) {
+            {
+                let mut pending = self.pending_metadata_reply.borrow_mut();
+                if pending
+                    .as_ref()
+                    .is_none_or(|held| reply.supersedes_commit_reply(held))
+                {
+                    *pending = Some(reply);
+                }
+            }
+            if planes.0.persist_superblock_if_needed(consensus).await {
+                self.queue_metadata_commit_reply(consensus);
+            }
+        }
+        match outcome {
+            CommitOutcome::Advanced => {
+                // Mid-transfer the pre-install STM must not walk: the snapshot
+                // being installed already contains those ops. `commit_max`
+                // still advanced inside `handle_commit`, so the post-install
+                // repair targets the right frontier.
+                if !consensus.is_transferring() {
+                    let _: CommitWalkStop = planes.0.commit_journal().await;
+                    self.maybe_request_metadata_repair(consensus, header.replica)
+                        .await;
+                }
+            }
+            CommitOutcome::RespondStartView => {
+                // Durable-before-send: the StartView advertises this replica's
+                // current view, so persist before answering, as the view-change
+                // dispatch gate does. Withhold on failure; the stale peer keeps
+                // heartbeating, so it re-triggers once the tick persists.
+                if planes.0.persist_superblock_if_needed(consensus).await {
+                    refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+                    respond_start_view::<B, _, MJ>(consensus).await;
+                }
+            }
+            CommitOutcome::Accepted | CommitOutcome::Ignored => {}
+        }
+    }
+
+    pub(super) fn queue_metadata_commit_reply(&self, consensus: &VsrConsensus<B>) {
+        if let Some(reply) = self.pending_metadata_reply.take() {
+            commit_batch::queue_commit_reply(
+                &self.reply_outbox,
+                consensus,
+                &reply,
+                self.node_handoff_state().metadata_reply_flags(),
+            );
+        }
+    }
+
+    /// Whether the commit heartbeat leaves the gap of `partition` to the
+    /// debounced gap sweep. The primary paces its prepares to a backup that
+    /// falls behind but not its commits, so an overloaded node hears of each
+    /// op long before the op leaves its own inbox. While its prepares still
+    /// arrive in order, or while the primary still probes it and so replays
+    /// what it lacks, a repair would fetch the same ops a second time, and
+    /// the sweep restarts its debounce for as long as that lasts.
+    fn leaves_gap_to_sweep(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+        node_overloaded: bool,
+    ) -> bool {
+        (node_overloaded && partition.receives_prepares_in_order())
+            || self
+                .plane
+                .partitions()
+                .primary_replays_missing_ops(namespace, partition)
+    }
+
     /// Count each valid entry of a reply batch. An invalid entry does not stop
     /// the other entries.
     pub(super) fn on_commit_reply(&self, msg: &Message<CommitReplyHeader>)
     where
+        B: MessageBus + 'static,
         M: StreamsFrontend,
+        T: ShardsTable,
     {
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitReplyEntry>(msg, msg.header().checksum_body)
@@ -263,19 +315,19 @@ where
                 ) {
                     continue;
                 }
+                let namespace = IggyNamespace::from_raw(entry.group);
+                let awaits_lease = self.holds_reads(namespace) && !consensus.has_quorum_lease();
                 consensus.handle_commit_reply(entry);
+                if awaits_lease && consensus.has_quorum_lease() {
+                    self.release_settled_reads(namespace);
+                }
                 if handing_off
                     && consensus.is_primary()
                     && consensus.is_normal()
                     && entry.view == consensus.view()
                     && let Some(node) = consensus.members().node(entry.replica)
                 {
-                    let namespace = IggyNamespace::from_raw(entry.group);
-                    if entry.storage_recovering() || entry.leaving() {
-                        self.forget_heartbeat_answer(namespace, node);
-                    } else {
-                        self.note_heartbeat_answer(namespace, node);
-                    }
+                    self.note_heartbeat_answer(node, entry);
                 }
             }
         }
@@ -302,6 +354,7 @@ where
         let frame_entries =
             commit_batch::entries_per_frame::<CommitEntry>(self.bus_max_message_size.get());
         for (peer, peer_queue) in batches.peers {
+            self.note_heartbeats_sent(&peer_queue);
             for frame in peer_queue.chunks(frame_entries) {
                 let entries: Vec<CommitEntry> = frame.iter().map(|queued| queued.entry).collect();
                 let Some(message) =
@@ -370,7 +423,8 @@ where
 
     /// `RequestStartView` probe from a restarted peer: the probed group's
     /// current primary answers with a `StartView`; a probe from the replica
-    /// that IS the current primary-by-index makes backups elect immediately
+    /// that IS the current primary-by-index makes backups elect immediately,
+    /// and one from a newer view makes the primary lead the group up to it
     /// (the consensus handler decides; everyone else stays silent).
     pub(super) async fn on_request_start_view(&self, msg: &Message<RequestStartViewHeader>)
     where
@@ -378,6 +432,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         let planes = self.plane.inner();
@@ -386,6 +441,11 @@ where
         {
             refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
             let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+            self.fence_rebalance_authority_after_consensus(
+                consensus,
+                Command::RequestStartView,
+                header.view,
+            );
             let (local_actions, wire_actions) = split_local_actions(actions);
             dispatch_vsr_actions(consensus, planes.0.journal.as_ref(), &local_actions).await;
             if planes.0.persist_superblock_if_needed(consensus).await {
@@ -408,9 +468,12 @@ where
             return;
         }
         let probed = partition.consensus();
+        // A probe from a newer view moves the group, so it waits for the
+        // history like any other view change.
         let serving_primary = probed.is_primary()
             && probed.is_normal()
             && probed.log_view() == probed.view()
+            && header.view <= probed.view()
             && !partition.read_history_is_changing();
         if partition.history_is_busy() && !serving_primary {
             partition.defer_view_transition(MessageBag::RequestStartView(msg.clone()));
@@ -448,11 +511,14 @@ where
             return;
         }
         let planes = self.plane.inner();
-        let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
+        let (consensus, progress, probed_partition) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
         {
             if header.kind == PrepareProgressHeader::REPLY {
                 let _: Option<ReplicationProgress> = consensus.handle_prepare_progress(&header);
+                return;
+            }
+            if !planes.0.persist_superblock_if_needed(consensus).await {
                 return;
             }
             let ready = consensus.is_normal()
@@ -462,6 +528,7 @@ where
             let mut received = consensus.commit_min();
             if ready && let Some(journal) = &planes.0.journal {
                 let journal = journal.handle();
+                stop_on_poisoned_journal(journal);
                 while received < consensus.sequencer().current_sequence() {
                     let next = received + 1;
                     let Ok(index) = usize::try_from(next) else {
@@ -478,7 +545,7 @@ where
                 held_op: received,
                 received_op: received,
             };
-            (consensus, ready.then_some(prefix))
+            (consensus, ready.then_some(prefix), None)
         } else {
             let Some(partition) = planes.1.0.get_by_ns(&IggyNamespace::from_raw(header.group))
             else {
@@ -495,7 +562,10 @@ where
                 }
                 return;
             }
-            (consensus, partition.replication_progress())
+            if !partition.persist_superblock_if_needed().await {
+                return;
+            }
+            (consensus, partition.replication_progress(), Some(partition))
         };
         if header.kind != PrepareProgressHeader::PROBE
             || header.nonce == 0
@@ -510,8 +580,33 @@ where
         if consensus.is_normal() && !consensus.is_transferring() {
             consensus.advance_commit_max(header.commit_op);
         }
-        let reply = Message::<PrepareProgressHeader>::new(size_of::<PrepareProgressHeader>())
-            .transmute_header(|_, reply: &mut PrepareProgressHeader| {
+        let reply = Self::prepare_progress_reply(consensus, header, progress);
+        // A lost reply is not sent again here: the primary keeps its
+        // checkpoint and sends the probe again with the same nonce.
+        let sent = consensus
+            .send_to_member(header.replica, reply.into_generic().into_frozen())
+            .await
+            .is_ok();
+        // The primary replays only past a held prefix that reached it.
+        if let Some(partition) = probed_partition {
+            let held_op = progress
+                .filter(|_| sent && partition.consensus().view() == header.view)
+                .map(|prefix| prefix.held_op);
+            planes.1.0.note_primary_probe_answer(
+                IggyNamespace::from_raw(header.group),
+                partition,
+                held_op,
+            );
+        }
+    }
+
+    fn prepare_progress_reply(
+        consensus: &VsrConsensus<B>,
+        header: PrepareProgressHeader,
+        progress: Option<BackupPrefix>,
+    ) -> Message<PrepareProgressHeader> {
+        Message::<PrepareProgressHeader>::new(size_of::<PrepareProgressHeader>()).transmute_header(
+            |_, reply: &mut PrepareProgressHeader| {
                 *reply = header;
                 reply.replica = consensus.replica();
                 reply.configuration_epoch = consensus.configuration_epoch();
@@ -521,13 +616,8 @@ where
                 reply.held_op = prefix.held_op;
                 reply.received_op = prefix.received_op;
                 reply.seal();
-            });
-        // A lost reply is not sent again here: the primary keeps its
-        // checkpoint and sends the probe again with the same nonce.
-        let _: Option<()> = consensus
-            .send_to_member(header.replica, reply.into_generic().into_frozen())
-            .await
-            .ok();
+            },
+        )
     }
 
     async fn on_storage_view(&self, header: &PrepareProgressHeader)
@@ -844,11 +934,17 @@ where
                 learner,
                 mut bodies,
             }) => {
+                let header = request.header();
+                if self.group_consensus(header.group).is_none_or(|consensus| {
+                    consensus.configuration_epoch() != header.configuration_epoch
+                        || consensus.partition_incarnation() != header.partition_incarnation
+                }) {
+                    return;
+                }
                 let served = self
                     .serve_prepares(&request, live, Some(&mut bodies), learner)
                     .await;
                 if live {
-                    let header = request.header();
                     self.defer_unserved_replay(
                         header.group,
                         header.replica,
@@ -893,9 +989,10 @@ where
         if let Some(consensus) = &planes.0.consensus
             && consensus.group() == group
         {
-            return Some(consensus);
+            return (!consensus.needs_superblock_persist()).then_some(consensus);
         }
         let partition = planes.1.0.get_by_ns(&IggyNamespace::from_raw(group))?;
-        (!partition.read_history_is_changing()).then(|| partition.consensus())
+        (!partition.read_history_is_changing() && !partition.consensus().needs_superblock_persist())
+            .then(|| partition.consensus())
     }
 }

@@ -17,8 +17,10 @@
 
 use super::*;
 use bytes::Bytes;
+use server_common::disk_io::{BLOCK_SIZE, DataFile, direct_test_supported};
 use server_common::send_messages::{
-    IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned, calculate_batch_checksum,
+    BatchHeader, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
+    calculate_batch_checksum,
 };
 use std::fs;
 use std::sync::Arc;
@@ -42,6 +44,7 @@ pub(super) fn test_config(tmp: &TempDir) -> PartitionsConfig {
         size_of_messages_required_to_save: IggyByteSize::from(
             iggy_common::DEFAULT_SIZE_OF_MESSAGES_REQUIRED_TO_SAVE,
         ),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_MAX_SIZE),
         preallocate_segments: iggy_common::DEFAULT_PREALLOCATE_SEGMENTS,
@@ -182,8 +185,76 @@ fn encoded_batch_stamped(
     record
 }
 
+/// [`encoded_batch`] of one message, stamped `base_timestamp`.
+fn encoded_batch_at(base_offset: u64, base_timestamp: u64) -> Vec<u8> {
+    let mut record = encoded_batch(base_offset, 1);
+    let (header_bytes, blob) = record.split_at_mut(COMMAND_HEADER_SIZE);
+    let mut header = BatchHeader::decode(header_bytes).expect("decode fixture header");
+    header.base_timestamp = base_timestamp;
+    header.batch_checksum = calculate_batch_checksum(&header, blob);
+    header.encode_into(header_bytes);
+    record
+}
+
 fn bytes_of(path: &str) -> Vec<u8> {
     fs::read(path).expect("read fixture file")
+}
+
+#[compio::test]
+async fn given_a_newer_unindexed_batch_when_recovering_should_keep_its_timestamp_as_the_maximum() {
+    let tmp = tempdir().unwrap();
+    let config = test_config(&tmp);
+    prepare_partition_dir(&config);
+    let mut log = encoded_batch(0, 1);
+    let mut middle = encoded_batch(1, 1);
+    let mut header = BatchHeader::decode(&middle[..COMMAND_HEADER_SIZE]).unwrap();
+    header.base_timestamp = FIXTURE_TIMESTAMP + 1;
+    header.batch_checksum = calculate_batch_checksum(&header, &middle[COMMAND_HEADER_SIZE..]);
+    header.encode_into(&mut middle[..COMMAND_HEADER_SIZE]);
+    log.extend_from_slice(&middle);
+    let mut sparse = index_entry(0, 0);
+    sparse.extend_from_slice(&index_entry(2, log.len() as u64));
+    log.extend_from_slice(&encoded_batch(2, 1));
+
+    for (durable, index) in [(true, sparse.as_slice()), (false, &sparse), (true, &[])] {
+        write_segment(&config, 0, &log, index);
+        let recovered = recover_under_fsync(&config, durable).await.unwrap();
+        let segment = &recovered[0].segment;
+        assert_eq!(segment.start_timestamp, FIXTURE_TIMESTAMP);
+        assert_eq!(segment.end_timestamp, FIXTURE_TIMESTAMP);
+        assert_eq!(segment.max_timestamp, header.base_timestamp);
+    }
+}
+
+#[compio::test]
+async fn given_direct_io_and_a_torn_log_when_recovering_should_keep_valid_index_and_truncate_uncached()
+ {
+    let directory = tempdir().unwrap();
+    if !direct_test_supported(directory.path()).await {
+        return;
+    }
+    let mut config = test_config(&directory);
+    config.disk_io = DiskIo::Direct;
+    prepare_partition_dir(&config);
+    let mut log = encoded_batch_with_payload(0, 1, &Bytes::from(vec![7; BLOCK_SIZE]));
+    let mut index = index_entry(0, 0);
+    index.extend_from_slice(&index_entry(1, log.len() as u64));
+    log.extend_from_slice(&encoded_batch(1, 1));
+    let end = log.len() as u64;
+    log.extend_from_slice(&GARBAGE[..40]);
+    let (path, index_path) = write_segment(&config, 0, &log, &index);
+    let file = compio::fs::File::open(&path).await.unwrap();
+    file.sync_all().await.unwrap();
+    config.disk_io.drop_cached(&file).await.unwrap();
+
+    let recovered = recover_under_fsync(&config, true).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].segment.size.as_bytes_u64(), end);
+    assert_eq!(recovered[0].segment.end_offset, 1);
+    assert_eq!(fs::read(index_path).unwrap(), index);
+    let data = DataFile::open(&path, config.disk_io).await.unwrap();
+    assert_eq!(data.length().await.unwrap(), end);
+    assert_eq!(data.cached_pages().unwrap(), 0);
 }
 
 #[compio::test]
@@ -364,11 +435,14 @@ async fn given_exhausted_probe_budget_when_classifying_residue_should_refuse() {
     log.extend_from_slice(&GARBAGE);
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = compio::fs::File::open(&messages_path)
+    let storage = WalStorage::default();
+    let file = storage
+        .open_data(&messages_path, OpenMode::Read)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
+        storage: &storage,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
@@ -425,11 +499,14 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
     let log = GARBAGE.to_vec();
     let messages_path = tmp.path().join("00000000000000000000.log");
     fs::write(&messages_path, &log).expect("write log fixture");
-    let file = compio::fs::File::open(&messages_path)
+    let storage = WalStorage::default();
+    let file = storage
+        .open_data(&messages_path, OpenMode::Read)
         .await
         .expect("open log fixture");
     let partition_path = tmp.path().to_string_lossy().into_owned();
     let identity = PartitionIdentity {
+        storage: &storage,
         partition_path: &partition_path,
         stream_id: STREAM_ID,
         topic_id: TOPIC_ID,
@@ -465,4 +542,53 @@ async fn given_exhausted_probe_budget_with_no_walked_batch_when_classifying_shou
         "expected a budget-exhausted refusal, got {error:?}"
     );
     assert_eq!(bytes_of(&messages_path.to_string_lossy()), log);
+}
+
+/// A segment whose last batch is not its newest one, as after an import
+/// from a source whose clock ran ahead. Wherever recovery reads every batch,
+/// from byte 0, from the first entry of an index it keeps, or from the only
+/// entry of a durable segment's index when that entry is at byte 0, it
+/// recovers the largest timestamp as the running replica kept it.
+#[compio::test]
+async fn given_a_last_batch_older_than_an_earlier_one_when_recovering_every_batch_should_keep_the_largest_timestamp()
+ {
+    let newest = FIXTURE_TIMESTAMP + 1_000_000;
+    let mut log = encoded_batch_at(0, newest);
+    let second_at = log.len() as u64;
+    log.extend_from_slice(&encoded_batch_at(1, FIXTURE_TIMESTAMP));
+    let mut index = Vec::new();
+    for entry in [[0, newest, 0], [1, FIXTURE_TIMESTAMP, second_at]] {
+        for field in entry {
+            index.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    let first_entry = index[..IGGY_INDEX_SIZE].to_vec();
+
+    for (walk, index, durable_segments) in [
+        ("byte 0", Vec::new(), false),
+        ("full", index, false),
+        ("only entry at byte 0", first_entry, true),
+    ] {
+        let tmp = tempdir().expect("tempdir");
+        let config = test_config(&tmp);
+        prepare_partition_dir(&config);
+        let (_messages_path, index_path) = write_segment(&config, 0, &log, &index);
+
+        let recovered = recover_under_fsync(&config, durable_segments)
+            .await
+            .unwrap();
+
+        let segment = &recovered[0].segment;
+        assert_eq!(
+            (
+                segment.end_offset,
+                segment.end_timestamp,
+                segment.max_timestamp
+            ),
+            (1, FIXTURE_TIMESTAMP, newest),
+            "{walk} walk"
+        );
+        let rebuilt = bytes_of(&index_path) != index;
+        assert_eq!(rebuilt, index.is_empty(), "{walk} walk");
+    }
 }

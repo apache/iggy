@@ -140,6 +140,8 @@ pub enum WorkloadField {
     MinCount,
     /// `consumer.max_bytes`: `--max-bytes`.
     MaxBytes,
+    /// The consumer's start offset, access pattern and random seed.
+    Offsets,
     /// `client.warmup_time_us`: `--warmup-time`.
     WarmupTime,
     /// `client.high_level_api`: `--high-level-api`.
@@ -150,6 +152,8 @@ pub enum WorkloadField {
     NoDelay,
     /// `tcp.tls`: `--tls`.
     Tls,
+    /// `tcp.ipc`: `--ipc`.
+    Ipc,
     /// `workload`: the `--workload` label.
     Workload,
 }
@@ -335,7 +339,7 @@ impl KindFamily {
 
 impl WorkloadField {
     /// Every field, in key order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::Kind,
         Self::Transport,
         Self::MessageSize,
@@ -356,11 +360,13 @@ impl WorkloadField {
         Self::MaxWait,
         Self::MinCount,
         Self::MaxBytes,
+        Self::Offsets,
         Self::WarmupTime,
         Self::HighLevelApi,
         Self::ReuseStreams,
         Self::NoDelay,
         Self::Tls,
+        Self::Ipc,
         Self::Workload,
     ];
 }
@@ -399,11 +405,13 @@ impl fmt::Display for WorkloadField {
             Self::MaxWait => "Consumer max wait",
             Self::MinCount => "Consumer min count",
             Self::MaxBytes => "Consumer max bytes",
+            Self::Offsets => "Consumer offsets",
             Self::WarmupTime => "Warm-up time",
             Self::HighLevelApi => "High-level API",
             Self::ReuseStreams => "Reuse streams",
             Self::NoDelay => "TCP no delay",
             Self::Tls => "TLS",
+            Self::Ipc => "Shared memory link",
             Self::Workload => "Workload label",
         })
     }
@@ -510,26 +518,32 @@ fn topic_differences(
 fn poll_differences(
     consumer: Option<&BenchmarkConsumerOptions>,
     poll: Option<&BenchmarkConsumerOptions>,
-) -> [(WorkloadField, bool); 4] {
+) -> [(WorkloadField, bool); 5] {
+    let [durability, wait, count, bytes, pattern] =
+        if let (Some(consumer), Some(other)) = (consumer, poll) {
+            let BenchmarkConsumerOptions {
+                consumer_offset_durability,
+                max_wait_us,
+                min_count,
+                max_bytes,
+                offsets,
+            } = consumer;
+            [
+                *consumer_offset_durability == other.consumer_offset_durability,
+                *max_wait_us == other.max_wait_us,
+                *min_count == other.min_count,
+                *max_bytes == other.max_bytes,
+                *offsets == other.offsets,
+            ]
+        } else {
+            [consumer.is_none() && poll.is_none(); 5]
+        };
     [
-        (
-            WorkloadField::ConsumerOffsetDurability,
-            same_poll_option(consumer, poll, |options| {
-                &options.consumer_offset_durability
-            }),
-        ),
-        (
-            WorkloadField::MaxWait,
-            same_poll_option(consumer, poll, |options| &options.max_wait_us),
-        ),
-        (
-            WorkloadField::MinCount,
-            same_poll_option(consumer, poll, |options| &options.min_count),
-        ),
-        (
-            WorkloadField::MaxBytes,
-            same_poll_option(consumer, poll, |options| &options.max_bytes),
-        ),
+        (WorkloadField::ConsumerOffsetDurability, durability),
+        (WorkloadField::MaxWait, wait),
+        (WorkloadField::MinCount, count),
+        (WorkloadField::MaxBytes, bytes),
+        (WorkloadField::Offsets, pattern),
     ]
 }
 
@@ -561,20 +575,13 @@ const fn client_differences(
 const fn tcp_differences(
     tcp: BenchmarkTcpOptions,
     other: BenchmarkTcpOptions,
-) -> [(WorkloadField, bool); 2] {
-    let BenchmarkTcpOptions { nodelay, tls } = tcp;
+) -> [(WorkloadField, bool); 3] {
+    let BenchmarkTcpOptions { nodelay, tls, ipc } = tcp;
     [
         (WorkloadField::NoDelay, nodelay == other.nodelay),
         (WorkloadField::Tls, tls == other.tls),
+        (WorkloadField::Ipc, ipc == other.ipc),
     ]
-}
-
-fn same_poll_option<T: PartialEq + ?Sized>(
-    left: Option<&BenchmarkConsumerOptions>,
-    right: Option<&BenchmarkConsumerOptions>,
-    option: fn(&BenchmarkConsumerOptions) -> &T,
-) -> bool {
-    left.map(option) == right.map(option)
 }
 
 fn unix_micros(rfc3339: &str) -> Option<i64> {
@@ -588,8 +595,10 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{CLUSTER_RUN, PHASE_1A_RUN, report};
     use bench_report::options::{
-        BenchmarkDurability, BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkTopicStorage,
+        BenchmarkDurability, BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOffsets,
+        BenchmarkTopicStorage,
     };
+    use serde_json::Value;
 
     const COMMIT: &str = "71f29618b";
     const FULL_COMMIT: &str = "91e020636a1b2c3d4e5f60718293a4b5c6d7e8f9";
@@ -762,7 +771,7 @@ mod tests {
     #[test]
     fn given_change_of_option_rate_limit_or_label_when_keyed_should_change_key() {
         let original = params(PHASE_1A_RUN);
-        let changes: [Change<BenchmarkParams>; 16] = [
+        let changes: [Change<BenchmarkParams>; 17] = [
             ("rate limit", |p| p.rate_limit = Some("40.00 MB".to_owned())),
             ("no rate limit", |p| p.rate_limit = None),
             ("workload label", |p| {
@@ -797,6 +806,7 @@ mod tests {
             ("reuse streams", |p| options(p).client.reuse_streams ^= true),
             ("nodelay", |p| options(p).tcp.nodelay ^= true),
             ("tls", |p| options(p).tcp.tls ^= true),
+            ("ipc", |p| options(p).tcp.ipc ^= true),
             ("message size", |p| {
                 p.message_size = BenchmarkNumericParameter::Range {
                     min: 100,
@@ -821,13 +831,19 @@ mod tests {
         let mut original = params(PHASE_1A_RUN);
         original.benchmark_kind = BenchmarkKind::PinnedProducerAndConsumer;
         original.options = Some(BenchmarkOptions::legacy(original.benchmark_kind));
-        let changes: [Change<BenchmarkConsumerOptions>; 4] = [
+        let changes: [Change<BenchmarkConsumerOptions>; 5] = [
             ("offset durability", |c| {
                 c.consumer_offset_durability = BenchmarkDurability::Persisted;
             }),
             ("max wait", |c| c.max_wait_us = 250_000),
             ("min count", |c| c.min_count = 10),
             ("max bytes", |c| c.max_bytes = Some(2_097_152)),
+            ("offsets", |c| {
+                c.offsets = Some(BenchmarkOffsets::Random {
+                    start_offset: 1,
+                    seed: 42,
+                });
+            }),
         ];
 
         for (name, change) in changes {
@@ -857,6 +873,32 @@ mod tests {
     }
 
     #[test]
+    fn given_report_without_ipc_when_keyed_should_match_new_report_of_same_tcp_run() {
+        let mut json: Value = serde_json::from_str(PHASE_1A_RUN).expect("fixture reports parse");
+        assert_eq!(
+            json["params"]["options"]["tcp"].get("ipc"),
+            None,
+            "the fixture predates the flag"
+        );
+        let old = params(PHASE_1A_RUN);
+        // A bench that records the flag writes it for every TCP run.
+        json["params"]["options"]["tcp"]["ipc"] = Value::Bool(false);
+        let new = params(&json.to_string());
+        json["params"]["options"]["tcp"]["ipc"] = Value::Bool(true);
+        let ipc = params(&json.to_string());
+
+        assert_eq!(
+            old.options.as_ref().map(|options| options.tcp.ipc),
+            Some(false)
+        );
+        assert_eq!(WorkloadKey::from(&old), WorkloadKey::from(&new));
+        assert_eq!(
+            WorkloadKey::from(&old).differences(&WorkloadKey::from(&ipc)),
+            [WorkloadField::Ipc]
+        );
+    }
+
+    #[test]
     fn given_runs_of_one_workload_when_diffed_should_find_no_field() {
         let original = params(PHASE_1A_RUN);
         let mut rerun = original.clone();
@@ -872,7 +914,7 @@ mod tests {
     #[test]
     fn given_one_changed_field_when_diffed_should_name_it_down_to_single_option() {
         let original = params(PHASE_1A_RUN);
-        let changes: [FieldChange<BenchmarkParams>; 22] = [
+        let changes: [FieldChange<BenchmarkParams>; 23] = [
             (WorkloadField::Kind, |p| {
                 p.benchmark_kind = BenchmarkKind::BalancedProducer;
             }),
@@ -920,6 +962,7 @@ mod tests {
             }),
             (WorkloadField::NoDelay, |p| options(p).tcp.nodelay ^= true),
             (WorkloadField::Tls, |p| options(p).tcp.tls ^= true),
+            (WorkloadField::Ipc, |p| options(p).tcp.ipc ^= true),
             (WorkloadField::Workload, |p| p.workload = None),
         ];
 
@@ -940,13 +983,16 @@ mod tests {
         let mut original = params(PHASE_1A_RUN);
         original.benchmark_kind = BenchmarkKind::PinnedProducerAndConsumer;
         original.options = Some(BenchmarkOptions::legacy(original.benchmark_kind));
-        let changes: [FieldChange<BenchmarkConsumerOptions>; 4] = [
+        let changes: [FieldChange<BenchmarkConsumerOptions>; 5] = [
             (WorkloadField::ConsumerOffsetDurability, |c| {
                 c.consumer_offset_durability = BenchmarkDurability::Persisted;
             }),
             (WorkloadField::MaxWait, |c| c.max_wait_us = 250_000),
             (WorkloadField::MinCount, |c| c.min_count = 10),
             (WorkloadField::MaxBytes, |c| c.max_bytes = Some(2_097_152)),
+            (WorkloadField::Offsets, |c| {
+                c.offsets = Some(BenchmarkOffsets::Sequential { start_offset: 1 });
+            }),
         ];
 
         for (field, change) in changes {
@@ -1011,6 +1057,7 @@ mod tests {
                 WorkloadField::MaxWait,
                 WorkloadField::MinCount,
                 WorkloadField::MaxBytes,
+                WorkloadField::Offsets,
             ]
         );
     }

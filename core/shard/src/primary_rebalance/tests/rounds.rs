@@ -19,7 +19,9 @@ use super::*;
 
 /// A coordinator that planned no move yet, with `partitions` observed
 /// partitions that `SOURCE` leads.
-fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiver<ShardFrame>) {
+pub(super) fn coordinator_with_primaries_on_source(
+    partitions: usize,
+) -> (TestShard, Receiver<ShardFrame>) {
     let (shard, inbox) = owner();
     arm(&shard, MovePhase::Capture);
     shard.primary_rebalance.borrow_mut().pending.clear();
@@ -42,6 +44,22 @@ fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiv
     (shard, inbox)
 }
 
+/// Learners at `nodes` next to the voters of [`owner`].
+fn spares(nodes: &[u8]) -> LearnerSet {
+    let learners: Vec<Learner> = nodes
+        .iter()
+        .map(|&node| Learner {
+            node,
+            incarnation: StorageIncarnation::from(u128::from(node) + 1),
+        })
+        .collect();
+    LearnerSet::new(
+        &GroupConfiguration::derived(ReplicaSet::all(REPLICAS)).members(),
+        &learners,
+    )
+    .unwrap()
+}
+
 /// How many planned moves go to `target`.
 fn planned_to(shard: &TestShard, target: u8) -> usize {
     let state = shard.primary_rebalance.borrow();
@@ -52,6 +70,30 @@ fn planned_to(shard: &TestShard, target: u8) -> usize {
         .count()
 }
 
+/// Grant every planned move, and return the plans.
+fn grant_planned_moves(shard: &TestShard) -> Vec<PartitionPrimaryTransfer> {
+    let mut state = shard.primary_rebalance.borrow_mut();
+    for pending in state.pending.values_mut() {
+        pending.phase = MovePhase::Transfer;
+    }
+    state.pending.values().map(|pending| pending.plan).collect()
+}
+
+/// Report each partition of `plans` in the first view that its target leads.
+fn report_moves_done(shard: &TestShard, plans: &[PartitionPrimaryTransfer]) {
+    let nodes = u32::from(REPLICAS);
+    let views: Vec<_> = plans
+        .iter()
+        .map(|plan| PartitionPlacementView {
+            namespace: plan.namespace,
+            created_revision: plan.created_revision,
+            configuration_epoch: 0,
+            view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
+        })
+        .collect();
+    shard.plane.metadata().observe_partition_views(&views);
+}
+
 fn source_probes_sent(shard: &TestShard) -> usize {
     let sent = shard.bus.sent.borrow();
     sent.iter()
@@ -59,6 +101,125 @@ fn source_probes_sent(shard: &TestShard) -> usize {
             *replica == SOURCE && probe.kind == PrimaryRebalanceKind::SourceProbe
         })
         .count()
+}
+
+#[test]
+fn given_another_shard_with_votes_pending_when_the_heartbeat_wait_ends_should_bound_the_extra_wait()
+{
+    let (mut shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let (other, _main, _reply) = crate::shard_channel(1, 1, 1);
+    shard.senders.push(other.clone());
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = shard.bus.monotonic_now();
+    let mut state = shard.primary_rebalance.borrow_mut();
+    state.eligible[usize::from(TARGET)] = false;
+    state.stable_since = now;
+    let wait = consensus
+        .heartbeat_schedule()
+        .backup_wait_ticks(HeartbeatState::Idle);
+    other.placement().record_partition_tick(wait, false);
+    state.stable_ticks = shard.partition_ticks().collect();
+    for _ in 0..wait {
+        shard.plane.partitions().tick_clock().advance();
+    }
+    let mut captures = Vec::new();
+    other
+        .placement()
+        .record_partition_tick(wait + wait - 1, false);
+    assert!(shard.failover_pending(&state, consensus, now + STABLE_INTERVAL));
+    assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
+    other.placement().record_partition_tick(wait + wait, true);
+    shard.plan_primary_moves(&mut state, consensus, now + STABLE_INTERVAL, &mut captures);
+    assert_eq!(captures.len(), 0);
+    assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
+
+    other
+        .placement()
+        .record_partition_tick(wait + wait + 1, false);
+    shard.plan_primary_moves(
+        &mut state,
+        consensus,
+        now + STABLE_INTERVAL + PROBE_INTERVAL,
+        &mut captures,
+    );
+    assert_ne!(captures.len(), 0);
+}
+
+#[compio::test]
+async fn given_a_peer_declining_primaries_when_it_goes_offline_should_restart_the_failover_wait() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = shard.bus.monotonic_now();
+    let lost = now + FAILOVER_WAIT_MAX;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        for peer in &mut state.peers {
+            peer.heard = true;
+            peer.live_at = Some(now);
+        }
+        state.peers[usize::from(SOURCE)].ready_at = Some(now);
+        state.peers[usize::from(TARGET)].ready_at = None;
+    }
+    shard.bus.now.set(Some(now));
+    shard.tick_primary_rebalance().await;
+    for _ in 0..consensus.heartbeat_schedule().idle_timeout_ticks {
+        shard.plane.partitions().tick_clock().advance();
+    }
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        assert!(!state.eligible[usize::from(TARGET)]);
+        assert!(!shard.failover_pending(&state, consensus, lost));
+        let source = &mut state.peers[usize::from(SOURCE)];
+        source.live_at = Some(lost);
+        source.ready_at = Some(lost);
+    }
+    shard.bus.now.set(Some(lost));
+    shard.tick_primary_rebalance().await;
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert!(shard.failover_pending(&state, consensus, lost + STABLE_INTERVAL));
+}
+
+#[test]
+fn given_a_longer_busy_timeout_when_a_peer_is_lost_should_wait_for_the_backup_deadline() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let mut schedule = consensus.heartbeat_schedule();
+    schedule.busy_timeout_ticks = schedule.idle_timeout_ticks + 1;
+    consensus.set_heartbeat_schedule(schedule);
+    let now = shard.bus.monotonic_now();
+    let mut state = shard.primary_rebalance.borrow_mut();
+    state.eligible[usize::from(TARGET)] = false;
+    state.stable_since = now;
+    state.stable_ticks = shard.partition_ticks().collect();
+    for _ in 0..schedule.idle_timeout_ticks {
+        shard.plane.partitions().tick_clock().advance();
+    }
+    assert!(shard.failover_pending(&state, consensus, now + STABLE_INTERVAL));
+    assert!(!shard.failover_pending(&state, consensus, now + FAILOVER_WAIT_MAX));
+    shard.plane.partitions().tick_clock().advance();
+    assert!(!shard.failover_pending(&state, consensus, now + STABLE_INTERVAL));
+}
+
+#[test]
+fn given_a_lost_peer_when_planning_voluntary_moves_should_wait_for_failover_but_bound_the_wait() {
+    let (shard, _inbox) = coordinator_with_primaries_on_source(12);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let now = shard.bus.monotonic_now();
+    let mut state = shard.primary_rebalance.borrow_mut();
+    state.eligible[usize::from(TARGET)] = false;
+    state.stable_since = now;
+    state.stable_ticks = shard.partition_ticks().collect();
+    let mut captures = Vec::new();
+    shard.plan_primary_moves(&mut state, consensus, now + STABLE_INTERVAL, &mut captures);
+    assert_eq!(captures.len(), 0);
+    shard.plan_primary_moves(
+        &mut state,
+        consensus,
+        now + FAILOVER_WAIT_MAX,
+        &mut captures,
+    );
+    assert_ne!(captures.len(), 0);
 }
 
 #[compio::test]
@@ -89,9 +250,12 @@ async fn given_every_primary_on_one_node_when_the_coordinator_ticks_should_plan_
     assert_eq!(source_probes_sent(&shard), 0);
 }
 
+/// Every member of a partition joins the view change of its move, so a round
+/// gives each node only as many moves as its shards start while failover
+/// votes keep room.
 #[compio::test]
-async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_to_the_limit_again()
-{
+async fn given_more_moves_than_a_member_takes_part_in_when_some_end_should_plan_up_to_the_limit_again()
+ {
     const PARTITIONS: usize = 3 * REBALANCE_MOVES_INFLIGHT_MAX + 3;
     const ENDED: usize = 5;
     let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
@@ -101,9 +265,9 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
 
     assert_eq!(
         shard.primary_rebalance.borrow().pending.len(),
-        REBALANCE_MOVES_INFLIGHT_MAX
+        MEMBER_MOVES_PER_SHARD_MAX
     );
-    assert_eq!(source_probes_sent(&shard), REBALANCE_MOVES_INFLIGHT_MAX);
+    assert_eq!(source_probes_sent(&shard), MEMBER_MOVES_PER_SHARD_MAX);
 
     // A report shows the target of each ended move as its primary.
     let ended: Vec<_> = shard
@@ -129,7 +293,7 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
     tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
 
     let state = shard.primary_rebalance.borrow();
-    assert_eq!(state.pending.len(), REBALANCE_MOVES_INFLIGHT_MAX);
+    assert_eq!(state.pending.len(), MEMBER_MOVES_PER_SHARD_MAX);
     assert!(
         ended
             .iter()
@@ -138,6 +302,79 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
     );
     drop(state);
     assert_eq!(source_probes_sent(&shard), ENDED);
+}
+
+/// A member at its limit holds up only the partitions that it stores.
+#[compio::test]
+async fn given_a_member_at_its_move_limit_when_planning_should_still_move_the_partitions_without_it()
+ {
+    const NODES: u8 = 5;
+    const CROWDED: usize = 4 * MEMBER_MOVES_PER_SHARD_MAX;
+    const APART: usize = 6;
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 0, NODES, 0);
+    let metadata = shard.plane.metadata();
+    let streams = metadata.mux_stm.streams();
+    // Node 1 leads the first topic, and node 3 the second one.
+    for (topic, partitions, view, members) in
+        [(1, CROWDED, 1, &[0, 1, 2][..]), (2, APART, 0, &[3, 4][..])]
+    {
+        let last = IggyNamespace::new(1, topic, partitions - 1);
+        streams.seed_namespace_on(
+            last,
+            last.inner(),
+            view,
+            iggy_common::Durability::Persisted,
+            members,
+        );
+        let views: Vec<_> = (0..partitions)
+            .map(|partition| {
+                let namespace = IggyNamespace::new(1, topic, partition);
+                PartitionPlacementView {
+                    namespace,
+                    created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch: 0,
+                    view,
+                }
+            })
+            .collect();
+        metadata.observe_partition_views(&views);
+    }
+    let nodes = usize::from(NODES);
+    *shard.primary_rebalance.borrow_mut() = PrimaryRebalance {
+        view: Some(metadata.consensus.as_ref().unwrap().view()),
+        peers: vec![Peer::default(); nodes],
+        eligible: vec![true; nodes],
+        backoffs: vec![TargetBackoff::default(); nodes],
+        ..PrimaryRebalance::default()
+    };
+
+    tick_with_ready_peers(&shard, shard.bus.monotonic_now() + STABLE_INTERVAL * 2).await;
+
+    let state = shard.primary_rebalance.borrow();
+    let planned = |topic| {
+        state
+            .pending
+            .keys()
+            .filter(|namespace| namespace.topic_id() == topic)
+            .count()
+    };
+    assert_eq!(planned(1), MEMBER_MOVES_PER_SHARD_MAX);
+    assert_eq!(planned(2), APART / 2, "nodes 3 and 4 end in balance");
+}
+
+/// Each shard of a member starts the moves of its own partitions, so a round
+/// grows with the shards that own partitions.
+#[compio::test]
+async fn given_nodes_with_several_shards_when_planning_should_give_each_shard_its_share_of_moves() {
+    const SHARDS: u16 = 4;
+    const MOVES: usize = SHARDS as usize * MEMBER_MOVES_PER_SHARD_MAX;
+    let (mut shard, _inbox) = coordinator_with_primaries_on_source(3 * MOVES + 3);
+    let (senders, _inboxes, _reply_inboxes) = shard_mesh_channels(SHARDS, 1, 1);
+    shard.attach_senders(senders);
+
+    tick_with_ready_peers(&shard, shard.bus.monotonic_now() + STABLE_INTERVAL * 2).await;
+
+    assert_eq!(shard.primary_rebalance.borrow().pending.len(), MOVES);
 }
 
 #[compio::test]
@@ -179,10 +416,10 @@ async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_
             .get(&plan.namespace)
             .map(|pending| pending.phase)
     };
-    assert!(phase(ready.0) == Some(MovePhase::Probe));
+    assert_eq!(phase(ready.0), Some(MovePhase::Probe));
     assert!(phase(refused.0).is_none());
-    assert!(phase(stale.0) == Some(MovePhase::Capture));
-    assert!(phase(untouched.0) == Some(MovePhase::Capture));
+    assert_eq!(phase(stale.0), Some(MovePhase::Capture));
+    assert_eq!(phase(untouched.0), Some(MovePhase::Capture));
     let sent = shard.bus.sent.borrow();
     assert_eq!(sent.len(), 1, "only the ready move probes its target");
     assert_eq!(
@@ -195,6 +432,46 @@ async fn given_a_round_of_moves_when_replies_arrive_out_of_order_should_advance_
     );
 }
 
+/// Every move of a round can end in the same tick. Each partition keeps one
+/// watch, the one of its latest move.
+#[compio::test]
+async fn given_a_round_of_moves_when_they_end_in_one_tick_should_watch_each_partition_once() {
+    const PARTITIONS: usize = 12;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    tick_with_ready_peers(&shard, planned_at).await;
+    let plans = grant_planned_moves(&shard);
+    let earlier = PartitionPrimaryTransfer {
+        target: SOURCE,
+        ..plans[0]
+    };
+    shard.primary_rebalance.borrow_mut().moves.insert(
+        earlier.namespace,
+        MovedPrimary {
+            plan: earlier,
+            granted_at: planned_at,
+            since: planned_at,
+            source_unready: false,
+        },
+    );
+    report_moves_done(&shard, &plans);
+
+    tick_with_ready_peers(&shard, planned_at + PROBE_INTERVAL).await;
+
+    let state = shard.primary_rebalance.borrow();
+    assert!(state.pending.is_empty());
+    assert_eq!(state.moves.len(), plans.len());
+    for plan in &plans {
+        assert_eq!(
+            state
+                .moves
+                .get(&plan.namespace)
+                .map(|moved| moved.plan.target),
+            Some(plan.target)
+        );
+    }
+}
+
 /// A target whose wait after a failed move ran out is on probation: it gets
 /// one move, and no second one before the first holds.
 #[compio::test]
@@ -205,6 +482,7 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
     shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
         until: Some(shard.bus.monotonic_now()),
         wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
     };
 
     tick_with_ready_peers(&shard, planned_at).await;
@@ -223,14 +501,118 @@ async fn given_a_backed_off_target_when_planning_rounds_should_give_it_one_move_
     );
 }
 
+/// A backed-off target that holds what it got proves more with each move, so
+/// its moves double. One that loses a moved primary starts over with one.
+#[compio::test]
+async fn given_a_backed_off_target_that_holds_its_moves_when_planning_rounds_should_double_them() {
+    const PARTITIONS: usize = 90;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let mut planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
+        until: Some(shard.bus.monotonic_now()),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+    let mut moved_to_target = Vec::new();
+    for moves in [1, 2, 4, 8] {
+        tick_with_ready_peers(&shard, planned_at).await;
+        assert_eq!(planned_to(&shard, TARGET), moves);
+
+        let plans = grant_planned_moves(&shard);
+        report_moves_done(&shard, &plans);
+        moved_to_target.extend(plans.into_iter().filter(|plan| plan.target == TARGET));
+        let done_at = planned_at + PROBE_INTERVAL;
+        tick_with_ready_peers(&shard, done_at).await;
+        assert_eq!(
+            planned_to(&shard, TARGET),
+            0,
+            "{moves} moves have not held yet"
+        );
+        planned_at = done_at + MOVE_HOLD_INTERVAL;
+    }
+
+    let lost = moved_to_target[0];
+    shard
+        .plane
+        .metadata()
+        .observe_partition_views(&[PartitionPlacementView {
+            namespace: lost.namespace,
+            created_revision: lost.created_revision,
+            configuration_epoch: 0,
+            view: lost.view + u32::from(REPLICAS) * 2,
+        }]);
+    tick_with_ready_peers(&shard, planned_at).await;
+    assert_eq!(planned_to(&shard, TARGET), 0, "the target waits first");
+
+    tick_with_ready_peers(&shard, planned_at + MOVE_HOLD_INTERVAL * 2).await;
+    assert_eq!(planned_to(&shard, TARGET), 1);
+}
+
+/// A grant cannot be called back, so the readiness of another node does not
+/// end the move it belongs to.
+#[compio::test]
+async fn given_a_granted_move_to_a_backed_off_target_when_another_node_turns_unready_should_plan_no_second_one()
+ {
+    const PARTITIONS: usize = 12;
+    let (shard, _inbox) = coordinator_with_primaries_on_source(PARTITIONS);
+    let planned_at = shard.bus.monotonic_now() + STABLE_INTERVAL * 2;
+    shard.primary_rebalance.borrow_mut().backoffs[usize::from(TARGET)] = TargetBackoff {
+        until: Some(shard.bus.monotonic_now()),
+        wait: MOVE_HOLD_INTERVAL,
+        ..TargetBackoff::default()
+    };
+    tick_with_ready_peers(&shard, planned_at).await;
+    let granted = {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        let (namespace, pending) = state
+            .pending
+            .iter_mut()
+            .find(|(_, pending)| pending.plan.target == TARGET)
+            .unwrap();
+        pending.phase = MovePhase::Transfer;
+        *namespace
+    };
+
+    let unready_at = planned_at + PROBE_INTERVAL;
+    {
+        let mut state = shard.primary_rebalance.borrow_mut();
+        state.peers[usize::from(SOURCE)].ready_at = None;
+        state.peers[usize::from(TARGET)].ready_at = Some(unready_at);
+    }
+    shard.bus.now.set(Some(unready_at));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        shard
+            .primary_rebalance
+            .borrow()
+            .pending
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [granted],
+        "only the granted move stays"
+    );
+
+    let ready_at = unready_at + PROBE_INTERVAL;
+    tick_with_ready_peers(&shard, ready_at).await;
+    let replanned_at = ready_at + STABLE_INTERVAL * 2;
+    assert!(replanned_at < planned_at + TRANSFER_TIMEOUT);
+    tick_with_ready_peers(&shard, replanned_at).await;
+
+    assert!(planned_to(&shard, 0) > 0, "the coordinator plans again");
+    assert_eq!(planned_to(&shard, TARGET), 1);
+}
+
 #[compio::test]
 async fn given_pending_target_probe_when_metadata_authority_changes_should_not_grant_while_handler_suspends()
  {
     let superblock = Rc::new(HeldSuperblock::default());
     let (shard, inbox) = owner_with_superblock(Some(Rc::clone(&superblock)));
     let reply = arm(&shard, MovePhase::Probe);
+    // Two views ahead, the vote shows that its sender left the view, so the
+    // primary joins it.
     let mut dispatch =
-        pin!(shard.dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 1), None));
+        pin!(shard.dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 2), None));
     assert_eq!(futures::poll!(&mut dispatch), Poll::Pending);
     assert!(superblock.entered.get());
     shard.on_primary_rebalance(reply, Vec::new()).await;
@@ -258,6 +640,8 @@ impl SuperblockStore for HeldSuperblock {
     }
 }
 
+/// Votes wait for consensus to count them, so the fence on arrival takes
+/// only a heartbeat of a newer view for proof.
 #[test]
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -277,7 +661,8 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
         Command::DoViewChange,
         Command::Commit,
     ] {
-        for (group, view, should_revoke) in cases {
+        for (group, view, newer) in cases {
+            let should_revoke = newer && command == Command::Commit;
             let (shard, _inbox) = owner();
             arm(&shard, MovePhase::Transfer);
             let message = match command {
@@ -320,6 +705,72 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
             );
         }
     }
+}
+
+/// A normal primary that heard its quorum stays in its view when a lone
+/// backup asks to leave it, so the vote leaves its moves and authority alone.
+#[compio::test]
+async fn given_pending_move_when_a_metadata_vote_arrives_should_revoke_authority_only_if_consensus_counts_it()
+ {
+    let do_view_change = |view: u32, flags: u8| {
+        MessageBag::DoViewChange(
+            Message::<DoViewChangeHeader>::new(HEADER_SIZE).transmute_header(
+                |_, header: &mut DoViewChangeHeader| {
+                    header.cluster = CLUSTER;
+                    header.group = METADATA_GROUP;
+                    header.view = view;
+                    header.replica = 1;
+                    header.flags = flags;
+                    header.command = Command::DoViewChange;
+                    header.size = u32::try_from(HEADER_SIZE).unwrap();
+                },
+            ),
+        )
+    };
+    let cases = [
+        (
+            "lone vote",
+            suspect_primary(METADATA_GROUP, METADATA_VIEW + 1),
+            false,
+        ),
+        (
+            "empty vote of a barred replica",
+            do_view_change(METADATA_VIEW + 1, DoViewChangeHeader::FLAG_UNTRUSTED_LOG),
+            false,
+        ),
+        (
+            "vote of a replica that left the view",
+            suspect_primary(METADATA_GROUP, METADATA_VIEW + 2),
+            true,
+        ),
+        (
+            "do_view_change of a quorum",
+            do_view_change(METADATA_VIEW + 1, DoViewChangeHeader::FLAG_LOG_SCANNED),
+            true,
+        ),
+    ];
+    let mut expected = Vec::new();
+    let mut outcomes = Vec::new();
+    for (case, message, should_revoke) in cases {
+        let (shard, _inbox) = owner();
+        arm(&shard, MovePhase::Transfer);
+        // Consensus answers a vote it counts with frames this bus does not record.
+        shard.bus.disconnected.set(true);
+        shard.deliver_message(message, None).await;
+        let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+        let state = shard.primary_rebalance.borrow();
+        expected.push((case, should_revoke, should_revoke, should_revoke));
+        outcomes.push((
+            case,
+            !consensus.is_normal() || consensus.votes_to_leave_view(),
+            state.pending.is_empty(),
+            state.view.is_none(),
+        ));
+    }
+    assert_eq!(
+        outcomes, expected,
+        "(case, consensus left its view, moves revoked, authority revoked)"
+    );
 }
 
 #[compio::test]
@@ -414,11 +865,7 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             ready_at: Some(previous),
             tiered_storage_ready_at: Some(previous),
             live_at: Some(previous),
-            answered_at: None,
-            heard: false,
-            replied: false,
-            status_cursor: None,
-            changes_sent: 0,
+            ..Peer::default()
         };
         let mut invalid = reply;
         match changed {
@@ -456,4 +903,504 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
         assert_eq!(state.peers[usize::from(TARGET)].ready_at, accepted_at);
         reply.ready = 1;
     }
+}
+
+#[test]
+fn given_a_live_link_when_local_sends_fail_should_never_waive_the_peer() {
+    let now = Instant::now();
+    let mut peer = Peer::default();
+    let observed = |peer: &Peer, at| peer.observation(1, GroupRole::Voter { member: 1 }, 3, at);
+    for round in 1..=12_u32 {
+        let at = now + PROBE_INTERVAL * round;
+        peer.observe_transport(at, true);
+        peer.sent_at = Some(at);
+        peer.nonce = Some(u128::from(round));
+        peer.forget_unsent(u128::from(round));
+        assert!(!observed(&peer, at).sustained_unreachable);
+    }
+}
+
+#[test]
+fn given_absence_when_only_one_probe_expires_or_contact_returns_should_preserve_obligations() {
+    let now = Instant::now();
+    let mut peer = Peer::default();
+    let observed = |peer: &Peer, at| {
+        peer.observation(1, GroupRole::Voter { member: 1 }, 3, at)
+            .sustained_unreachable
+    };
+    assert!(!observed(&peer, now));
+    peer.timeout(now);
+    assert!(!observed(&peer, now));
+    let later = now + PROBE_TIMEOUT;
+    peer.timeout(later);
+    assert!(observed(&peer, later));
+    assert!(!observed(&peer, later + PROBE_TIMEOUT + PROBE_INTERVAL * 2));
+    peer.answered(later);
+    assert!(!observed(&peer, later));
+    assert!(!observed(&peer, later + PROBE_TIMEOUT * 2));
+    let mut disconnected = Peer::default();
+    disconnected.observe_transport(now, false);
+    disconnected.sent_at = Some(now);
+    assert!(!observed(&disconnected, now));
+    disconnected.sent_at = Some(now + PROBE_TIMEOUT * 2);
+    assert!(observed(&disconnected, now + PROBE_TIMEOUT * 2));
+    disconnected.observe_transport(now + PROBE_TIMEOUT * 2, true);
+    assert!(!observed(&disconnected, now + PROBE_TIMEOUT * 2));
+}
+
+#[compio::test]
+async fn given_a_target_probe_when_a_heartbeat_or_old_nonce_arrives_should_count_only_the_matching_reply()
+ {
+    let (shard, _inbox) = owner();
+    shard.tick_primary_rebalance().await;
+    let mut heartbeat = shard.bus.sent.borrow()[0].1;
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+    assert_ne!(answer.nonce, heartbeat.nonce);
+    heartbeat.replica = 1;
+    heartbeat.kind = PrimaryRebalanceKind::MetadataReply;
+    heartbeat.ready = 1;
+    shard.on_primary_rebalance(heartbeat, Vec::new()).await;
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    answer.replica = 1;
+    answer.kind = PrimaryRebalanceKind::MetadataReply;
+    answer.ready = 1;
+    let mut stale = answer;
+    stale.nonce += 1;
+    shard.on_primary_rebalance(stale, Vec::new()).await;
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    assert_eq!(probe.await.confirmed, 0b11);
+    let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut next), Poll::Pending);
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    shard.bus.now.set(Some(
+        shard.bus.monotonic_now() + FRESH_TARGET_PROBE_WAIT + Duration::from_secs(1),
+    ));
+    assert_eq!(next.await.confirmed, 0b01);
+}
+
+#[compio::test]
+async fn given_a_target_probe_when_the_metadata_view_changes_before_the_replies_should_confirm_no_voter()
+ {
+    let (shard, _inbox) = owner();
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+    // Consensus answers the vote it joins with frames this bus does not record.
+    shard.bus.disconnected.set(true);
+    shard
+        .dispatch_message(suspect_primary(METADATA_GROUP, METADATA_VIEW + 2), None)
+        .await;
+    shard.bus.disconnected.set(false);
+    answer.replica = 1;
+    answer.kind = PrimaryRebalanceKind::MetadataReply;
+    answer.ready = 1;
+    shard.on_primary_rebalance(answer, Vec::new()).await;
+    assert_eq!(
+        probe.await.confirmed,
+        0,
+        "evidence gathered across a view change confirms nobody, the primary included"
+    );
+}
+
+#[compio::test]
+async fn given_a_target_voter_whose_link_flaps_down_after_answering_ready_should_not_confirm_it() {
+    let (shard, _inbox) = owner();
+    let mut probe = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        if replica == 2 {
+            shard.bus.links_down.set(1 << 2);
+        }
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(probe.await.confirmed, 0b011);
+    shard.bus.links_down.set(0);
+    let mut next = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut next), Poll::Pending);
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(
+        next.await.confirmed,
+        0b111,
+        "a fresh round after the link returns confirms it again"
+    );
+}
+
+#[compio::test]
+async fn given_a_fenced_learner_when_a_source_voter_disconnects_after_its_answer_should_not_count_either()
+ {
+    const SOURCE: u8 = 1;
+    const LEARNER: u8 = 3;
+    for (links_down, expected) in [
+        (0, 0b01011),
+        (1 << SOURCE, 0b00001),
+        (1 << LEARNER, 0b00011),
+    ] {
+        let (shard, _inbox) = owner();
+        shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .unwrap()
+            .register_learners(spares(&[LEARNER]))
+            .unwrap();
+        let mut probe = pin!(shard.probe_metadata_target_voters(&[0, SOURCE, LEARNER]));
+        assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+        let challenge = shard.bus.sent.borrow().last().unwrap().1;
+        let answer = |replica| {
+            let mut answer = challenge;
+            answer.replica = replica;
+            answer.kind = PrimaryRebalanceKind::MetadataReply;
+            answer.ready = 1;
+            answer
+        };
+        shard.on_primary_rebalance(answer(SOURCE), Vec::new()).await;
+        assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+        shard.bus.links_down.set(links_down);
+        let mut fenced = answer(LEARNER);
+        fenced.nonce |= super::super::metadata_target::FENCED_ENTRY;
+        shard.on_primary_rebalance(fenced, Vec::new()).await;
+
+        let voters = probe.await;
+
+        assert_eq!(voters.confirmed, expected, "down {links_down:#b}");
+        assert_eq!(
+            voters.waiting,
+            u32::from(links_down == 1 << SOURCE) << LEARNER,
+            "down {links_down:#b}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_two_targets_when_both_were_probed_should_keep_a_result_for_each() {
+    let (shard, _inbox) = owner();
+    for target in [&[0, 1][..], &[0, 2], &[0, 1]] {
+        let mut probe = pin!(shard.probe_metadata_target_voters(target));
+        assert_eq!(futures::poll!(&mut probe), Poll::Pending);
+        let mut answer = shard.bus.sent.borrow().last().unwrap().1;
+        answer.replica = target[1];
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+        assert_eq!(probe.await.confirmed, 1 | 1 << target[1]);
+    }
+    let kept: Vec<(u32, u32)> = shard
+        .metadata_target_probes()
+        .iter()
+        .map(|probe| (probe.target_mask, probe.voters.confirmed))
+        .collect();
+    assert_eq!(kept, [(0b101, 0b101), (0b011, 0b011)]);
+}
+
+#[compio::test]
+async fn given_a_two_voter_target_when_the_backup_cannot_contact_its_peer_should_refuse_readiness()
+{
+    let (primary, _inbox) = owner();
+    let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1]));
+    assert_eq!(futures::poll!(&mut round), Poll::Pending);
+    let probe = primary.bus.sent.borrow().last().unwrap().1;
+    let (backup, _backup_inbox) = owner_at::<PingPongSuperblock>(None, 1, REPLICAS, METADATA_VIEW);
+    backup.bus.links_down.set(1);
+    backup.on_primary_rebalance(probe, Vec::new()).await;
+    let reply = backup.bus.sent.borrow().last().unwrap().1;
+    assert_eq!(reply.ready, 0);
+    primary.on_primary_rebalance(reply, Vec::new()).await;
+    assert_eq!(round.await.confirmed, 1);
+}
+
+#[compio::test]
+async fn given_a_restarted_learner_when_a_target_voter_is_down_should_refuse_a_target_that_needs_its_vote()
+ {
+    const LEARNER: u8 = 3;
+    for (target, links_down, restarted, ready) in [
+        (&[0, 1, 2, 3][..], 0, true, 1),
+        // Voters 0 and 1 commit in a group of four, but three have to elect.
+        (&[0, 1, 2, 3][..], 1 << 2, true, 0),
+        (&[0, 1, 2, 3][..], 1 << 2, false, 1),
+        (&[0, 1, 2, 3, 4][..], 1 << 2, true, 0),
+        (&[0, 1, 2, 3, 4][..], 1 << 2, false, 1),
+        (&[0, 1, 2, 3, 4][..], 1 << 4, true, 1),
+    ] {
+        let (primary, _inbox) = owner();
+        let mut round = pin!(primary.probe_metadata_target_voters(target));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        let bus = Rc::new(RecordingBus::default());
+        bus.now.set(Some(Instant::now()));
+        let voters = GroupConfiguration::derived(ReplicaSet::all(REPLICAS));
+        let learners = spares(&[LEARNER]);
+        let mut consensus = VsrConsensus::learner(
+            CLUSTER,
+            LEARNER,
+            voters,
+            learners,
+            METADATA_GROUP,
+            Rc::clone(&bus),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .unwrap();
+        consensus.set_view(METADATA_VIEW);
+        if restarted {
+            consensus.fence_entry();
+        }
+        let (learner, _learner_inbox) =
+            owner_of::<PingPongSuperblock>(bus, consensus, None, MuxStateMachine::default());
+        learner.bus.links_down.set(links_down);
+        learner.on_primary_rebalance(probe, Vec::new()).await;
+        let reply = learner.bus.sent.borrow().last().unwrap().1;
+        assert_eq!(
+            reply.ready, ready,
+            "{target:?} down {links_down:#b} {restarted}"
+        );
+        let mut state = learner.primary_rebalance.borrow_mut();
+        let logged = if ready == 1 { 0 } else { links_down };
+        assert_eq!(
+            state.logged_missing_voters, logged,
+            "{target:?} down {links_down:#b} {restarted}"
+        );
+        assert!(!state.should_log_missing_voters(logged), "logged once");
+        assert!(state.should_log_missing_voters(1 << 1), "another voter");
+        assert!(!state.should_log_missing_voters(0), "nothing is missing");
+        assert!(state.should_log_missing_voters(1 << 1), "missing again");
+    }
+}
+
+#[compio::test]
+async fn given_a_fenced_learner_when_a_connected_source_voter_is_behind_should_not_count_its_vote()
+{
+    let (primary, _inbox) = owner();
+    let voters = GroupConfiguration::derived(ReplicaSet::all(REPLICAS));
+    let learners = spares(&[3, 4]);
+    primary
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .unwrap()
+        .register_learners(learners.clone())
+        .unwrap();
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    bus.links_down.set(1 << 4);
+    let mut group = VsrConsensus::learner(
+        CLUSTER,
+        3,
+        voters,
+        learners,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    group.set_view(METADATA_VIEW);
+    group.fence_entry();
+    let (learner, _learner_inbox) =
+        owner_of::<PingPongSuperblock>(bus, group, None, MuxStateMachine::default());
+    for (caught_up, expected) in [(false, 0b00011), (true, 0b01111)] {
+        let mut round = pin!(primary.probe_metadata_target_voters(&[0, 1, 2, 3, 4]));
+        assert_eq!(futures::poll!(&mut round), Poll::Pending);
+        let probe = primary.bus.sent.borrow().last().unwrap().1;
+        learner.on_primary_rebalance(probe, Vec::new()).await;
+        let reply = learner.bus.sent.borrow().last().unwrap().1;
+        primary.on_primary_rebalance(reply, Vec::new()).await;
+        for (replica, ready) in [(1, true), (2, caught_up), (4, false)] {
+            let mut answer = probe;
+            answer.replica = replica;
+            answer.kind = PrimaryRebalanceKind::MetadataReply;
+            answer.ready = u8::from(ready);
+            primary.on_primary_rebalance(answer, Vec::new()).await;
+        }
+        assert_eq!(
+            round.await.confirmed,
+            expected,
+            "source voter 2 caught up: {caught_up}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_overlapping_target_probes_when_running_should_serialize_and_preserve_each_challenge()
+{
+    let (shard, _inbox) = owner();
+    let mut first = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    let mut second = pin!(shard.probe_metadata_target_voters(&[0, 1, 2]));
+    assert_eq!(futures::poll!(&mut first), Poll::Pending);
+    let first_sent = shard.bus.sent.borrow().len();
+    // Polling the second probe while the first is in flight must queue on the
+    // probe lock instead of overwriting the active challenge.
+    assert_eq!(futures::poll!(&mut second), Poll::Pending);
+    assert_eq!(shard.bus.sent.borrow().len(), first_sent);
+
+    let challenge = shard.bus.sent.borrow().last().unwrap().1;
+    for replica in [1, 2] {
+        let mut answer = challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(first.await.confirmed, 0b111);
+
+    assert_eq!(futures::poll!(&mut second), Poll::Pending);
+    assert!(shard.bus.sent.borrow().len() > first_sent);
+    let second_challenge = shard.bus.sent.borrow().last().unwrap().1;
+    assert_ne!(second_challenge.nonce, challenge.nonce);
+    for replica in [1, 2] {
+        let mut answer = second_challenge;
+        answer.replica = replica;
+        answer.kind = PrimaryRebalanceKind::MetadataReply;
+        answer.ready = 1;
+        shard.on_primary_rebalance(answer, Vec::new()).await;
+    }
+    assert_eq!(second.await.confirmed, 0b111);
+}
+
+#[compio::test]
+async fn given_a_missed_round_of_an_old_life_when_the_new_life_misses_its_first_probe_should_not_count_a_sustained_loss()
+ {
+    const OWN_LIFE: u128 = 70;
+    const OLD_LIFE: u128 = 71;
+    const NEW_LIFE: u128 = 72;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    consensus.set_incarnation(OWN_LIFE);
+    confirm_life(&shard, SOURCE, OLD_LIFE);
+    let suspected = |shard: &TestShard| shard.sustained_unreachable_nodes_mask();
+    let start = shard.bus.monotonic_now();
+    shard.tick_primary_rebalance().await;
+
+    let first_miss = start + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(first_miss));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(suspected(&shard), 0, "one missed round suspects no peer");
+
+    confirm_life(&shard, SOURCE, NEW_LIFE);
+    let second_miss = first_miss + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(second_miss));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        suspected(&shard),
+        1 << TARGET,
+        "a new life starts without the misses of the earlier one"
+    );
+
+    let third_miss = second_miss + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(third_miss));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        suspected(&shard) & (1 << SOURCE),
+        0,
+        "the first unanswered probe of a new life is no sustained loss"
+    );
+
+    let fourth_miss = third_miss + PROBE_TIMEOUT + Duration::from_nanos(1);
+    shard.bus.now.set(Some(fourth_miss));
+    shard.tick_primary_rebalance().await;
+    assert_ne!(
+        suspected(&shard) & (1 << SOURCE),
+        0,
+        "two missed rounds of the new life are a sustained loss"
+    );
+}
+
+#[compio::test]
+async fn given_a_voter_that_rebooted_when_the_coordinator_follows_its_new_life_should_drop_it_from_older_reports()
+ {
+    const OWN_LIFE: u128 = 70;
+    const OLD_LIFE: u128 = 71;
+    const NEW_LIFE: u128 = 72;
+    const ALL_COPIES: u32 = 0b111;
+    let (shard, _inbox) = owner();
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    consensus.set_incarnation(OWN_LIFE);
+    confirm_life(&shard, SOURCE, OLD_LIFE);
+    let streams = shard.plane.metadata().mux_stm.streams();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    streams.seed_namespace(namespace, namespace.inner(), PARTITION_VIEW);
+    let report = PartitionStatusEntry {
+        namespace: namespace.inner(),
+        created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
+        view: PARTITION_VIEW,
+        commit: COMMITTED,
+        current_offset: 0,
+        messages_count: 0,
+        size_bytes: 0,
+        segments_count: 1,
+        in_sync_nodes: ALL_COPIES,
+    };
+    let start = shard.bus.monotonic_now();
+    streams.record_local_partition_statuses(&[report], start);
+    // The probes would carry the report, which the bus does not take.
+    shard.bus.disconnected.set(true);
+    // Readiness narrows the reads too, and these peers never answer.
+    let in_sync = || {
+        streams.set_partition_directory_ready_nodes(u32::MAX);
+        streams.read(|inner| {
+            inner.stats_registry.directory().progress_after(None, 1).0[0]
+                .report
+                .in_sync_nodes
+        })
+    };
+    shard.tick_primary_rebalance().await;
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "the first life a coordinator learns is no reboot"
+    );
+
+    confirm_life(&shard, SOURCE, NEW_LIFE);
+    let rebooted = start + Duration::from_millis(600);
+    shard.bus.now.set(Some(rebooted));
+    shard.tick_primary_rebalance().await;
+    assert_eq!(in_sync(), ALL_COPIES & !(1 << SOURCE));
+
+    streams.record_local_partition_statuses(&[report], rebooted + Duration::from_millis(1));
+    assert_eq!(
+        in_sync(),
+        ALL_COPIES,
+        "a report from after the boot counts its copy"
+    );
+}
+
+/// The metadata group confirms boot `life` of `member` through the recovery
+/// challenge a restarted voter answers.
+fn confirm_life(shard: &TestShard, member: u8, life: u128) {
+    let primary = shard.plane.metadata().consensus.as_ref().unwrap();
+    let peer = VsrConsensus::new(
+        CLUSTER,
+        member,
+        REPLICAS,
+        METADATA_GROUP,
+        Rc::new(RecordingBus::default()),
+        LocalPipeline::new(),
+    );
+    peer.set_incarnation(life);
+    let probe = peer.storage_view_probe();
+    let challenge = primary
+        .handle_storage_view(probe.header())
+        .expect("the primary challenges an unregistered boot");
+    let answer = peer
+        .handle_storage_view(challenge.header())
+        .expect("the boot answers the challenge");
+    drop(primary.handle_storage_view(answer.header()));
+    assert_eq!(primary.confirmed_peer_incarnation(member), Some(life));
 }

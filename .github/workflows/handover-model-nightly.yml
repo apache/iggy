@@ -17,22 +17,140 @@
 
 name: Handover model nightly
 
+# Splits exhaustive safety proofs, wide bounded-prefix searches and mutation
+# controls into independent jobs, preserves failure traces as artifacts and
+# reports failures to a single deduplicated tracking issue.
+
 on:
   schedule:
     - cron: "37 3 * * *"
   workflow_dispatch:
+    inputs:
+      states_max:
+        description: "Optional IGGY_HANDOVER_MODEL_STATES_MAX override"
+        type: string
+        default: ""
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   handover-model:
+    name: handover-model (${{ matrix.slice.name }})
     runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        slice:
+          - name: exhaustive-default-and-small
+            args: "--nocapture"
+            filter: ""
+          - name: exhaustive-crash-and-liveness
+            args: "--ignored --nocapture --test-threads=1"
+            filter: "given_minimal_overlapping_move_with_one_crash|given_happy_overlapping_move_with_user_append|given_barred_copies_after_a_withdrawn_view_change|given_entry_before_durable_install_when_searching|given_undetected_storage_loss|given_four_and_five_member_groups_without_crashes"
+          - name: exhaustive-committed-prefix-storage
+            args: "--ignored --nocapture --test-threads=1"
+            filter: "given_state_transfer_of_the_committed_prefix_only"
+          - name: wide-prefix-safety
+            args: "--ignored --nocapture --test-threads=1"
+            filter: "given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe|given_overlapping_move_with_user_append|given_replicated_ordinary_writes|given_spontaneous_suspicion|given_groups_of_four_and_five|given_stale_write_completion"
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/utils/setup-rust
         with:
           read-cache: "false"
           free-disk-space: "false"
-      - name: Explore crash and storage loss
-        run: cargo test --locked --release -p consensus --test handover_model -- --ignored --nocapture --test-threads=1
+      - name: Run handover model slice
+        env:
+          SLICE_NAME: ${{ matrix.slice.name }}
+          SLICE_FILTER: ${{ matrix.slice.filter }}
+          SLICE_ARGS: ${{ matrix.slice.args }}
+          STATES_MAX_INPUT: ${{ inputs.states_max }}
+        run: |
+          set -euo pipefail
+          mkdir -p handover-model-traces
+          if [[ -n "$STATES_MAX_INPUT" ]]; then
+            [[ "$STATES_MAX_INPUT" =~ ^[1-9][0-9]{0,8}$ ]] || exit 2
+            export IGGY_HANDOVER_MODEL_STATES_MAX="$STATES_MAX_INPUT"
+          fi
+          read -r -a args <<< "$SLICE_ARGS"
+          filters=("")
+          if [[ -n "$SLICE_FILTER" ]]; then
+            IFS='|' read -r -a filters <<< "$SLICE_FILTER"
+          fi
+          failed=0
+          for filter in "${filters[@]}"; do
+            log="handover-model-traces/${SLICE_NAME}-${filter:-all}.log"
+            command=(cargo test --locked --release -p consensus --test handover_model --)
+            if [[ -n "$filter" ]]; then
+              command+=("$filter")
+            fi
+            command+=("${args[@]}")
+            {
+              printf 'IGGY_HANDOVER_MODEL_STATES_MAX=%q ' "$STATES_MAX_INPUT"
+              printf '%q ' "${command[@]}"
+              printf '\n'
+            } | tee "$log"
+            if ! "${command[@]}" 2>&1 | tee -a "$log" || ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Upload model trace logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: handover-model-${{ matrix.slice.name }}
+          path: handover-model-traces
+          retention-days: 30
+
+  # A separate job, so the jobs that build and run code hold no write token.
+  report:
+    name: Report failure
+    needs: handover-model
+    if: ${{ !cancelled() && needs.handover-model.result != 'success' }}
+    concurrency: handover-model-nightly-report
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const title = 'Handover model nightly run failed';
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              creator: 'github-actions[bot]',
+              per_page: 100,
+            });
+            const existing = openIssues.find(issue => issue.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body: `The run failed again: ${runUrl}`,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner,
+              repo,
+              title,
+              labels: ['bug'],
+              body: [
+                `The handover model nightly run failed: ${runUrl}`,
+                '',
+                'Check the failed matrix slice logs and uploaded `handover-model-*` trace artifacts for the scenario bounds, expansion counts and counterexample trace.',
+                '',
+                'Rerun locally with `cargo test --locked --release -p consensus --test handover_model -- <filter> --ignored --nocapture --test-threads=1`.',
+              ].join('\n'),
+            });

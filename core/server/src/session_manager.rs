@@ -638,6 +638,19 @@ impl SessionManager {
         self.connections.len()
     }
 
+    /// A deferred poll can keep another TCP connection of this client alive.
+    /// Only the connection that requested the key can supply the peer address.
+    #[must_use]
+    pub fn bound_tcp_address(&self, connection_id: u128, client_id: u128) -> Option<SocketAddr> {
+        let conn = self.connections.get(&connection_id)?;
+        let bound = matches!(conn.state, ConnectionState::Bound { client_id: bound, .. } if bound == client_id);
+        let tcp = matches!(
+            conn.transport,
+            ClientTransportKind::Tcp | ClientTransportKind::TcpTls
+        );
+        (bound && tcp).then_some(conn.address)
+    }
+
     pub fn iter_consumer_sessions(
         &self,
         timeout: std::time::Duration,
@@ -799,6 +812,7 @@ mod tests {
         Command, IGGY_PROTOCOL_VERSION, Operation, ROUTES_BY_EPOCH, RoutedRequestHeader,
     };
     use std::net::{IpAddr, Ipv4Addr};
+    use std::pin::pin;
 
     const CLIENT: u128 = 7;
     const USER: u32 = 1;
@@ -928,6 +942,83 @@ mod tests {
             },
         );
         assert_eq!(mgr.iter_clients().count(), 1);
+    }
+
+    /// Opens a connection on port `port`, bound to the client of `binding` if
+    /// one is given.
+    fn open(
+        sessions: &mut SessionManager,
+        port: u16,
+        transport: ClientTransportKind,
+        binding: Option<(&mut ClientTable, u128)>,
+    ) {
+        let connection = u128::from(port);
+        sessions.ensure_connection(connection, addr(port), transport, Instant::now());
+        if let Some((table, client)) = binding {
+            let attachment = table.attach_session(client, EPOCH, USER).unwrap();
+            sessions
+                .bind_authenticated_connection(
+                    connection,
+                    SessionBinding {
+                        client_id: client,
+                        session: EPOCH,
+                        user_id: USER,
+                    },
+                    attachment,
+                    EPOCH,
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn given_mixed_connections_when_finding_tcp_address_should_match_only_bound_tcp() {
+        let other_client = CLIENT + 1;
+        let mut table = registry(CLIENT, USER, EPOCH);
+        let mut other_table = registry(other_client, USER, EPOCH);
+        let mut sessions = SessionManager::new();
+        open(
+            &mut sessions,
+            1,
+            ClientTransportKind::Ipc,
+            Some((&mut table, CLIENT)),
+        );
+        open(&mut sessions, 2, ClientTransportKind::Tcp, None);
+        let other = Some((&mut other_table, other_client));
+        open(&mut sessions, 3, ClientTransportKind::Tcp, other);
+        open(
+            &mut sessions,
+            4,
+            ClientTransportKind::Ws,
+            Some((&mut table, CLIENT)),
+        );
+
+        open(
+            &mut sessions,
+            5,
+            ClientTransportKind::TcpTls,
+            Some((&mut table, CLIENT)),
+        );
+
+        open(
+            &mut sessions,
+            6,
+            ClientTransportKind::Tcp,
+            Some((&mut table, CLIENT)),
+        );
+
+        for id in 1..=4 {
+            assert_eq!(
+                sessions.bound_tcp_address(id, CLIENT),
+                None,
+                "connection {id}"
+            );
+        }
+        assert_eq!(sessions.bound_tcp_address(5, CLIENT), Some(addr(5)));
+        assert_eq!(sessions.bound_tcp_address(6, CLIENT), Some(addr(6)));
+        assert_eq!(sessions.remove_connection(6), Some((CLIENT, EPOCH)));
+        assert_eq!(sessions.bound_tcp_address(6, CLIENT), None);
     }
 
     #[test]
@@ -1284,15 +1375,15 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        let mut first = Box::pin(futures::future::Abortable::new(
+        let mut first = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             first,
         ));
-        let mut other = Box::pin(futures::future::Abortable::new(
+        let mut other = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             other,
         ));
-        let mut peer = Box::pin(futures::future::Abortable::new(
+        let mut peer = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             peer,
         ));
@@ -1344,11 +1435,11 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        let mut open_request = Box::pin(futures::future::Abortable::new(
+        let mut open_request = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             open_registration,
         ));
-        let mut committed_request = Box::pin(futures::future::Abortable::new(
+        let mut committed_request = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             committed_registration,
         ));
@@ -1385,7 +1476,7 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        let mut request = Box::pin(futures::future::Abortable::new(
+        let mut request = pin!(futures::future::Abortable::new(
             std::future::pending::<()>(),
             registration,
         ));

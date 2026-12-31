@@ -84,7 +84,7 @@ fn sealed_tail_recovery_preserves_the_public_name_at_every_crash_boundary() {
                         let (storage, mut journal) = owned_segment_baseline(false).await;
                         journal.checkpoint(2).await.unwrap();
                         drop(journal);
-                        storage.fail_at(cut, mode);
+                        storage.fail_at(cut, mode.clone());
                         let _ = PartitionPrepareJournal::open_with_storage(
                             Path::new(WAL),
                             42,
@@ -403,7 +403,7 @@ fn failed_vectored_body_group_never_publishes_a_partial_prefix() {
         for cut in 0..operations {
             for mode in [FaultMode::Before, FaultMode::After, FaultMode::TornWrite] {
                 let (storage, mut journal) = owned_segment_baseline(false).await;
-                storage.fail_at(cut, mode);
+                storage.fail_at(cut, mode.clone());
                 let acknowledged = journal.append_batch_buffered(&prepares).await.is_ok()
                     && journal.sync().await.is_ok();
                 drop(journal);

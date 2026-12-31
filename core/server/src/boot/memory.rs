@@ -16,13 +16,19 @@
 // under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use configs::partition::SEGMENT_SIZE_OVERSHOOT_BYTES;
 use configs::server::ServerConfig;
+use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
 use iggy_common::{DEFAULT_SEGMENT_SIZE, IggyByteSize};
-use partitions::RepairMemoryBudget;
+use journal::partition_journal::APPEND_EXTENT_BYTES_MAX;
+use partitions::{
+    APPEND_BATCH_WAL_BYTES_MAX, FRESH_CACHE_BYTES, RepairMemoryBudget, TransferSlots,
+};
+use server_common::disk_io::{BLOCK_SIZE, DiskIo};
+use server_common::poll::IMMEDIATE_REPLY_BYTES;
 use shard::PARTITION_TRANSFERS_INFLIGHT_MAX;
+use shard::shards_table::PartitionShards;
 use tracing::{error, info, warn};
 
 use crate::server_error::ServerError;
@@ -30,22 +36,116 @@ use crate::server_error::ServerError;
 #[derive(Clone)]
 pub(super) struct PartitionMemory {
     pub repair: Arc<RepairMemoryBudget>,
-    pub transfer_slots: Arc<AtomicUsize>,
+    pub transfer_slots: TransferSlots,
 }
 
 impl PartitionMemory {
-    pub fn resolve(config: &mut ServerConfig, owners: u16) -> Result<Self, ServerError> {
+    pub fn resolve(
+        config: &mut ServerConfig,
+        shards: PartitionShards,
+    ) -> Result<Self, ServerError> {
         let host_bytes = crate::sysinfo_probe::probe_system_stats().total_memory;
-        let slots = size_partition_memory(config, host_bytes, owners)?;
+        let slots = size_partition_memory(config, host_bytes, shards.owner_count())?;
+        log_direct_io_budgets(config, shards.shard_count(), host_bytes);
         let repair_bytes = usize::try_from(config.partition.repair_memory_bytes_max.as_bytes_u64())
             .map_err(|_| {
                 ServerError::Config(configs::ConfigurationError::InvalidConfigurationValue)
             })?;
         Ok(Self {
             repair: Arc::new(RepairMemoryBudget::new(repair_bytes)),
-            transfer_slots: Arc::new(AtomicUsize::new(slots)),
+            transfer_slots: TransferSlots::new(slots),
         })
     }
+}
+
+fn log_direct_io_budgets(config: &ServerConfig, shards: u16, host_bytes: u64) {
+    if config.partition.disk_io != DiskIo::Direct {
+        return;
+    }
+    let tier = &config.tiered_storage;
+    let backend = tier.backend != TieredStorageBackend::None;
+    let services = u64::from(backend) + config.geo.store_peers().count() as u64;
+    let cache = tier.read_cache_size.as_bytes_u64();
+    if cache == 0 {
+        warn!(
+            "direct reads bypass the cache and readahead because tiered_storage.read_cache_size is zero"
+        );
+    } else if tier.read_cache_size == TieredStorageConfig::default().read_cache_size {
+        warn!(
+            read_cache_size = cache,
+            "direct I/O uses the default per-shard read cache in place of the kernel page cache"
+        );
+    }
+    let cache = if cache == 0 && backend {
+        FRESH_CACHE_BYTES as u64
+    } else {
+        cache
+    };
+    let demand = tier.jobs.demand_fetch_bytes.as_bytes_u64();
+    let speculative = tier.jobs.speculative_fetch_bytes.as_bytes_u64();
+    let remote = services.saturating_mul(demand.saturating_add(speculative));
+    let fresh = if backend {
+        tier.fresh_pending_bytes.as_bytes_u64()
+    } else {
+        0
+    };
+    let transfer = config
+        .partition
+        .transfer_served_cache_bytes_max
+        .as_bytes_u64();
+    let deferred = config
+        .sharding
+        .deferred_poll_max_inflight_bytes
+        .as_bytes_u64();
+    let immediate = IMMEDIATE_REPLY_BYTES as u64;
+    let journal = config
+        .partition
+        .journal_memory_node_bytes_max
+        .as_bytes_u64();
+    let held_read_blocks = demand;
+    let per_shard = [
+        cache,
+        demand,
+        speculative,
+        held_read_blocks,
+        remote,
+        fresh,
+        transfer,
+        deferred,
+        immediate,
+        APPEND_EXTENT_BYTES_MAX,
+    ]
+    .into_iter()
+    .fold(0_u64, u64::saturating_add);
+    let node = journal.saturating_add(per_shard.saturating_mul(u64::from(shards)));
+    if node > host_bytes {
+        warn!(
+            host_bytes,
+            node_budget_bytes = node,
+            shards,
+            "direct I/O budgets exceed host memory capacity"
+        );
+    }
+    info!(
+        shards,
+        services,
+        node_budget_bytes = node,
+        node_journal_bytes = journal,
+        per_shard_bytes = per_shard,
+        cache,
+        demand,
+        speculative,
+        held_read_blocks,
+        remote,
+        fresh,
+        transfer,
+        deferred,
+        immediate,
+        append_extents = APPEND_EXTENT_BYTES_MAX,
+        carry_per_tail = BLOCK_SIZE,
+        wal_per_active_group = APPEND_BATCH_WAL_BYTES_MAX,
+        "direct I/O budgets in bytes, excluding per-partition buffers, oversized operations and bulk jobs"
+    );
 }
 
 pub(in crate::boot) fn partition_io_limits(

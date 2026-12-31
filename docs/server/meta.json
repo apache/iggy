@@ -9,12 +9,15 @@
     "storage-engine",
     "durability",
     "networking",
+    "shared-memory-link",
     "security",
     "external-authentication",
     "monitoring",
     "docker",
+    "helm",
     "testing",
     "linux-tuning",
+    "cpu-placement",
     "benchmarking"
   ]
 }

@@ -23,7 +23,7 @@ The implementation includes:
 - client sessions, request fencing, and duplicate detection
 - replica authentication and optional TLS
 - leader redirection in the client SDKs
-- deterministic simulation and cross-SDK BDD coverage
+- deterministic simulation and a cross-SDK conformance suite
 
 The main components are:
 
@@ -44,7 +44,7 @@ Iggy splits replication by namespace:
 | Metadata | One group on shard 0 | Streams, topics, users, permissions, consumer groups, and access tokens |
 | Partition | One group per partition | Messages and consumer offsets |
 
-New partitions spread their primaries across eligible nodes, and the metadata primary rebalances them one at a time. Each group can have a different primary. Metadata writes route through the metadata primary. Partition writes route through the primary for that partition.
+New partitions spread their primaries across eligible nodes. The metadata primary can [rebalance several partition primaries concurrently](/docs/clustering/multi-leader#place-partition-primaries). Each group can have a different primary. Metadata writes route through the metadata primary. Partition writes route through the primary for that partition.
 
 Metadata reads can use local replicated state. Partition requests route to the current partition primary. Writes return after the required VSR commit or return a retryable error when the replica is changing view or catching up. See [Client failover](/docs/clustering/client-failover) for how the SDKs handle both.
 
@@ -64,7 +64,7 @@ Larger groups use a capped replication quorum and a growing view-change quorum, 
 
 ## Wire protocol and SDKs
 
-VSR framing is the *only binary* wire protocol, used by TCP, QUIC, and WebSocket connections. HTTP uses the REST API. Every SDK (Rust, Go, Java, C#, C++, Node.js, Python, PHP, Swift) speaks it, and every BDD suite runs against the clustered-capable `iggy-server`. Binary clients built before the VSR migration **cannot talk to current servers**.
+VSR framing is the *only binary* wire protocol, used by TCP, QUIC, and WebSocket connections. HTTP uses the REST API. Every SDK (Rust, Go, Java, C#, C++, Node.js, Python, PHP, Swift) speaks it, and the conformance suite runs every SDK against the clustered-capable `iggy-server`. Binary clients built before the VSR migration **cannot talk to current servers**.
 
 The Rust SDK needs no feature flags. Depend on the published crate:
 

@@ -180,7 +180,7 @@ async fn given_a_moved_partition_when_a_client_routing_by_view_writes_should_ref
         (unmoved, view_routing),
         (moved, ClientOrigin::capture(&shard.bus, TRANSPORT)),
     ] {
-        let mut dispatched = Box::pin(write(namespace, origin));
+        let mut dispatched = std::pin::pin!(write(namespace, origin));
         assert!(futures::poll!(dispatched.as_mut()).is_pending());
         assert!(
             owner_inbox.try_recv().is_ok(),
@@ -242,6 +242,7 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
                         members: Vec::new(),
                     },
                 ],
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -566,6 +567,7 @@ async fn given_topics_that_swap_names_after_the_namespace_resolved_when_rewritin
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -732,6 +734,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(
@@ -751,6 +754,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(

@@ -16,12 +16,12 @@
 // under the License.
 
 use crate::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, LOGIN_REGISTER_CODE,
-    LOGIN_REGISTER_WITH_PAT_CODE, LOGOUT_USER_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE,
+    LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, LOGOUT_USER_CODE,
+    POLL_MESSAGES_DEFERRED_CODE,
 };
 use crate::consensus::{Command, HEADER_SIZE, Operation, RequestHeader};
 use crate::error::WireError;
-use ring::rand::{SecureRandom, SystemRandom};
 use std::ops::Range;
 
 /// Where `RequestHeader::reserved` carries the legacy command code of a
@@ -53,7 +53,9 @@ impl RequestHeader {
         if self.operation != Operation::NonReplicated
             || !matches!(
                 u32::from_le_bytes(self.reserved),
-                POLL_MESSAGES_DEFERRED_CODE | FETCH_MESSAGES_CODE
+                POLL_MESSAGES_DEFERRED_CODE
+                    | FETCH_MESSAGES_CODE
+                    | FETCH_MESSAGES_FROM_REPLICA_CODE
             )
         {
             return None;
@@ -107,12 +109,9 @@ impl RequestHeader {
         {
             0
         } else {
-            let random = SystemRandom::new();
             loop {
                 let mut bytes = [0u8; 16];
-                random
-                    .fill(&mut bytes)
-                    .map_err(|_| WireError::RandomSourceUnavailable)?;
+                getrandom::fill(&mut bytes).map_err(|_| WireError::RandomSourceUnavailable)?;
                 let id = u128::from_le_bytes(bytes);
                 if id != 0 {
                     break id;
@@ -176,7 +175,11 @@ mod tests {
 
     #[test]
     fn only_deferred_requests_get_a_cancellation() {
-        for code in [POLL_MESSAGES_DEFERRED_CODE, FETCH_MESSAGES_CODE] {
+        for code in [
+            POLL_MESSAGES_DEFERRED_CODE,
+            FETCH_MESSAGES_CODE,
+            FETCH_MESSAGES_FROM_REPLICA_CODE,
+        ] {
             let request = RequestHeader::for_request(code, 1, 2, 3, &[7; 8]).unwrap();
             let cancel = request.deferred_cancellation().unwrap();
             assert_eq!(cancel.operation, Operation::NonReplicated);

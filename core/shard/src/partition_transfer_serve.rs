@@ -20,18 +20,18 @@ use super::{
     SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
     serving_progress,
 };
-use bytes::Bytes;
-use consensus::VsrConsensus;
-
 use crate::metadata_transfer::TransferTargetReply;
 use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
+use bytes::Bytes;
+use consensus::VsrConsensus;
 use consensus::{PartitionsHandle, ReplicaSet};
 use iggy_binary_protocol::{
     Command, ConsensusHeader, RequestStateChunkHeader, RequestStateTransferHeader, StateChunkHeader,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::WalStorage;
 use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
 use partitions::{IggyPartition, PartitionsConfig};
 use server_common::sharding::{IggyNamespace, PartitionLocation};
@@ -116,8 +116,8 @@ where
     /// holds a slot, and its requesters share it. A fully served offer holds
     /// none: nothing pulls its payload any more, so the cache evicts it ahead
     /// of the payloads that live pulls keep using. Free slots go to refused
-    /// groups in the order of their first refusal, so a group whose transfer
-    /// just finished queues behind the groups that waited while it was served.
+    /// groups in the order of their first refusal. If none claims a free slot
+    /// for a full offer lifetime, the next queued group to retry can take it.
     pub(super) fn admit_partition_transfer(&self, namespace: u64) -> bool {
         let builds = self.partition_offer_builds.borrow();
         let offers = self.state_transfer_offers.borrow();
@@ -144,11 +144,22 @@ where
             .saturating_sub(holders.len());
         let mut waiters = self.partition_transfer_waiters.borrow_mut();
         let queued = waiters.iter().position(|(waiter, _)| *waiter == namespace);
-        if queued.unwrap_or(waiters.len()) < free {
+        // A faster receiver can rotate through groups just as each reaches
+        // the front. Bound the idle time on the donor's own clock.
+        let deadline = &self.partition_transfer_claim_deadline;
+        if free == 0 {
+            deadline.set(None);
+        } else if queued.unwrap_or(waiters.len()) < free
+            || (queued.is_some() && deadline.get().is_some_and(|tick| self.ticks() >= tick))
+        {
+            deadline.set(None);
             if let Some(position) = queued {
                 let _: (u64, u32) = waiters.remove(position);
             }
             return true;
+        } else if deadline.get().is_none() {
+            let window = u64::from(self.transfer_offer_expiry_ticks());
+            deadline.set(Some(self.ticks().saturating_add(window)));
         }
         match queued {
             Some(position) => waiters[position].1 = 0,
@@ -226,13 +237,9 @@ where
     ) where
         B: MessageBus,
     {
-        let planes = self.plane.inner();
-        let config = planes.1.0.config().clone();
-        let Some(partition) = planes
-            .1
-            .0
-            .get_mut_by_ns(&IggyNamespace::from_raw(header.group))
-        else {
+        let partitions = self.plane.partitions();
+        let namespace = IggyNamespace::from_raw(header.group);
+        let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
             return;
         };
         if !self.partition_incarnation_matches(
@@ -247,10 +254,14 @@ where
         // full expiry.
         if !self.transfer_requester_is_known(
             partition.consensus(),
+            header.configuration_epoch,
             requester,
             "RequestStateTransfer",
         ) {
             return;
+        }
+        if let TransferPeer::Learner(node) = requester {
+            partition.retain_staged(|staged| staged != node);
         }
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
@@ -322,7 +333,7 @@ where
             None => {
                 self.build_partition_offer(
                     partition,
-                    &config,
+                    partitions.config(),
                     header,
                     requester,
                     waited_ticks,
@@ -401,11 +412,12 @@ where
                     );
                 Some(offer)
             }
-            // Only the plan pin or the store's answer is missing, and
+            // Only the plan pin, its anchors or the store's answer is missing, and
             // each comes soon. The build slot stays claimed, as for any
             // resumable refusal, and the tick answers the request.
             Err(
                 partitions::state_transfer::PartitionTransferUnavailable::FlushPending
+                | partitions::state_transfer::PartitionTransferUnavailable::AnchorCheckPending
                 | partitions::state_transfer::PartitionTransferUnavailable::StoreCheckPending,
             ) if waited_ticks
                 < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
@@ -440,6 +452,10 @@ where
                         .remove(&header.group);
                 }
                 let transient = reason.transient();
+                #[cfg(feature = "simulator")]
+                if let Some(history) = self.transfer_history.get() {
+                    history.refused(partition.consensus(), requester, header.nonce, &reason);
+                }
                 tracing::info!(
                     target: "shard",
                     shard = self.id,
@@ -531,11 +547,7 @@ where
                 TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
             )
             .await;
-        if offered {
-            if let TransferPeer::Learner(node) = requester {
-                partition.note_staged(node, offer.commit_op);
-            }
-        } else {
+        if !offered {
             // Nothing pulls an offer that went out as a refusal. Its entry
             // would hold an admission slot for as long as the requester asks,
             // its lease would keep later writes in repair memory until it
@@ -609,8 +621,12 @@ where
         ) {
             return;
         }
-        if !self.transfer_requester_is_known(partition.consensus(), requester, "RequestStateChunk")
-        {
+        if !self.transfer_requester_is_known(
+            partition.consensus(),
+            header.configuration_epoch,
+            requester,
+            "RequestStateChunk",
+        ) {
             return;
         }
         let serving = ChunkServing {
@@ -658,6 +674,7 @@ where
                                 entry,
                                 cache_whole,
                                 len,
+                                partition.storage(),
                             ),
                         );
                         return;
@@ -770,9 +787,6 @@ where
         };
         if artifact == last_artifact && end >= artifact_bytes.len() && !served.fully_served {
             served.fully_served = true;
-            // Once per transfer, at the last byte of the last artifact.
-            // The descriptor log only proves a REQUEST arrived; this is
-            // the serving side's proof that the pull ran to completion.
             tracing::info!(
                 target: "shard",
                 shard = self.id,
@@ -918,10 +932,12 @@ where
     /// disk as they complete, so this bounds corruption, not memory.
     pub(super) const PARTITION_TRANSFER_TOTAL_LEN_MAX: u64 = 1 << 40;
 
-    /// Bound the buffered offset and dedup state plus one maximum-sized
-    /// checkpoint prepare and state-machine snapshot, each with its length
-    /// prefix, before allocating the artifact.
+    /// Bound offset and dedup state, the optional v15 anchor section, the
+    /// checkpoint prepare and the state-machine snapshot before allocation.
     pub(super) const CONSUMER_OFFSETS_ARTIFACT_LEN_MAX: u64 = (32 << 20)
+        + 5 // layout selector and anchor count
+        + partitions::state_transfer::CONSUMER_OFFSETS_ENTRIES_MAX as u64
+            * partitions::segment_anchor::ANCHOR_ENCODED_LEN as u64
         + journal::partition_journal::PREPARE_BYTES_MAX as u64
         + 4
         + partitions::state_machine::SNAPSHOT_BYTES_MAX as u64
@@ -947,6 +963,17 @@ where
     {
         partition.clear_state_transfer_offer_cache();
         self.drop_served_state_for(namespace.inner());
+    }
+
+    /// Removal and epoch entry both invalidate requester indices and learners.
+    pub(crate) fn drop_transfers_for(&self, namespace: u64) {
+        self.parked_partition_transfer_requests
+            .borrow_mut()
+            .retain(|(group, _), _| *group != namespace);
+        self.partition_transfer_waiters
+            .borrow_mut()
+            .retain(|(group, _)| *group != namespace);
+        self.drop_served_state_for(namespace);
     }
 
     fn drop_served_state_for(&self, namespace: u64) {
@@ -1002,14 +1029,18 @@ where
         false
     }
 
-    /// Whether `requester` is a voter index of `consensus` or one of its
-    /// registered learners, the only peers an offer may be keyed by.
+    /// Parked requests and detached reads bypass frame binding on resume.
+    /// An old voter index can name a different node in the new epoch.
     fn transfer_requester_is_known(
         &self,
         consensus: &VsrConsensus<B>,
+        configuration_epoch: u64,
         requester: TransferPeer,
         frame: &'static str,
     ) -> bool {
+        if configuration_epoch != consensus.configuration_epoch() {
+            return false;
+        }
         match requester {
             TransferPeer::Member(replica) => {
                 self.member_is_known(consensus.replica_count(), replica, frame)
@@ -1108,6 +1139,7 @@ where
         partition.begin_quarantine(intended_frontier);
         self.plane.partitions().tombstone(namespace);
         let _: Option<PartitionLocation> = self.shards_table.remove(&namespace);
+        self.note_partition_departed(namespace);
     }
 }
 
@@ -1120,11 +1152,12 @@ async fn read_partition_chunk(
     entry: consensus::StateArtifact,
     cache_whole: bool,
     len: usize,
+    storage: WalStorage,
 ) -> LandedRead {
     let load = if cache_whole {
-        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry).await
+        partitions::state_transfer::load_verified_segment_artifact(&log_path, &entry, storage).await
     } else {
-        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len).await
+        partitions::state_transfer::load_segment_chunk(&log_path, header.offset, len, storage).await
     };
     LandedRead::Chunk {
         header,

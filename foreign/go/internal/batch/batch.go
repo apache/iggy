@@ -81,17 +81,26 @@ func (h Header) EncodeInto(b []byte) {
 	binary.LittleEndian.PutUint32(b[48:52], h.MessageCount)
 }
 
+// ChecksumMetaSize is the size of the header meta fields the batch checksum
+// starts with.
+const ChecksumMetaSize = 44
+
+// AppendChecksumMeta appends the six header meta fields the batch checksum
+// hashes ahead of the frame checksums.
+func (h Header) AppendChecksumMeta(b []byte) []byte {
+	b = binary.LittleEndian.AppendUint64(b, h.PartitionId)
+	b = binary.LittleEndian.AppendUint64(b, h.BaseOffset)
+	b = binary.LittleEndian.AppendUint64(b, h.BaseTimestamp)
+	b = binary.LittleEndian.AppendUint64(b, h.OriginTimestamp)
+	b = binary.LittleEndian.AppendUint64(b, h.BatchLength)
+	return binary.LittleEndian.AppendUint32(b, h.MessageCount)
+}
+
 // Checksum computes the batch checksum: XXH3-64 over the six header meta
 // fields followed by every frame's stored 8-byte checksum field in message
 // order. Message bodies are bound transitively through the frame checksums.
 func (h Header) Checksum(frameChecksums []byte) uint64 {
-	input := make([]byte, 0, 44+len(frameChecksums))
-	input = binary.LittleEndian.AppendUint64(input, h.PartitionId)
-	input = binary.LittleEndian.AppendUint64(input, h.BaseOffset)
-	input = binary.LittleEndian.AppendUint64(input, h.BaseTimestamp)
-	input = binary.LittleEndian.AppendUint64(input, h.OriginTimestamp)
-	input = binary.LittleEndian.AppendUint64(input, h.BatchLength)
-	input = binary.LittleEndian.AppendUint32(input, h.MessageCount)
+	input := h.AppendChecksumMeta(make([]byte, 0, ChecksumMetaSize+len(frameChecksums)))
 	input = append(input, frameChecksums...)
 	return xxh3.Hash(input)
 }

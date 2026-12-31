@@ -24,7 +24,7 @@ use http::{Method, StatusCode};
 use url::Url;
 
 use super::sigv4::{self, EMPTY_PAYLOAD_SHA256};
-use super::{AwsPartition, S3Request, S3Store, Subject, read_failure, xml};
+use super::{AwsPartition, S3Request, S3Store, Subject, embedded_status, read_failure, xml};
 use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::transport;
@@ -35,7 +35,7 @@ use crate::store::{ObjectStore, validate_key};
 /// send.
 pub const MAX_COPY_LEN: u64 = 5 * 1024 * 1024 * 1024;
 
-const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
+pub(super) const COPY_SOURCE_HEADER: &str = "x-amz-copy-source";
 const CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
 
 impl S3Store {
@@ -131,9 +131,10 @@ impl S3Store {
         format!("{}://{authority}", url.scheme()) == self.endpoint
     }
 
-    /// The error of a refused copy. A store that does not implement it is
-    /// `Unsupported`, and a missing object or bucket names the source.
-    fn copy_failure(
+    /// The error of a refused copy, also in the body of a 200. A store that
+    /// does not implement it is `Unsupported`, and a missing or archived
+    /// object names the source, as a missing bucket does.
+    pub(super) fn copy_failure(
         &self,
         status: StatusCode,
         date: Option<DateTime<Utc>>,
@@ -142,15 +143,20 @@ impl S3Store {
         from: &str,
         to: &str,
     ) -> ObjectStoreError {
-        match (status.as_u16(), error.code.as_str()) {
-            (501, _) | (_, "NotImplemented") => ObjectStoreError::Unsupported(format!(
+        if super::not_implemented(status, error) {
+            return ObjectStoreError::Unsupported(format!(
                 "server-side copies: {}",
                 super::detail(status, error)
-            )),
+            ));
+        }
+        match (status.as_u16(), error.code.as_str()) {
             (404, "NoSuchBucket") => {
                 ObjectStoreError::BucketNotFound(format!("{source_bucket} or {}", self.bucket))
             }
             (404, _) => ObjectStoreError::NotFound {
+                key: from.to_owned(),
+            },
+            (_, "InvalidObjectState") => ObjectStoreError::Archived {
                 key: from.to_owned(),
             },
             _ => self.failure(status, date, error, &Subject::Object(to)),
@@ -158,19 +164,7 @@ impl S3Store {
     }
 }
 
-/// The status that the code of an error in a 200 answer stands for.
-fn embedded_status(code: &str) -> StatusCode {
-    match code {
-        "AccessDenied" => StatusCode::FORBIDDEN,
-        "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
-        "NoSuchKey" | "NoSuchBucket" => StatusCode::NOT_FOUND,
-        "SlowDown" => StatusCode::SERVICE_UNAVAILABLE,
-        "InvalidRequest" | "InvalidArgument" => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
-}
-
-fn decode_crc32c(text: &str) -> Result<u32, ObjectStoreError> {
+pub(super) fn decode_crc32c(text: &str) -> Result<u32, ObjectStoreError> {
     let malformed = || ObjectStoreError::Malformed(format!("ChecksumCRC32C {text:?}"));
     let bytes = BASE64.decode(text.trim()).map_err(|_| malformed())?;
     let bytes: [u8; 4] = bytes.try_into().map_err(|_| malformed())?;

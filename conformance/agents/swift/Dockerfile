@@ -21,7 +21,7 @@
 # starts it with:
 #   docker run -i --rm --network host iggy-conformance-swift
 
-# The Swift version and Ubuntu release of the BDD image and the Linux CI lanes.
+# The Swift version and Ubuntu release of the Linux CI lanes.
 FROM swift:6.4.0-resolute
 
 WORKDIR /app

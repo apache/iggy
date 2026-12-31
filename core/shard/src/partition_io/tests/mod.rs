@@ -24,17 +24,18 @@
               and drops the values that it does not check with `let _`"
 )]
 
-use std::cell::{Cell, Ref, RefCell};
-use std::collections::BTreeMap;
-use std::io;
-use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::task::{Wake, Waker};
-use std::time::Duration;
-
+use crate::commit_batch::{QueuedCommit, encode_commit_batch};
+use crate::host::NoopHost;
+use crate::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
+use crate::shards_table::{PapayaShardsTable, ShardsTable};
+use crate::test_support::{advance_and_tick, connect_replica_on};
+use crate::{
+    IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
+    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+    PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
+    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
+    next_transfer_peer, shard_channel,
+};
 use consensus::{
     ArtifactProgress, Consensus, ConsensusClock, DvcSuffix, GroupConfiguration, HeartbeatSchedule,
     Learner, LearnerSet, LocalPipeline, MetadataHandle, PartitionsHandle, Pipeline, Plane,
@@ -93,28 +94,29 @@ use server_common::send_messages::{
 };
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use server_common::{Message, MessageBag, SegmentStorage};
-
-use crate::commit_batch::{QueuedCommit, encode_commit_batch};
-use crate::host::NoopHost;
-use crate::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
-use crate::shards_table::{PapayaShardsTable, ShardsTable};
-use crate::test_support::{advance_and_tick, connect_replica_on};
-use crate::{
-    IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
-    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
-    PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
-    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
-    next_transfer_peer, shard_channel,
-};
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::BTreeMap;
+use std::io;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
+use std::time::Duration;
 
 mod commit_batches;
 mod control_frames;
 mod io_lanes;
+mod metadata_fences;
 mod metadata_repair;
+mod migration_seals;
+mod poisoned_journal;
 mod released_bodies;
 mod repair_donors;
 mod repair_rings;
 mod transfer_rearm;
+mod transfer_stall;
 mod view_adoption;
 
 const SEGMENT_BYTES: u64 = 1024 * 1024;
@@ -459,16 +461,30 @@ fn test_owner_shaped<B: MessageBus + Clone + 'static>(
 fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
     bus: &B,
     store: Option<&Rc<HeldSuperblock>>,
-    (repair_memory, repair_rings): (
+    budgets: (
         Option<Arc<partitions::RepairMemoryBudget>>,
         Option<Rc<partitions::RepairRingBudget>>,
     ),
     shape: impl FnOnce(&mut StreamsInner),
 ) -> (IoTestShard<B>, TaggedSender) {
-    let shard_id = ShardId::new(0);
+    test_owner_with_slots(bus, store, budgets, shape, None)
+}
+
+fn test_owner_with_slots<B: MessageBus + Clone + 'static>(
+    bus: &B,
+    store: Option<&Rc<HeldSuperblock>>,
+    (repair_memory, repair_rings): (
+        Option<Arc<partitions::RepairMemoryBudget>>,
+        Option<Rc<partitions::RepairRingBudget>>,
+    ),
+    shape: impl FnOnce(&mut StreamsInner),
+    slots: Option<(ShardId, partitions::TransferSlots)>,
+) -> (IoTestShard<B>, TaggedSender) {
+    let shard_id = slots.as_ref().map_or(ShardId::new(0), |(id, _)| *id);
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(SEGMENT_BYTES),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(SEGMENT_BYTES),
         preallocate_segments: false,
@@ -476,6 +492,9 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
         path_layout: PartitionPathLayout::default(),
     };
     let mut partitions = IggyPartitions::new(shard_id, config);
+    if let Some((_, slots)) = slots {
+        partitions = partitions.with_transfer_slots(slots);
+    }
     if let Some(budget) = repair_memory {
         partitions = partitions.with_repair_memory(budget);
     }
@@ -520,7 +539,9 @@ fn test_owner_of_metadata<B: MessageBus + Clone + 'static>(
     stream.topics.insert(topic);
     inner.items.insert(Arc::new(stream), WITHOUT_OP);
     shape(&mut inner);
-    let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
+    let users = Users::default();
+    users.ensure_root_user("iggy", "password-hash");
+    let metadata = IoTestMetadata::new((users, (inner.into(), ())));
     let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
     let (sender, inbox, replies) = shard_channel(0, 2, 1);
     let owner = IoTestShard::<B>::new(
@@ -648,7 +669,9 @@ async fn journaling_primary(
     );
     consensus.set_view(REPAIR_VIEW);
     consensus.set_log_view(REPAIR_VIEW);
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     consensus.init();
+    consensus.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         consensus,
@@ -870,6 +893,8 @@ mod geo_positions_resume;
 mod manifest_publishes;
 
 mod object_deletes;
+
+mod peer_copies;
 
 mod peer_manifest_follows;
 

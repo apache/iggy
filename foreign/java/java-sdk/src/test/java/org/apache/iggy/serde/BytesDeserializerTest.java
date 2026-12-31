@@ -1147,8 +1147,32 @@ class BytesDeserializerTest {
             assertThat(clientInfo.transport()).isEqualTo("Tcp");
         }
 
+        @Test
+        void shouldReadUserIdZeroAsTheRootUser() {
+            // given
+            ByteBuf buffer = clientInfoWithUserId(0);
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.userId()).hasValue(0L);
+        }
+
+        @Test
+        void shouldReadTheLargestUserIdAsNoUser() {
+            // given
+            ByteBuf buffer = clientInfoWithUserId(0xFFFF_FFFF);
+
+            // when
+            var clientInfo = readClientInfo(buffer);
+
+            // then
+            assertThat(clientInfo.userId()).isEmpty();
+        }
+
         @ParameterizedTest
-        @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "3, Unknown", "255, Unknown"})
+        @CsvSource({"1, Tcp", "2, Quic", "4, WebSocket", "5, Ipc", "3, Unknown", "255, Unknown"})
         void shouldMapTransportCode(int code, String expected) {
             // given
             ByteBuf buffer = Unpooled.buffer();
@@ -1206,6 +1230,17 @@ class BytesDeserializerTest {
             assertThat(groupInfo.streamId()).isEqualTo(1L);
             assertThat(groupInfo.topicId()).isEqualTo(2L);
             assertThat(groupInfo.consumerGroupId()).isEqualTo(3L);
+        }
+
+        private static ByteBuf clientInfoWithUserId(int userId) {
+            ByteBuf buffer = Unpooled.buffer();
+            buffer.writeIntLE(100); // client ID
+            buffer.writeIntLE(userId);
+            buffer.writeByte(1); // transport (TCP)
+            buffer.writeIntLE(9); // address length
+            buffer.writeBytes("127.0.0.1".getBytes());
+            buffer.writeIntLE(0); // consumer groups count
+            return buffer;
         }
     }
 
@@ -1523,6 +1558,14 @@ class BytesDeserializerTest {
         }
 
         @Test
+        void shouldDistinguishUnknownStatusFromInvalidStatus() {
+            ByteBuf buffer = twoNodeCluster();
+            buffer.setByte(buffer.writerIndex() - 1, 5);
+            assertThat(readClusterMetadata(buffer).nodes().get(1).status()).isEqualTo(ClusterNodeStatus.Unknown);
+            assertThatThrownBy(() -> ClusterNodeStatus.fromCode(6)).isInstanceOf(IggyMalformedResponseException.class);
+        }
+
+        @Test
         void shouldDeserializeClusterWithoutNodes() {
             // given
             ByteBuf buffer = Unpooled.buffer();
@@ -1625,12 +1668,11 @@ class BytesDeserializerTest {
         }
 
         @Test
-        void shouldFailOnUnknownStatus() {
-            // given — 5 maps to the Rust Unknown variant, which TryFrom rejects
+        void shouldFailOnInvalidStatus() {
             ByteBuf buffer = Unpooled.buffer();
             writeU32PrefixedString(buffer, "test-cluster");
             buffer.writeIntLE(2);
-            writeClusterNode(buffer, "leader-node", "iggy-leader", 8091, 0, 5);
+            writeClusterNode(buffer, "leader-node", "iggy-leader", 8091, 0, 6);
             writeClusterNode(buffer, "follower-node", "iggy-follower", 8092, 1, 0);
 
             // when / then

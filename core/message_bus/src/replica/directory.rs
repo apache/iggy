@@ -18,17 +18,17 @@
 //! Peers outside the static roster that joined through a join operation,
 //! and this node's storage incarnation, shared by every shard.
 
+use iggy_common::ReplicaEndpoint;
 use iggy_common::StorageIncarnation;
-use std::net::SocketAddr;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// A node outside the static roster that this node links to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryPeer {
     /// Replica id of the peer, at or above the roster size.
     pub slot: u8,
     /// Replica address of the peer that the lower id of a pair dials.
-    pub endpoint: SocketAddr,
+    pub endpoint: ReplicaEndpoint,
     /// SHA-256 fingerprint pinned to this replica slot when TLS pinning is enabled.
     pub certificate: Option<[u8; 32]>,
     /// Storage incarnation that every link with the peer binds.
@@ -46,7 +46,11 @@ pub struct PeerDirectory {
 struct DirectoryState {
     released_slots: u32,
     self_incarnation: StorageIncarnation,
-    peers: Vec<DirectoryPeer>,
+    peers: Arc<[DirectoryPeer]>,
+}
+
+pub(crate) const fn roster_slot_available(released: u32, slot: u8) -> bool {
+    (slot as u32) < u32::BITS && released & (1 << slot) == 0
 }
 
 impl PeerDirectory {
@@ -56,8 +60,8 @@ impl PeerDirectory {
         self.replace_with_releases(peers, 0)
     }
 
-    pub(crate) fn released_slots(&self) -> u32 {
-        self.read(|state| state.released_slots)
+    pub(crate) fn contains(&self, slot: u8) -> bool {
+        self.read(|state| state.peers.iter().any(|peer| peer.slot == slot))
     }
 
     pub(crate) fn replace_with_releases(
@@ -81,7 +85,7 @@ impl PeerDirectory {
         changed.sort_unstable();
         changed.dedup();
         state.released_slots = releases;
-        state.peers = next;
+        state.peers = next.into();
         changed
     }
 
@@ -92,13 +96,17 @@ impl PeerDirectory {
     /// Every directory peer, sorted by slot.
     #[must_use]
     pub fn peers(&self) -> Vec<DirectoryPeer> {
-        self.read(|state| state.peers.clone())
+        self.read(|state| state.peers.to_vec())
+    }
+
+    pub(crate) fn snapshot(&self) -> (Arc<[DirectoryPeer]>, u32) {
+        self.read(|state| (Arc::clone(&state.peers), state.released_slots))
     }
 
     /// The directory peer in `slot`, if there is one.
     #[must_use]
     pub fn peer(&self, slot: u8) -> Option<DirectoryPeer> {
-        self.read(|state| state.peers.iter().find(|peer| peer.slot == slot).copied())
+        self.read(|state| state.peers.iter().find(|peer| peer.slot == slot).cloned())
     }
 
     /// The storage incarnation of this node's disk, `UNBOUND` until set.
@@ -125,10 +133,20 @@ impl PeerDirectory {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_roster_slot_must_be_in_range_and_unreleased() {
+        assert!(roster_slot_available(0, 31));
+        assert!(!roster_slot_available(1 << 31, 31));
+        assert!(!roster_slot_available(0, 32));
+        assert!(!roster_slot_available(0, u8::MAX));
+    }
+
     fn peer(slot: u8, port: u16, incarnation: u128) -> DirectoryPeer {
         DirectoryPeer {
             slot,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+            endpoint: std::net::SocketAddr::from(([127, 0, 0, 1], port))
+                .try_into()
+                .unwrap(),
             storage_incarnation: StorageIncarnation::from(incarnation),
             certificate: None,
         }

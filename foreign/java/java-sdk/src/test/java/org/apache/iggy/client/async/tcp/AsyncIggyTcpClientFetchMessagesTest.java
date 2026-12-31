@@ -373,7 +373,9 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 }
                 // The lookup after the refusal asks the last known primary first.
                 movedLookups.add(lastInt(request.body()));
-                return Response.success(OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, primary.getLocalPort()));
+                return Response.success(
+                        OPERATION_NON_REPLICATED,
+                        pollRoute(request, 1, 1, primary.getLocalPort()).setIntLE(2 * Long.BYTES, 1));
             });
             CompletableFuture<Void> primaryServed = node(
                     primary,
@@ -623,7 +625,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                     assertThat(fetches).hasSize(1);
                     if (autoCommit) {
                         var unknown = fetch.handle(
-                                        (sections, error) -> (IggyOperationException) PollRouter.unwrap(error))
+                                        (sections, error) -> (IggyOperationException) PollPayloads.unwrap(error))
                                 .join();
                         assertServerError(client.resolveOperation(unknown.getOperationId(), TIMEOUT), 14010);
                         client.abandonOperation(unknown.getOperationId()).join();
@@ -842,7 +844,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 var fetch =
                         messages(client).fetchMessages(STREAM, TOPIC, offsetsOf(1L, 2L), GROUP, COUNT, true, IMMEDIATE);
                 assertServerError(fetch, IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode());
-                var unknown = fetch.handle((sections, error) -> (IggyOperationException) PollRouter.unwrap(error))
+                var unknown = fetch.handle((sections, error) -> (IggyOperationException) PollPayloads.unwrap(error))
                         .join();
                 try {
                     for (long partition : List.of(1L, 2L)) {
@@ -969,7 +971,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 var first = messages(client).fetchMessages(STREAM, TOPIC, offsetsOf(1L), GROUP, COUNT, true, IMMEDIATE);
                 assertServerError(first, IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode());
                 long firstId = first.handle((sections, error) ->
-                                ((IggyOperationException) PollRouter.unwrap(error)).getOperationId())
+                                ((IggyOperationException) PollPayloads.unwrap(error)).getOperationId())
                         .join();
                 CompletableFuture<Void> reconnected = singleNode(socket, handler);
                 client.connect().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -985,7 +987,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 var next = messages(client).fetchMessages(STREAM, TOPIC, offsetsOf(1L), GROUP, COUNT, true, IMMEDIATE);
                 assertServerError(next, IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode());
                 long nextId = next.handle((sections, error) ->
-                                ((IggyOperationException) PollRouter.unwrap(error)).getOperationId())
+                                ((IggyOperationException) PollPayloads.unwrap(error)).getOperationId())
                         .join();
                 assertThat(Long.compareUnsigned(nextId, firstId)).isPositive();
                 client.abandonOperation(nextId).join();
@@ -1027,7 +1029,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                         messages(client).fetchMessages(STREAM, TOPIC, offsetsOf(1L, 2L), GROUP, COUNT, true, IMMEDIATE);
                 parked.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
                 assertServerError(fetch, IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode());
-                var unknown = fetch.handle((sections, error) -> (IggyOperationException) PollRouter.unwrap(error))
+                var unknown = fetch.handle((sections, error) -> (IggyOperationException) PollPayloads.unwrap(error))
                         .join();
                 assertThat(finishOldRead).isNotDone();
                 for (long partition : List.of(1L, 2L)) {
@@ -1193,7 +1195,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                                         new PartitionContext(
                                                 BigInteger.valueOf(3), BigInteger.valueOf(9), BigInteger.ZERO));
                 assertServerError(store, IggyErrorCode.PARTITION_LANE_BLOCKED.getCode());
-                var blocked = store.handle((ignored, error) -> (IggyOperationException) PollRouter.unwrap(error))
+                var blocked = store.handle((ignored, error) -> (IggyOperationException) PollPayloads.unwrap(error))
                         .join();
                 assertThat(blocked.getPartitionId()).hasValue(2);
                 assertServerError(
@@ -1231,7 +1233,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
                                 true,
                                 IMMEDIATE);
                 assertServerError(fetch, IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode());
-                var unknown = fetch.handle((sections, error) -> (IggyOperationException) PollRouter.unwrap(error))
+                var unknown = fetch.handle((sections, error) -> (IggyOperationException) PollPayloads.unwrap(error))
                         .join();
                 try {
                     assertServerError(
@@ -1859,13 +1861,24 @@ class AsyncIggyTcpClientFetchMessagesTest {
                 request -> request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)
                         ? Response.success(
                                 OPERATION_NON_REPLICATED,
-                                pollRoute(request, 1, 1, socket.getLocalPort(), SINGLE_NODE_INCARNATION))
+                                pollRoute(
+                                        request,
+                                        1,
+                                        request.metadataOp(),
+                                        socket.getLocalPort(),
+                                        SINGLE_NODE_INCARNATION))
                         : data.handle(request));
     }
 
     /** A node that signs in, binds data links and names the cluster, and gives every other request to {@code data}. */
     static CompletableFuture<Void> node(ServerSocket socket, Supplier<ByteBuf> metadata, RequestHandler data) {
-        return serve(socket, request -> {
+        return node(socket, 1, metadata, data);
+    }
+
+    /** {@link #node}, which serves {@code connections} links one after another. */
+    static CompletableFuture<Void> node(
+            ServerSocket socket, int connections, Supplier<ByteBuf> metadata, RequestHandler data) {
+        return serve(socket, connections, request -> {
             if (request.operation() == OPERATION_REGISTER) {
                 return Response.success(OPERATION_REGISTER, registerBody(1));
             }
@@ -1956,7 +1969,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
     /** Asserts that {@code call} failed with an unknown progress and returns its operation. */
     private static long assertUncertainProgress(CompletableFuture<?> call) {
         assertServerError(call, IggyErrorCode.FETCH_PROGRESS_UNCERTAIN.getCode());
-        return call.handle((ignored, error) -> ((IggyOperationException) PollRouter.unwrap(error)).getOperationId())
+        return call.handle((ignored, error) -> ((IggyOperationException) PollPayloads.unwrap(error)).getOperationId())
                 .join();
     }
 
@@ -1964,7 +1977,7 @@ class AsyncIggyTcpClientFetchMessagesTest {
     private static void assertBlockedBy(CompletableFuture<?> call, long operation) {
         assertServerError(call, IggyErrorCode.PARTITION_LANE_BLOCKED.getCode());
         IggyOperationException blocked = call.handle(
-                        (ignored, error) -> (IggyOperationException) PollRouter.unwrap(error))
+                        (ignored, error) -> (IggyOperationException) PollPayloads.unwrap(error))
                 .join();
         assertThat(blocked.getOperationId()).isEqualTo(operation);
         assertThat(blocked.getPartitionId()).hasValue(1);

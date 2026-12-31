@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-/// Generates a self-signed certificate for the given domain.
-/// Returns a tuple of (certificate chain, private key).
+/// Generates a self-signed certificate with an ECDSA P-256 key for the
+/// given domain. Returns a tuple of (certificate chain, private key).
 ///
 /// # Errors
 ///
@@ -27,10 +28,26 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub fn generate_self_signed_certificate(
     domain: &str,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Box<dyn std::error::Error>> {
-    let cert = rcgen::generate_simple_self_signed(vec![domain.to_string()])?;
-    let cert_der = cert.cert.der();
-    let key_der = cert.signing_key.serialize_der();
-    let key = PrivateKeyDer::try_from(key_der)?;
+    // Released SDKs that skip certificate verification on QUIC offer only
+    // ECDSA P-256 signatures, so a key of another type fails their
+    // handshake. rcgen 0.14.12 changed its default key to P-384.
+    let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let cert = CertificateParams::new(vec![domain.to_string()])?.self_signed(&signing_key)?;
+    let key = PrivateKeyDer::try_from(signing_key.serialize_der())?;
 
-    Ok((vec![cert_der.clone()], key))
+    Ok((vec![cert.der().clone()], key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_domain_when_generating_a_self_signed_certificate_should_use_an_ecdsa_p256_key() {
+        let (chain, key) = generate_self_signed_certificate("localhost").unwrap();
+
+        let signing_key = KeyPair::try_from(key.secret_der()).unwrap();
+        assert_eq!(signing_key.algorithm(), &PKCS_ECDSA_P256_SHA256);
+        assert_eq!(chain.len(), 1);
+    }
 }

@@ -39,7 +39,8 @@ internal static class CommitOutcome
         {
             // A first message above the byte limit, a new offset key above the limit, a read that the object store
             // refused and a read that found damaged data are refused before the store.
-            CommitErrorScope.Request => status is VsrError.FEATURE_UNAVAILABLE or VsrError.INVALID_IDENTIFIER
+            CommitErrorScope.Request => status is VsrError.CLUSTER_OPERATION_ACTIVE or VsrError.CLUSTER_MIGRATED
+                or VsrError.CLUSTER_IMPORT_CLOSED or VsrError.FEATURE_UNAVAILABLE or VsrError.INVALID_IDENTIFIER
                 or VsrError.TRANSIENT_NOT_ACCEPTED or VsrError.INVALID_SIZE_BYTES or VsrError.HISTORY_UNAVAILABLE
                 or VsrError.NOT_PRIMARY or VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED or VsrError.STREAM_ID_NOT_FOUND
                 or VsrError.STREAM_NAME_NOT_FOUND or VsrError.TOPIC_ID_NOT_FOUND or VsrError.TOPIC_NAME_NOT_FOUND

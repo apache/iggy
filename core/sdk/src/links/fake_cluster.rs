@@ -27,15 +27,17 @@
 )]
 
 use super::dial::test_support::{Accepted, ScriptedDialer};
-use super::test_support::{DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, reply};
+use super::test_support::{
+    DUPLEX_CAPACITY, LOCALHOST, read_request_header, refusal, refusal_in_view, reply,
+};
 use super::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use futures::FutureExt;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE,
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE,
-    STORE_CONSUMER_OFFSET_CODE,
+    FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CONSUMER_OFFSET_CODE, GET_IPC_KEY_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_STATS_CODE,
+    LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{
     EvictionHeader, EvictionReason, HEADER_SIZE, NON_REPLICATED_CODE_RANGE, Operation,
@@ -62,10 +64,14 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 pub const PORT: u16 = 8090;
+pub const CLUSTER_NAME: &str = "fake";
 pub const FIRST_SESSION: u64 = 100;
 pub const INTERVAL: Duration = Duration::from_secs(1);
 pub const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
 pub const TEST_BUDGET: Duration = Duration::from_secs(120);
+/// The key of the shared memory link that every replica sends.
+pub const IPC_KEY: &str = "0/00000000000000fa";
+pub const IPC_CONNECTION_ID: u128 = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210;
 /// A request code that the fake replicas never answer.
 pub const UNANSWERED_CODE: u32 = GET_STATS_CODE;
 const USER_ID: u32 = 1;
@@ -85,6 +91,8 @@ pub enum Answer {
     },
     /// A refusal with the status of this error.
     Refuse(IggyError),
+    /// A refusal with the status of this error from a replica in this view.
+    RefuseInView(IggyError, u32),
     /// The reply of a committed metadata request at this commit.
     Commit(u64),
     CommitBody(u64, Vec<u8>),
@@ -129,6 +137,10 @@ pub struct FakeCluster {
     pub(crate) held_registers: Mutex<HashSet<String>>,
     held_replies: Mutex<HashMap<u32, Vec<HeldReply>>>,
     pub(crate) reject_credentials: Mutex<bool>,
+    /// When set, a second Register for another client id on a connection still
+    /// bound to a live session evicts the connection with `SessionError`, as
+    /// the real server does.
+    pub(crate) reject_rebind_on_connection: AtomicBool,
     pub(crate) session: Mutex<Option<u64>>,
     /// The username of each client id that registered with a password. As on
     /// a server, a Register for another user under that client id ends in an
@@ -217,6 +229,15 @@ impl FakeCluster {
             .entry((endpoint.to_owned(), code))
             .or_default()
             .extend(answers);
+    }
+
+    /// Drops the answers that [`Self::script`] queued and no request took.
+    pub(crate) fn unscript(&self, endpoint: &str, code: u32) {
+        let _: Option<VecDeque<Answer>> = self
+            .script
+            .lock()
+            .unwrap()
+            .remove(&(endpoint.to_owned(), code));
     }
 
     /// Installs the owner of every group partition: its history, generation and installation op.
@@ -336,6 +357,7 @@ impl FakeCluster {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (replies, responses) = flume::unbounded::<Vec<u8>>();
         let receive = async move {
+            let mut bound_client: Option<(u128, u64)> = None;
             let mut header = [0; HEADER_SIZE];
             while reader.read_exact(&mut header).await.is_ok() {
                 let request = read_request_header(&header);
@@ -344,7 +366,8 @@ impl FakeCluster {
                     return;
                 }
                 let code = request_code(&request);
-                let (username, answer) = self.receive_request(&endpoint, &request, code, body);
+                let (username, answer) =
+                    self.receive_request(&endpoint, &request, code, body, &mut bound_client);
                 let frame = match answer {
                     Answer::Body(body) => reply(request.request, &body),
                     Answer::GatedBody {
@@ -361,6 +384,9 @@ impl FakeCluster {
                         continue;
                     }
                     Answer::Refuse(error) => refusal(request.request, &error),
+                    Answer::RefuseInView(error, view) => {
+                        refusal_in_view(request.request, &error, view)
+                    }
                     Answer::Detached => refusal(request.request, &IggyError::StaleClient),
                     Answer::Commit(commit) => committed(&request, commit, None, &[]),
                     Answer::CommitBody(commit, body) => committed(&request, commit, None, &body),
@@ -419,6 +445,7 @@ impl FakeCluster {
         request: &RequestHeader,
         code: u32,
         body: Vec<u8>,
+        bound_client: &mut Option<(u128, u64)>,
     ) -> (Option<String>, Answer) {
         let binding_session = (code == BIND_SESSION_CODE)
             .then(|| BindSessionRequest::decode_from(&body).ok())
@@ -455,6 +482,7 @@ impl FakeCluster {
                 code,
                 username.as_deref(),
                 binding_session,
+                bound_client,
             )
         };
         (username, answer)
@@ -467,6 +495,7 @@ impl FakeCluster {
         code: u32,
         username: Option<&str>,
         binding_session: Option<u64>,
+        bound_client: &mut Option<(u128, u64)>,
     ) -> Answer {
         let scripted = self
             .script
@@ -490,12 +519,21 @@ impl FakeCluster {
             LOGIN_REGISTER_CODE if *self.reject_credentials.lock().unwrap() => {
                 Answer::Refuse(IggyError::InvalidCredentials)
             }
+            LOGIN_REGISTER_CODE
+                if self.reject_rebind_on_connection.load(Ordering::Acquire)
+                    && bound_client.is_some_and(|(client, sid)| {
+                        client != request.client && *session == Some(sid)
+                    }) =>
+            {
+                Answer::Evict(EvictionReason::SessionError)
+            }
             LOGIN_REGISTER_CODE if self.registered_to_another_user(request.client, username) => {
                 Answer::Evict(EvictionReason::SessionError)
             }
             LOGIN_REGISTER_CODE => {
                 let registered = FIRST_SESSION + self.registered.fetch_add(1, Ordering::SeqCst);
                 *session = Some(registered);
+                *bound_client = Some((request.client, registered));
                 if let Some(username) = username {
                     self.registered_users
                         .lock()
@@ -507,14 +545,20 @@ impl FakeCluster {
                     self.protocol_version.load(Ordering::Acquire),
                 ))
             }
+            LOGOUT_USER_CODE => {
+                *bound_client = None;
+                Answer::Body(Vec::new())
+            }
             BIND_SESSION_CODE if binding_session.is_some() && *session == binding_session => {
-                Answer::Body(binding(
-                    binding_session.unwrap(),
-                    self.protocol_version.load(Ordering::Acquire),
-                ))
+                let sid = binding_session.unwrap();
+                *bound_client = Some((request.client, sid));
+                Answer::Body(binding(sid, self.protocol_version.load(Ordering::Acquire)))
             }
             BIND_SESSION_CODE => Answer::Refuse(IggyError::Unauthenticated),
             GET_CLUSTER_METADATA_CODE => Answer::Body(self.roster()),
+            GET_IPC_KEY_CODE => {
+                Answer::Body(format!("{IPC_KEY}:{IPC_CONNECTION_ID:032x}").into_bytes())
+            }
             GET_PARTITION_EPOCH_ROUTE_CODE => {
                 let route = *self.route.lock().unwrap();
                 route.map_or_else(
@@ -538,7 +582,9 @@ impl FakeCluster {
             }
             // The server answers the cancelled request, never the cancel.
             UNANSWERED_CODE | CANCEL_DEFERRED_REQUEST_CODE => Answer::Silence,
-            FETCH_MESSAGES_CODE => Answer::Body(0_u32.to_le_bytes().to_vec()),
+            FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
+                Answer::Body(0_u32.to_le_bytes().to_vec())
+            }
             _ if !matches!(
                 request.operation,
                 Operation::NonReplicated | Operation::Logout
@@ -560,9 +606,10 @@ impl FakeCluster {
         })
     }
 
-    fn roster(&self) -> Vec<u8> {
+    /// The body of the roster that the replicas send.
+    pub(crate) fn roster(&self) -> Vec<u8> {
         ClusterMetadataResponse {
-            name: "fake".to_owned(),
+            name: CLUSTER_NAME.to_owned(),
             nodes: self.nodes.lock().unwrap().clone(),
         }
         .to_bytes()

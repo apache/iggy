@@ -359,6 +359,9 @@ fn constants() -> Constants {
 fn commit_outcomes() -> CommitOutcomes {
     let errors = [
         IggyError::FeatureUnavailable,
+        IggyError::ClusterOperationActive,
+        IggyError::ClusterMigrated,
+        IggyError::ClusterImportClosed,
         IggyError::InvalidIdentifier,
         IggyError::StaleClient,
         IggyError::Unauthenticated,

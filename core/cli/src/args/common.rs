@@ -23,6 +23,7 @@ use iggy::prelude::{
 use iggy_cli::commands::binary_client::get_clients::GetClientsOutput;
 use iggy_cli::commands::binary_cluster::get_cluster_members::GetClusterMembersOutput;
 use iggy_cli::commands::binary_cluster::get_cluster_metadata::GetClusterMetadataOutput;
+use iggy_cli::commands::binary_connectors::get_connectors::GetConnectorsOutput;
 use iggy_cli::commands::binary_consumer_groups::get_consumer_groups::GetConsumerGroupsOutput;
 use iggy_cli::commands::binary_context::get_contexts::GetContextsOutput;
 use iggy_cli::commands::binary_partitions::get_partitions::GetPartitionsOutput;
@@ -79,6 +80,15 @@ impl From<ListMode> for GetUsersOutput {
 }
 
 impl From<ListMode> for GetClientsOutput {
+    fn from(mode: ListMode) -> Self {
+        match mode {
+            ListMode::Table => Self::Table,
+            ListMode::List => Self::List,
+        }
+    }
+}
+
+impl From<ListMode> for GetConnectorsOutput {
     fn from(mode: ListMode) -> Self {
         match mode {
             ListMode::Table => Self::Table,

@@ -23,6 +23,7 @@ using Apache.Iggy.IggyClient;
 using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Messages;
+using Apache.Iggy.Vsr;
 
 namespace Apache.Iggy.Tests.ClientTests;
 
@@ -62,6 +63,222 @@ public sealed class HttpPartitionContextTests
         Assert.Equal(2, handler.TopicReads);
         Assert.Equal(2, handler.SendBodies.Count);
         Assert.Contains(ContextJson(Recreated), handler.SendBodies[1]);
+        Assert.NotNull(handler.SendDeadlines[0]);
+        Assert.Equal(handler.SendDeadlines[0], handler.SendDeadlines[1]);
+    }
+
+    [Fact]
+    public async Task given_a_balanced_send_when_topic_recreated_with_error_87_should_re_resolve_partition_and_succeed()
+    {
+        var handler = new TopicHandler(Original, Recreated);
+        handler.SendStatuses.Enqueue(HttpStatusCode.BadRequest);
+        var client = Client(handler);
+
+        await client.SendMessagesAsync(Identifier.Numeric(1), Identifier.Numeric(2), Partitioning.None(),
+            [new Message(Guid.NewGuid(), "payload"u8.ToArray())], TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, handler.TopicReads);
+        Assert.Equal(2, handler.SendBodies.Count);
+        Assert.Contains(ContextJson(Recreated), handler.SendBodies[1]);
+    }
+
+    [Fact]
+    public async Task given_a_silent_server_when_sending_over_http_should_enforce_send_write_timeout_as_unknown()
+    {
+        var handler = new StalledWriteHandler();
+        using var httpClient = new HttpClient(new TransientHttpRetryHandler(handler))
+        {
+            BaseAddress = new Uri("http://localhost"),
+            Timeout = TimeSpan.FromSeconds(640)
+        };
+        var client = new HttpMessageStream(httpClient) { WriteTimeout = TimeSpan.FromMilliseconds(150) };
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+    }
+
+    [Theory]
+    [InlineData("send")]
+    [InlineData("store")]
+    [InlineData("delete")]
+    public async Task given_an_http_write_when_canceled_in_flight_or_during_backoff_should_distinguish_unknown_from_canceled(
+        string operation)
+    {
+        Task WriteAsync(HttpMessageStream client, CancellationToken token) => operation switch
+        {
+            "store" => client.StoreOffsetAsync(Consumer.New(1), Identifier.Numeric(1), Identifier.Numeric(2), 100,
+                PartitionId, Original, token),
+            "delete" => client.DeleteOffsetAsync(Consumer.New(1), Identifier.Numeric(1), Identifier.Numeric(2),
+                PartitionId, token),
+            _ => client.SendMessagesAsync(Identifier.Numeric(1), Identifier.Numeric(2),
+                Partitioning.PartitionId(PartitionId), [new Message(Guid.NewGuid(), "payload"u8.ToArray())], token)
+        };
+
+        var wireEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wireHandler = new StalledWriteHandler { OnWrite = () => wireEntered.TrySetResult() };
+        using var wireHttp = new HttpClient(new TransientHttpRetryHandler(wireHandler))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+        var wireClient = new HttpMessageStream(wireHttp);
+        using var wireCancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var wireTask = WriteAsync(wireClient, wireCancel.Token);
+        await wireEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await wireCancel.CancelAsync();
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => wireTask);
+
+        var backoffEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backoffHandler = new StalledWriteHandler
+        {
+            WriteStatus = HttpStatusCode.ServiceUnavailable,
+            RetryAfter = TimeSpan.FromSeconds(10),
+            OnWrite = () => backoffEntered.TrySetResult()
+        };
+        using var backoffHttp = new HttpClient(new TransientHttpRetryHandler(backoffHandler))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+        var backoffClient = new HttpMessageStream(backoffHttp);
+        using var backoffCancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var backoffTask = WriteAsync(backoffClient, backoffCancel.Token);
+        await backoffEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.False(backoffTask.IsCompleted);
+        await backoffCancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => backoffTask);
+    }
+
+    private sealed class StalledWriteHandler : HttpMessageHandler
+    {
+        internal HttpStatusCode? WriteStatus { get; init; }
+        internal TimeSpan? RetryAfter { get; init; }
+        internal Action? OnWrite { get; init; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    RequestMessage = request,
+                    Content = new StringContent(
+                        """{"id":2,"created_at":0,"name":"topic","size":0,"message_expiry":0,"compression_algorithm":1,"max_topic_size":0,"replication_factor":1,"messages_count":0,"partitions_count":2,"partitions":[{"id":0,"created_at":0,"segments_count":0,"current_offset":0,"size":0,"messages_count":0,"context":{"incarnation":17,"owner_generation":9,"metadata_op":52}},{"id":1,"created_at":0,"segments_count":0,"current_offset":0,"size":0,"messages_count":0,"context":{"incarnation":17,"owner_generation":9,"metadata_op":52}}]}""",
+                        Encoding.UTF8, "application/json")
+                };
+            }
+
+            OnWrite?.Invoke();
+            if (WriteStatus is { } status)
+            {
+                var refusal = new HttpResponseMessage(status) { RequestMessage = request };
+                if (RetryAfter is { } retryAfter)
+                {
+                    refusal.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(retryAfter);
+                }
+
+                return refusal;
+            }
+
+            await Task.Delay(Timeout.Infinite, ct);
+            return new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
+        }
+    }
+
+    /// <summary>
+    ///     A proxy can answer 507 after the server stored the send, so only error 4109 proves that the partition
+    ///     committed nothing.
+    /// </summary>
+    [Theory]
+    [InlineData("<html><body>507 Insufficient Storage</body></html>")]
+    [InlineData("")]
+    [InlineData("""{"id":58,"code":"transient_not_accepted","reason":"The request was not accepted"}""")]
+    [InlineData("""{"id":87,"code":"history_unavailable","reason":"replaced"}""")]
+    [InlineData("""{"id":57,"id":4109,"code":"free_space_reserve_reached"}""")]
+    [InlineData("""{"id":4109,"code":"other"}""")]
+    public async Task given_a_507_without_error_4109_when_sending_should_report_an_unknown_outcome(string body)
+    {
+        var handler = new TopicHandler(Original) { SendRefusal = body };
+        handler.SendStatuses.Enqueue(HttpStatusCode.InsufficientStorage);
+        var client = Client(handler);
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+        Assert.Single(handler.SendBodies);
+    }
+
+    /// <summary>A proxy can name a charset that .NET does not know, and its body proves nothing either.</summary>
+    [Fact]
+    public async Task given_a_507_with_an_unknown_charset_when_sending_should_report_an_unknown_outcome()
+    {
+        var handler = new TopicHandler(Original)
+        {
+            SendRefusal = "<html><body>507 Insufficient Storage</body></html>",
+            SendRefusalCharSet = "x-unknown"
+        };
+        handler.SendStatuses.Enqueue(HttpStatusCode.InsufficientStorage);
+        var client = Client(handler);
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+        Assert.Single(handler.SendBodies);
+    }
+
+    /// <summary>The server refuses a replaced incarnation with a 400, so a 5xx with its error proves nothing.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public async Task given_a_server_error_with_error_87_when_sending_should_not_send_again(HttpStatusCode status)
+    {
+        var handler = new TopicHandler(Original);
+        handler.SendStatuses.Enqueue(status);
+        var client = Client(handler);
+
+        await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+        Assert.Single(handler.SendBodies);
+    }
+
+    [Fact]
+    public async Task given_a_507_with_error_4109_when_sending_should_report_the_refusal()
+    {
+        var handler = new TopicHandler(Original)
+        {
+            SendRefusal = """{"id":4109,"code":"free_space_reserve_reached","reason":"reserve"}"""
+        };
+        handler.SendStatuses.Enqueue(HttpStatusCode.InsufficientStorage);
+        var client = Client(handler);
+
+        var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendAsync(client));
+        Assert.Equal(VsrError.FREE_SPACE_RESERVE_REACHED, refusal.StatusCode);
+    }
+
+    /// <summary>
+    ///     Only the server's 507 proves that the partition committed nothing, so the body of error 4109 under another
+    ///     status names no error.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task given_a_4109_body_under_another_status_when_sending_should_not_report_error_4109(
+        HttpStatusCode status)
+    {
+        var handler = new TopicHandler(Original)
+        {
+            SendRefusal = """{"id":4109,"code":"free_space_reserve_reached","reason":"reserve"}"""
+        };
+        handler.SendStatuses.Enqueue(status);
+        var client = Client(handler);
+
+        if (status >= HttpStatusCode.InternalServerError)
+        {
+            var unknown = await Assert.ThrowsAsync<VsrRequestOutcomeUnknownException>(() => SendAsync(client));
+            var inner = Assert.IsType<IggyInvalidStatusCodeException>(unknown.InnerException);
+            Assert.Equal(-1, inner.StatusCode);
+        }
+        else
+        {
+            var refusal = await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() => SendAsync(client));
+            Assert.Equal(-1, refusal.StatusCode);
+        }
+
+        Assert.Single(handler.SendBodies);
     }
 
     [Fact]
@@ -213,7 +430,16 @@ public sealed class HttpPartitionContextTests
 
         internal Queue<HttpStatusCode> SendStatuses { get; } = new();
 
+        /// <summary>The body that answers a send together with each status from <see cref="SendStatuses" />.</summary>
+        internal string SendRefusal { get; init; } = """{"id":87,"code":"history_unavailable","reason":"replaced"}""";
+
+        /// <summary>The charset that the content type of <see cref="SendRefusal" /> names.</summary>
+        internal string SendRefusalCharSet { get; init; } = "utf-8";
+
         internal List<string> SendBodies { get; } = [];
+
+        /// <summary>The retry deadline that each send carries for <see cref="TransientHttpRetryHandler" />.</summary>
+        internal List<long?> SendDeadlines { get; } = [];
 
         internal int TopicReads { get; private set; }
 
@@ -225,7 +451,12 @@ public sealed class HttpPartitionContextTests
             var path = request.RequestUri!.AbsolutePath;
             if (request.Method == HttpMethod.Get && path == "/streams/1/topics/2")
             {
-                TopicReads++;
+                if (++TopicReads > 1)
+                {
+                    // Keeps the deadlines of two sends apart, unless they share one.
+                    await Task.Delay(50, ct);
+                }
+
                 var context = _contexts.Count > 1 ? _contexts.Dequeue() : _contexts.Peek();
                 return Json(request, HttpStatusCode.OK, TopicJson(context));
             }
@@ -233,9 +464,17 @@ public sealed class HttpPartitionContextTests
             if (request.Method == HttpMethod.Post && path == "/streams/1/topics/2/messages")
             {
                 SendBodies.Add(await request.Content!.ReadAsStringAsync(ct));
-                return SendStatuses.TryDequeue(out var status)
-                    ? Json(request, status, """{"id":87,"code":"history_unavailable","reason":"replaced"}""")
-                    : Json(request, HttpStatusCode.OK, """{"confirmations":[]}""");
+                SendDeadlines.Add(request.Options.TryGetValue(TransientHttpRetryHandler.Deadline, out var deadline)
+                    ? deadline
+                    : null);
+                if (!SendStatuses.TryDequeue(out var status))
+                {
+                    return Json(request, HttpStatusCode.OK, """{"confirmations":[]}""");
+                }
+
+                var refusal = Json(request, status, SendRefusal);
+                refusal.Content.Headers.ContentType!.CharSet = SendRefusalCharSet;
+                return refusal;
             }
 
             if (request.Method == HttpMethod.Get && path == "/streams/1/topics/2/messages")

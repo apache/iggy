@@ -23,11 +23,13 @@
 //! For capacity N, running reads plus queued results never exceed N. A requester
 //! timeout does not cancel detached I/O, so its reservation remains occupied.
 //! Dropping the read, dequeuing its result, or discarding it releases the slot.
+//! In direct mode, reply buffers separately hold a byte permit from completion
+//! through the last slice in the transport, including for inline resident reads.
 //!
 //! A poll that can wait on the object store is cold. Cold polls are admitted
 //! against their own cap, a share of the lane, before they reserve a slot.
-//! A store that stops answering then holds that share at most, and the rest
-//! of the lane stays free for polls of local data.
+//! While the store can stall them, cold reads also share a byte cap inside
+//! the reply budget. Only a sole oversized batch can exceed it.
 //!
 //! Reservation, delivery, and closure run on the owner's shard. Delivery never
 //! yields between checking closure and enqueueing, so the pump cannot close and
@@ -39,7 +41,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossfire::{RecvError, TryRecvError, TrySendError};
 use iggy_common::IggyError;
-use partitions::PollReadResult;
+use partitions::{PollPlan, PollReadResult, ReservedPollReply};
+use server_common::disk_io::{ByteBudget, BytePermit, DiskIo};
+use server_common::poll::IMMEDIATE_REPLY_BYTES;
 use server_common::sharding::IggyNamespace;
 
 use super::{PollAttachment, PollCompleted, PollTarget};
@@ -65,7 +69,7 @@ impl PollCompletionLane {
     /// # Panics
     ///
     /// Panics if `capacity` is zero.
-    pub(crate) fn new(capacity: usize, metrics: &ShardMetrics) -> Self {
+    pub(crate) fn new(capacity: usize, metrics: &ShardMetrics, disk_io: DiskIo) -> Self {
         assert!(capacity > 0, "poll completion capacity must be nonzero");
         let (sender, receiver) = channel(capacity);
         Self {
@@ -76,10 +80,36 @@ impl PollCompletionLane {
                 reserved: AtomicUsize::new(0),
                 cold_capacity: (capacity / COLD_POLL_SHARE).max(1),
                 cold: AtomicUsize::new(0),
+                reply_bytes: (disk_io == DiskIo::Direct).then(|| ReplyBudgets {
+                    total: ByteBudget::new(IMMEDIATE_REPLY_BYTES as u64),
+                    cold: ByteBudget::new((IMMEDIATE_REPLY_BYTES / COLD_POLL_SHARE) as u64),
+                }),
                 closed: AtomicBool::new(false),
                 metrics: metrics.frame_drop_metrics().clone(),
             }),
         }
+    }
+
+    pub(super) fn reply_limit(&self) -> usize {
+        self.state
+            .reply_bytes
+            .as_ref()
+            .map_or(usize::MAX, |budget| {
+                IMMEDIATE_REPLY_BYTES
+                    .saturating_sub(usize::try_from(budget.total.used()).unwrap_or(usize::MAX))
+            })
+    }
+
+    pub(super) fn reply_budget(&self) -> Option<&ByteBudget> {
+        self.state.reply_bytes.as_ref().map(|bytes| &bytes.total)
+    }
+
+    pub(super) fn reserve_reply(
+        &self,
+        result: PollReadResult,
+        reply: &Sender<PartitionReadReply>,
+    ) -> Option<ReservedPollReply> {
+        self.state.reserve_reply(result, reply, None)
     }
 
     /// Reserve before starting I/O. Exhaustion or shutdown rejects the poll
@@ -100,6 +130,7 @@ impl PollCompletionLane {
         Some(PollCompletionSender {
             inbox: self.sender.clone(),
             slot,
+            permit: None,
             namespace,
             target: PollTarget::Immediate { reply, attachment },
         })
@@ -109,7 +140,7 @@ impl PollCompletionLane {
         &self,
         namespace: IggyNamespace,
         request_id: u64,
-        reservation: super::deferred::ReadReservation,
+        reservation: Option<super::deferred::ReadReservation>,
     ) -> Result<PollCompletionSender, IggyError> {
         let slot = self.reserve_slot().map_err(|reason| {
             self.state
@@ -124,11 +155,14 @@ impl PollCompletionLane {
         Ok(PollCompletionSender {
             inbox: self.sender.clone(),
             slot,
+            permit: None,
             namespace,
-            target: PollTarget::Deferred {
-                request_id,
-                _reservation: reservation,
-            },
+            target: reservation.map_or(PollTarget::DeferredReply { request_id }, |reservation| {
+                PollTarget::Deferred {
+                    request_id,
+                    _reservation: reservation,
+                }
+            }),
         })
     }
 
@@ -207,21 +241,73 @@ impl Drop for PollCompletionLane {
 }
 
 /// A detached read can reject delivery, but cannot authorize a successful poll.
-/// Its slot follows the result into the queue. Caller cancellation retains
-/// capacity until the owner dequeues and discards the result. Dropping this
-/// sender instead abandons the read and releases its reservation.
+/// Its slot follows the result into the queue. A disconnected requester
+/// needs no copy. Dropping this sender abandons the read and frees its slot.
 pub struct PollCompletionSender {
     inbox: Sender<QueuedCompletion>,
     slot: CompletionSlot,
+    permit: Option<BytePermit>,
     namespace: IggyNamespace,
     target: PollTarget,
 }
 
 impl PollCompletionSender {
-    /// Transfer the reservation into the completion queue without waiting.
-    /// Must run on the owning shard, like admission and closure. A closed
-    /// owner rejects the result and releases the reservation.
-    pub(crate) fn complete(self, result: PollReadResult) {
+    pub(super) fn reserve_snapshot(
+        mut self,
+        plan: &PollPlan,
+        cold: Option<&ColdPollPermit>,
+    ) -> Option<Self> {
+        let state = &self.slot.state;
+        if let Some(budget) = &state.reply_bytes {
+            let Some(mut permit) = plan.reserve_snapshot(&budget.total) else {
+                reject_target(&self.target, &state.metrics, frame_drop_reason::FULL);
+                return None;
+            };
+            if cold.is_some() && !permit.try_share_read(&budget.cold) {
+                reject_target(&self.target, &state.metrics, frame_drop_reason::FULL);
+                return None;
+            }
+            self.permit = Some(permit);
+        }
+        Some(self)
+    }
+
+    pub(super) async fn execute(&mut self, plan: PollPlan) -> PollReadResult {
+        match &mut self.permit {
+            Some(permit) => plan.execute_immediate(permit).await,
+            None => plan.execute().await,
+        }
+    }
+
+    pub(crate) async fn complete(mut self, result: PollReadResult) {
+        let reserved = match &self.target {
+            PollTarget::Immediate { reply, .. } => {
+                let Some(reserved) =
+                    self.slot
+                        .state
+                        .reserve_reply(result, reply, self.permit.take())
+                else {
+                    return;
+                };
+                reserved
+            }
+            PollTarget::Deferred { .. } | PollTarget::DeferredReply { .. } => {
+                ReservedPollReply::Ready(result)
+            }
+        };
+        self.complete_reserved(reserved).await;
+    }
+
+    /// Packing can yield, so check for closure after it and enqueue without
+    /// another suspension on the owning shard.
+    pub(super) async fn complete_reserved(self, reserved: ReservedPollReply) {
+        if matches!(reserved, ReservedPollReply::Pack { .. })
+            && let PollTarget::Immediate { reply, .. } = &self.target
+            && reply.is_disconnected()
+        {
+            return;
+        }
+        let result = reserved.finish().await;
         if self.slot.state.closed.load(Ordering::Relaxed) || self.inbox.is_disconnected() {
             reject_target(
                 &self.target,
@@ -235,6 +321,7 @@ impl PollCompletionSender {
                 namespace: self.namespace,
                 result,
                 target: self.target,
+                detached: true,
                 #[cfg(feature = "poll-diagnostics")]
                 queued_at: Some(std::time::Instant::now()),
             }),
@@ -292,10 +379,16 @@ pub(super) fn reject(
 fn reject_target(target: &PollTarget, metrics: &FrameDropMetrics, reason: &'static str) {
     match target {
         PollTarget::Immediate { reply, .. } => reject(reply, metrics, reason),
-        PollTarget::Deferred { .. } => {
+        PollTarget::Deferred { .. } | PollTarget::DeferredReply { .. } => {
             metrics.record(frame_drop_variant::PARTITION_POLL_COMPLETION, reason);
         }
     }
+}
+
+struct ReplyBudgets {
+    total: ByteBudget,
+    /// Charged inside the total while a read can wait for the object store.
+    cold: ByteBudget,
 }
 
 struct LaneState {
@@ -306,11 +399,40 @@ struct LaneState {
     cold_capacity: usize,
     /// Cold polls whose read has not returned yet.
     cold: AtomicUsize,
+    reply_bytes: Option<ReplyBudgets>,
     /// Closing stops both new reservations and delivery by existing reads.
     closed: AtomicBool,
     /// Share the registered family and cache through the existing slot handle.
     /// Disk reads need no additional metric handle clones at dispatch.
     metrics: FrameDropMetrics,
+}
+
+impl LaneState {
+    fn reserve_reply(
+        &self,
+        result: PollReadResult,
+        reply: &Sender<PartitionReadReply>,
+        permit: Option<BytePermit>,
+    ) -> Option<ReservedPollReply> {
+        let Some(budget) = &self.reply_bytes else {
+            return Some(ReservedPollReply::Ready(result));
+        };
+        let Some(permit) = permit.or_else(|| budget.total.try_acquire(0)) else {
+            reject(reply, &self.metrics, frame_drop_reason::FULL);
+            return None;
+        };
+        match result.reserve_reply(permit) {
+            Ok(result) => Some(result),
+            Err(IggyError::TransientNotAccepted) => {
+                reject(reply, &self.metrics, frame_drop_reason::FULL);
+                None
+            }
+            Err(error) => {
+                let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
+                None
+            }
+        }
+    }
 }
 
 /// Unique ownership of one slot, transferred from read to queued completion.
@@ -365,6 +487,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use consensus::{LocalPipeline, VsrConsensus};
+    use futures::executor::block_on;
     use iggy_common::{IggyByteSize, IggyError, PartitionStats, PollingStrategy};
     use message_bus::IggyMessageBus;
     use partitions::{
@@ -373,6 +496,7 @@ mod tests {
     };
     use prometheus_client::encoding::text::encode;
     use prometheus_client::registry::Registry;
+    use server_common::disk_io::DiskIo;
     use server_common::sharding::{IggyNamespace, ShardId};
 
     use super::{COLD_POLL_SHARE, ColdPollsFull, PollCompletionLane, PollCompletionSender};
@@ -382,7 +506,7 @@ mod tests {
     #[test]
     fn given_pending_read_when_capacity_is_reserved_should_reject_another_reservation() {
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(1, &metrics);
+        let lane = PollCompletionLane::new(1, &metrics, DiskIo::Buffered);
         let (pending_read, _pending_replies) = reserve_read(&lane);
         let (reply, rejected_replies) = channel(1);
 
@@ -404,9 +528,9 @@ mod tests {
     #[test]
     fn given_queued_result_when_read_finishes_should_keep_reservation_until_dequeue() {
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(1, &metrics);
+        let lane = PollCompletionLane::new(1, &metrics, DiskIo::Buffered);
         let (read, replies) = reserve_read(&lane);
-        read.complete(read_empty_partition());
+        block_on(read.complete(read_empty_partition()));
         assert_eq!(lane.len(), 1);
         assert!(matches!(
             replies.try_recv(),
@@ -428,13 +552,13 @@ mod tests {
     #[test]
     fn given_closed_caller_when_read_is_pending_should_retain_reservation() {
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(1, &metrics);
+        let lane = PollCompletionLane::new(1, &metrics, DiskIo::Buffered);
         let (pending_read, replies) = reserve_read(&lane);
         drop(replies);
         let (next_reply, _next_replies) = channel(1);
         assert!(lane.try_reserve(namespace(), next_reply, None).is_none());
 
-        pending_read.complete(read_empty_partition());
+        block_on(pending_read.complete(read_empty_partition()));
         assert_eq!(
             lane.len(),
             1,
@@ -449,10 +573,10 @@ mod tests {
     #[test]
     fn given_closed_lane_when_reserved_read_finishes_should_reject_without_enqueue() {
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(1, &metrics);
+        let lane = PollCompletionLane::new(1, &metrics, DiskIo::Buffered);
         let (pending_read, replies) = reserve_read(&lane);
         lane.close();
-        pending_read.complete(read_empty_partition());
+        block_on(pending_read.complete(read_empty_partition()));
 
         assert!(matches!(
             replies.try_recv(),
@@ -477,11 +601,11 @@ mod tests {
         let metrics = ShardMetrics::for_shard();
         let mut registry = Registry::default();
         metrics.register(&mut registry);
-        let lane = PollCompletionLane::new(2, &metrics);
+        let lane = PollCompletionLane::new(2, &metrics, DiskIo::Buffered);
         let state = lane.state.clone();
         let (queued_read, queued_replies) = reserve_read(&lane);
         let (pending_read, pending_replies) = reserve_read(&lane);
-        queued_read.complete(read_empty_partition());
+        block_on(queued_read.complete(read_empty_partition()));
 
         let mut scrape = String::new();
         encode(&mut scrape, &registry).expect("metrics are encodable");
@@ -496,7 +620,7 @@ mod tests {
             queued_replies.try_recv(),
             Err(crossfire::TryRecvError::Disconnected)
         ));
-        pending_read.complete(read_empty_partition());
+        block_on(pending_read.complete(read_empty_partition()));
         assert!(matches!(
             pending_replies.try_recv(),
             Ok(PartitionReadReply::Rejected(
@@ -528,11 +652,11 @@ mod tests {
     #[test]
     fn given_canceled_pump_when_completions_exist_should_abandon_without_acceptance() {
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(2, &metrics);
+        let lane = PollCompletionLane::new(2, &metrics, DiskIo::Buffered);
         let pump = lane.pump_guard();
         let (queued_read, queued_replies) = reserve_read(&lane);
         let (pending_read, pending_replies) = reserve_read(&lane);
-        queued_read.complete(read_empty_partition());
+        block_on(queued_read.complete(read_empty_partition()));
         drop(pump);
 
         assert_eq!(lane.len(), 0);
@@ -540,7 +664,7 @@ mod tests {
             queued_replies.try_recv(),
             Err(crossfire::TryRecvError::Disconnected)
         ));
-        pending_read.complete(read_empty_partition());
+        block_on(pending_read.complete(read_empty_partition()));
         assert!(matches!(
             pending_replies.try_recv(),
             Ok(PartitionReadReply::Rejected(
@@ -554,7 +678,7 @@ mod tests {
     fn given_stalled_cold_polls_when_they_hold_their_share_should_still_admit_warm_polls() {
         const CAPACITY: usize = 8;
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(CAPACITY, &metrics);
+        let lane = PollCompletionLane::new(CAPACITY, &metrics, DiskIo::Buffered);
 
         // An outage: every cold poll that is admitted reserves a slot and
         // never returns.
@@ -586,7 +710,7 @@ mod tests {
     #[test]
     fn given_a_lane_of_one_slot_when_a_cold_poll_arrives_should_admit_one() {
         let metrics = ShardMetrics::for_shard();
-        let lane = PollCompletionLane::new(1, &metrics);
+        let lane = PollCompletionLane::new(1, &metrics, DiskIo::Buffered);
 
         let permit = lane.admit(true).unwrap();
         assert!(permit.is_some());
@@ -615,6 +739,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: IggyByteSize::from(1024_u64),
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size: IggyByteSize::from(1_048_576_u64),
                 preallocate_segments: false,

@@ -40,11 +40,28 @@ const (
 	managedLinkHeartbeat  = 20 * time.Millisecond
 	managedLinkPoll       = 5 * time.Millisecond
 	managedLinkSession    = uint64(128)
+	// A link of these tests retires after this long without a byte from its
+	// peer. It spans several heartbeats, so one unanswered ping retires no link.
+	managedLinkSilence = 5 * managedLinkHeartbeat
 	// One ticker delivers at most one tick per interval. The slack covers a
 	// tick buffered before the window and a ping still in transit at its start.
 	heartbeatCadenceWindow = 10 * managedLinkHeartbeat
 	heartbeatCadenceSlack  = 3
 )
+
+func TestManagedLinks_KeepAdvertisedAddressAfterShrink(t *testing.T) {
+	client, _ := newPipeClient(t)
+	first := iggcon.ClusterNode{ReplicaID: 0, Role: iggcon.RoleFollower, IP: "127.0.0.1", Endpoints: iggcon.TransportEndpoints{Tcp: 1}}
+	last := iggcon.ClusterNode{ReplicaID: 1, IP: "127.0.0.1", Endpoints: iggcon.TransportEndpoints{Tcp: 2}}
+	require.NoError(t, client.links.install(&iggcon.ClusterMetadata{Nodes: []iggcon.ClusterNode{first, last}}))
+	for range 2 {
+		require.NoError(t, client.links.install(&iggcon.ClusterMetadata{Nodes: []iggcon.ClusterNode{last}}))
+		client.links.mu.Lock()
+		endpoint := client.links.slots[1].endpoint
+		client.links.mu.Unlock()
+		require.Equal(t, "127.0.0.1:2", endpoint)
+	}
+}
 
 func TestManagedLinks_AdoptSingleReplicaBootstrapWithDifferentAddress(t *testing.T) {
 	server := listenVSR(t, nil, func(_, _ int, read request) []byte {
@@ -64,6 +81,59 @@ func TestManagedLinks_AdoptSingleReplicaBootstrapWithDifferentAddress(t *testing
 	require.NotNil(t, client.links.replica(0), "the dialed bootstrap must fill the single replica slot")
 	require.NoError(t, client.Ping(ctx))
 	require.Equal(t, 1, server.connections())
+}
+
+func TestManagedLinks_BootstrapAliasRotatesToHealthyReplicasWhenLeaderStops(t *testing.T) {
+	var split atomic.Bool
+	var nodes [5]*testListener
+	makeHandler := func(replica int) func(int, int, request) []byte {
+		return func(_, _ int, read request) []byte {
+			addrs := []string{nodes[0].address(), nodes[1].address(), nodes[2].address(), nodes[3].address(), nodes[4].address()}
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, managedLinkSession)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				leader := 0
+				if split.Load() && replica >= 2 {
+					leader = 2
+				}
+				return clusterMetadataFrame(t, leader, addrs...)
+			case read.code() == uint32(command.PingCode):
+				return replyFrame(read.operation(), nil)
+			default:
+				if replica == 2 && split.Load() {
+					return replyFrame(read.operation(), resultSection())
+				}
+				return statusReplyFrame(read.operation(), uint32(ierror.NotPrimaryCode), nil)
+			}
+		}
+	}
+	for i := range nodes {
+		nodes[i] = listenVSR(t, nil, makeHandler(i))
+	}
+	// Dial node 1 through localhost while the roster advertises 127.0.0.1, so
+	// the bootstrap connection is not adopted into slot 1.
+	_, port, err := net.SplitHostPort(nodes[1].address())
+	require.NoError(t, err)
+	client := newDialingClient(t, net.JoinHostPort("localhost", port),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+
+	// Stop node 0 right before it can serve after the initial roster read.
+	split.Store(true)
+	_ = nodes[0].listener.Close()
+	require.NoError(t, client.Connect(ctx))
+	require.Eventually(t, func() bool {
+		return client.links.replica(2) != nil && client.links.replica(3) != nil && client.links.replica(4) != nil
+	}, managedLinkTestBudget, managedLinkPoll)
+
+	opCtx, cancelOp := context.WithTimeout(ctx, time.Second)
+	defer cancelOp()
+	require.NoError(t, client.DeleteStream(opCtx, numericIdentifier(t, 1)),
+		"metadata mutation must discover the new leader through healthy slots instead of sticking to bootstrap")
 }
 
 func TestManagedLinks_KeepHeartbeatsOnHealthyReplicasAfterPrimaryLoss(t *testing.T) {
@@ -127,6 +197,67 @@ func TestManagedLinks_KeepHeartbeatsOnHealthyReplicasAfterPrimaryLoss(t *testing
 		}
 	}
 	require.Equal(t, 1, registers, "primary socket loss must not register a new session")
+}
+
+func TestManagedLinks_SilentMetadataLeaderDoesNotStallRosterWalkForHealthyPartition(t *testing.T) {
+	var silent0 atomic.Bool
+	releaseSilent := make(chan struct{})
+	defer close(releaseSilent)
+
+	var nodes [3]*testListener
+	makeHandler := func(replica int) func(int, int, request) []byte {
+		return func(_, _ int, read request) []byte {
+			if replica == 0 && silent0.Load() {
+				<-releaseSilent
+				return nil
+			}
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, managedLinkSession)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				if replica == 1 {
+					return clusterMetadataFrame(t, 0, nodes[0].address(), nodes[1].address(), nodes[2].address())
+				}
+				return clusterMetadataFrame(t, 0, nodes[0].address(), nodes[1].address())
+			case read.code() == uint32(command.GetPartitionRouteCode):
+				return pollRoutingReply(t, read, 2, 1)
+			case read.operation() == vsr.OperationSendMessages:
+				if replica == 2 {
+					return replyFrame(read.operation(), resultSection())
+				}
+				return statusReplyFrame(read.operation(), uint32(ierror.NotPrimaryCode), nil)
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		}
+	}
+	for i := range nodes {
+		nodes[i] = listenVSR(t, nil, makeHandler(i))
+	}
+
+	client := newDialingClient(t, nodes[0].address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	require.Eventually(t, func() bool {
+		return client.links.replica(1) != nil
+	}, managedLinkTestBudget, managedLinkPoll)
+
+	silent0.Store(true)
+	streamID, err := iggcon.NewIdentifier(uint32(1))
+	require.NoError(t, err)
+	topicID, err := iggcon.NewIdentifier(uint32(1))
+	require.NoError(t, err)
+	message, err := iggcon.NewIggyMessage([]byte("payload"))
+	require.NoError(t, err)
+
+	sendCtx, cancelSend := context.WithTimeout(ctx, 4*time.Second)
+	defer cancelSend()
+	_, err = client.SendMessages(sendCtx, streamID, topicID, iggcon.PartitionId(0), []iggcon.IggyMessage{message})
+	require.NoError(t, err, "SendMessages must walk past the silent metadata leader to learn replica 2")
 }
 
 type managedLinkTestConnection struct {
@@ -576,6 +707,88 @@ func TestSessionRecovery_SignsInAgainAfterItsSignInLostItsLink(t *testing.T) {
 	require.NoError(t, client.Ping(ctx))
 }
 
+func TestSessionRecovery_CancelledConnectDoesNotStopAutomaticRecovery(t *testing.T) {
+	var registrations atomic.Int32
+	var rejectSignIn atomic.Bool
+	var server *testListener
+	server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+		switch {
+		case read.operation() == vsr.OperationRegister:
+			num := registrations.Add(1)
+			if num == 2 {
+				return nil
+			}
+			if rejectSignIn.Load() {
+				return statusReplyFrame(vsr.OperationRegister, uint32(ierror.TransientNotAcceptedCode), nil)
+			}
+			return registerReplyFrame(7, managedLinkSession+uint64(num))
+		case read.code() == uint32(command.BindSessionCode):
+			return bindReplyFrame(7, read.sessionID())
+		case read.code() == uint32(command.GetClusterMetadataCode):
+			return clusterMetadataFrame(t, 0, server.address())
+		default:
+			return replyFrame(read.operation(), nil)
+		}
+	})
+	recoveryPaused, resumeRecovery := make(chan struct{}), make(chan struct{})
+	joined := make(chan struct{})
+	connectPaused := make(chan struct{})
+	var resumeOnce sync.Once
+	unblockRecovery := func() { resumeOnce.Do(func() { close(resumeRecovery) }) }
+	defer unblockRecovery()
+
+	var pausedRecovery, pausedConnect atomic.Bool
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	client.config.reconnection.maxRetries = 0
+	client.config.reconnection.interval = 20 * time.Millisecond
+	client.testHookWaitForConnect = sync.OnceFunc(func() { close(joined) })
+	client.testHookPause = func(drawn time.Duration) time.Duration {
+		switch {
+		case registrations.Load() == 2 && pausedRecovery.CompareAndSwap(false, true):
+			close(recoveryPaused)
+			<-resumeRecovery
+			return 0
+		case registrations.Load() == 3 && pausedConnect.CompareAndSwap(false, true):
+			close(connectPaused)
+			return 10 * time.Second
+		default:
+			return 0
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+
+	rejectSignIn.Store(true)
+	recoverNow(client)
+	select {
+	case <-recoveryPaused:
+	case <-ctx.Done():
+		t.Fatal("recovery did not reach its backoff pause")
+	}
+
+	connectCtx, cancelConnect := context.WithCancel(ctx)
+	connectDone := make(chan error, 1)
+	go func() { connectDone <- client.Connect(connectCtx) }()
+	select {
+	case <-connectPaused:
+	case <-ctx.Done():
+		t.Fatal("Connect did not reach its sign-in retry pause")
+	}
+
+	unblockRecovery()
+	receive(t, joined, "recovery to join Connect")
+	cancelConnect()
+	require.ErrorIs(t, <-connectDone, context.Canceled)
+	rejectSignIn.Store(false)
+
+	require.Eventually(t, func() bool {
+		return sessionBound(client) && registrations.Load() >= 4
+	}, managedLinkTestBudget, managedLinkPoll, "cancelled Connect must not stop automatic recovery")
+	require.NoError(t, client.Ping(ctx))
+}
+
 // The heartbeat is off, so only the call can find each session gone. Its
 // refused rebind starts the recovery, also after an earlier one finished, and
 // the call completes under the new session.
@@ -761,6 +974,52 @@ func TestSessionRecovery_ExplicitSignInTakesOverALateAutomaticSignIn(t *testing.
 		return session != managedLinkSession+3 || user != 8
 	}, 5*managedLinkHeartbeat, managedLinkPoll, "the late reply to the automatic sign-in does not bind")
 	require.True(t, sessionBound(client))
+}
+
+func TestSessionRecovery_DetachesLinksUnderTheSessionLock(t *testing.T) {
+	var server *testListener
+	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+
+	streamID, err := iggcon.NewIdentifier("s")
+	require.NoError(t, err)
+	topicID, err := iggcon.NewIdentifier("t")
+	require.NoError(t, err)
+	key := newTopicKey(streamID, topicID)
+	client.topics.setPartitionsCount(key, 3, 0)
+
+	client.mtx.Lock()
+	fence := client.sessionFence
+	client.mtx.Unlock()
+
+	// Hold links.mu so recoverSession pauses at detach/disconnect. Once
+	// invalidateSessionLocked has cleared the topic cache, c.mtx must still be
+	// held until detach finishes so a concurrent LoginUser cannot publish new
+	// links into a gap before detach runs.
+	client.links.mu.Lock()
+	unlock := sync.OnceFunc(client.links.mu.Unlock)
+	defer unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.recoverSession(fence)
+	}()
+	require.Eventually(t, func() bool {
+		_, ok := client.topics.partitionsCount(key)
+		return !ok
+	}, managedLinkTestBudget, managedLinkPoll, "recoverSession did not invalidate session state")
+
+	unlocked := client.mtx.TryLock()
+	if unlocked {
+		client.mtx.Unlock()
+	}
+	unlock()
+	receive(t, done, "session recovery to detach links")
+	require.False(t, unlocked, "recoverSession released c.mtx before detaching links")
 }
 
 func TestSessionRecovery_ExplicitSignInEndsTheAutomaticOneEvenWhenItFails(t *testing.T) {
@@ -1237,6 +1496,200 @@ func TestSessionRecovery_ASignInRefusedForAnotherReasonKeepsTheSessionOwed(t *te
 	}
 }
 
+func TestConnect_StaleRosterOnLiveSessionKeepsTheSessionUntilRebind(t *testing.T) {
+	var server *testListener
+	var deny atomic.Bool
+	handler := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		if read.code() == uint32(command.GetClusterMetadataCode) && deny.Swap(false) {
+			return statusReplyFrame(read.operation(), uint32(ierror.StaleClientCode), nil)
+		}
+		return handler(conn, index, read)
+	})
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	deny.Store(true)
+	require.ErrorIs(t, client.Connect(ctx), ierror.ErrStaleClient)
+	require.True(t, sessionBound(client))
+	require.NoError(t, client.Connect(ctx))
+	require.NoError(t, client.Ping(ctx))
+	require.Len(t, registerRequests(server), 1)
+}
+
+// After a refused roster read closes the slot link, a Connect reads the
+// roster on a new bootstrap link. The slot link comes back during that read
+// and retires the bootstrap link, so the read goes again on the slot link.
+func TestConnect_RosterReadOnARetiredBootstrapGoesAgainOnTheSlotLink(t *testing.T) {
+	var server *testListener
+	var deny, holdBind, holdRoster atomic.Bool
+	binding, reading := make(chan struct{}), make(chan struct{})
+	resumeBind, resumeRoster := make(chan struct{}), make(chan struct{})
+	releaseBind := sync.OnceFunc(func() { close(resumeBind) })
+	releaseRoster := sync.OnceFunc(func() { close(resumeRoster) })
+	defer releaseBind()
+	defer releaseRoster()
+	handler := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		switch {
+		case read.code() == uint32(command.GetClusterMetadataCode) && deny.Swap(false):
+			holdBind.Store(true)
+			holdRoster.Store(true)
+			return statusReplyFrame(read.operation(), uint32(ierror.StaleClientCode), nil)
+		case read.code() == uint32(command.BindSessionCode) && holdBind.Swap(false):
+			close(binding)
+			<-resumeBind
+		case read.code() == uint32(command.GetClusterMetadataCode) && holdRoster.Swap(false):
+			close(reading)
+			<-resumeRoster
+		}
+		return handler(conn, index, read)
+	})
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	deny.Store(true)
+	require.ErrorIs(t, client.Connect(ctx), ierror.ErrStaleClient)
+	select {
+	case <-binding:
+	case <-ctx.Done():
+		t.Fatal("the slot did not bind a new link")
+	}
+
+	connected := make(chan error, 1)
+	go func() { connected <- client.Connect(ctx) }()
+	select {
+	case <-reading:
+	case <-ctx.Done():
+		t.Fatal("the Connect did not read the roster on a bootstrap link")
+	}
+	releaseBind()
+
+	select {
+	case err := <-connected:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("the Connect still waits")
+	}
+	require.NoError(t, client.Ping(ctx))
+	require.Len(t, registerRequests(server), 1)
+	require.Equal(t, 3, server.connections(), "the first link, the slot link and the bootstrap link")
+}
+
+func TestSessionRecovery_PostBindRefusalResetsSessionAndRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		phase  command.Code
+		status uint32
+	}{
+		{name: "bind_unauthenticated", phase: command.BindSessionCode, status: uint32(ierror.UnauthenticatedCode)},
+		{name: "roster_stale_client", phase: command.GetClusterMetadataCode, status: uint32(ierror.StaleClientCode)},
+		{name: "roster_transient_not_accepted", phase: command.GetClusterMetadataCode, status: uint32(ierror.TransientNotAcceptedCode)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var registrations atomic.Int32
+			var refused atomic.Bool
+			var server *testListener
+			server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+				switch {
+				case read.operation() == vsr.OperationRegister:
+					return registerReplyFrameAt(7, managedLinkSession+uint64(registrations.Add(1)), vsr.PlacementStatusProtocol)
+				case read.code() == uint32(tc.phase) && registrations.Load() == 2 && refused.CompareAndSwap(false, true):
+					return statusReplyFrame(read.operation(), tc.status, nil)
+				case read.code() == uint32(command.BindSessionCode):
+					return bindReplyFrame(7, read.sessionID())
+				case read.code() == uint32(command.GetClusterMetadataCode):
+					return clusterMetadataFrame(t, 0, server.address())
+				default:
+					return replyFrame(read.operation(), nil)
+				}
+			})
+			client := newDialingClient(t, server.address(),
+				WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+			ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+			defer cancel()
+			require.NoError(t, client.Connect(ctx))
+
+			recoverNow(client)
+
+			require.Eventually(t, func() bool {
+				return registrations.Load() >= 3 && sessionBound(client)
+			}, managedLinkTestBudget, managedLinkPoll, "recovery must reset and sign in again after post-bind refusal")
+			require.NoError(t, client.Ping(ctx))
+		})
+	}
+
+	t.Run("terminal_roster_failure_stops_recovery", func(t *testing.T) {
+		var registrations atomic.Int32
+		var server *testListener
+		server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrameAt(7, managedLinkSession+uint64(registrations.Add(1)), vsr.PlacementStatusProtocol)
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode) && registrations.Load() >= 2:
+				// Return a truncated roster body that UnmarshalBinary cannot decode.
+				return replyFrame(read.operation(), []byte{0xff})
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, server.address())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+		client := newDialingClient(t, server.address(),
+			WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+		ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+		defer cancel()
+		require.NoError(t, client.Connect(ctx))
+
+		recoverNow(client)
+		client.mtx.Lock()
+		recovery := client.recovery
+		client.mtx.Unlock()
+		require.NotNil(t, recovery)
+		select {
+		case <-recovery.Done():
+		case <-time.After(managedLinkTestBudget):
+			t.Fatal("terminal roster decode failure must stop recovery")
+		}
+		require.Equal(t, int32(2), registrations.Load(), "terminal post-bind failure must not keep registering sessions")
+		require.False(t, sessionBound(client))
+	})
+
+	t.Run("direct_connect_roster_refusal_discards_session", func(t *testing.T) {
+		var registrations atomic.Int32
+		var refused atomic.Bool
+		var server *testListener
+		server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(7, managedLinkSession+uint64(registrations.Add(1)))
+			case read.code() == uint32(command.BindSessionCode):
+				return bindReplyFrame(7, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode) && refused.CompareAndSwap(false, true):
+				return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil)
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, server.address())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		})
+		client := newDialingClient(t, server.address(),
+			WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")),
+			WithHeartbeatInterval(managedLinkHeartbeat))
+		ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+		defer cancel()
+
+		require.Error(t, client.Connect(ctx))
+		require.False(t, sessionBound(client), "failed Connect must not leave a bound session behind")
+		require.NoError(t, client.Connect(ctx))
+		require.NoError(t, client.Ping(ctx))
+	})
+}
+
 func TestManagedLinksIgnoreDisabledTransportEndpoints(t *testing.T) {
 	var server *testListener
 	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
@@ -1275,6 +1728,167 @@ func TestManagedHeartbeatRestartsExhaustedReplicaRetries(t *testing.T) {
 		managedLinkTestBudget, managedLinkPoll)
 	require.NoError(t, client.Ping(ctx))
 	require.Len(t, registerRequests(server), 1)
+}
+
+// The Go counterpart of the Rust SDK's
+// given_silent_links_when_keepalive_expires_should_rebind_the_same_session.
+// The connection stays open and nothing answers on it, as when the address of
+// a replica went away.
+func TestManagedHeartbeat_RebindsASilentLinkToTheSameSession(t *testing.T) {
+	var silent atomic.Bool
+	var rebound atomic.Uint64
+	released := make(chan struct{})
+	t.Cleanup(func() { close(released) })
+	var server *testListener
+	server = listenVSR(t, nil, func(connection, index int, read request) []byte {
+		if silent.Load() && connection == 0 {
+			<-released
+			return nil
+		}
+		if connection == 1 && read.code() == uint32(command.BindSessionCode) {
+			rebound.Store(read.sessionID())
+		}
+		return singleNodeHandler(t, func() string { return server.address() })(connection, index, read)
+	})
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")),
+		WithHeartbeatInterval(managedLinkHeartbeat))
+	client.config.silenceTimeout = managedLinkSilence
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	silent.Store(true)
+
+	require.Eventually(t, func() bool {
+		return server.connections() == 2 && client.links.replica(0) != nil
+	}, managedLinkTestBudget, managedLinkPoll, "the silent link rebinds")
+	// A call binds its link on demand, so the bind must show before the first call.
+	require.Equal(t, managedLinkSession, rebound.Load(), "the replacement connection binds the session of the silent one")
+	require.Equal(t, managedLinkSession, client.session.SessionID())
+	require.Len(t, registerRequests(server), 1)
+	require.NoError(t, client.Ping(ctx))
+}
+
+// newHeartbeatPipeClient is a pipe client whose one link the heartbeat pings
+// once the test starts it. Nothing dials for the client, so a link that the
+// heartbeat closes stays closed.
+func newHeartbeatPipeClient(t *testing.T) (*IggyTcpClient, net.Conn, *tcpLink) {
+	t.Helper()
+	client, peer := newRosterPipeClient(t)
+	client.config.heartbeatInterval = managedLinkHeartbeat
+	client.config.silenceTimeout = managedLinkSilence
+	return client, peer, client.links.replica(0)
+}
+
+// A ping that the server refuses, or answers after the heartbeat stopped
+// waiting for it, comes from a server that still answers. Closing the link
+// would end the poll that waits on it without telling whether the server
+// stored its offset, and that outcome blocks the next poll of the partition.
+func TestManagedHeartbeat_KeepsALinkWhosePeerStillAnswers(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// ping is how the server at peer answers each ping.
+		ping func(peer net.Conn) func(read request) []byte
+	}{
+		{"refused_ping", func(net.Conn) func(request) []byte {
+			return func(read request) []byte {
+				return statusReplyFrame(read.operation(), uint32(ierror.TransientNotAcceptedCode), nil)
+			}
+		}},
+		// The heartbeat sends a ping only after it stopped waiting for the one
+		// before, so an answer that waits for the next ping always comes late.
+		{"late_ping", func(peer net.Conn) func(request) []byte {
+			var unanswered *request
+			return func(read request) []byte {
+				if last := unanswered; last != nil {
+					answer := replyFrame(last.operation(), nil)
+					echoReplyRequest(answer, *last)
+					_, _ = peer.Write(answer)
+				}
+				unanswered = &read
+				return nil
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, peer, link := newHeartbeatPipeClient(t)
+			ping := test.ping(peer)
+			var park atomic.Bool
+			park.Store(true)
+			parked := make(chan request, 1)
+			server := servePartitionOperations(t, peer, func(_ int, read request) []byte {
+				switch {
+				case read.code() == uint32(command.PingCode):
+					return ping(read)
+				case read.code() == uint32(command.PollMessagesCode) && park.CompareAndSwap(true, false):
+					parked <- read
+					return nil
+				default:
+					return replyFrame(read.operation(), emptyBatchBody(0))
+				}
+			})
+			stream, topic, group := groupConsumer(t)
+			partition := uint32(0)
+			poll := func() error {
+				_, err := client.pollMessages(context.Background(), stream, topic, iggcon.NewSingleConsumer(group.Id),
+					iggcon.NextPollingStrategy(), 1, true, &partition)
+				return err
+			}
+			polled := make(chan error, 1)
+			go func() { polled <- poll() }()
+			var pending request
+			select {
+			case pending = <-parked:
+			case <-time.After(managedLinkTestBudget):
+				t.Fatal("the poll did not reach the server")
+			}
+
+			client.links.startHeartbeat()
+
+			require.Never(t, func() bool { return !linkReady(link) }, 3*managedLinkSilence, managedLinkPoll,
+				"a link whose peer answers is not silent")
+			require.GreaterOrEqual(t, requestCount(server.recorded(), command.PingCode), 2, "the heartbeat pinged the link")
+			answer := replyFrame(pending.operation(), emptyBatchBody(0))
+			echoReplyRequest(answer, pending)
+			_, err := peer.Write(answer)
+			require.NoError(t, err)
+			require.NoError(t, <-polled, "the pending poll keeps its link and its reply")
+			require.NoError(t, poll(), "nothing blocks the next poll of the partition")
+		})
+	}
+}
+
+// Requests that wait for their replies can take every pending slot of a link.
+// The ping has a slot of its own, so it still goes out and its answer shows
+// that the peer is there.
+func TestManagedHeartbeat_PingsALinkWhosePendingSlotsAreAllTaken(t *testing.T) {
+	client, peer, link := newHeartbeatPipeClient(t)
+	server := servePartitionOperations(t, peer, func(_ int, read request) []byte {
+		return replyFrame(read.operation(), nil)
+	})
+	for range cap(link.capacity) {
+		link.capacity <- struct{}{}
+	}
+
+	client.links.startHeartbeat()
+
+	require.Never(t, func() bool { return !linkReady(link) }, 3*managedLinkSilence, managedLinkPoll,
+		"a link whose peer answers is not silent")
+	require.GreaterOrEqual(t, requestCount(server.recorded(), command.PingCode), 2, "the pings went out past the taken slots")
+}
+
+// A peer that reads nothing stalls the writer of the link, so no ping leaves
+// it and no failed ping can tell. The link reads nothing either, and that
+// silence retires it, no sooner than the silence timeout.
+func TestManagedHeartbeat_RetiresALinkWhoseWriterStalls(t *testing.T) {
+	client, _, link := newHeartbeatPipeClient(t)
+	started := time.Now()
+
+	client.links.startHeartbeat()
+
+	require.Eventually(t, func() bool { return !linkReady(link) }, managedLinkTestBudget, managedLinkPoll,
+		"the stalled link retires")
+	require.GreaterOrEqual(t, time.Since(started), managedLinkSilence, "one unanswered ping retires no link")
 }
 
 func TestPublicMultiRequestCallsStopAfterCallerSignIn(t *testing.T) {
@@ -1429,6 +2043,44 @@ func TestManagedLinks_ConnectDialsEachReplicaWithoutAPause(t *testing.T) {
 	for _, server := range servers {
 		require.Equal(t, 1, server.connections())
 	}
+}
+
+func TestManagedLinks_ConnectRotatesPastSilentNodeAfterSignInFailure(t *testing.T) {
+	var silent0 atomic.Bool
+	releaseSilent := make(chan struct{})
+	defer close(releaseSilent)
+
+	var servers []*testListener
+	servers = listenReplicas(t, 3, func(replica int, read request) []byte {
+		if replica == 0 && silent0.Load() {
+			<-releaseSilent
+			return nil
+		}
+		if silent0.Load() && read.code() == uint32(command.GetClusterMetadataCode) {
+			return clusterMetadataFrame(t, 1, servers[0].address(), servers[1].address(), servers[2].address())
+		}
+		return nil
+	})
+	client := newDialingClient(t, servers[0].address(),
+		WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	require.Eventually(t, func() bool {
+		return client.links.replica(1) != nil && client.links.replica(2) != nil
+	}, managedLinkTestBudget, managedLinkPoll)
+
+	require.NoError(t, client.Disconnect())
+	silent0.Store(true)
+
+	firstCtx, cancelFirst := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelFirst()
+	require.Error(t, client.Connect(firstCtx))
+
+	secondCtx, cancelSecond := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancelSecond()
+	require.NoError(t, client.Connect(secondCtx), "second Connect must rotate past the silent configured node")
+	require.NoError(t, client.Ping(secondCtx))
 }
 
 func TestManagedLinks_ARedialAfterADropWaitsItsJitter(t *testing.T) {

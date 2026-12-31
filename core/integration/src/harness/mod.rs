@@ -77,7 +77,7 @@ pub use handle::{
 pub use link_relay::LinkRelay;
 pub use orchestrator::{TestHarness, TestHarnessBuilder, TestLogs};
 pub use peer_relay::PeerTraffic;
-pub use port_reserver::SinglePortReserver;
+pub use port_reserver::{ClusterPortReserver, SinglePortReserver};
 pub use traits::{IggyServerDependent, Restartable, TestBinary};
 
 pub use helpers::{

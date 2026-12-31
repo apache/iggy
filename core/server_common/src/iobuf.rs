@@ -32,10 +32,13 @@ use aligned_vec::{AVec, ConstAlign};
 use compio_buf::{IoBuf, IoBufMut, ReserveError, ReserveExactError, SetLen};
 use std::alloc::Layout;
 use std::mem::MaybeUninit;
-use std::ops::{Deref, DerefMut, RangeBounds};
+use std::ops::{Bound, Deref, DerefMut, RangeBounds};
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
+
+use crate::disk_io::BytePermit;
 
 /// Linux `IOV_MAX`: the most iovecs one vectored IO syscall accepts.
 ///
@@ -127,7 +130,7 @@ impl<const ALIGN: usize> Prefix<ALIGN> {
     /// Turns the prefix into a read-only [`Frozen`] view of the same bytes.
     #[must_use]
     pub fn freeze(self) -> Frozen<ALIGN> {
-        freeze_extent(self.inner)
+        Frozen::from(self.inner)
     }
 
     /// Whether the prefix and `tail` share one allocation, as after
@@ -256,6 +259,7 @@ impl<const ALIGN: usize> Owned<ALIGN> {
                 len: len - split_at,
                 ctrlb,
             },
+            permit: None,
         };
 
         (prefix, tail)
@@ -297,6 +301,12 @@ impl<const ALIGN: usize> Owned<ALIGN> {
 enum Growth {
     Exact,
     Amortized,
+}
+
+impl<const ALIGN: usize> AsRef<[u8]> for Owned<ALIGN> {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 // SAFETY contract for the compio IO buf impls below:
@@ -397,8 +407,17 @@ impl<const ALIGN: usize> DerefMut for Prefix<ALIGN> {
 #[derive(Clone)]
 pub struct Frozen<const ALIGN: usize> {
     inner: Extent<ALIGN>,
+    // A reply owns its charge independently of the journal view that it
+    // borrowed. The transport can keep a single slice after dropping the frame.
+    permit: Option<Arc<BytePermit>>,
 }
 
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Arc<BytePermit>>();
+};
+
+// SAFETY: shared views only read the bytes and the reference count is atomic.
 #[expect(
     clippy::non_send_fields_in_send_ty,
     reason = "the control block counts its views atomically, and no view writes the bytes"
@@ -407,30 +426,32 @@ unsafe impl<const ALIGN: usize> Send for Frozen<ALIGN> {}
 
 impl<const ALIGN: usize> From<Extent<ALIGN>> for Frozen<ALIGN> {
     fn from(inner: Extent<ALIGN>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            permit: None,
+        }
     }
 }
 
 impl<const ALIGN: usize> From<Owned<ALIGN>> for Frozen<ALIGN> {
     fn from(value: Owned<ALIGN>) -> Self {
-        let inner = value.inner;
-        let (ptr, _, len, capacity) = inner.into_raw_parts();
-        let guard = AVecRawGuard::<ALIGN>::new(ptr, len, capacity);
-
-        let base: NonNull<u8> = unsafe { NonNull::new_unchecked(ptr) };
-        let ctrlb = ControlBlock::new(base, len, capacity);
-        guard.defuse();
-        Self {
-            inner: Extent {
-                ptr: base,
-                len,
-                ctrlb,
-            },
-        }
+        Self::from(extent_from_aligned_vec(value.inner))
     }
 }
 
 impl<const ALIGN: usize> Frozen<ALIGN> {
+    /// Keep a byte reservation until the last clone or slice of this view drops.
+    pub fn hold_permit(&mut self, permit: Arc<BytePermit>) {
+        debug_assert!(self.permit.is_none(), "view already has a byte permit");
+        self.permit = Some(permit);
+    }
+
+    /// A rewritten frame must keep the original reservation alive too.
+    #[must_use]
+    pub const fn permit(&self) -> Option<&Arc<BytePermit>> {
+        self.permit.as_ref()
+    }
+
     /// Bytes pinned by this view, including its allocation's control block.
     #[must_use]
     pub const fn allocation_bytes(&self) -> usize {
@@ -494,7 +515,13 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
         tail.ptr = unsafe { NonNull::new_unchecked(tail.ptr.as_ptr().add(split_at)) };
         tail.len -= split_at;
 
-        (prefix, Self { inner: tail })
+        (
+            prefix,
+            Self {
+                inner: tail,
+                permit: self.permit,
+            },
+        )
     }
 
     /// A view of `range` within this window, in the same allocation.
@@ -503,14 +530,21 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
     ///
     /// Panics if `range` is not within the window.
     #[must_use]
+    pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
+        self.clone().into_slice(range)
+    }
+
+    /// Narrow this view without taking another reference to its allocation.
+    ///
+    /// # Panics
+    /// Panics if `range` is not within the window.
+    #[must_use]
     #[expect(
         clippy::expect_used,
         reason = "an inclusive end of `usize::MAX` is past every window, so it panics as the \
                   bound checks below do"
     )]
-    pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
-        use std::ops::Bound;
-
+    pub fn into_slice(mut self, range: impl RangeBounds<usize>) -> Self {
         let begin = match range.start_bound() {
             Bound::Included(&n) => n,
             Bound::Excluded(&n) => n + 1,
@@ -527,11 +561,10 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
         assert!(begin <= end);
         assert!(end <= self.len());
 
-        let mut sliced = self.clone();
-        let ptr = unsafe { NonNull::new_unchecked(sliced.inner.ptr.as_ptr().add(begin)) };
-        sliced.inner.ptr = ptr;
-        sliced.inner.len = end - begin;
-        sliced
+        let ptr = unsafe { NonNull::new_unchecked(self.inner.ptr.as_ptr().add(begin)) };
+        self.inner.ptr = ptr;
+        self.inner.len = end - begin;
+        self
     }
 
     /// The number of bytes in the window.
@@ -681,10 +714,6 @@ fn whole_units<const ALIGN: usize>(bytes: usize) -> usize {
     bytes.checked_next_multiple_of(ALIGN).unwrap_or(usize::MAX)
 }
 
-fn freeze_extent<const ALIGN: usize>(extent: Extent<ALIGN>) -> Frozen<ALIGN> {
-    Frozen { inner: extent }
-}
-
 fn extent_from_aligned_vec<const ALIGN: usize>(vec: AVec<u8, ConstAlign<ALIGN>>) -> Extent<ALIGN> {
     let (ptr, _, len, capacity) = vec.into_raw_parts();
     let guard = AVecRawGuard::<ALIGN>::new(ptr, len, capacity);
@@ -824,9 +853,14 @@ fn try_coalesce_prefix_with_tail<const ALIGN: usize>(
         return Err((prefix, tail));
     }
 
-    match unsafe { try_merge_extents(prefix, tail.inner) } {
-        Ok(owned) => Ok(Frozen::from(owned)),
-        Err((prefix, tail)) => Err((prefix, Frozen { inner: tail })),
+    let Frozen { inner, permit } = tail;
+    match unsafe { try_merge_extents(prefix, inner) } {
+        Ok(owned) => {
+            let mut merged = Frozen::from(owned);
+            merged.permit = permit;
+            Ok(merged)
+        }
+        Err((prefix, inner)) => Err((prefix, Frozen { inner, permit })),
     }
 }
 

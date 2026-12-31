@@ -135,7 +135,6 @@ impl DurableConsumerOffsets {
         self.emptied_at.set(op);
     }
 
-    #[cfg(any(test, feature = "simulator"))]
     pub(crate) fn committed_entries(&self, kind: ConsumerKind) -> Vec<(u32, u64)> {
         self.entries(kind)
             .borrow()
@@ -158,6 +157,10 @@ impl DurableConsumerOffsets {
             ConsumerKind::ConsumerGroup => &self.groups,
             ConsumerKind::ExternalGroup => &self.external_groups,
         }
+    }
+
+    pub(crate) const fn membership_epoch(&self) -> u64 {
+        self.membership_epoch.get()
     }
 
     fn bump_membership_epoch(&self) {

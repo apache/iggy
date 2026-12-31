@@ -954,7 +954,8 @@ async fn create_topics_still_creates_unrelated_topics_alongside_a_duplicate() {
 }
 
 /// Regression test: a request naming more than the bridge-backed topic cap must be rejected
-/// wholesale (every entry, `INVALID_REQUEST`, nothing created) rather than partially served.
+/// wholesale (every entry, `POLICY_VIOLATION`, nothing created) rather than partially served.
+/// Raised to the size of the request, the cap lets it through.
 #[tokio::test]
 #[serial]
 async fn create_topics_rejects_more_than_the_topic_cap() {
@@ -971,6 +972,53 @@ async fn create_topics_rejects_more_than_the_topic_cap() {
         // A server-imposed limit, not a malformed request.
         assert_eq!(*error_code, ERROR_POLICY_VIOLATION);
     }
+
+    let raw = raw_client(&server).await;
+    let streams = raw.get_streams().await.expect("get_streams call");
+    assert!(
+        streams.is_empty(),
+        "an over-cap request must create nothing"
+    );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send_all(&raised, &topics, true).await;
+    assert_eq!(results.len(), topics.len());
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_NONE),
+        "{results:?}"
+    );
+}
+
+/// A repeated name counts once toward the topic cap, as in the other admin APIs. With a cap of
+/// one, `orders, orders, payments` names two topics, so every entry gets `POLICY_VIOLATION` and
+/// nothing is created, `payments` included.
+#[tokio::test]
+#[serial]
+async fn create_topics_counts_a_repeated_name_once_toward_the_topic_cap() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(1);
+
+    let topics = [
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("payments", 1),
+    ];
+    let results = send_all(&state, &topics, false).await;
+    assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_POLICY_VIOLATION),
+        "{results:?}"
+    );
 
     let raw = raw_client(&server).await;
     let streams = raw.get_streams().await.expect("get_streams call");
@@ -1034,6 +1082,44 @@ async fn create_topics_with_unauthorized_principal_is_denied() {
     let raw = raw_client(&server).await;
     let streams = raw.get_streams().await.expect("get_streams call");
     assert!(streams.is_empty(), "unauthorized topic must not be created");
+}
+
+/// Kafka answers a repeated name before it authorizes the rest (`ControllerApis.createTopics`).
+#[tokio::test]
+#[serial]
+async fn given_a_denied_principal_when_a_topic_name_repeats_should_answer_42_for_it() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let state = connected_state(&server).await;
+    let topics = [
+        TopicSpec::new("orders", 1),
+        TopicSpec::new("payments", 1),
+        TopicSpec::new("orders", 1),
+    ];
+
+    let outcome = create_topics::handle(
+        &state,
+        &ConnectionState::default(),
+        Some(&AuthenticatedPrincipal::anonymous()),
+        REQUEST_VERSION,
+        build_request(&topics, false),
+    )
+    .await;
+    assert_eq!(
+        decode_all_results(outcome.expect_response("CreateTopics answers")),
+        vec![
+            (Some("orders".to_string()), ERROR_INVALID_REQUEST),
+            (
+                Some("payments".to_string()),
+                ERROR_TOPIC_AUTHORIZATION_FAILED
+            ),
+            (Some("orders".to_string()), ERROR_INVALID_REQUEST),
+        ]
+    );
+
+    let raw = raw_client(&server).await;
+    let streams = raw.get_streams().await.expect("get_streams call");
+    assert!(streams.is_empty(), "no topic of the request is created");
 }
 
 /// Refuses every login: these tests only need a SASL listener to exist beside the one they use.

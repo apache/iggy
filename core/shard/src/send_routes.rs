@@ -42,6 +42,7 @@
 //! the local disk, and it stops while the store does not answer.
 
 use crate::fresh_writes::micros;
+use crate::poll::ConsumerAttachment;
 use crate::rewrite_pacing::{backlog_delay, backlog_refuses};
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, RestorableMetadataStm, Sender};
@@ -84,6 +85,7 @@ enum BacklogPace {
 struct HeldSend {
     request: Message<RoutedRequestHeader>,
     reply: SubmitReply,
+    attachment: Option<ConsumerAttachment>,
     /// The bus's monotonic clock before which it does not leave, for the
     /// backlog of its partition.
     due_at: Option<u64>,
@@ -207,10 +209,13 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
     ) {
         match self.backlog_pace(request.header()) {
             BacklogPace::Now => self.submit_direct_send(request, reply).await,
-            BacklogPace::Until(due_at) => self.hold_send_until(request, reply, Some(due_at)),
+            BacklogPace::Until(due_at) => {
+                self.hold_send_until(request, reply, attachment, Some(due_at));
+            }
             BacklogPace::Refused => {
                 let _: bool = Self::answer_partition_submit_deny(
                     request.header(),
@@ -287,6 +292,24 @@ where
                 if route == SendRoute::Hold {
                     break;
                 }
+                if route == SendRoute::Direct {
+                    // The backlog can cross the refusal limit while a send waits
+                    // here for its delay. A send let through now would commit
+                    // past that limit, so refuse it and the sends behind it,
+                    // which must not overtake its resend. The recheck records no
+                    // delayed send: the pacing on arrival already counted a send
+                    // that still sits between one and two limits.
+                    let refused = {
+                        let held = self.fresh_writes.routes.held.borrow();
+                        held.get(&namespace)
+                            .and_then(|sends| sends.sends.front())
+                            .is_some_and(|send| self.backlog_refuses_send(send.request.header()))
+                    };
+                    if refused {
+                        self.deny_held_sends(namespace);
+                        break;
+                    }
+                }
                 let next = {
                     let routes = &self.fresh_writes.routes;
                     let mut held = routes.held.borrow_mut();
@@ -306,13 +329,29 @@ where
                     }
                     next
                 };
-                let Some(HeldSend { request, reply, .. }) = next else {
+                let Some(HeldSend {
+                    request,
+                    reply,
+                    attachment,
+                    ..
+                }) = next
+                else {
                     break;
                 };
+                if let Err(error) = self.authorize_partition_write(&request, attachment.as_ref()) {
+                    self.metrics.record_fresh_send_denied();
+                    let _: bool =
+                        Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
+                    if matches!(error, IggyError::TransientNotAccepted) {
+                        self.deny_held_sends(namespace);
+                        break;
+                    }
+                    continue;
+                }
                 if route == SendRoute::Place {
                     // The sends behind a refused one would commit ahead of
                     // its resend.
-                    if self.offer_routed_fresh_send(request, reply) {
+                    if self.offer_routed_fresh_send(request, reply, attachment) {
                         self.deny_held_sends(namespace);
                         break;
                     }
@@ -332,7 +371,12 @@ where
 {
     /// Keep `request` until the sends of its partition on the other way
     /// are done, and the backlog of its partition lets it go on.
-    pub(crate) fn hold_send(&self, request: Message<RoutedRequestHeader>, reply: SubmitReply) {
+    pub(crate) fn hold_send(
+        &self,
+        request: Message<RoutedRequestHeader>,
+        reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
+    ) {
         let due_at = match self.backlog_pace(request.header()) {
             BacklogPace::Refused => {
                 let _: bool = Self::answer_partition_submit_deny(
@@ -345,7 +389,7 @@ where
             BacklogPace::Until(due_at) => Some(due_at),
             BacklogPace::Now => None,
         };
-        self.hold_send_until(request, reply, due_at);
+        self.hold_send_until(request, reply, attachment, due_at);
     }
 
     /// How the long-term backlog of the partition of `request` lets it go
@@ -353,8 +397,33 @@ where
     /// messages waits for the backlog here: a placed send waits in the fresh
     /// writes, and a backup answers with where the primary is.
     fn backlog_pace(&self, request: &RoutedRequestHeader) -> BacklogPace {
-        if request.operation != Operation::SendMessages {
+        let Some((backlog, limit)) = self.backlog_against_limit(request) else {
             return BacklogPace::Now;
+        };
+        if backlog_refuses(backlog, limit) {
+            return BacklogPace::Refused;
+        }
+        backlog_delay(backlog, limit).map_or(BacklogPace::Now, |delay| {
+            self.metrics.record_long_term_delayed_send();
+            BacklogPace::Until(self.bus.monotonic_micros().saturating_add(micros(delay)))
+        })
+    }
+
+    /// Whether the long-term backlog of the partition of `request` sits past
+    /// the refusal bound. Reads the same backlog as [`Self::backlog_pace`]
+    /// without recording a delayed send, so a held send rechecked on release
+    /// is counted once, not again.
+    fn backlog_refuses_send(&self, request: &RoutedRequestHeader) -> bool {
+        self.backlog_against_limit(request)
+            .is_some_and(|(backlog, limit)| backlog_refuses(backlog, limit))
+    }
+
+    /// The long-term backlog of the partition of `request` and the limit it is
+    /// paced against, or `None` for a request this replica does not pace here:
+    /// only a send to a partition it leads with its messages waits.
+    fn backlog_against_limit(&self, request: &RoutedRequestHeader) -> Option<(u64, u64)> {
+        if request.operation != Operation::SendMessages {
+            return None;
         }
         let namespace = IggyNamespace::from_raw(request.group);
         let backlog = self
@@ -369,13 +438,7 @@ where
             .and_then(IggyPartition::long_term_backlog)
             .unwrap_or(0);
         let limit = self.rewrite_pacing.borrow().backlog_limit();
-        if backlog_refuses(backlog, limit) {
-            return BacklogPace::Refused;
-        }
-        backlog_delay(backlog, limit).map_or(BacklogPace::Now, |delay| {
-            self.metrics.record_long_term_delayed_send();
-            BacklogPace::Until(self.bus.monotonic_micros().saturating_add(micros(delay)))
-        })
+        Some((backlog, limit))
     }
 
     /// Keep `request` here, not before `due_at`. One past the partition's
@@ -386,6 +449,7 @@ where
         &self,
         request: Message<RoutedRequestHeader>,
         reply: SubmitReply,
+        attachment: Option<ConsumerAttachment>,
         due_at: Option<u64>,
     ) {
         let namespace = IggyNamespace::from_raw(request.header().group);
@@ -418,6 +482,7 @@ where
         sends.sends.push_back(HeldSend {
             request,
             reply,
+            attachment,
             due_at,
         });
         routes
@@ -426,7 +491,8 @@ where
     }
 
     /// Answer every send of `namespace` that waits here as not accepted: an
-    /// earlier send of the partition was, and its producer sends it again.
+    /// earlier send of the partition was, and its producer sends it again,
+    /// or the partition was dropped.
     pub(crate) fn deny_held_sends(&self, namespace: IggyNamespace) {
         let routes = &self.fresh_writes.routes;
         let Some(denied) = routes.held.borrow_mut().remove(&namespace) else {

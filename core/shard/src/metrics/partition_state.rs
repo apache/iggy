@@ -19,6 +19,11 @@ use super::{FrameDropMetrics, ShardMetrics};
 use std::time::Duration;
 
 impl ShardMetrics {
+    pub(crate) fn record_poll_window(&self, window: &partitions::PollWindowMetrics) {
+        let _: u64 = self.polls_below_window.inc_by(window.below_floor);
+        let _: u64 = self.poll_window_read_bytes.inc_by(window.served_bytes);
+    }
+
     /// Increment `frame_drops_total{variant, reason}` by 1.
     ///
     /// Callers should pass label constants from [`frame_drop_variant`](super::frame_drop_variant)
@@ -83,7 +88,7 @@ impl ShardMetrics {
         self.partitions_reconcile_repairs_total.get()
     }
 
-    /// Bumped every time a serving peer refuses a partition state transfer.
+    /// Counts transient peer refusals and stale offers rejected locally.
     ///
     /// Transient refusals re-arm on a flat interval and charge no failure
     /// count -- deliberately, since the alternative routes through a 1024x
@@ -93,6 +98,14 @@ impl ShardMetrics {
     /// log level at the refusal site is that signal.
     pub fn record_partition_transfer_refusal(&self) {
         let _: u64 = self.partition_transfer_refusals_total.inc();
+    }
+
+    pub(crate) fn record_transfer_slot_deferral(&self) {
+        let _: u64 = self.partition_transfer_slot_deferrals.inc();
+    }
+
+    pub(crate) fn record_retention_removal(&self) {
+        let _: u64 = self.partition_retention_removals.inc();
     }
 
     /// Bumped when a view this replica adopts contradicts a partition op it
@@ -211,13 +224,32 @@ impl ShardMetrics {
 
     /// Republished by every partition sweep: the partitions of this shard in
     /// view change, and the backups whose heartbeat vote the sweep held back.
-    pub fn set_partition_view_changes(&self, inflight: usize, votes_held: usize) {
+    pub fn set_partition_view_changes(
+        &self,
+        inflight: usize,
+        held_by_sweep: usize,
+        held_by_inflight: usize,
+    ) {
         let _: i64 = self
             .partitions_in_view_change
             .set(i64::try_from(inflight).unwrap_or(i64::MAX));
         let _: i64 = self
             .partition_view_change_votes_held
-            .set(i64::try_from(votes_held).unwrap_or(i64::MAX));
+            .set(i64::try_from(held_by_sweep + held_by_inflight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .partition_view_change_votes_held_by_sweep
+            .set(i64::try_from(held_by_sweep).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .partition_view_change_votes_held_by_inflight
+            .set(i64::try_from(held_by_inflight).unwrap_or(i64::MAX));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn partition_vote_holds_value(&self) -> (i64, i64) {
+        (
+            self.partition_view_change_votes_held_by_sweep.get(),
+            self.partition_view_change_votes_held_by_inflight.get(),
+        )
     }
 
     /// Test-only read of [`Self::set_partition_view_changes`]: the partitions in
@@ -295,9 +327,16 @@ impl ShardMetrics {
 
     /// Republished at the end of every sweep of fresh objects: how many of
     /// its listings stopped before the last key of their scope, how many
-    /// objects past their grace period it left in the store, and how many
-    /// it kept for the proof rows they hold.
-    pub fn set_fresh_sweep_backlog(&self, truncated: usize, due: usize, proving: usize) {
+    /// objects past their grace period it left in the store, how many it kept
+    /// for the proof rows they hold, and how many could not be read while
+    /// remote partitions exist.
+    pub fn set_fresh_sweep_backlog(
+        &self,
+        truncated: usize,
+        due: usize,
+        proving: usize,
+        unreadable: usize,
+    ) {
         let _: i64 = self
             .fresh_listings_truncated
             .set(i64::try_from(truncated).unwrap_or(i64::MAX));
@@ -307,6 +346,9 @@ impl ShardMetrics {
         let _: i64 = self
             .fresh_objects_proving
             .set(i64::try_from(proving).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .fresh_objects_unreadable
+            .set(i64::try_from(unreadable).unwrap_or(i64::MAX));
     }
 
     /// Test-only read, mirroring the siblings: the objects past their grace

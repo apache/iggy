@@ -335,34 +335,35 @@ fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_grow_o
 }
 
 #[test]
-fn given_a_geo_link_topic_when_preparing_create_topic_should_need_an_origin_and_a_ready_cluster() {
+fn given_a_geo_link_topic_when_preparing_create_topic_should_need_an_origin_and_a_store_only_to_tier()
+ {
     let geo_link = |tiered_storage: Option<bool>| iggy_common::TopicCreateOptions {
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
         tiered_storage,
         ..Default::default()
     };
-    for (cluster_ready, has_origin, expected) in [
-        (true, true, None),
-        (false, true, Some(IggyError::FeatureUnavailable)),
-        (true, false, Some(IggyError::InvalidConfiguration)),
-        (false, false, Some(IggyError::InvalidConfiguration)),
+    let no_origin = Some(IggyError::InvalidConfiguration);
+    for (cluster_ready, has_origin, untiered, tiered) in [
+        (true, true, None, None),
+        (false, true, None, Some(IggyError::FeatureUnavailable)),
+        (true, false, no_origin.clone(), no_origin.clone()),
+        (false, false, no_origin.clone(), no_origin),
     ] {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(cluster_ready);
         plane.set_geo_origin_configured(has_origin);
-        for tiered_storage in [None, Some(true)] {
+        for (tiered_storage, expected) in [
+            (None, &untiered),
+            (Some(false), &untiered),
+            (Some(true), &tiered),
+        ] {
             assert_eq!(
-                prepare_topic_on(&plane, &geo_link(tiered_storage)).err(),
+                &prepare_topic_on(&plane, &geo_link(tiered_storage)).err(),
                 expected,
                 "ready {cluster_ready}, origin {has_origin}, tiered {tiered_storage:?}"
             );
         }
-        assert_eq!(
-            prepare_topic_on(&plane, &geo_link(Some(false))).err(),
-            Some(IggyError::InvalidOptionValue("tiered_storage".to_owned())),
-            "ready {cluster_ready}, origin {has_origin}"
-        );
         // The `geo` mode asks nothing of the origin here: a cluster without
         // one admits it as before.
         assert_eq!(
@@ -381,10 +382,9 @@ fn given_a_geo_link_topic_when_preparing_create_topic_should_need_an_origin_and_
 }
 
 #[test]
-fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_store_a_tiered_persisted_local_log()
+fn given_an_origin_without_a_store_when_preparing_a_geo_link_topic_should_store_a_persisted_local_log()
  {
     let plane = metadata_plane();
-    plane.observe_tiered_storage_readiness(true);
     plane.set_geo_origin_configured(true);
     let persisted = prepare_topic_on(
         &plane,
@@ -394,7 +394,7 @@ fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_s
             ..Default::default()
         },
     )
-    .expect("a ready cluster with an origin admits a geo_link topic");
+    .expect("a cluster with an origin admits a geo_link topic");
     let explicit = resource_options_from_wire(&persisted.request.options, true)
         .expect("explicit block decodes");
     let derived = resource_options_from_wire(&persisted.derived_options, false)
@@ -415,7 +415,7 @@ fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_s
     assert!(!explicit.contains_key(&HeaderKey::from(OptionKey::Durability)));
     assert_eq!(
         derived[&HeaderKey::from(OptionKey::TieredStorage)].value,
-        HeaderValue::from(true)
+        HeaderValue::from(false)
     );
     for key in Durability::KEYS {
         assert_eq!(
@@ -429,13 +429,13 @@ fn given_a_ready_cluster_with_an_origin_when_preparing_a_geo_link_topic_should_s
     assert_eq!(check_critical_options(&stored), Ok(()));
     let resolved = TopicResolvedOptions::from(&stored);
     assert_eq!(resolved.geo_mode, Some(GeoMode::GeoLink));
-    assert!(resolved.tiered_storage);
+    assert!(!resolved.tiered_storage);
     assert_eq!(
         resolved.partition_resize_policy,
         PartitionResizePolicy::GrowOnly
     );
     let runtime = resolved.runtime;
-    assert!(runtime.tiered_storage && runtime.geo_topic && runtime.geo_link_origin);
+    assert!(!runtime.tiered_storage && runtime.geo_topic && runtime.geo_link_origin);
     assert!(!runtime.places_batches && !runtime.geo_link_shadow);
     assert!(!runtime.awaits_topic_object());
     assert_eq!(runtime.durability, Durability::Persisted);

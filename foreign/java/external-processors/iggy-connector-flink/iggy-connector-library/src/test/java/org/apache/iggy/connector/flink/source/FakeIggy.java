@@ -110,6 +110,8 @@ public final class FakeIggy {
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
     private final List<String> sends = new CopyOnWriteArrayList<>();
+    private final List<Partitioning> sentPartitionings = new CopyOnWriteArrayList<>();
+    private Function<Partitioning, RuntimeException> sendFailure = ignored -> null;
     private final Map<String, Set<Integer>> pollingClients = new ConcurrentHashMap<>();
     private final Set<Integer> sendingClients = ConcurrentHashMap.newKeySet();
     private final List<String> storeRequests = new CopyOnWriteArrayList<>();
@@ -308,6 +310,14 @@ public final class FakeIggy {
         return described;
     }
 
+    public List<Partitioning> sentPartitionings() {
+        return sentPartitionings;
+    }
+
+    public void failSends(Function<Partitioning, RuntimeException> failure) {
+        sendFailure = failure;
+    }
+
     /** Each send, as {@code stream/topic partitioning count}. */
     public List<String> sends() {
         return sends;
@@ -440,6 +450,11 @@ public final class FakeIggy {
     }
 
     private void send(int clientId, StreamId stream, TopicId topic, Partitioning partitioning, List<Message> messages) {
+        RuntimeException failure = sendFailure.apply(partitioning);
+        if (failure != null) {
+            throw failure;
+        }
+        sentPartitionings.add(partitioning);
         String streamName = name(stream);
         String topicName = name(topic);
         FakeStream fakeStream = streams.get(streamName);

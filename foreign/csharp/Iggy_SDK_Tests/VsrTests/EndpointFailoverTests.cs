@@ -65,6 +65,7 @@ public sealed class EndpointFailoverTests
         await Assert.ThrowsAsync<InvalidBaseAddressException>(() => client.ConnectAsync(cancellation.Token));
 
         Assert.False(cancellation.IsCancellationRequested);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
     }
 
     [Fact]
@@ -90,6 +91,34 @@ public sealed class EndpointFailoverTests
         await Assert.ThrowsAsync<InvalidCertificatePathException>(() => client.ConnectAsync(cancellation.Token));
 
         Assert.False(cancellation.IsCancellationRequested);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+    }
+
+    [Fact]
+    public async Task given_a_cancelled_connect_when_dialing_should_reset_state_to_disconnected()
+    {
+        ushort unusedPort;
+        using (var probe = new MockNode())
+        {
+            unusedPort = probe.Port;
+        }
+        using var client = new TcpMessageStream(new IggyClientConfigurator
+        {
+            BaseAddress = $"127.0.0.1:{unusedPort}",
+            Protocol = Protocol.Tcp,
+            ReconnectionSettings = new ReconnectionSettings
+            {
+                Enabled = true,
+                MaxRetries = 0,
+                InitialDelay = TimeSpan.FromSeconds(5)
+            }
+        }, NullLoggerFactory.Instance);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TimeSpan.FromMilliseconds(150));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ConnectAsync(cancellation.Token));
+
+        Assert.Equal(ConnectionState.Disconnected, client.State);
     }
 
     [Fact]
@@ -672,14 +701,12 @@ public sealed class EndpointFailoverTests
             TestContext.Current.CancellationToken);
         var session = (ISessionGenerationProvider)client;
         var generation = session.SessionGeneration;
-        var disconnectedUnder = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
-        // The handler runs while the state is reported. The reset that fails the calls re-arms the session, so a
-        // report after it sees a later generation.
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.SubscribeConnectionEvents(change =>
         {
             if (change.CurrentState == ConnectionState.Disconnected)
             {
-                disconnectedUnder.TrySetResult(session.SessionGeneration);
+                disconnected.TrySetResult();
             }
             return Task.CompletedTask;
         });
@@ -687,11 +714,10 @@ public sealed class EndpointFailoverTests
 
         await Assert.ThrowsAsync<IggyInvalidStatusCodeException>(() =>
             client.GetStatsAsync(TestContext.Current.CancellationToken));
-        var reportedUnder =
-            await disconnectedUnder.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
         await UntilAsync(() => session.SessionGeneration != generation);
-
-        Assert.Equal(generation, reportedUnder);
+        Assert.Equal(ConnectionState.Disconnected, client.State);
+        await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
     }
 
     [Theory]
@@ -825,6 +851,34 @@ public sealed class EndpointFailoverTests
                 node.Dispose();
             }
         }
+    }
+
+    [Fact]
+    public async Task given_a_cluster_that_shrinks_when_the_seed_leaves_should_keep_the_surviving_link()
+    {
+        using var seed = new MockNode();
+        using var survivor = new MockNode();
+        var both = ClusterMetadata(seed.Port, survivor.Port, seed.Port);
+        var remaining = new List<byte>();
+        WriteString(remaining, "test-cluster");
+        remaining.AddRange(BitConverter.GetBytes(1u));
+        WriteNode(remaining, "survivor", survivor.Port, true, 1);
+        var roster = both;
+        byte[]? Respond(MockRequest request) => request.Code == GET_CLUSTER_METADATA_CODE
+            ? Reply(request.Operation, Volatile.Read(ref roster))
+            : Answer(request);
+        seed.Serve(Respond);
+        survivor.Serve(Respond);
+        using var client = await SignedInClientAsync(seed);
+        await UntilAsync(() => survivor.Requests(BIND_SESSION_CODE) == 1);
+
+        Volatile.Write(ref roster, remaining.ToArray());
+        await client.GetClusterMetadataAsync(TestContext.Current.CancellationToken);
+        await client.GetClusterMetadataAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal($"127.0.0.1:{survivor.Port}", client.GetCurrentAddress());
+        Assert.Equal(1, survivor.Connections);
+        Assert.Equal(0, survivor.Registrations);
     }
 
     [Fact]

@@ -21,7 +21,10 @@
 // canonical form of the result. The agent uses the bridge, iggy::ffi, because the IggyBlockingClient
 // of iggy.hpp has no SendMessages, Ping or raw requests, and the two cannot share a connection.
 
+#include <iomanip>
+#include <limits>
 #include <map>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -36,6 +39,8 @@ namespace {
 constexpr std::uint64_t kDefaultResolveMicros = 30'000'000;
 // MetadataChangesQuery::kDefaultLimit of the SDK.
 constexpr std::uint32_t kDefaultMetadataLimit = 100;
+// PageQuery::kDefaultLimit of the SDK.
+constexpr std::uint32_t kDefaultPageLimit = 100;
 // The values of absent arguments, as conformance/README.md lists them.
 constexpr std::uint64_t kDefaultMaxWaitMicros = 0;
 constexpr std::uint32_t kDefaultMinCount      = 1;
@@ -100,6 +105,40 @@ Json GetStreams(const ClientCall &call, Args &args) {
     return view;
 }
 
+// The query of one page of a list. The cursor is the `next` text of the page before, which the SDK parses.
+ffi::PageQuery PageQueryOf(Args &args) {
+    ffi::PageQuery query{};
+    query.order = PageOrder(args.Optional("order"));
+    if (const auto *descending = args.Optional("descending")) {
+        query.descending = Boolean(*descending, "descending");
+    }
+    const auto *limit = args.Optional("limit");
+    query.limit       = limit != nullptr ? Unsigned32(*limit, "limit") : kDefaultPageLimit;
+    if (const auto *cursor = args.Optional("cursor")) {
+        query.has_cursor = true;
+        query.cursor     = RustBytes(TextBytes(Text(*cursor, "cursor")));
+    }
+    return query;
+}
+
+// The query of one page of a list of named entities, which `name` filters.
+ffi::NamedPageQuery NamedPageQueryOf(Args &args) {
+    ffi::NamedPageQuery query{};
+    query.page = PageQueryOf(args);
+    if (const auto *name = args.Optional("name")) {
+        query.has_name = true;
+        query.name     = RustBytes(TextBytes(Text(*name, "name")));
+    }
+    return query;
+}
+
+Json GetStreamsPage(const ClientCall &call, Args &args) {
+    auto query = NamedPageQueryOf(args);
+    args.Finish();
+    const auto page = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_streams_page(std::move(query), info); });
+    return PageJson(page, StreamJson);
+}
+
 Json CreateStream(const ClientCall &call, Args &args) {
     const auto name = Text(args.Required("name"), "name");
     ffi::StreamCreateOptions options{};
@@ -151,6 +190,15 @@ Json GetTopics(const ClientCall &call, Args &args) {
         view.push_back(TopicJson(topic));
     }
     return view;
+}
+
+Json GetTopicsPage(const ClientCall &call, Args &args) {
+    auto stream = Identifier(args.Required("stream_id"));
+    auto query  = NamedPageQueryOf(args);
+    args.Finish();
+    const auto page = Sdk(
+        [&](ffi::ErrorInfo &info) { return call.client.get_topics_page(std::move(stream), std::move(query), info); });
+    return PageJson(page, TopicJson);
 }
 
 template <typename Options>
@@ -207,6 +255,47 @@ Json DeleteTopic(const ClientCall &call, Args &args) {
     return nullptr;
 }
 
+Json CreatePartitions(const ClientCall &call, Args &args) {
+    auto stream      = Identifier(args.Required("stream_id"));
+    auto topic       = Identifier(args.Required("topic_id"));
+    const auto count = Unsigned32(args.Required("partitions_count"), "partitions_count");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) { call.client.create_partitions(std::move(stream), std::move(topic), count, info); });
+    return nullptr;
+}
+
+Json DeletePartitions(const ClientCall &call, Args &args) {
+    auto stream      = Identifier(args.Required("stream_id"));
+    auto topic       = Identifier(args.Required("topic_id"));
+    const auto count = Unsigned32(args.Required("partitions_count"), "partitions_count");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) { call.client.delete_partitions(std::move(stream), std::move(topic), count, info); });
+    return nullptr;
+}
+
+Json DeleteSegments(const ClientCall &call, Args &args) {
+    auto stream          = Identifier(args.Required("stream_id"));
+    auto topic           = Identifier(args.Required("topic_id"));
+    const auto partition = Unsigned32(args.Required("partition_id"), "partition_id");
+    const auto count     = Unsigned32(args.Required("segments_count"), "segments_count");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.delete_segments(std::move(stream), std::move(topic), partition, count, info);
+    });
+    return nullptr;
+}
+
+Json GetPartitionsPage(const ClientCall &call, Args &args) {
+    auto stream = Identifier(args.Required("stream_id"));
+    auto topic  = Identifier(args.Required("topic_id"));
+    auto query  = PageQueryOf(args);
+    args.Finish();
+    const auto page = Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.get_partitions_page(std::move(stream), std::move(topic), std::move(query), info);
+    });
+    return PageJson(page, PartitionJson);
+}
+
 Json SendMessages(const ClientCall &call, Args &args) {
     auto stream       = Identifier(args.Required("stream_id"));
     auto topic        = Identifier(args.Required("topic_id"));
@@ -233,12 +322,16 @@ Json PollMessages(const ClientCall &call, Args &args) {
     args.Finish();
     // A poll runs as a PendingPoll, so a cancel drops its request as the SDK documents, which also cancels a poll
     // that waits on the server.
-    return PolledJson(call.cancelled.Poll([&] {
+    auto polled = call.cancelled.Poll([&] {
         return Sdk([&](ffi::ErrorInfo &) {
             return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, consumer.kind,
                                                    std::move(consumer.id), std::move(strategy), options);
         });
-    }));
+    });
+    auto view   = PolledJson(polled);
+    // A cancel that the agent answered while the batch converted leaves the checkpoints alone.
+    call.cancelled.RunRead([&] { call.last_poll.Keep(std::move(polled)); });
+    return view;
 }
 
 Json CreateConsumerGroup(const ClientCall &call, Args &args) {
@@ -269,6 +362,141 @@ Json DeleteConsumerGroup(const ClientCall &call, Args &args) {
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
         call.client.delete_consumer_group(std::move(stream), std::move(topic), std::move(group), info);
+    });
+    return nullptr;
+}
+
+// The consumer offset calls of the bridge read the partition u32::MAX as no partition, and the server then uses
+// partition 0, so the SDK cannot name that partition.
+std::uint32_t OffsetPartition(const Json &value) {
+    const auto partition = Unsigned32(value, "partition_id");
+    if (partition == std::numeric_limits<std::uint32_t>::max()) {
+        throw Unsupported("the partition_id " + std::to_string(partition) + ", which the bridge reads as no partition");
+    }
+    return partition;
+}
+
+Json StoreConsumerOffset(const ClientCall &call, Args &args) {
+    auto stream          = Identifier(args.Required("stream_id"));
+    auto topic           = Identifier(args.Required("topic_id"));
+    const auto partition = OffsetPartition(args.Required("partition_id"));
+    auto consumer        = Consumer(&args.Required("consumer"));
+    const auto offset    = WireUnsigned(args.Required("offset"), "offset");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.store_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
+                                          std::move(consumer.id), offset, info);
+    });
+    return nullptr;
+}
+
+Json GetConsumerOffset(const ClientCall &call, Args &args) {
+    auto stream          = Identifier(args.Required("stream_id"));
+    auto topic           = Identifier(args.Required("topic_id"));
+    const auto partition = OffsetPartition(args.Required("partition_id"));
+    auto consumer        = Consumer(&args.Required("consumer"));
+    args.Finish();
+    const auto found = Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.get_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
+                                               std::move(consumer.id), info);
+    });
+    return found.empty() ? Json(nullptr) : ConsumerOffsetJson(found[0]);
+}
+
+Json DeleteConsumerOffset(const ClientCall &call, Args &args) {
+    auto stream          = Identifier(args.Required("stream_id"));
+    auto topic           = Identifier(args.Required("topic_id"));
+    const auto partition = OffsetPartition(args.Required("partition_id"));
+    auto consumer        = Consumer(&args.Required("consumer"));
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.delete_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
+                                           std::move(consumer.id), info);
+    });
+    return nullptr;
+}
+
+// `{message: index}`, a message of the last poll_messages answer of the client.
+rust::Box<ffi::Checkpoint> CheckpointOf(const ClientCall &call, const Json &value) {
+    Args checkpoint(value);
+    const auto message = Unsigned32(checkpoint.Required("message"), "message");
+    checkpoint.Finish();
+    auto found = call.last_poll.CheckpointAt(message);
+    if (!found) {
+        throw AgentFailure("the last poll of the client has no message " + std::to_string(message));
+    }
+    return std::move(*found);
+}
+
+Json StoreConsumerPosition(const ClientCall &call, Args &args) {
+    auto stream           = Identifier(args.Required("stream_id"));
+    auto topic            = Identifier(args.Required("topic_id"));
+    auto consumer         = Consumer(&args.Required("consumer"));
+    const auto checkpoint = CheckpointOf(call, args.Required("checkpoint"));
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.store_consumer_position(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
+                                            *checkpoint, info);
+    });
+    return nullptr;
+}
+
+Json DeleteConsumerPosition(const ClientCall &call, Args &args) {
+    auto stream           = Identifier(args.Required("stream_id"));
+    auto topic            = Identifier(args.Required("topic_id"));
+    auto consumer         = Consumer(&args.Required("consumer"));
+    const auto checkpoint = CheckpointOf(call, args.Required("checkpoint"));
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.delete_consumer_position(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
+                                             *checkpoint, info);
+    });
+    return nullptr;
+}
+
+Json GetConsumerGroups(const ClientCall &call, Args &args) {
+    auto stream = Identifier(args.Required("stream_id"));
+    auto topic  = Identifier(args.Required("topic_id"));
+    args.Finish();
+    const auto groups = Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.get_consumer_groups(std::move(stream), std::move(topic), info);
+    });
+    auto view         = Json::array();
+    for (const auto &group : groups) {
+        view.push_back(GroupSummaryJson(group));
+    }
+    return view;
+}
+
+Json GetConsumerGroupsPage(const ClientCall &call, Args &args) {
+    auto stream = Identifier(args.Required("stream_id"));
+    auto topic  = Identifier(args.Required("topic_id"));
+    auto query  = NamedPageQueryOf(args);
+    args.Finish();
+    const auto page = Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.get_consumer_groups_page(std::move(stream), std::move(topic), std::move(query), info);
+    });
+    return PageJson(page, GroupSummaryJson);
+}
+
+Json JoinConsumerGroup(const ClientCall &call, Args &args) {
+    auto stream = Identifier(args.Required("stream_id"));
+    auto topic  = Identifier(args.Required("topic_id"));
+    auto group  = Identifier(args.Required("group_id"));
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.join_consumer_group(std::move(stream), std::move(topic), std::move(group), info);
+    });
+    return nullptr;
+}
+
+Json LeaveConsumerGroup(const ClientCall &call, Args &args) {
+    auto stream = Identifier(args.Required("stream_id"));
+    auto topic  = Identifier(args.Required("topic_id"));
+    auto group  = Identifier(args.Required("group_id"));
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.leave_consumer_group(std::move(stream), std::move(topic), std::move(group), info);
     });
     return nullptr;
 }
@@ -379,6 +607,42 @@ Json DescribeOptions(const ClientCall &call, Args &args) {
     return view;
 }
 
+Json GetMe(const ClientCall &call, Args &args) {
+    args.Finish();
+    return ClientDetailsJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_me(info); }));
+}
+
+Json GetClient(const ClientCall &call, Args &args) {
+    const auto client_id = Unsigned32(args.Required("client_id"), "client_id");
+    args.Finish();
+    const auto found = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_client(client_id, info); });
+    return found.empty() ? Json(nullptr) : ClientDetailsJson(found[0]);
+}
+
+Json GetClients(const ClientCall &call, Args &args) {
+    args.Finish();
+    const auto clients = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_clients(info); });
+    auto view          = Json::array();
+    for (const auto &client : clients) {
+        view.push_back(ClientJson(client));
+    }
+    return view;
+}
+
+Json GetStats(const ClientCall &call, Args &args) {
+    args.Finish();
+    return StatsJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_stats(info); }));
+}
+
+Json Snapshot(const ClientCall &call, Args &args) {
+    const auto compression = SnapshotCompression(args.Required("compression"));
+    auto types             = SnapshotTypes(args.Required("snapshot_types"));
+    args.Finish();
+    const auto archive =
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.snapshot(compression, std::move(types), info); });
+    return {{"payload_hex", Hex(archive)}};
+}
+
 Json CreateUser(const ClientCall &call, Args &args) {
     const auto username    = Text(args.Required("username"), "username");
     const auto password    = Text(args.Required("password"), "password");
@@ -397,7 +661,8 @@ Json CreateUser(const ClientCall &call, Args &args) {
 Json GetUser(const ClientCall &call, Args &args) {
     auto user = Identifier(args.Required("user_id"));
     args.Finish();
-    return UserJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_user(std::move(user), info); }));
+    const auto found = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_user(std::move(user), info); });
+    return found.empty() ? Json(nullptr) : UserJson(found[0]);
 }
 
 Json UpdateUser(const ClientCall &call, Args &args) {
@@ -424,6 +689,80 @@ Json DeleteUser(const ClientCall &call, Args &args) {
     return nullptr;
 }
 
+Json GetUsers(const ClientCall &call, Args &args) {
+    args.Finish();
+    const auto users = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_users(info); });
+    auto view        = Json::array();
+    for (const auto &user : users) {
+        view.push_back(UserSummaryJson(user));
+    }
+    return view;
+}
+
+Json GetUsersPage(const ClientCall &call, Args &args) {
+    auto query = NamedPageQueryOf(args);
+    args.Finish();
+    const auto page = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_users_page(std::move(query), info); });
+    return PageJson(page, UserSummaryJson);
+}
+
+Json UpdatePermissions(const ClientCall &call, Args &args) {
+    auto user           = Identifier(args.Required("user_id"));
+    const auto *granted = args.Optional("permissions");
+    auto permissions    = granted != nullptr ? Permissions(*granted) : ffi::Permissions{};
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.update_permissions(std::move(user), granted != nullptr, std::move(permissions), info);
+    });
+    return nullptr;
+}
+
+Json ChangePassword(const ClientCall &call, Args &args) {
+    auto user                   = Identifier(args.Required("user_id"));
+    const auto current_password = Text(args.Required("current_password"), "current_password");
+    const auto new_password     = Text(args.Required("new_password"), "new_password");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) {
+        call.client.change_password(std::move(user), current_password, new_password, info);
+    });
+    return nullptr;
+}
+
+Json GetPersonalAccessTokens(const ClientCall &call, Args &args) {
+    args.Finish();
+    const auto tokens = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_personal_access_tokens(info); });
+    auto view         = Json::array();
+    for (const auto &token : tokens) {
+        view.push_back(PersonalAccessTokenJson(token));
+    }
+    return view;
+}
+
+Json CreatePersonalAccessToken(const ClientCall &call, Args &args) {
+    const auto name   = Text(args.Required("name"), "name");
+    const auto expiry = Expiry(args.Required("expiry"));
+    args.Finish();
+    const auto token = Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.create_personal_access_token(name, expiry.kind, expiry.value, info);
+    });
+    return {{"token", std::string(token)}};
+}
+
+Json DeletePersonalAccessToken(const ClientCall &call, Args &args) {
+    const auto name = Text(args.Required("name"), "name");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) { call.client.delete_personal_access_token(name, info); });
+    return nullptr;
+}
+
+Json LoginWithPersonalAccessToken(const ClientCall &call, Args &args) {
+    const auto token = Text(args.Required("token"), "token");
+    args.Finish();
+    const auto login =
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.login_with_personal_access_token(token, info); });
+    return {{"user_id", login.user_id}};
+}
+
 Json GetMetadataChanges(const ClientCall &call, Args &args) {
     ffi::MetadataChangesQuery query{};
     SetStart(query, args.Required("start"));
@@ -433,6 +772,686 @@ Json GetMetadataChanges(const ClientCall &call, Args &args) {
     args.Finish();
     return MetadataChangesJson(
         Sdk([&](ffi::ErrorInfo &info) { return call.client.get_metadata_changes(std::move(query), info); }));
+}
+
+const char *ClusterName(ffi::ClusterObserverRole value) {
+    switch (value) {
+        case ffi::ClusterObserverRole::Unknown:
+            return "unknown";
+        case ffi::ClusterObserverRole::Primary:
+            return "primary";
+        case ffi::ClusterObserverRole::Backup:
+            return "backup";
+        case ffi::ClusterObserverRole::Learner:
+            return "learner";
+    }
+    throw AgentFailure("result: unknown ClusterObserverRole");
+}
+
+const char *ClusterName(ffi::ClusterReachability value) {
+    switch (value) {
+        case ffi::ClusterReachability::Unknown:
+            return "unknown";
+        case ffi::ClusterReachability::Reachable:
+            return "reachable";
+        case ffi::ClusterReachability::Unreachable:
+            return "unreachable";
+    }
+    throw AgentFailure("result: unknown ClusterReachability");
+}
+
+const char *ClusterName(ffi::ClusterMemberIntent value) {
+    switch (value) {
+        case ffi::ClusterMemberIntent::Voter:
+            return "voter";
+        case ffi::ClusterMemberIntent::Learner:
+            return "learner";
+    }
+    throw AgentFailure("result: unknown ClusterMemberIntent");
+}
+
+const char *ClusterName(ffi::ClusterCommittedRole value) {
+    switch (value) {
+        case ffi::ClusterCommittedRole::None:
+            return "none";
+        case ffi::ClusterCommittedRole::Voter:
+            return "voter";
+        case ffi::ClusterCommittedRole::Learner:
+            return "learner";
+    }
+    throw AgentFailure("result: unknown ClusterCommittedRole");
+}
+
+const char *ClusterName(ffi::ClusterActivationBlockerReason value) {
+    switch (value) {
+        case ffi::ClusterActivationBlockerReason::Readiness:
+            return "readiness";
+        case ffi::ClusterActivationBlockerReason::DurableCrossing:
+            return "durable_crossing";
+    }
+    throw AgentFailure("result: unknown ClusterActivationBlockerReason");
+}
+
+const char *ClusterName(ffi::ClusterPlacementPhase value) {
+    switch (value) {
+        case ffi::ClusterPlacementPhase::AwaitingMetadataMembership:
+            return "awaiting_metadata_membership";
+        case ffi::ClusterPlacementPhase::Moving:
+            return "moving";
+        case ffi::ClusterPlacementPhase::Completed:
+            return "completed";
+        case ffi::ClusterPlacementPhase::Cancelled:
+            return "cancelled";
+        case ffi::ClusterPlacementPhase::Maintaining:
+            return "maintaining";
+    }
+    throw AgentFailure("result: unknown ClusterPlacementPhase");
+}
+
+const char *ClusterName(ffi::ClusterOperationChoice value) {
+    switch (value) {
+        case ffi::ClusterOperationChoice::Cancel:
+            return "cancel";
+        case ffi::ClusterOperationChoice::Wait:
+            return "wait";
+        case ffi::ClusterOperationChoice::AddNode:
+            return "add_node";
+        case ffi::ClusterOperationChoice::RestoreNode:
+            return "restore_node";
+    }
+    throw AgentFailure("result: unknown ClusterOperationChoice");
+}
+
+const char *ClusterName(ffi::ClusterGroupMovePhase value) {
+    switch (value) {
+        case ffi::ClusterGroupMovePhase::Planned:
+            return "planned";
+        case ffi::ClusterGroupMovePhase::Staging:
+            return "staging";
+        case ffi::ClusterGroupMovePhase::CutCommitted:
+            return "cut_committed";
+        case ffi::ClusterGroupMovePhase::Confirmed:
+            return "confirmed";
+        case ffi::ClusterGroupMovePhase::Completed:
+            return "completed";
+        case ffi::ClusterGroupMovePhase::Abandoned:
+            return "abandoned";
+    }
+    throw AgentFailure("result: unknown ClusterGroupMovePhase");
+}
+
+const char *ClusterName(ffi::ClusterOperationKind value) {
+    switch (value) {
+        case ffi::ClusterOperationKind::Admission:
+            return "admission";
+        case ffi::ClusterOperationKind::PartitionMove:
+            return "partition_move";
+        case ffi::ClusterOperationKind::Evacuation:
+            return "evacuation";
+        case ffi::ClusterOperationKind::Redistribution:
+            return "redistribution";
+        case ffi::ClusterOperationKind::Replacement:
+            return "replacement";
+        case ffi::ClusterOperationKind::Maintenance:
+            return "maintenance";
+        case ffi::ClusterOperationKind::MetadataMembership:
+            return "metadata_membership";
+        case ffi::ClusterOperationKind::Unknown:
+            return "unknown";
+        case ffi::ClusterOperationKind::ReleaseActivation:
+            return "release_activation";
+    }
+    throw AgentFailure("result: unknown ClusterOperationKind");
+}
+
+const char *ClusterName(ffi::ClusterOperationState value) {
+    switch (value) {
+        case ffi::ClusterOperationState::Pending:
+            return "pending";
+        case ffi::ClusterOperationState::Bound:
+            return "bound";
+        case ffi::ClusterOperationState::Cancelled:
+            return "cancelled";
+        case ffi::ClusterOperationState::Expired:
+            return "expired";
+        case ffi::ClusterOperationState::InProgress:
+            return "in_progress";
+        case ffi::ClusterOperationState::Completed:
+            return "completed";
+        case ffi::ClusterOperationState::Abandoned:
+            return "abandoned";
+    }
+    throw AgentFailure("result: unknown ClusterOperationState");
+}
+
+const char *ClusterName(ffi::ClusterOperationBlocker value) {
+    switch (value) {
+        case ffi::ClusterOperationBlocker::None:
+            return "none";
+        case ffi::ClusterOperationBlocker::AwaitingJoiner:
+            return "awaiting_joiner";
+        case ffi::ClusterOperationBlocker::Expired:
+            return "expired";
+        case ffi::ClusterOperationBlocker::NoEligibleDestination:
+            return "no_eligible_destination";
+        case ffi::ClusterOperationBlocker::FailureBudget:
+            return "failure_budget";
+        case ffi::ClusterOperationBlocker::GroupBusy:
+            return "group_busy";
+        case ffi::ClusterOperationBlocker::AwaitingMetadataMembership:
+            return "awaiting_metadata_membership";
+        case ffi::ClusterOperationBlocker::AwaitingMoves:
+            return "awaiting_moves";
+        case ffi::ClusterOperationBlocker::StorageUnknown:
+            return "storage_unknown";
+        case ffi::ClusterOperationBlocker::HistoryFull:
+            return "history_full";
+        case ffi::ClusterOperationBlocker::PrimaryDuties:
+            return "primary_duties";
+        case ffi::ClusterOperationBlocker::UnavailableVoter:
+            return "unavailable_voter";
+        case ffi::ClusterOperationBlocker::RackLoss:
+            return "rack_loss";
+        case ffi::ClusterOperationBlocker::UniqueRepairSource:
+            return "unique_repair_source";
+        case ffi::ClusterOperationBlocker::StoreDuty:
+            return "store_duty";
+        case ffi::ClusterOperationBlocker::ConfigurationEpochExhausted:
+            return "configuration_epoch_exhausted";
+    }
+    throw AgentFailure("result: unknown ClusterOperationBlocker");
+}
+
+Json ClusterJson(const ffi::ClusterNodeEndpoint &value) {
+    auto result         = Json::object();
+    result["name"]      = std::string(value.name);
+    result["ip"]        = std::string(value.ip);
+    result["tcp"]       = value.tcp;
+    result["quic"]      = value.quic;
+    result["http"]      = value.http;
+    result["websocket"] = value.websocket;
+    result["replica"]   = value.replica;
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterObservation &value) {
+    auto result                   = Json::object();
+    result["observer"]            = value.observer;
+    result["observer_role"]       = ClusterName(value.observer_role);
+    result["metadata_view"]       = value.metadata_view;
+    result["configuration_epoch"] = std::to_string(value.configuration_epoch);
+    result["served_at"]           = std::to_string(value.served_at);
+    return result;
+}
+
+Json ClusterJson(const ffi::MemberObservation &value) {
+    auto result            = Json::object();
+    result["reachability"] = ClusterName(value.reachability);
+    result["ready"]        = value.ready;
+    if (!value.answer_age.empty()) {
+        result["answer_age"] = std::to_string(value.answer_age[0]);
+    } else {
+        result["answer_age"] = nullptr;
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterMember &value) {
+    auto result        = Json::object();
+    result["node_id"]  = value.node_id;
+    result["endpoint"] = ClusterJson(value.endpoint);
+    if (!value.rack.empty()) {
+        result["rack"] = std::string(value.rack[0]);
+    } else {
+        result["rack"] = nullptr;
+    }
+    result["intent"]              = ClusterName(value.intent);
+    result["committed_role"]      = ClusterName(value.committed_role);
+    result["storage_incarnation"] = std::string(value.storage_incarnation);
+    result["observation"]         = ClusterJson(value.observation);
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterMemberPage &value) {
+    auto result     = Json::object();
+    result["items"] = Json::array();
+    for (const auto &item : value.items) {
+        result["items"].push_back(ClusterJson(item));
+    }
+    if (!value.next.empty()) {
+        result["next"] = std::string(value.next[0]);
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterMembers &value) {
+    auto result           = Json::object();
+    result["cluster_id"]  = std::string(value.cluster_id);
+    result["revision"]    = std::to_string(value.revision);
+    result["observation"] = ClusterJson(value.observation);
+    if (!value.active_operation.empty()) {
+        result["active_operation"] = std::to_string(value.active_operation[0]);
+    } else {
+        result["active_operation"] = nullptr;
+    }
+    result["members"] = ClusterJson(value.members);
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterActivationBlocker &value) {
+    auto result                   = Json::object();
+    result["reason"]              = ClusterName(value.reason);
+    result["namespace"]           = std::to_string(value.namespace_id);
+    result["incarnation"]         = std::to_string(value.incarnation);
+    result["configuration_epoch"] = std::to_string(value.configuration_epoch);
+    result["node_id"]             = value.node_id;
+    result["storage_incarnation"] = std::string(value.storage_incarnation);
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterActivationStatus &value) {
+    auto result                 = Json::object();
+    result["source_level"]      = value.source_level;
+    result["target_level"]      = value.target_level;
+    result["groups_total"]      = std::to_string(value.groups_total);
+    result["groups_crossed"]    = std::to_string(value.groups_crossed);
+    result["used_entries"]      = std::to_string(value.used_entries);
+    result["reserved_entries"]  = std::to_string(value.reserved_entries);
+    result["remaining_entries"] = std::to_string(value.remaining_entries);
+    result["used_bytes"]        = std::to_string(value.used_bytes);
+    result["reserved_bytes"]    = std::to_string(value.reserved_bytes);
+    result["remaining_bytes"]   = std::to_string(value.remaining_bytes);
+    if (!value.blocker.empty()) {
+        result["blocker"] = ClusterJson(value.blocker[0]);
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterNodeStop &value) {
+
+    if (value.kind == ffi::ClusterNodeStopKind::Removed) {
+        return {{"kind", "removed"},
+                {"node_id", value.node_id},
+                {"incarnation", std::string(value.incarnation)},
+                {"decided_op", std::to_string(value.decided_op)}};
+    }
+    return {{"kind", "assessed"},
+            {"node_id", value.node_id},
+            {"safe", value.safe},
+            {"primaries", value.primaries},
+            {"revision", std::to_string(value.revision)}};
+}
+
+Json ClusterJson(const ffi::ClusterPlacementStatus &value) {
+    auto result                  = Json::object();
+    result["phase"]              = ClusterName(value.phase);
+    result["operation_revision"] = std::to_string(value.operation_revision);
+    result["subject_nodes"]      = Json::array();
+    for (const auto &item : value.subject_nodes) {
+        result["subject_nodes"].push_back(item);
+    }
+    result["awaiting_voters"] = Json::array();
+    for (const auto &item : value.awaiting_voters) {
+        result["awaiting_voters"].push_back(item);
+    }
+    result["groups_remaining"] = std::to_string(value.groups_remaining);
+    result["moves_in_flight"]  = value.moves_in_flight;
+    result["moves_started"]    = std::to_string(value.moves_started);
+    result["moves_completed"]  = std::to_string(value.moves_completed);
+    result["moves_abandoned"]  = std::to_string(value.moves_abandoned);
+    result["last_progress_op"] = std::to_string(value.last_progress_op);
+    if (!value.blocked_group.empty()) {
+        result["blocked_group"] = std::to_string(value.blocked_group[0]);
+    } else {
+        result["blocked_group"] = nullptr;
+    }
+    if (!value.blocked_node.empty()) {
+        result["blocked_node"] = value.blocked_node[0];
+    } else {
+        result["blocked_node"] = nullptr;
+    }
+    result["choices"] = Json::array();
+    for (const auto &item : value.choices) {
+        result["choices"].push_back(ClusterName(item));
+    }
+    result["cancellable"] = value.cancellable;
+    if (!value.stop.empty()) {
+        result["stop"] = ClusterJson(value.stop[0]);
+    } else {
+        result["stop"] = nullptr;
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterMetadataTransition &value) {
+    auto result             = Json::object();
+    result["phase"]         = ClusterName(value.phase);
+    result["target_epoch"]  = std::to_string(value.target_epoch);
+    result["source_voters"] = Json::array();
+    for (const auto &item : value.source_voters) {
+        result["source_voters"].push_back(item);
+    }
+    result["target_voters"] = Json::array();
+    for (const auto &item : value.target_voters) {
+        result["target_voters"].push_back(item);
+    }
+    result["primary_node"] = value.primary_node;
+    result["staged_nodes"] = Json::array();
+    for (const auto &item : value.staged_nodes) {
+        result["staged_nodes"].push_back(item);
+    }
+    result["cut_op"]     = std::to_string(value.cut_op);
+    result["confirm_op"] = std::to_string(value.confirm_op);
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterStoreBlocker &value) {
+
+    Json reason = "unverified_root";
+    if (value.reason == ffi::ClusterStoreBlockerReason::UnreadableSegment) {
+        if (value.start_offset.empty())
+            throw AgentFailure("result: missing unreadable segment offset");
+        reason = {{"unreadable_segment", {{"start_offset", std::to_string(value.start_offset[0])}}}};
+    }
+    return {{"node", value.node}, {"reason", std::move(reason)}};
+}
+
+Json ClusterJson(const ffi::ClusterGroupMovement &value) {
+    auto result            = Json::object();
+    result["phase"]        = ClusterName(value.phase);
+    result["operation_id"] = std::to_string(value.operation_id);
+    result["target_epoch"] = std::to_string(value.target_epoch);
+    result["target_nodes"] = Json::array();
+    for (const auto &item : value.target_nodes) {
+        result["target_nodes"].push_back(item);
+    }
+    if (!value.primary_node.empty()) {
+        result["primary_node"] = value.primary_node[0];
+    } else {
+        result["primary_node"] = nullptr;
+    }
+    result["cut_op"]            = std::to_string(value.cut_op);
+    result["confirm_op"]        = std::to_string(value.confirm_op);
+    result["witnesses_needed"]  = value.witnesses_needed;
+    result["witnesses_present"] = Json::array();
+    for (const auto &item : value.witnesses_present) {
+        result["witnesses_present"].push_back(item);
+    }
+    result["missing_nodes"] = Json::array();
+    for (const auto &item : value.missing_nodes) {
+        result["missing_nodes"].push_back(item);
+    }
+    result["released_nodes"] = Json::array();
+    for (const auto &item : value.released_nodes) {
+        result["released_nodes"].push_back(item);
+    }
+    if (!value.store_blocker.empty()) {
+        result["store_blocker"] = ClusterJson(value.store_blocker[0]);
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterGroupActivation &value) {
+    auto result          = Json::object();
+    result["barrier_op"] = std::to_string(value.barrier_op);
+    result["crossed"]    = value.crossed;
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterGroupProgress &value) {
+    auto result                = Json::object();
+    result["namespace"]        = std::to_string(value.namespace_id);
+    result["created_revision"] = std::to_string(value.created_revision);
+    result["view"]             = value.view;
+    result["commit"]           = std::to_string(value.commit);
+    result["age"]              = std::to_string(value.age);
+    result["stale"]            = value.stale;
+    if (!value.movement.empty()) {
+        result["movement"] = ClusterJson(value.movement[0]);
+    } else {
+        result["movement"] = nullptr;
+    }
+    if (!value.activation.empty()) {
+        result["activation"] = ClusterJson(value.activation[0]);
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterGroupPage &value) {
+    auto result     = Json::object();
+    result["items"] = Json::array();
+    for (const auto &item : value.items) {
+        result["items"].push_back(ClusterJson(item));
+    }
+    if (!value.next.empty()) {
+        result["next"] = std::string(value.next[0]);
+    }
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterOperation &value) {
+    auto result                 = Json::object();
+    result["operation_id"]      = std::to_string(value.operation_id);
+    result["request_id"]        = std::string(value.request_id);
+    result["kind"]              = ClusterName(value.kind);
+    result["state"]             = ClusterName(value.state);
+    result["revision"]          = std::to_string(value.revision);
+    result["node_id"]           = value.node_id;
+    result["created_at"]        = std::to_string(value.created_at);
+    result["expires_at"]        = std::to_string(value.expires_at);
+    result["updated_op"]        = std::to_string(value.updated_op);
+    result["bound_incarnation"] = std::string(value.bound_incarnation);
+    result["blocker"]           = ClusterName(value.blocker);
+    result["observation"]       = ClusterJson(value.observation);
+    if (!value.placement.empty()) {
+        result["placement"] = ClusterJson(value.placement[0]);
+    } else {
+        result["placement"] = nullptr;
+    }
+    if (!value.metadata.empty()) {
+        result["metadata"] = ClusterJson(value.metadata[0]);
+    } else {
+        result["metadata"] = nullptr;
+    }
+    if (!value.activation.empty()) {
+        result["activation"] = ClusterJson(value.activation[0]);
+    }
+    result["groups"] = ClusterJson(value.groups);
+    return result;
+}
+
+Json ClusterJson(const ffi::ClusterMutation &value) {
+    auto result            = Json::object();
+    result["operation_id"] = std::to_string(value.operation_id);
+    result["revision"]     = std::to_string(value.revision);
+    result["node_id"]      = value.node_id;
+    result["existing"]     = value.existing;
+    return result;
+}
+
+Json GetClusterIdentity(const ClientCall &call, Args &args) {
+    args.Finish();
+    const auto identity = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_cluster_identity(info); });
+    Json result         = {{"name", std::string(identity.name)}, {"geo_origin", nullptr}, {"cluster_uid", nullptr}};
+    if (identity.has_geo_origin)
+        result["geo_origin"] = std::string(identity.geo_origin);
+    if (identity.has_cluster_uid) {
+        std::ostringstream uid;
+        uid << std::hex << std::setfill('0') << std::setw(16) << identity.cluster_uid_hi << std::setw(16)
+            << identity.cluster_uid_lo;
+        result["cluster_uid"] = uid.str();
+    }
+    return result;
+}
+
+Json RetireGeoOrigin(const ClientCall &call, Args &args) {
+    const auto origin = Text(args.Required("origin"), "origin");
+    args.Finish();
+    Sdk([&](ffi::ErrorInfo &info) { call.client.retire_geo_origin(origin, info); });
+    return nullptr;
+}
+
+Json GetClusterMembersPage(const ClientCall &call, Args &args) {
+    auto query = PageQueryOf(args);
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.get_cluster_members_page(std::move(query), info); }));
+}
+
+Json GetClusterOperation(const ClientCall &call, Args &args) {
+    ffi::ClusterOperationSelector selector{};
+    const auto &key = args.Required("selector");
+    if (key == "active")
+        selector.kind = ffi::ClusterSelectorKind::Active;
+    else {
+        Args fields(key);
+        if (const auto *id = fields.Optional("operation")) {
+            selector.kind         = ffi::ClusterSelectorKind::Operation;
+            selector.operation_id = WireUnsigned(*id, "operation");
+        } else {
+            selector.kind       = ffi::ClusterSelectorKind::Request;
+            selector.request_id = Text(fields.Required("request"), "request");
+        }
+        fields.Finish();
+    }
+    auto query = PageQueryOf(args);
+    args.Finish();
+    return ClusterJson(Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.get_cluster_operation(std::move(selector), std::move(query), info);
+    }));
+}
+
+std::uint16_t ClusterPort(Args &args, std::string_view key) {
+    const auto *port  = args.Optional(key);
+    const auto number = port ? Unsigned32(*port, key) : 0;
+    if (number > 65535)
+        throw std::invalid_argument("port out of range");
+    return static_cast<std::uint16_t>(number);
+}
+
+Json AdmitClusterNode(const ClientCall &call, Args &args) {
+    ffi::AdmitClusterNode request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    if (const auto *arg = args.Optional("requested_slot"))
+        request.requested_slot.push_back(Unsigned8(*arg, "requested_slot"));
+    Args endpoint(args.Required("endpoint"));
+    request.endpoint.name      = Text(endpoint.Required("name"), "name");
+    request.endpoint.ip        = Text(endpoint.Required("ip"), "ip");
+    request.endpoint.tcp       = ClusterPort(endpoint, "tcp");
+    request.endpoint.quic      = ClusterPort(endpoint, "quic");
+    request.endpoint.http      = ClusterPort(endpoint, "http");
+    request.endpoint.websocket = ClusterPort(endpoint, "websocket");
+    request.endpoint.replica   = ClusterPort(endpoint, "replica");
+    endpoint.Finish();
+    if (const auto *arg = args.Optional("rack"))
+        request.rack.push_back(Text(*arg, "rack"));
+    request.grant_verifier = Text(args.Required("grant_verifier"), "grant_verifier");
+    request.expires_at     = WireUnsigned(args.Required("expires_at_us"), "expires_at_us");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.admit_cluster_node(std::move(request), info); }));
+}
+
+Json CancelClusterOperation(const ClientCall &call, Args &args) {
+    ffi::CancelClusterOperation request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.operation_id      = WireUnsigned(args.Required("operation_id"), "operation_id");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.cancel_cluster_operation(std::move(request), info); }));
+}
+
+Json MoveClusterPartition(const ClientCall &call, Args &args) {
+    ffi::MoveClusterPartition request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.stream_id         = Unsigned32(args.Required("stream_id"), "stream_id");
+    request.topic_id          = Unsigned32(args.Required("topic_id"), "topic_id");
+    request.partition_id      = Unsigned32(args.Required("partition_id"), "partition_id");
+    for (const auto &node : args.Required("target_nodes"))
+        request.target_nodes.push_back(Unsigned8(node, "target_nodes"));
+    request.primary_node = Unsigned8(args.Required("primary_node"), "primary_node");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.move_cluster_partition(std::move(request), info); }));
+}
+
+Json EvacuateClusterNode(const ClientCall &call, Args &args) {
+    ffi::EvacuateClusterNode request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.node_id           = Unsigned8(args.Required("node_id"), "node_id");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.evacuate_cluster_node(std::move(request), info); }));
+}
+
+Json RedistributeClusterNodes(const ClientCall &call, Args &args) {
+    ffi::RedistributeClusterNodes request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    for (const auto &node : args.Required("node_ids"))
+        request.node_ids.push_back(Unsigned8(node, "node_ids"));
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.redistribute_cluster_nodes(std::move(request), info); }));
+}
+
+Json ReplaceClusterNode(const ClientCall &call, Args &args) {
+    ffi::ReplaceClusterNode request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.node_id           = Unsigned8(args.Required("node_id"), "node_id");
+    request.spare_node_id     = Unsigned8(args.Required("spare_node_id"), "spare_node_id");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.replace_cluster_node(std::move(request), info); }));
+}
+
+Json MaintainClusterNode(const ClientCall &call, Args &args) {
+    ffi::MaintainClusterNode request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.node_id           = Unsigned8(args.Required("node_id"), "node_id");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.maintain_cluster_node(std::move(request), info); }));
+}
+
+Json PromoteMetadataVoters(const ClientCall &call, Args &args) {
+    ffi::PromoteMetadataVoters request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    for (const auto &node : args.Required("nodes"))
+        request.nodes.push_back(Unsigned8(node, "nodes"));
+    request.primary_node = Unsigned8(args.Required("primary_node"), "primary_node");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.promote_metadata_voters(std::move(request), info); }));
+}
+
+Json RemoveMetadataVoter(const ClientCall &call, Args &args) {
+    ffi::RemoveMetadataVoter request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.node              = Unsigned8(args.Required("node"), "node");
+    request.primary_node      = Unsigned8(args.Required("primary_node"), "primary_node");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.remove_metadata_voter(std::move(request), info); }));
+}
+
+Json ActivateRelease(const ClientCall &call, Args &args) {
+    ffi::ActivateRelease request{};
+    request.request_id        = Text(args.Required("request_id"), "request_id");
+    request.expected_revision = WireUnsigned(args.Required("expected_revision"), "expected_revision");
+    request.source_level      = Unsigned32(args.Required("source_level"), "source_level");
+    request.target_level      = Unsigned32(args.Required("target_level"), "target_level");
+    args.Finish();
+    return ClusterJson(
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.activate_release(std::move(request), info); }));
 }
 
 Json GetClusterMetadata(const ClientCall &call, Args &args) {
@@ -455,19 +1474,34 @@ const std::map<std::string, Method, std::less<>> &Methods() {
         {"logout_user", LogoutUser},
         {"get_stream", GetStream},
         {"get_streams", GetStreams},
+        {"get_streams_page", GetStreamsPage},
         {"create_stream", CreateStream},
         {"update_stream", UpdateStream},
         {"delete_stream", DeleteStream},
         {"get_topic", GetTopic},
         {"get_topics", GetTopics},
+        {"get_topics_page", GetTopicsPage},
         {"create_topic", CreateTopic},
         {"update_topic", UpdateTopic},
         {"delete_topic", DeleteTopic},
+        {"create_partitions", CreatePartitions},
+        {"delete_partitions", DeletePartitions},
+        {"delete_segments", DeleteSegments},
+        {"get_partitions_page", GetPartitionsPage},
         {"send_messages", SendMessages},
         {"poll_messages", PollMessages},
         {"create_consumer_group", CreateConsumerGroup},
         {"get_consumer_group", GetConsumerGroup},
         {"delete_consumer_group", DeleteConsumerGroup},
+        {"store_consumer_offset", StoreConsumerOffset},
+        {"get_consumer_offset", GetConsumerOffset},
+        {"delete_consumer_offset", DeleteConsumerOffset},
+        {"store_consumer_position", StoreConsumerPosition},
+        {"delete_consumer_position", DeleteConsumerPosition},
+        {"get_consumer_groups", GetConsumerGroups},
+        {"get_consumer_groups_page", GetConsumerGroupsPage},
+        {"join_consumer_group", JoinConsumerGroup},
+        {"leave_consumer_group", LeaveConsumerGroup},
         {"build_reader", BuildReader},
         {"build_consumer", BuildConsumer},
         {"resolve_operation", ResolveOperation},
@@ -475,12 +1509,39 @@ const std::map<std::string, Method, std::less<>> &Methods() {
         {"send_binary_request", SendBinaryRequest},
         {"send_binary_request_to_replica", SendBinaryRequestToReplica},
         {"describe_options", DescribeOptions},
+        {"get_me", GetMe},
+        {"get_client", GetClient},
+        {"get_clients", GetClients},
+        {"get_stats", GetStats},
+        {"snapshot", Snapshot},
         {"create_user", CreateUser},
         {"get_user", GetUser},
         {"update_user", UpdateUser},
         {"delete_user", DeleteUser},
+        {"get_users", GetUsers},
+        {"get_users_page", GetUsersPage},
+        {"update_permissions", UpdatePermissions},
+        {"change_password", ChangePassword},
+        {"get_personal_access_tokens", GetPersonalAccessTokens},
+        {"create_personal_access_token", CreatePersonalAccessToken},
+        {"delete_personal_access_token", DeletePersonalAccessToken},
+        {"login_with_personal_access_token", LoginWithPersonalAccessToken},
         {"get_metadata_changes", GetMetadataChanges},
         {"get_cluster_metadata", GetClusterMetadata},
+        {"get_cluster_identity", GetClusterIdentity},
+        {"retire_geo_origin", RetireGeoOrigin},
+        {"get_cluster_members_page", GetClusterMembersPage},
+        {"get_cluster_operation", GetClusterOperation},
+        {"admit_cluster_node", AdmitClusterNode},
+        {"cancel_cluster_operation", CancelClusterOperation},
+        {"move_cluster_partition", MoveClusterPartition},
+        {"evacuate_cluster_node", EvacuateClusterNode},
+        {"redistribute_cluster_nodes", RedistributeClusterNodes},
+        {"replace_cluster_node", ReplaceClusterNode},
+        {"maintain_cluster_node", MaintainClusterNode},
+        {"promote_metadata_voters", PromoteMetadataVoters},
+        {"remove_metadata_voter", RemoveMetadataVoter},
+        {"activate_release", ActivateRelease},
         {"get_connection_info", GetConnectionInfo},
     };
     return kMethods;

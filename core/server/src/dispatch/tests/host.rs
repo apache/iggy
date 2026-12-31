@@ -16,6 +16,11 @@
 // under the License.
 
 use super::*;
+use consensus::BootstrapPhase;
+use iggy_common::StorageIncarnation;
+use metadata::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
+use metadata::stm::stream::StreamsInner;
+use metadata::stm::user::Users;
 
 /// A test shard wired to its own lanes (the held sender feeds them),
 /// for the reply-lane pump tests below.
@@ -30,6 +35,7 @@ fn reply_lane_test_shard(name: &str) -> (SpyBus, shard::TaggedSender, Rc<TestSha
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: iggy_common::IggyByteSize::from(1024_u64),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size: iggy_common::IggyByteSize::from(1_048_576_u64),
             preallocate_segments: false,
@@ -240,7 +246,8 @@ async fn pre_auth_cluster_metadata_denied_on_every_roster() {
         ClusterNodeConfig {
             rack: None,
             name: name.to_owned(),
-            ip: "127.0.0.1".to_owned(),
+            ip: Some("127.0.0.1".to_owned()),
+            hostname: None,
             advertised_address: None,
             advertised_addresses: Vec::new(),
             replica_id: 0,
@@ -660,4 +667,62 @@ async fn server_host_drains_after_the_shard_handle_is_set() {
         assert_eq!(frame_command(frame), Command::Reply as u8);
         assert_eq!(reply_status(frame), 0, "a served ping succeeds");
     }
+}
+
+/// A shard whose cluster roster records this node, replica 0, as removed from
+/// the metadata voters by a committed cut.
+fn removed_voter_shard(bus: &SpyBus) -> Rc<TestShard> {
+    let mut shard = test_shard(bus, 0, 1, FIRST_BOOT);
+    let mut inner = StreamsInner::default();
+    inner.cluster.metadata_transitions.insert(
+        5,
+        MetadataTransitionRecord {
+            operation_id: 5,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![1, 2],
+                incarnations: vec![StorageIncarnation::from(101), StorageIncarnation::from(102)],
+            },
+            primary_node: 1,
+            staged_nodes: 0,
+            phase: BootstrapPhase::Cut {
+                cut_op: 5,
+                cut_view: 0,
+                target_view: 0,
+            },
+            created_at_us: 0,
+            updated_op: 5,
+        },
+    );
+    shard.plane.metadata_mut().mux_stm =
+        Rc::new(TestMux::new((Users::default(), (inner.into(), ()))));
+    Rc::new(shard)
+}
+
+/// `DeleteSegments` resolves an offset from the partition primary before it
+/// replicates, and the primary drops a query from a removed voter. A removed
+/// voter must refuse the request at once with `NotPrimary` instead, so the
+/// client retries on a current voter rather than waiting out the query timeout.
+#[test]
+fn removed_metadata_voter_refuses_delete_segments() {
+    let bus = SpyBus::default();
+    let header = routed(Operation::DeleteSegments, 1, 1);
+
+    let removed = removed_voter_shard(&bus);
+    assert!(
+        removed_voter_refuses(&removed, RequestClass::DeleteSegments, &header, true),
+        "a removed metadata voter must refuse DeleteSegments"
+    );
+
+    let voter = Rc::new(test_shard(&bus, 0, 1, FIRST_BOOT));
+    assert!(
+        !removed_voter_refuses(&voter, RequestClass::DeleteSegments, &header, true),
+        "a current voter resolves DeleteSegments itself"
+    );
 }

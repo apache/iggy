@@ -83,7 +83,21 @@ pub(super) async fn origin_in(
     Box<IggyPartition<IggyMessageBus>>,
     PartitionManifest,
 ) {
-    let (directory, origin) = Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let origin = Box::pin(origin_of(store, &segment_records(RECEIVER_OPS))).await;
+    assert_eq!(origin.2.floor, Some(ORIGIN_FLOOR));
+    origin
+}
+
+/// [`origin_in`] of an origin that committed `records`.
+async fn origin_of(
+    store: &FsStore,
+    records: &[Vec<u8>],
+) -> (
+    tempfile::TempDir,
+    Box<IggyPartition<IggyMessageBus>>,
+    PartitionManifest,
+) {
+    let (directory, origin) = Box::pin(tiered_partition(records, 0)).await;
     let mut origin = Box::new(origin);
     let mut op = 100;
     while let Some(next) = origin.next_segment_upload() {
@@ -95,7 +109,6 @@ pub(super) async fn origin_in(
         op += 1;
     }
     let manifest = origin.manifest(IggyTimestamp::now()).unwrap();
-    assert_eq!(manifest.floor, Some(ORIGIN_FLOOR));
     store
         .put(
             &origin_layout().manifest_key(&PREFIX),
@@ -407,6 +420,62 @@ pub(super) async fn until_gated(gated: &Gated, poll: &mut InFlight) {
 }
 
 #[compio::test]
+async fn given_a_shadow_with_a_remote_prefix_when_it_installs_a_manifest_should_serve_every_segment()
+ {
+    let bucket = tempfile::tempdir().unwrap();
+    let store = Rc::new(FsStore::new(bucket.path()));
+    let (_origin_dir, mut origin, manifest) = Box::pin(origin_in(&store)).await;
+    let first = first_segment_only(&manifest);
+    let (_donor_dir, mut donor) = follower(store.clone());
+    let (receiver_dir, mut receiver) = follower(store);
+    set_offset_dirs_under(&mut receiver, receiver_dir.path());
+    for partition in [&mut donor, &mut receiver] {
+        partition.register_builtin_state_machines().unwrap();
+        for request in partition.peer_manifest_requests(&first, 1).unwrap() {
+            Box::pin(partition.on_request(request, None)).await;
+        }
+        crate::state_machine::tests::commit_all(partition).await;
+        assert_eq!(partition.committed_peer_manifest(), Some(&first));
+    }
+
+    for request in donor.peer_manifest_requests(&manifest, 2).unwrap() {
+        Box::pin(donor.on_request(request, None)).await;
+    }
+    crate::state_machine::tests::commit_all(&mut donor).await;
+    let offer = Box::pin(donor.state_transfer_offer(&repair_config()))
+        .await
+        .unwrap();
+    assert!(offer.segments.is_empty() && offer.chain.is_none());
+    let count = u32::try_from(ORIGIN_FLOOR + 1).unwrap();
+    let expected = Box::pin(polled(&mut origin, PollingStrategy::first(), count)).await;
+    assert_eq!(expected.1, count);
+
+    // The first install extends the receiver's manifest. The second keeps it.
+    for _ in 0..2 {
+        Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+        assert_eq!(receiver.committed_peer_manifest(), Some(&manifest));
+        assert_eq!(log_shape(&receiver), log_shape(&donor));
+        assert_eq!(receiver.poll_visibility().1, donor.poll_visibility().1);
+        assert_eq!(
+            receiver.stats.segments_count_inconsistent(),
+            donor.stats.segments_count_inconsistent()
+        );
+        assert_eq!(
+            receiver.stats.messages_count_inconsistent(),
+            donor.stats.messages_count_inconsistent()
+        );
+        assert_eq!(
+            receiver.stats.size_bytes_inconsistent(),
+            donor.stats.size_bytes_inconsistent()
+        );
+        assert_eq!(
+            Box::pin(polled(&mut receiver, PollingStrategy::first(), count)).await,
+            expected
+        );
+    }
+}
+
+#[compio::test]
 async fn given_an_origins_manifest_in_an_fs_store_when_a_follower_polls_should_return_the_origins_messages_at_the_same_offsets()
  {
     let bucket = tempfile::tempdir().unwrap();
@@ -487,6 +556,43 @@ async fn given_an_origins_manifest_in_an_fs_store_when_a_follower_polls_should_r
     }
 }
 
+/// A follower commits no batch, so only its reads tell it how wide the
+/// origin's are.
+#[compio::test]
+async fn given_a_follower_when_a_read_finds_a_wide_batch_should_expect_it_from_later_polls() {
+    const WIDE: u32 = 400 << 10;
+    const WIDE_OFFSET: u64 = 2;
+    let bucket = tempfile::tempdir().unwrap();
+    let store = FsStore::new(bucket.path());
+    let mut records = segment_records(RECEIVER_OPS);
+    records[usize::try_from(WIDE_OFFSET).unwrap()] = build_segment_record_with_payload(
+        IggyNamespace::new(1, 1, 0),
+        0,
+        Bytes::from(vec![7; WIDE as usize]),
+    );
+    let (_origin_directory, _origin, manifest) = Box::pin(origin_of(&store, &records)).await;
+    let (_directory, mut follower) = follower(Rc::new(FsStore::new(bucket.path())));
+    let _: crate::PeerManifestApplied = follower.apply_peer_manifest(&manifest).unwrap();
+    let wide = PollingStrategy::offset(WIDE_OFFSET);
+    assert!(
+        follower.expected_poll_bytes(1).unwrap() < WIDE,
+        "nothing told it of the wide batch"
+    );
+
+    let refused = Box::pin(
+        plan(&mut follower, wide, 1)
+            .with_first_batch_limit(Some(WIDE as usize))
+            .execute(),
+    )
+    .await;
+    assert!(refused.first_batch_over_limit());
+    assert_eq!(refused.message_count(), 0);
+
+    let (last, count, _) = Box::pin(polled(&mut follower, wide, 1)).await;
+    assert_eq!((last, count), (Some(WIDE_OFFSET), 1));
+    assert!(follower.expected_poll_bytes(1).unwrap() > WIDE);
+}
+
 #[compio::test]
 async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_pass_should_only_read_under_the_origins_prefix()
  {
@@ -514,7 +620,7 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
         assert!(follower.next_segment_upload().is_none());
         assert!(follower.begin_segment_upload().is_none());
         assert!(follower.begin_manifest_publish(now).is_none());
-        assert!(follower.begin_object_delete(now, u64::MAX).is_none());
+        assert!(follower.begin_object_delete(now, Some(u64::MAX)).is_none());
         let shape = log_shape(&follower);
         let evicted = Box::pin(evict(&mut follower, u64::MAX, KEEP_NOTHING)).await;
         assert_eq!(evicted.segments, 0);
@@ -540,12 +646,14 @@ async fn given_a_follower_when_it_polls_takes_manifests_and_runs_every_tiering_p
     assert_ne!(all, Vec::<StoreCall>::new());
     for call in all {
         match call {
-            StoreCall::GetRange { key, .. } => assert!(key.starts_with(&incarnation), "{key}"),
+            StoreCall::GetRange { key, .. } | StoreCall::Head { key } => {
+                assert!(key.starts_with(&incarnation), "{key}");
+            }
             other @ (StoreCall::Put { .. }
-            | StoreCall::Head { .. }
             | StoreCall::Delete { .. }
             | StoreCall::List { .. }
-            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
+            | StoreCall::Copy { .. }
+            | StoreCall::Compose { .. }) => panic!("the follower sent {other:?}"),
         }
     }
 }
@@ -629,7 +737,7 @@ async fn given_a_read_of_a_segment_a_trim_dropped_when_completing_should_refuse_
         Box::pin(polled(&mut follower, PollingStrategy::offset(0), 10)).await,
         new_front
     );
-    Box::pin(trimmed.remove_retired_indexes(&crate::DiskIndexFiles)).await;
+    Box::pin(trimmed.remove_retired_indexes(&crate::DiskIndexFiles::default())).await;
     assert!(!directory.path().join(format!("{:020}.index", 0)).exists());
 }
 
@@ -908,6 +1016,10 @@ async fn given_a_partition_with_a_log_of_its_own_when_following_a_peer_should_re
         Err(PeerLogError::HoldsMessages)
     );
     assert_eq!(
+        written.recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+    assert_eq!(
         follower.follow_peer_log(ORIGIN_ROOT, PREFIX),
         Err(PeerLogError::Following)
     );
@@ -918,6 +1030,21 @@ async fn given_a_partition_with_a_log_of_its_own_when_following_a_peer_should_re
         Err(PeerLogError::PlacesBatches)
     );
     assert!(tiered.peer_log().is_none() && written.peer_log().is_none());
+}
+
+#[compio::test]
+async fn given_an_uncommitted_send_when_recovering_a_shadow_should_refuse_and_keep_the_prepare() {
+    let mut partition = test_partition();
+    journal_send_batch(&mut partition, 1).await;
+    let header = partition.log.journal().inner.header_by_op(1).unwrap();
+    assert_eq!(partition.consensus().commit_min(), 0);
+
+    assert_eq!(
+        partition.recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+    assert!(partition.holds_prepare(&header));
+    assert!(partition.peer_log().is_none());
 }
 
 #[compio::test]

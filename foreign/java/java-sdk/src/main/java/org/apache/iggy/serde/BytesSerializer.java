@@ -19,9 +19,13 @@
 
 package org.apache.iggy.serde;
 
+import com.dynatrace.hash4j.hashing.ByteAccess;
+import com.dynatrace.hash4j.hashing.HashStream64;
+import com.dynatrace.hash4j.hashing.Hasher64;
 import com.dynatrace.hash4j.hashing.Hashing;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.internal.PlatformDependent;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
@@ -29,6 +33,7 @@ import org.apache.iggy.identifier.Identifier;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.identifier.UserId;
+import org.apache.iggy.message.BigIntegerMessageId;
 import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderKind;
 import org.apache.iggy.message.HeaderValue;
@@ -47,6 +52,8 @@ import org.apache.iggy.system.NamedPageQuery;
 import org.apache.iggy.system.OptionsScope;
 import org.apache.iggy.system.PageCursor;
 import org.apache.iggy.system.PageQuery;
+import org.apache.iggy.system.SnapshotCompression;
+import org.apache.iggy.system.SystemSnapshotType;
 import org.apache.iggy.topic.TopicUpdate;
 import org.apache.iggy.user.GlobalPermissions;
 import org.apache.iggy.user.Permissions;
@@ -56,8 +63,9 @@ import org.apache.iggy.user.UserStatus;
 import org.apache.iggy.user.UserUpdate;
 
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -95,14 +103,39 @@ public final class BytesSerializer {
     /** Bound on a u8-length-prefixed wire string, in encoded bytes. */
     private static final int MAX_U8_STRING_LENGTH = 255;
 
-    /** The timestamp delta is a u32 microsecond offset from the batch origin timestamp. */
-    private static final BigInteger MAX_TIMESTAMP_DELTA_MICROS = BigInteger.valueOf(0xFFFF_FFFFL);
+    private static final long MAX_UNSIGNED_INT = 0xFFFF_FFFFL;
 
     /** Encoded user headers of a message that carries none. */
     private static final byte[] EMPTY_USER_HEADERS = new byte[0];
 
-    /** Batch checksum input: five u64 header fields plus the u32 message count. */
-    private static final int BATCH_CHECKSUM_FIXED_INPUT_BYTES = 5 * Long.BYTES + Integer.BYTES;
+    private static final Hasher64 XXH3_64 = Hashing.xxh3_64();
+    private static final ByteAccess<ByteBuffer> LITTLE_ENDIAN_BYTE_BUFFER =
+            ByteAccess.forByteBuffer(ByteOrder.LITTLE_ENDIAN);
+    private static final boolean USE_DIRECT_UNSAFE =
+            PlatformDependent.hasUnsafe() && !PlatformDependent.BIG_ENDIAN_NATIVE_ORDER;
+    private static final ByteAccess<Void> DIRECT_MEMORY_ACCESS = new ByteAccess<>() {
+        @Override
+        public byte getByte(Void data, long idx) {
+            return PlatformDependent.getByte(idx);
+        }
+
+        @Override
+        public int getInt(Void data, long idx) {
+            return PlatformDependent.getInt(idx);
+        }
+
+        @Override
+        public long getLong(Void data, long idx) {
+            return PlatformDependent.getLong(idx);
+        }
+
+        @Override
+        public void copyToByteArray(Void data, long idx, byte[] array, int offset, int length) {
+            PlatformDependent.copyMemory(idx, array, offset, length);
+        }
+    };
+    private static final ThreadLocal<HashStream64> BATCH_CHECKSUM = ThreadLocal.withInitial(XXH3_64::hashStream);
+    private static final MessageId DEFAULT_MESSAGE_ID = BigIntegerMessageId.defaultId();
 
     private BytesSerializer() {}
 
@@ -133,6 +166,11 @@ public final class BytesSerializer {
     }
 
     public static ByteBuf toBytes(Optional<Long> optionalLong) {
+        long value = optionalLong.orElse(0L);
+        if (value < 0 || value > MAX_UNSIGNED_INT) {
+            throw new IggyInvalidArgumentException(
+                    "Value must be between 0 and " + MAX_UNSIGNED_INT + ", got " + value);
+        }
         var buffer = Unpooled.buffer(5);
         if (optionalLong.isPresent()) {
             buffer.writeByte(1);
@@ -282,6 +320,23 @@ public final class BytesSerializer {
     public static ByteBuf toCreateStream(String name, Map<String, HeaderValue> options) {
         var payload = toBytes(name, "name");
         writeAndRelease(payload, toOptionsBlock(options));
+        return payload;
+    }
+
+    /**
+     * Encodes a get snapshot request: the compression code, the count of types, then one code per type.
+     *
+     * @throws IggyInvalidArgumentException if the list has more types than its one byte count holds
+     */
+    public static ByteBuf toGetSnapshot(SnapshotCompression compression, List<SystemSnapshotType> snapshotTypes) {
+        var compressionCode = compression.asCode();
+        var validatedTypes = SystemSnapshotType.validatedCopyOf(snapshotTypes);
+        var payload = Unpooled.buffer(2 + validatedTypes.size());
+        payload.writeByte(compressionCode);
+        payload.writeByte(validatedTypes.size());
+        for (var type : validatedTypes) {
+            payload.writeByte(type.asCode());
+        }
         return payload;
     }
 
@@ -445,8 +500,14 @@ public final class BytesSerializer {
      * so they are encoded as zero here.
      */
     public static ByteBuf toMessagesBatch(List<Message> messages) {
-        var rawMessages = toRawMessages(messages);
-        return encodeBatch(rawMessages);
+        var batch = Unpooled.buffer(BATCH_HEADER_SIZE);
+        try {
+            encodeMessagesBatchInto(batch, messages);
+            return batch;
+        } catch (RuntimeException | Error error) {
+            batch.release();
+            throw error;
+        }
     }
 
     /**
@@ -456,53 +517,48 @@ public final class BytesSerializer {
      * request.
      */
     public static void encodeMessagesBatchInto(ByteBuf out, List<Message> messages) {
-        encodeBatchInto(out, toRawMessages(messages));
-    }
-
-    private static List<RawMessage> toRawMessages(List<Message> messages) {
-        if (messages.isEmpty()) {
-            throw new IggyInvalidArgumentException("Cannot encode an empty message batch");
-        }
-        List<RawMessage> rawMessages = new ArrayList<>(messages.size());
-        for (Message message : messages) {
-            rawMessages.add(new RawMessage(
-                    encodedMessageId(message.header().id()),
-                    message.header().originTimestamp(),
-                    message.payload(),
-                    encodedUserHeaders(message.userHeaders())));
-        }
-        return rawMessages;
-    }
-
-    static ByteBuf encodeBatch(List<RawMessage> messages) {
-        var batch = Unpooled.buffer(BATCH_HEADER_SIZE);
-        try {
-            encodeBatchInto(batch, messages);
-            return batch;
-        } catch (RuntimeException | Error error) {
-            batch.release();
-            throw error;
-        }
-    }
-
-    private static BatchExtent measureBatch(List<RawMessage> messages, long capacityAllowance) {
-        var originTimestamp = messages.get(0).originTimestamp();
-        var latestTimestamp = originTimestamp;
-        var latestIndex = 0;
-        long length = BATCH_HEADER_SIZE;
-        for (int index = 0; index < messages.size(); index++) {
-            RawMessage message = messages.get(index);
-            var timestamp = message.originTimestamp();
-            if (timestamp.signum() < 0 || timestamp.bitLength() > Long.SIZE) {
-                throw new IggyInvalidArgumentException("Message " + index + " origin timestamp " + timestamp
-                        + " is outside the unsigned 64-bit range");
+        Message[] batch = messages.toArray(Message[]::new);
+        byte[][] headers = null;
+        for (int index = 0; index < batch.length; index++) {
+            Map<HeaderKey, HeaderValue> userHeaders = batch[index].userHeaders();
+            if (userHeaders != null && !userHeaders.isEmpty()) {
+                if (headers == null) {
+                    headers = new byte[batch.length][];
+                }
+                headers[index] = readAllBytes(toBytes(userHeaders));
             }
-            originTimestamp = originTimestamp.min(timestamp);
-            if (timestamp.compareTo(latestTimestamp) > 0) {
-                latestTimestamp = timestamp;
+        }
+        encodeBatchInto(out, batch, headers);
+    }
+
+    @SuppressWarnings("checkstyle:CyclomaticComplexity")
+    private static BatchExtent measureBatch(Message[] messages, byte[][] headers, long capacityAllowance) {
+        BigInteger firstTimestamp = messages[0].header().originTimestamp();
+        long originTimestamp = validatedTimestampMicros(firstTimestamp, 0);
+        long latestTimestamp = originTimestamp;
+        var latestIndex = 0;
+        BigInteger prevTimestamp = firstTimestamp;
+        long prevMicros = originTimestamp;
+        long length = BATCH_HEADER_SIZE;
+        for (int index = 0; index < messages.length; index++) {
+            Message message = messages[index];
+            BigInteger timestamp = message.header().originTimestamp();
+            long micros;
+            if (timestamp == prevTimestamp) {
+                micros = prevMicros;
+            } else {
+                micros = validatedTimestampMicros(timestamp, index);
+                prevTimestamp = timestamp;
+                prevMicros = micros;
+            }
+            if (Long.compareUnsigned(micros, originTimestamp) < 0) {
+                originTimestamp = micros;
+            } else if (Long.compareUnsigned(micros, latestTimestamp) > 0) {
+                latestTimestamp = micros;
                 latestIndex = index;
             }
-            length += (long) MessageHeader.SIZE + message.payload().length + message.userHeaders().length;
+            int headersLength = headers == null || headers[index] == null ? 0 : headers[index].length;
+            length += (long) MessageHeader.SIZE + message.payload().length + headersLength;
             if (length > capacityAllowance) {
                 throw new IggyInvalidArgumentException("Message batch exceeds the output buffer capacity");
             }
@@ -510,22 +566,26 @@ public final class BytesSerializer {
         // Name the offending message and its delta, the way the server's own
         // InvalidMessageTimestampDelta does: the batch origin is whichever
         // message is oldest, so neither is obvious from the caller's input.
-        var delta = latestTimestamp.subtract(originTimestamp);
-        if (delta.compareTo(MAX_TIMESTAMP_DELTA_MICROS) > 0) {
+        long delta = latestTimestamp - originTimestamp;
+        if (Long.compareUnsigned(delta, MAX_UNSIGNED_INT) > 0) {
             throw new IggyInvalidArgumentException("Message " + latestIndex
-                    + " origin timestamp exceeds the batch origin by " + delta
+                    + " origin timestamp exceeds the batch origin by " + Long.toUnsignedString(delta)
                     + " microseconds, more than the timestamp delta field can hold");
         }
         return new BatchExtent(originTimestamp, length);
     }
 
-    static void encodeBatchInto(ByteBuf out, List<RawMessage> messages) {
-        if (messages.isEmpty()) {
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    static void encodeBatchInto(ByteBuf out, Message[] messages, byte[][] headers) {
+        if (messages.length == 0) {
             throw new IggyInvalidArgumentException("Cannot encode an empty message batch");
         }
         var batchStart = out.writerIndex();
-        var extent = measureBatch(messages, (long) out.maxCapacity() - batchStart);
+        var extent = measureBatch(messages, headers, (long) out.maxCapacity() - batchStart);
         var batchOriginTimestamp = extent.originTimestamp();
+        // measureBatch bounds every delta to 32 bits, so the difference of the low 32 bits of two timestamps is
+        // their delta, without a BigInteger per message.
+        int originLowBits = (int) batchOriginTimestamp;
         var batchLength = extent.length();
         // Size to the exact total before the first batch byte. Letting the
         // writes grow the buffer instead rounds up to the next power of two,
@@ -535,95 +595,297 @@ public final class BytesSerializer {
             out.capacity(required);
         }
         try {
+            HashStream64 batchChecksum = BATCH_CHECKSUM.get();
+            batchChecksum.reset();
+            batchChecksum
+                    .putLong(0)
+                    .putLong(0)
+                    .putLong(0)
+                    .putLong(batchOriginTimestamp)
+                    .putLong(batchLength)
+                    .putInt(messages.length);
+            MessageIdGenerator idGenerator = MessageIdGenerator.current();
+            if (USE_DIRECT_UNSAFE && out.hasMemoryAddress()) {
+                encodeFramesDirect(
+                        out,
+                        batchStart,
+                        (int) batchLength,
+                        messages,
+                        headers,
+                        batchOriginTimestamp,
+                        originLowBits,
+                        batchChecksum,
+                        idGenerator);
+                out.writerIndex(required);
+                return;
+            }
             out.writeZero(BATCH_HEADER_SIZE);
-            for (int index = 0; index < messages.size(); index++) {
-                RawMessage message = messages.get(index);
-                var timestampDelta = message.originTimestamp().subtract(batchOriginTimestamp);
+            if (out.nioBufferCount() == 1) {
+                encodeFramesIntoView(
+                        out,
+                        batchStart,
+                        (int) batchLength,
+                        messages,
+                        headers,
+                        batchOriginTimestamp,
+                        originLowBits,
+                        batchChecksum,
+                        idGenerator);
+                out.writerIndex(required);
+                return;
+            }
+            for (int index = 0; index < messages.length; index++) {
+                Message message = messages[index];
+                byte[] msgHeaders = headers == null || headers[index] == null ? EMPTY_USER_HEADERS : headers[index];
                 var frameStart = out.writerIndex();
                 out.writeLongLE(0);
-                out.writeBytes(message.id());
+                writeMessageId(out, message.header().id(), idGenerator);
                 out.writeIntLE(index);
-                out.writeIntLE(timestampDelta.intValue());
-                out.writeIntLE(message.userHeaders().length);
+                out.writeIntLE(message.header().originTimestamp().intValue() - originLowBits);
+                out.writeIntLE(msgHeaders.length);
                 out.writeIntLE(message.payload().length);
                 out.writeLongLE(0);
                 out.writeBytes(message.payload());
-                out.writeBytes(message.userHeaders());
-                out.setLongLE(
-                        frameStart, xxHash3(out, frameStart + Long.BYTES, out.writerIndex() - frameStart - Long.BYTES));
+                if (msgHeaders.length != 0) {
+                    out.writeBytes(msgHeaders);
+                }
+                long checksum = xxHash3(out, frameStart + Long.BYTES, out.writerIndex() - frameStart - Long.BYTES);
+                out.setLongLE(frameStart, checksum);
+                batchChecksum.putLong(checksum);
             }
-            out.setLongLE(batchStart + 24, batchOriginTimestamp.longValue());
+            out.setLongLE(batchStart + 24, batchOriginTimestamp);
             out.setLongLE(batchStart + 32, batchLength);
-            out.setLongLE(batchStart + 40, batchChecksum(out, batchStart, batchOriginTimestamp, batchLength, messages));
-            out.setIntLE(batchStart + 48, messages.size());
+            out.setLongLE(batchStart + 40, batchChecksum.getAsLong());
+            out.setIntLE(batchStart + 48, messages.length);
         } catch (RuntimeException | Error error) {
             out.writerIndex(batchStart);
             throw error;
         }
     }
 
-    /**
-     * The batch checksum covers the header meta fields and each frame's checksum field, not the
-     * message bodies; bodies are bound through the per-frame checksums.
-     */
-    private static long batchChecksum(
-            ByteBuf batch,
-            int batchStart,
-            BigInteger batchOriginTimestamp,
-            long batchLength,
-            List<RawMessage> messages) {
-        var input = Unpooled.buffer(BATCH_CHECKSUM_FIXED_INPUT_BYTES + Long.BYTES * messages.size());
-        try {
-            input.writeLongLE(0);
-            input.writeLongLE(0);
-            input.writeLongLE(0);
-            input.writeLongLE(batchOriginTimestamp.longValue());
-            input.writeLongLE(batchLength);
-            input.writeIntLE(messages.size());
-            var frameStart = batchStart + BATCH_HEADER_SIZE;
-            for (RawMessage message : messages) {
-                input.writeLongLE(batch.getLongLE(frameStart));
-                frameStart += MessageHeader.SIZE + message.payload().length + message.userHeaders().length;
-            }
-            return xxHash3(input, 0, input.readableBytes());
-        } finally {
-            input.release();
+    private static long validatedTimestampMicros(BigInteger timestamp, int index) {
+        int signum = timestamp.signum();
+        if (signum == 0) {
+            return 0L;
         }
+        if (signum < 0 || timestamp.bitLength() > Long.SIZE) {
+            throw new IggyInvalidArgumentException(
+                    "Message " + index + " origin timestamp " + timestamp + " is outside the unsigned 64-bit range");
+        }
+        return timestamp.longValue();
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private static void encodeFramesDirect(
+            ByteBuf out,
+            int batchStart,
+            int batchLength,
+            Message[] messages,
+            byte[][] headers,
+            long batchOriginTimestamp,
+            int originLowBits,
+            HashStream64 batchChecksum,
+            MessageIdGenerator idGenerator) {
+        long batchAddr = out.memoryAddress() + batchStart;
+        PlatformDependent.setMemory(batchAddr, BATCH_HEADER_SIZE, (byte) 0);
+        long pos = batchAddr + BATCH_HEADER_SIZE;
+        BigInteger prevTimestamp = null;
+        int prevTimestampDelta = 0;
+        for (int index = 0; index < messages.length; index++) {
+            Message message = messages[index];
+            byte[] msgHeaders = headers == null ? null : headers[index];
+            int headersLength = msgHeaders == null ? 0 : msgHeaders.length;
+            byte[] payload = message.payload();
+            long frameStart = pos;
+            PlatformDependent.putLong(pos, 0L);
+            pos += Long.BYTES;
+            writeMessageId(pos, message.header().id(), idGenerator);
+            pos += 16;
+            PlatformDependent.putInt(pos, index);
+            pos += Integer.BYTES;
+            BigInteger timestamp = message.header().originTimestamp();
+            int timestampDelta;
+            if (timestamp == prevTimestamp) {
+                timestampDelta = prevTimestampDelta;
+            } else {
+                timestampDelta = timestamp.intValue() - originLowBits;
+                prevTimestamp = timestamp;
+                prevTimestampDelta = timestampDelta;
+            }
+            PlatformDependent.putInt(pos, timestampDelta);
+            pos += Integer.BYTES;
+            PlatformDependent.putInt(pos, headersLength);
+            pos += Integer.BYTES;
+            PlatformDependent.putInt(pos, payload.length);
+            pos += Integer.BYTES;
+            PlatformDependent.putLong(pos, 0L);
+            pos += Long.BYTES;
+            if (payload.length != 0) {
+                PlatformDependent.copyMemory(payload, 0, pos, payload.length);
+                pos += payload.length;
+            }
+            if (headersLength != 0) {
+                PlatformDependent.copyMemory(msgHeaders, 0, pos, headersLength);
+                pos += headersLength;
+            }
+            long hashStart = frameStart + Long.BYTES;
+            long checksum = XXH3_64.hashBytesToLong(null, hashStart, pos - hashStart, DIRECT_MEMORY_ACCESS);
+            PlatformDependent.putLong(frameStart, checksum);
+            batchChecksum.putLong(checksum);
+        }
+        PlatformDependent.putLong(batchAddr + 24, batchOriginTimestamp);
+        PlatformDependent.putLong(batchAddr + 32, batchLength);
+        PlatformDependent.putLong(batchAddr + 40, batchChecksum.getAsLong());
+        PlatformDependent.putInt(batchAddr + 48, messages.length);
+    }
+
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    private static void encodeFramesIntoView(
+            ByteBuf out,
+            int batchStart,
+            int batchLength,
+            Message[] messages,
+            byte[][] headers,
+            long batchOriginTimestamp,
+            int originLowBits,
+            HashStream64 batchChecksum,
+            MessageIdGenerator idGenerator) {
+        ByteBuffer view = out.nioBuffer(batchStart, batchLength).order(ByteOrder.LITTLE_ENDIAN);
+        int viewBase = view.position();
+        boolean hasArray = out.hasArray();
+        byte[] array = hasArray ? out.array() : null;
+        int arrayDelta = hasArray ? out.arrayOffset() + batchStart - viewBase : 0;
+        view.position(viewBase + BATCH_HEADER_SIZE);
+        for (int index = 0; index < messages.length; index++) {
+            Message message = messages[index];
+            byte[] msgHeaders = headers == null ? null : headers[index];
+            int headersLength = msgHeaders == null ? 0 : msgHeaders.length;
+            byte[] payload = message.payload();
+            int frameStart = view.position();
+            view.putLong(0L);
+            writeMessageId(view, message.header().id(), idGenerator);
+            view.putInt(index);
+            view.putInt(message.header().originTimestamp().intValue() - originLowBits);
+            view.putInt(headersLength);
+            view.putInt(payload.length);
+            view.putLong(0L);
+            view.put(payload);
+            if (headersLength != 0) {
+                view.put(msgHeaders);
+            }
+            int hashStart = frameStart + Long.BYTES;
+            int hashLength = view.position() - hashStart;
+            long checksum = hasArray
+                    ? XXH3_64.hashBytesToLong(array, arrayDelta + hashStart, hashLength)
+                    : XXH3_64.hashBytesToLong(view, hashStart, hashLength, LITTLE_ENDIAN_BYTE_BUFFER);
+            view.putLong(frameStart, checksum);
+            batchChecksum.putLong(checksum);
+        }
+        view.putLong(viewBase + 24, batchOriginTimestamp);
+        view.putLong(viewBase + 32, batchLength);
+        view.putLong(viewBase + 40, batchChecksum.getAsLong());
+        view.putInt(viewBase + 48, messages.length);
     }
 
     /**
      * The frame checksum covers the id, so a zero id is minted client-side before encoding
      * rather than assigned by the server.
      */
-    private static byte[] encodedMessageId(MessageId id) {
-        if (id.toBigInteger().signum() == 0) {
-            return MessageIdGenerator.mint();
+    private static void writeMessageId(ByteBuf out, MessageId id, MessageIdGenerator idGenerator) {
+        if (id == DEFAULT_MESSAGE_ID) {
+            idGenerator.writeNext(out);
+            return;
         }
-        return readAllBytes(id.toBytes());
+        if (id instanceof DecodedMessageId decoded) {
+            if (decoded.isZero()) {
+                idGenerator.writeNext(out);
+            } else {
+                decoded.writeTo(out);
+            }
+            return;
+        }
+        if (id.toBigInteger().signum() == 0) {
+            idGenerator.writeNext(out);
+            return;
+        }
+        ByteBuf bytes = id.toBytes();
+        try {
+            if (bytes.readableBytes() != 16) {
+                throw new IggyInvalidArgumentException("Message id must have 16 bytes");
+            }
+            out.writeBytes(bytes);
+        } finally {
+            bytes.release();
+        }
+    }
+
+    private static void writeMessageId(ByteBuffer out, MessageId id, MessageIdGenerator idGenerator) {
+        if (id == DEFAULT_MESSAGE_ID) {
+            idGenerator.writeNext(out);
+            return;
+        }
+        if (id instanceof DecodedMessageId decoded) {
+            if (decoded.isZero()) {
+                idGenerator.writeNext(out);
+            } else {
+                decoded.writeTo(out);
+            }
+            return;
+        }
+        if (id.toBigInteger().signum() == 0) {
+            idGenerator.writeNext(out);
+            return;
+        }
+        ByteBuf bytes = id.toBytes();
+        try {
+            if (bytes.readableBytes() != 16) {
+                throw new IggyInvalidArgumentException("Message id must have 16 bytes");
+            }
+            int readerIndex = bytes.readerIndex();
+            out.putLong(bytes.getLongLE(readerIndex));
+            out.putLong(bytes.getLongLE(readerIndex + Long.BYTES));
+        } finally {
+            bytes.release();
+        }
+    }
+
+    private static void writeMessageId(long address, MessageId id, MessageIdGenerator idGenerator) {
+        if (id == DEFAULT_MESSAGE_ID) {
+            idGenerator.writeNext(address);
+            return;
+        }
+        if (id instanceof DecodedMessageId decoded) {
+            if (decoded.isZero()) {
+                idGenerator.writeNext(address);
+            } else {
+                PlatformDependent.putLong(address, decoded.low());
+                PlatformDependent.putLong(address + Long.BYTES, decoded.high());
+            }
+            return;
+        }
+        if (id.toBigInteger().signum() == 0) {
+            idGenerator.writeNext(address);
+            return;
+        }
+        ByteBuf bytes = id.toBytes();
+        try {
+            if (bytes.readableBytes() != 16) {
+                throw new IggyInvalidArgumentException("Message id must have 16 bytes");
+            }
+            int readerIndex = bytes.readerIndex();
+            PlatformDependent.putLong(address, bytes.getLongLE(readerIndex));
+            PlatformDependent.putLong(address + Long.BYTES, bytes.getLongLE(readerIndex + Long.BYTES));
+        } finally {
+            bytes.release();
+        }
     }
 
     private static long xxHash3(ByteBuf buffer, int index, int length) {
         if (buffer.hasArray()) {
-            return Hashing.xxh3_64().hashBytesToLong(buffer.array(), buffer.arrayOffset() + index, length);
+            return XXH3_64.hashBytesToLong(buffer.array(), buffer.arrayOffset() + index, length);
         }
-        var bytes = new byte[length];
-        buffer.getBytes(index, bytes);
-        return Hashing.xxh3_64().hashBytesToLong(bytes);
-    }
-
-    /**
-     * Encoded user headers, or an empty array when there are none.
-     *
-     * <p>Returns before a buffer exists for the empty case. {@link #toBytes(Map)} answers that case
-     * with the shared {@link Unpooled#EMPTY_BUFFER}, which {@link #readAllBytes(ByteBuf)} would then
-     * release. That release happens to be a no-op on the singleton, which is the only reason the
-     * previous shape was safe.
-     */
-    private static byte[] encodedUserHeaders(Map<HeaderKey, HeaderValue> userHeaders) {
-        if (userHeaders == null || userHeaders.isEmpty()) {
-            return EMPTY_USER_HEADERS;
-        }
-        return readAllBytes(toBytes(userHeaders));
+        var view = buffer.nioBuffer(index, length);
+        return XXH3_64.hashBytesToLong(view, view.position(), length, ByteAccess.forByteBuffer(view.order()));
     }
 
     /**
@@ -679,17 +941,5 @@ public final class BytesSerializer {
      * The batch-header values a set of messages implies. Measured before a byte is written so an
      * input the wire cannot carry is refused with the output buffer untouched.
      */
-    private record BatchExtent(BigInteger originTimestamp, long length) {}
-
-    /**
-     * One message as it enters the batch encoder: the id already encoded to its 16 wire bytes
-     * and the user headers already encoded to their opaque bytes.
-     */
-    record RawMessage(byte[] id, BigInteger originTimestamp, byte[] payload, byte[] userHeaders) {
-        RawMessage {
-            if (id.length != 16) {
-                throw new IggyInvalidArgumentException("Message id must have 16 bytes");
-            }
-        }
-    }
+    private record BatchExtent(long originTimestamp, long length) {}
 }

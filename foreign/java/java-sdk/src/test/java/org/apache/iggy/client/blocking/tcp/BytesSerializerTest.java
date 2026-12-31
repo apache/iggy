@@ -40,6 +40,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -523,6 +524,30 @@ class BytesSerializerTest {
             // then
             assertThat(result.readByte()).isEqualTo((byte) 0); // not present flag
             assertThat(result.readIntLE()).isEqualTo(0); // zero value
+        }
+
+        @ParameterizedTest
+        @ValueSource(longs = {-1L, 4294967296L})
+        void shouldRejectOptionalOutsideU32Range(long value) {
+            // given
+            Optional<Long> optional = Optional.of(value);
+
+            // when / then
+            assertThatThrownBy(() -> BytesSerializer.toBytes(optional))
+                    .isInstanceOf(IggyInvalidArgumentException.class);
+        }
+
+        @Test
+        void shouldSerializeLargestU32Optional() {
+            // given
+            Optional<Long> optional = Optional.of(4294967295L);
+
+            // when
+            ByteBuf result = BytesSerializer.toBytes(optional);
+
+            // then
+            assertThat(result.readByte()).isEqualTo((byte) 1);
+            assertThat(result.readUnsignedIntLE()).isEqualTo(4294967295L);
         }
     }
 

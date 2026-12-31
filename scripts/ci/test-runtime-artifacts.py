@@ -447,7 +447,8 @@ class RuntimeSelection(unittest.TestCase):
     def test_nextest_config_change_runs_miri(self):
         outputs = self.select([".config/nextest.toml"])
         plan = json.loads(outputs["rust_plan"])
-        self.assertIn("miri", [entry["task"] for entry in plan["checks"]])
+        miri = [entry for entry in plan["checks"] if entry["task"] == "miri"]
+        self.assertEqual([(entry["partition"], entry["partitions"]) for entry in miri], [(1, 2), (2, 2)])
 
     def test_runtime_restore_change_exercises_real_consumers(self):
         outputs = self.select(["scripts/ci/restore-runtime.sh"])
@@ -470,7 +471,14 @@ class RuntimeSelection(unittest.TestCase):
         self.assertEqual([entry["task"] for entry in runtime_plan["checks"]], ["test-storage-compat"])
         plan = json.loads(outputs["rust_plan"])
         self.assertFalse({"test", "test-storage-compat"} & {entry["task"] for entry in plan["checks"]})
-        self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+        self.assert_scaling_partitions(plan)
+
+    def assert_scaling_partitions(self, plan):
+        self.assertEqual(
+            [entry for entry in plan["checks"] if entry["task"] == "test-scaling-compat"],
+            [{"component": "rust-scaling-compat", "task": "test-scaling-compat", "partition": part}
+             for part in ("storage", "upgrade")],
+        )
 
     def test_scaling_compatibility_inputs_select_the_check(self):
         for path in (
@@ -480,16 +488,70 @@ class RuntimeSelection(unittest.TestCase):
             "core/integration/tests/server/raw_tcp.rs",
             "core/sdk/src/session_owner.rs",
             "core/object_store/src/lib.rs",
+            "core/upgrade/src/catalog.rs",
+            "core/integration/tests/cluster/release_chain.rs",
+            "core/integration/tests/cluster/release_chain/ledger.rs",
         ):
             with self.subTest(path=path):
                 plan = json.loads(self.select([path])["rust_plan"])
-                self.assertIn({"component": "rust-scaling-compat", "task": "test-scaling-compat"}, plan["checks"])
+                self.assert_scaling_partitions(plan)
+
+    def test_upgrade_tool_change_selects_rust_tests_and_lint_without_the_storage_check(self):
+        identity_plan = json.loads(self.select(["core/upgrade/tests/build_identity.rs"])["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in identity_plan["checks"]])
+        outputs = self.select(["core/upgrade/src/lib.rs"])
+        self.assertEqual(outputs["runtime"], "true")
+        runtime_plan = json.loads(outputs["rust_runtime_plan"])
+        self.assertTrue(runtime_plan["tests"])
+        self.assertEqual(runtime_plan["checks"], [])
+        tasks = {entry["task"] for entry in json.loads(outputs["rust_plan"])["checks"]}
+        self.assertLessEqual({"check", "fmt", "clippy", "sort", "doctest", "machete"}, tasks)
+
+    def test_simulator_change_selects_rust_tests_without_scaling_compatibility(self):
+        outputs = self.select(["core/simulator/src/lib.rs"])
+        self.assertTrue(json.loads(outputs["rust_runtime_plan"])["tests"])
+        plan = json.loads(outputs["rust_plan"])
+        self.assertNotIn("test-scaling-compat", [entry["task"] for entry in plan["checks"]])
 
     def test_swift_only_change_builds_server_for_e2e(self):
         self.assertEqual(self.select(["foreign/swift/Sources/Iggy/IggyClient.swift"])["runtime"], "true")
 
     def test_unrelated_documentation_does_not_build_server(self):
         self.assertEqual(self.select(["docs/unrelated.md"])["runtime"], "false")
+
+    def test_helm_task_count_includes_chart_validation_release_and_smoke(self):
+        result, outputs = self.detect(["helm/charts/iggy/values.yaml"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(", 3 tasks to run", result.stdout)
+        self.assertIn(("helm-release", "validate"), self.tasks(outputs["other_matrix"]))
+
+    def test_helm_release_inputs_validate_without_smoke(self):
+        for path in (
+            "scripts/ci/package-helm.py",
+            "scripts/ci/test-helm-release.py",
+            "scripts/prepare-helm-release.py",
+            ".github/workflows/helm.yml",
+            ".github/workflows/publish.yml",
+            "core/server/Cargo.toml",
+            "core/web_ui/Cargo.toml",
+            "gateways/kafka/Cargo.toml",
+            "helm/README.md",
+        ):
+            with self.subTest(path=path):
+                outputs = self.select([path])
+                self.assertIn(("helm-release", "validate"), self.tasks(outputs["other_matrix"]))
+                self.assertNotIn(("helm", "smoke"), self.tasks(outputs["helm_smoke_matrix"]))
+
+    def test_helm_smoke_reuses_runtime_only_when_another_task_builds_it(self):
+        for extra in ([], ["core/server/src/main.rs"]):
+            with self.subTest(extra=extra):
+                outputs = self.select(["helm/charts/iggy/values.yaml", *extra])
+                self.assertEqual(outputs["runtime"], "true" if extra else "false")
+                (smoke,) = json.loads(outputs["helm_smoke_matrix"])["include"]
+                self.assertEqual(smoke, {"component": "helm", "task": "smoke", "prebuilt": bool(extra)})
+                other = self.tasks(outputs["other_matrix"])
+                self.assertIn(("helm", "validate"), other)
+                self.assertNotIn(("helm", "smoke"), other)
 
     def test_stack_middle_layer_runs_rust_lint_only(self):
         files = ["core/server/src/main.rs", "foreign/python/src/lib.rs", "helm/values.yaml"]
@@ -550,6 +612,129 @@ class RuntimeSelection(unittest.TestCase):
         result, outputs = self.detect(["docs/unrelated.md"], pull_request=pull_request)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(outputs, {})
+
+
+class RunnerSelection(unittest.TestCase):
+    def select(self, workflow, job="run", *, component="", task="", event="pull_request",
+               repository="apache/iggy", head_repository="apache/iggy", opt_out=False,
+               save_cache=False, partition=""):
+        document = yaml.safe_load((REPO_ROOT / f".github/workflows/{workflow}.yml").read_text())
+        expression = document["jobs"][job]["runs-on"]
+        if not isinstance(expression, str) or not expression.startswith("${{"):
+            return expression
+        context = {
+            "github": {
+                "repository": repository,
+                "event_name": event,
+                "event": {"pull_request": {"head": {"repo": {"full_name": head_repository}}}}
+                if event == "pull_request" else {},
+            },
+            "vars": {"ASF_INFRA_RUNNER": "false" if opt_out else ""},
+            "inputs": {"task": task, "save-cache": save_cache},
+            "matrix": {"component": component, "task": task, "partition": partition},
+        }
+        # These selectors use only boolean operators and the functions below.
+        script = """
+            const vm = require('node:vm');
+            const context = JSON.parse(process.argv[2]);
+            context.fromJSON = JSON.parse;
+            context.contains = (values, value) => values.includes(value);
+            context.format = (pattern, component, task) =>
+                pattern.replace('{0}', component).replace('{1}', task);
+            const expression = process.argv[1].slice(3, -2)
+                .replaceAll('inputs.save-cache', 'inputs["save-cache"]');
+            process.stdout.write(JSON.stringify(vm.runInNewContext(expression, context)));
+        """
+        result = run("node", "-e", script, expression, json.dumps(context))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_fixed_port_suites_use_separate_hosts(self):
+        for partition in ("storage", "upgrade"):
+            with self.subTest(partition=partition):
+                self.assertEqual(self.select("_rust", "checks", task="test-scaling-compat",
+                                             partition=partition), "ubuntu-26.04")
+        for component, task in [
+            ("sdk-python", "test"), ("sdk-java", "test"), ("sdk-cpp", "test"),
+            ("sdk-go", "e2e"), ("sdk-node", "e2e"),
+            ("sdk-csharp", "e2e-net8.0"), ("sdk-csharp", "e2e-net10.0"),
+        ]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+        for workflow in ("_test_conformance", "_test_examples"):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(self.select(workflow), "ubuntu-26.04")
+
+    def test_shared_sysroot_and_missing_toolchains_stay_hosted(self):
+        self.assertEqual(self.select("_rust", "checks", task="miri"), "ubuntu-26.04")
+        for component, task in [
+            ("sdk-cpp", "build"), ("sdk-php", "lint"), ("sdk-swift", "lint"),
+        ]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+
+    def test_rust_artifacts_and_shards_use_the_same_hosted_image(self):
+        image = self.select("_rust_tests", "tests")
+        self.assertEqual(image, "ubuntu-26.04")
+        for task in ("test-build", "runtime"):
+            for save_cache in (False, True):
+                with self.subTest(task=task, save_cache=save_cache):
+                    self.assertEqual(self.select("_build_ci_artifacts", "build", task=task,
+                                                 save_cache=save_cache), image)
+        self.assertEqual(self.select("_rust", "checks", task="test-storage-compat"), image)
+        self.assertEqual(self.select("_test_conformance", "conformance-matrix"), image)
+
+    def test_helm_tools_and_smoke_cluster_stay_hosted(self):
+        for component, task in [("helm", "smoke"), ("helm", "validate"), ("helm-release", "validate")]:
+            with self.subTest(component=component, task=task):
+                self.assertEqual(self.select("_test", component=component, task=task), "ubuntu-26.04")
+
+    def test_forks_and_opt_out_never_select_infra(self):
+        for workflow, job, component, task, expected in [
+            ("_common", "license-headers", "", "", "ubuntu-slim"),
+            ("_common", "typos", "", "", "ubuntu-slim"),
+            ("_test_docs", "build", "", "", "ubuntu-26.04"),
+            ("_rust", "checks", "rust", "clippy", "ubuntu-26.04"),
+            ("_test", "run", "sdk-go", "lint", "ubuntu-26.04"),
+        ]:
+            for options in [
+                {"head_repository": "contributor/iggy"},
+                {"repository": "contributor/iggy", "head_repository": "contributor/iggy"},
+                {"opt_out": True}, {"opt_out": True, "event": "workflow_dispatch"},
+            ]:
+                with self.subTest(workflow=workflow, job=job, options=options):
+                    self.assertEqual(self.select(workflow, job, component=component, task=task,
+                                                 **options), expected)
+
+    def test_supported_jobs_still_use_infra(self):
+        for task in ("clippy", "deny", "verify-publish"):
+            with self.subTest(task=task):
+                self.assertEqual(self.select("_rust", "checks", task=task),
+                                 ["self-hosted", "asf-infra-public-runner"])
+        for component in ("sdk-go", "sdk-node", "sdk-java", "sdk-csharp", "sdk-cpp"):
+            with self.subTest(component=component):
+                self.assertEqual(self.select("_test", component=component, task="lint"),
+                                 ["self-hosted", "asf-infra-public-runner"])
+        for workflow, job in [("_common", "license-headers"), ("_common", "typos"), ("_test_docs", "build")]:
+            with self.subTest(workflow=workflow, job=job):
+                self.assertEqual(self.select(workflow, job),
+                                 ["self-hosted", "asf-infra-public-runner"])
+
+    def test_native_build_targets_keep_their_hosts(self):
+        for task, expected in [
+            ("build-aarch64-gnu", "ubuntu-26.04-arm"),
+            ("build-aarch64-musl", "ubuntu-26.04-arm"),
+            ("build-macos-aarch64", "macos-15"),
+            ("clippy-macos-aarch64", "macos-15"),
+            ("build-windows-sdk", "windows-latest"),
+        ]:
+            with self.subTest(task=task):
+                self.assertEqual(self.select("_rust", "checks", task=task), expected)
+        self.assertEqual(self.select("_test", component="sdk-swift", task="build-macos"), "macos-15")
+
+    def test_new_matrix_entries_default_to_hosted_runners(self):
+        self.assertEqual(self.select("_test", component="sdk-go", task="new-task"), "ubuntu-26.04")
+        self.assertEqual(self.select("_rust", "checks", task="new-task"), "ubuntu-26.04")
 
 
 class RuntimeConsumers(unittest.TestCase):
@@ -739,9 +924,11 @@ class PublishSelection(unittest.TestCase):
         self.git("commit", "--allow-empty", "-m", "Release candidate B")
         self.git("remote", "add", "origin", str(self.remote))
         self.git("push", "origin", "HEAD:refs/heads/master")
+        self.config = yaml.safe_load((REPO_ROOT / ".github/config/publish.yml").read_text())["components"]
         self.tags = {
             "rust-common": "common-0.9.0-edge.1",
             "rust-binary-protocol": "binary-protocol-0.9.0-edge.1",
+            "rust-ipc": "ipc-0.9.0-edge.1",
             "rust-sdk": "iggy-0.9.0-edge.1",
             "rust-cli": "cli-0.9.0-edge.1",
             "sdk-python": "python-sdk-0.9.0rc1",
@@ -773,11 +960,11 @@ class PublishSelection(unittest.TestCase):
         (self.checkout / "scripts/extract-version.sh").write_text(
             'case "$1:$2" in\n' + "\n".join(extractor) + "\n*) exit 1 ;;\nesac\n")
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/publish.yml").read_text())
-        config = yaml.safe_load((REPO_ROOT / ".github/config/publish.yml").read_text())["components"]
         step = next(step for step in workflow["jobs"]["plan"]["steps"] if step.get("id") == "mk")
         script = step["with"]["script"]
         values = {
-            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(config).encode()).decode(),
+            "steps.cfg.outputs.components_b64": base64.b64encode(json.dumps(self.config).encode()).decode(),
+            "inputs.use_latest_ci": "false",
             "inputs.publish_crates": ",".join(key for key in self.tags if key.startswith("rust-")),
             "inputs.publish_dockerhub": docker,
             "inputs.publish_other": ",".join(key.removeprefix("sdk-") for key in self.tags if key.startswith("sdk-")),
@@ -815,7 +1002,7 @@ const console = { log() {} };
     def test_partial_release_keeps_only_unreleased_crates_and_sdks(self):
         self.release("rust-sdk", "sdk-python")
         outputs = self.outputs()
-        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-cli"})
+        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-ipc", "rust-cli"})
         self.assertEqual({target["key"] for target in json.loads(outputs["targets"])["include"]},
                          (set(self.tags) - {"rust-sdk", "sdk-python"}) | {"rust-server"})
 
@@ -849,6 +1036,22 @@ const console = { log() {} };
         result = self.plan()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not appear to be a git repository", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_missing_php_config_rejects_the_entire_publish_plan(self):
+        self.tags = {"sdk-go": self.tags["sdk-go"], "sdk-php": "php-sdk-1.2.3"}
+        del self.config["sdk-php"]
+        result = self.plan(automatic=False, docker="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sdk-php release definition", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_php_requires_a_manual_release_without_the_edge_docker_tag(self):
+        self.tags = {"sdk-php": "php-sdk-1.2.3"}
+        self.assertEqual(self.outputs(automatic=False, docker="")["has_php"], "true")
+        result = self.plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("create_edge_docker_tag=false", result.stderr)
         self.assertEqual(result.stdout, "")
 
 
@@ -958,10 +1161,10 @@ else:
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
         script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
         cases = [
-            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
-            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
-            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
-            (["rust"], ["rust-bdd"], ["rust"]),
+            (["rust", "node"], [], ["rust", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "node-e2e"]),
+            (["rust"], ["rust"], ["kafka"]),
+            (["rust"], ["node"], ["rust"]),
             (["node", "java"], ["node", "node-e2e", "java"], []),
         ]
         for gates, uploaded, expected in cases:
@@ -1011,12 +1214,12 @@ else:
         report = self.root / "codecov.json"
         report.write_text("coverage")
         bundle = self.root / "bundle"
-        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust-bdd", "1", "true",
+        result = run("bash", str(REPLAY), "bundle", str(bundle), "rust", "1", "true",
                      f"{report},{self.root / 'missing.lcov'}", env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("missing.lcov is missing", result.stdout)
         self.assertEqual((bundle / "manifest").read_text(),
-                         f"flag=rust-bdd\ntree={self.tree}\nparts=1\ncomplete=false\n")
+                         f"flag=rust\ntree={self.tree}\nparts=1\ncomplete=false\n")
         self.assertEqual((bundle / "1/codecov.json").read_text(), "coverage")
 
     def test_untrusted_bundles_are_neither_evaluated_nor_followed(self):

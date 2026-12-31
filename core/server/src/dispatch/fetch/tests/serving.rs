@@ -65,6 +65,7 @@ async fn given_refused_reads_when_serving_should_answer_error_sections_beside_th
         4,
         PartitionReadReply::Poll {
             context: fixture.context(4),
+            empty_permit: None,
             fragments: whole(&record),
             current_offset: CURRENT_OFFSET,
             encryptor: None,
@@ -224,6 +225,7 @@ async fn given_records_split_across_fragments_when_serving_should_answer_them_wh
         .remove(&0)
         .expect("the ready target is read")
         .answer(PartitionReadReply::Poll {
+            empty_permit: None,
             context: PartitionContext {
                 metadata_op: 0,
                 ..fixture.context(0)
@@ -484,6 +486,7 @@ async fn given_an_encrypted_partition_when_serving_should_answer_plaintext_and_a
         let partition = u32::try_from(partition_id).expect("the partition id fits u32");
         read.answer(PartitionReadReply::Poll {
             context: fixture.context(partition),
+            empty_permit: None,
             fragments,
             current_offset: CURRENT_OFFSET,
             encryptor: Some(Arc::clone(&encryptor)),
@@ -607,4 +610,53 @@ fn error_header(partition_id: u32, error: &IggyError) -> FetchMessagesSectionHea
         next_offset: 0,
         records_len: 0,
     }
+}
+
+#[test]
+fn given_expired_freshness_on_committing_fetch_when_sections_are_uncertain_should_preserve_uncertainty()
+ {
+    let committed = (
+        FetchMessagesSectionHeader {
+            partition_id: 0,
+            status: STATUS_OK,
+            current_offset: 0,
+            messages_count: 1,
+            context: PartitionContext::default(),
+            next_offset: 1,
+            records_len: 0,
+        },
+        ResponseFragments::new(),
+    );
+    let uncertain = error_section(1, &IggyError::ShardCommunicationError);
+    let empty = (
+        FetchMessagesSectionHeader {
+            partition_id: 2,
+            status: STATUS_OK,
+            current_offset: 0,
+            messages_count: 0,
+            context: PartitionContext::default(),
+            next_offset: 0,
+            records_len: 0,
+        },
+        ResponseFragments::new(),
+    );
+
+    let mixed = served_sections(
+        vec![committed, uncertain.clone(), empty],
+        Err(IggyError::TransientNotAccepted),
+        true,
+    )
+    .expect("committed section keeps the fetch reply");
+    assert_eq!(mixed[0].0.status, STATUS_OK);
+    assert_eq!(
+        mixed[1].0.status,
+        IggyError::ShardCommunicationError.as_code()
+    );
+    assert_eq!(mixed[2].0.status, IggyError::TransientNotAccepted.as_code());
+
+    assert_eq!(
+        served_sections(vec![uncertain], Err(IggyError::TransientNotAccepted), true).err(),
+        Some(IggyError::TransientNotCommitted),
+        "whole-fetch freshness failure after uncertain auto-commit must return TransientNotCommitted"
+    );
 }

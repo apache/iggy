@@ -17,15 +17,16 @@
 
 //! Producer ids for `InitProducerId`.
 //!
-//! Iggy builds a producer id from the session number of the client that asks, so no two clients
-//! of the cluster get the same id, also across gateways and restarts. The ids come from a client
-//! of their own: one session hands out 2^20 ids, and a new sign-in starts a new range without
-//! touching the other clients.
+//! The Iggy SDK draws a random nonzero 63-bit producer id locally, independent of the cluster-local
+//! session number, so producer ids stay distinct across gateways, restarts and cluster migrations
+//! without a server round trip. The ids come from a dedicated authenticated id client.
 //!
 //! A Kafka producer gets the Iggy id with a mark: bit 46 set, and the bits from 46 up one place
-//! higher. Older gateways gave ids with a clock in milliseconds in the low 47 bits, which keeps bit
-//! 46 clear until the year 4199. Produce passes only a marked id to Iggy, so producers that older
-//! gateways gave the same id never share one producer in Iggy.
+//! higher. The gateway retries draws at or above 2^62 (up to [`MAX_MARKED_ID_DRAWS`]) so the mark
+//! bit fits in a positive signed 64-bit Kafka id. Older gateways gave ids with a clock in
+//! milliseconds in the low 47 bits, which keeps bit 46 clear until the year 4199. Produce passes
+//! only a marked id to Iggy, so producers that older gateways gave the same id never share one
+//! producer in Iggy.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -42,6 +43,8 @@ const ISSUED_IDS_KEPT: usize = 65_536;
 /// The bit that marks a Kafka producer id built from an Iggy id.
 const IGGY_ID_MARK: u32 = 46;
 const BELOW_MARK: u64 = (1 << IGGY_ID_MARK) - 1;
+/// Maximum random SDK draws to find one fitting below 2^62 for the Kafka mark bit.
+const MAX_MARKED_ID_DRAWS: usize = 64;
 
 /// The Kafka producer id for `iggy_id`. `None` from 2^62 on, where the mark leaves no room.
 #[must_use]
@@ -69,16 +72,21 @@ impl IggyBridge {
     /// [`BridgeError::Iggy`] if the id client cannot connect or sign in, or Iggy refuses the id.
     pub async fn next_producer_id(&self) -> Result<i64, BridgeError> {
         let mut renewed = false;
+        let mut draws = 0usize;
         loop {
             let client = self.id_client.connected(&self.config).await?;
             match client.next_producer_id().await {
                 Ok(id) => {
-                    let id = kafka_producer_id(id)
-                        .ok_or(BridgeError::Iggy(IggyError::ProducerIdsExhausted))?;
-                    self.issued_producer_ids.remember(id);
-                    return Ok(id);
+                    if let Some(id) = kafka_producer_id(id) {
+                        self.issued_producer_ids.remember(id);
+                        return Ok(id);
+                    }
+                    draws += 1;
+                    if draws >= MAX_MARKED_ID_DRAWS {
+                        return Err(BridgeError::Iggy(IggyError::ProducerIdsExhausted));
+                    }
                 }
-                // The session handed out its whole range. A new session starts a new one.
+                // Retry once after renewing the id client if random draws could not yield a usable id.
                 Err(IggyError::ProducerIdsExhausted) if !renewed => {
                     renewed = true;
                     self.id_client.close().await?;

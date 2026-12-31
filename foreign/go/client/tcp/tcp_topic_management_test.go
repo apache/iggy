@@ -144,13 +144,16 @@ func TestGetTopics_DecodesTheRoster(t *testing.T) {
 	assert.Equal(t, uint32(5), topics[1].PartitionsCount)
 }
 
-func TestGetTopic_ReportsAMissingTopicAsATypedError(t *testing.T) {
+// The server answers a missing topic with an empty reply, and the Rust SDK
+// returns None for it.
+func TestGetTopic_ReturnsNoTopicAndNoErrorForAMissingTopic(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	serve(serverConn, func(_ int, _ request) []byte {
 		return replyFrame(vsr.OperationNonReplicated, nil)
 	})
 
-	_, err := client.GetTopic(context.Background(),
+	topic, err := client.GetTopic(context.Background(),
 		numericIdentifier(t, 1), numericIdentifier(t, 2))
-	assert.ErrorIs(t, err, ierror.ErrTopicIdNotFound)
+	require.NoError(t, err)
+	assert.Nil(t, topic)
 }

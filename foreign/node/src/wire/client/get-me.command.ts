@@ -16,7 +16,7 @@
 // under the License.
 
 import type { CommandResponse } from '../../client/client.type.js';
-import { deserializeClient, type Client } from './client.utils.js';
+import { deserializeClientDetails, type ClientDetails } from './client.utils.js';
 import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 
@@ -25,8 +25,8 @@ export const GET_ME = {
 
   serialize: () => Buffer.alloc(0),
 
-  deserialize: (r: CommandResponse) => deserializeClient(r.data).data
+  deserialize: (r: CommandResponse) => deserializeClientDetails(r.data).data
 };
 
 
-export const getMe = wrapCommand<void, Client>(GET_ME);
+export const getMe = wrapCommand<void, ClientDetails>(GET_ME);

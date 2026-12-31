@@ -99,7 +99,7 @@ func TestPendingRegistryBlocksOnlyItsLaneAndPinsQueuedBytesAfterAbandon(t *testi
 	require.NoError(t, ticket.reserve(context.Background(), vsr.HeaderSize))
 	data := make([]byte, vsr.HeaderSize)
 	binary.LittleEndian.PutUint64(data[frameOffsetRequest:], uint64(1)<<63)
-	operation := ticket.freeze(command.SendMessagesCode, nil, data)
+	operation := ticket.freeze(command.SendMessagesCode, nil, newOperationFrame(data, nil))
 	writer := operation.frame.acquire()
 	ticket.finish(true)
 	_, err = registry.enter(context.Background(), operation.key)
@@ -124,7 +124,7 @@ func TestPendingRegistryAbandonKeepsTheLaneOfARunningReplayUntilItFinishes(t *te
 	require.NoError(t, ticket.reserve(context.Background(), vsr.HeaderSize))
 	data := make([]byte, vsr.HeaderSize)
 	binary.LittleEndian.PutUint64(data[frameOffsetRequest:], uint64(1)<<63)
-	operation := ticket.freeze(command.SendMessagesCode, nil, data)
+	operation := ticket.freeze(command.SendMessagesCode, nil, newOperationFrame(data, nil))
 	ticket.finish(true)
 	replay, err := registry.resume(context.Background(), operation.id)
 	require.NoError(t, err)
@@ -151,7 +151,7 @@ func TestPendingRegistryReplayOfAnOffsetWriteHoldsItsProgressLane(t *testing.T) 
 	require.NoError(t, ticket.reserve(context.Background(), vsr.HeaderSize))
 	data := make([]byte, vsr.HeaderSize)
 	binary.LittleEndian.PutUint64(data[frameOffsetRequest:], uint64(1)<<63)
-	operation := ticket.freeze(command.StoreOffsetCode, nil, data)
+	operation := ticket.freeze(command.StoreOffsetCode, nil, newOperationFrame(data, nil))
 	ticket.finish(true)
 	_, err = registry.enter(context.Background(), key.progressLane())
 	var blocked ierror.LaneBlocked
@@ -179,7 +179,7 @@ func TestPendingRegistryResetKeepsPhysicalBytesUntilOldWriterFinishes(t *testing
 	ticket, err := registry.enter(context.Background(), laneKey{})
 	require.NoError(t, err)
 	require.NoError(t, ticket.reserve(context.Background(), vsr.HeaderSize))
-	operation := ticket.freeze(command.CreateStreamCode, nil, make([]byte, vsr.HeaderSize))
+	operation := ticket.freeze(command.CreateStreamCode, nil, newOperationFrame(make([]byte, vsr.HeaderSize), nil))
 	writer := operation.frame.acquire()
 	registry.reset()
 	ticket.finish(false)
@@ -337,7 +337,7 @@ func TestPendingRegistryEveryBudgetReleaseGrantsAWaitingReservation(t *testing.T
 				free = holder.releaseOperation
 			case "pinned_frame":
 				require.NoError(t, holder.reserve(context.Background(), vsr.HeaderSize))
-				operation := holder.freeze(command.SendMessagesCode, nil, make([]byte, vsr.HeaderSize))
+				operation := holder.freeze(command.SendMessagesCode, nil, newOperationFrame(make([]byte, vsr.HeaderSize), nil))
 				writer := operation.frame.acquire()
 				holder.finish(false)
 				free = writer.release
@@ -446,7 +446,7 @@ func enterLane(t *testing.T, registry *operationRegistry, partition uint32) *lan
 func retainOperation(t *testing.T, ticket *laneTicket) *pendingOperation {
 	t.Helper()
 	require.NoError(t, ticket.reserve(context.Background(), vsr.HeaderSize))
-	operation := ticket.freeze(command.SendMessagesCode, nil, make([]byte, vsr.HeaderSize))
+	operation := ticket.freeze(command.SendMessagesCode, nil, newOperationFrame(make([]byte, vsr.HeaderSize), nil))
 	ticket.finish(true)
 	return operation
 }

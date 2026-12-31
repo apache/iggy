@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::http::http_client::HttpClient;
-use crate::http::http_transport::HttpTransport;
+use crate::http::http_client::{HttpClient, json_body, refusal_retry_deadline};
 use crate::http::path::encode_segment;
 use crate::prelude::{
     Consumer, ConsumerKind, Identifier, IggyError, IggyMessage, PartitionContext, Partitioning,
@@ -31,6 +30,9 @@ use iggy_common::PartitioningKind;
 use iggy_common::PollOptions;
 use iggy_common::SendMessagesConfirmations;
 use iggy_common::Sizeable;
+use iggy_common::binary_deadline_in_force;
+use reqwest::{Method, StatusCode};
+use tokio::time::{Instant, timeout_at};
 
 #[async_trait]
 impl MessageClient for HttpClient {
@@ -108,7 +110,7 @@ impl MessageClient for HttpClient {
         let response = self
             .post_messages(stream_id, topic_id, partitioning, messages)
             .await?;
-        decode_send_response(response).await
+        Ok(decode_send_response(response).await)
     }
 }
 
@@ -118,7 +120,7 @@ impl HttpClient {
     /// committed write into a retryable failure.
     ///
     /// # Errors
-    /// Returns a request or confirmation-decoding error.
+    /// Returns a request error. A committed send with unreadable confirmations succeeds without offsets.
     pub async fn send_messages_with_durability(
         &self,
         stream_id: &Identifier,
@@ -134,13 +136,13 @@ impl HttpClient {
             .get("iggy-durability")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok());
-        Ok((decode_send_response(response).await?, durability))
+        Ok((decode_send_response(response).await, durability))
     }
 
     /// A send to an explicit partition carries the context of the partition it targets, so a
     /// resend after the partition was deleted or recreated is refused with
     /// `HistoryUnavailable` instead of landing in the new partition. On that refusal the send
-    /// reads a fresh context and is sent once more.
+    /// reads a fresh context and is sent once more, under the deadline of the first attempt.
     async fn post_messages(
         &self,
         stream_id: &Identifier,
@@ -165,28 +167,45 @@ impl HttpClient {
             batch: IggyMessagesBatch::from(messages),
             context: None,
         };
+        if let Some(partition_id) = partition_id {
+            command.context = self.send_context(stream_id, topic_id, partition_id).await?;
+        }
+        let deadline = refusal_retry_deadline();
+        let mut body = json_body(&command)?;
         // Without a partition there is no context of this client to refresh.
-        let mut refresh_available = partition_id.is_some();
+        let mut refresh = partition_id;
         loop {
-            if let Some(partition_id) = partition_id {
-                command.context = self.send_context(stream_id, topic_id, partition_id).await?;
-            }
-            match self.post(&path, &command).await {
+            match self
+                .execute_with_json_body(Method::POST, &path, body, deadline)
+                .await
+            {
                 Err(IggyError::HistoryUnavailable) => {
                     self.send_contexts.invalidate_topic(stream_id, topic_id);
-                    if !refresh_available {
+                    let Some(refreshed) = refresh.take() else {
+                        return Err(IggyError::HistoryUnavailable);
+                    };
+                    let context = self.send_context(stream_id, topic_id, refreshed);
+                    command.context = match timeout_at(deadline, context).await {
+                        Ok(context) => context?,
+                        Err(_) => return Err(IggyError::HistoryUnavailable),
+                    };
+                    body = json_body(&command)?;
+                    // A context that another send cached is ready at once, even past the
+                    // deadline, and a large batch can take the rest of the budget to serialize.
+                    if Instant::now() >= deadline {
                         return Err(IggyError::HistoryUnavailable);
                     }
-                    refresh_available = false;
                 }
-                result => return result,
+                Ok(response) if response.status() == StatusCode::CREATED => return Ok(response),
+                Ok(_) => return Err(IggyError::TransientNotCommitted),
+                Err(error) => return Err(error),
             }
         }
     }
 
     /// The topic details are the only HTTP source of a send context. A client allowed to send
     /// but not to read them sends without one, and the server fences the send with the context
-    /// current when the send arrives.
+    /// current when the send arrives. The read ends with the deadline in force, if there is one.
     async fn send_context(
         &self,
         stream_id: &Identifier,
@@ -205,7 +224,15 @@ impl HttpClient {
         {
             return Ok(None);
         }
-        match self.topic_details(stream_id, topic_id).await {
+        let details = self.topic_details(stream_id, topic_id);
+        let details = match binary_deadline_in_force() {
+            // Nothing of the send left yet, so it must not end with an unknown outcome.
+            Some(deadline) => timeout_at(deadline, details)
+                .await
+                .unwrap_or(Err(IggyError::TransientNotAccepted)),
+            None => details.await,
+        };
+        match details {
             Ok(topic) => topic
                 .partitions
                 .iter()
@@ -237,25 +264,15 @@ fn explicit_partition_id(partitioning: &Partitioning) -> Result<Option<u32>, Igg
         .map_err(|_| IggyError::InvalidCommand)
 }
 
-async fn decode_send_response(
-    response: reqwest::Response,
-) -> Result<SendMessagesResponse, IggyError> {
-    let body = response
-        .bytes()
-        .await
-        .map_err(|_| IggyError::InvalidBytesResponse)?;
-    // The legacy server answers a successful send with 201 and no content
-    // at all. That is not JSON, and it must not read as a decode failure on
-    // a write that already committed: no body means the batch landed with
-    // no offsets reported, which is an empty list.
-    if body.is_empty() {
-        return Ok(SendMessagesResponse {
-            confirmations: Vec::new(),
-        });
-    }
-    let confirmations: SendMessagesConfirmations =
-        serde_json::from_slice(&body).map_err(|_| IggyError::InvalidJsonResponse)?;
-    Ok(SendMessagesResponse::from(confirmations))
+async fn decode_send_response(response: reqwest::Response) -> SendMessagesResponse {
+    let deadline = iggy_common::binary_operation_deadline();
+    let Ok(Ok(body)) = timeout_at(deadline, response.bytes()).await else {
+        return crate::clients::producer::no_confirmations();
+    };
+    serde_json::from_slice::<SendMessagesConfirmations>(&body).map_or_else(
+        |_| crate::clients::producer::no_confirmations(),
+        SendMessagesResponse::from,
+    )
 }
 
 fn get_path(stream_id: &str, topic_id: &str) -> String {
@@ -282,8 +299,10 @@ mod tests {
     use bytes::Bytes;
     use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
     use iggy_common::{
-        AutoCommit, Checkpoint, CommitPolicy, MIN_DEFERRED_POLL_MAX_BYTES, PollOptions,
+        AutoCommit, Checkpoint, CommitPolicy, HttpClientConfig, MIN_DEFERRED_POLL_MAX_BYTES,
+        PollOptions,
     };
+    use std::iter;
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
 
@@ -1054,6 +1073,154 @@ mod tests {
         second.unwrap();
     }
 
+    /// The server's 507 refuses a send before it stores it, so the client sends it again.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_send_refused_below_the_free_space_reserve_when_space_returns_should_resend_it()
+    {
+        let retries = HttpClientConfig::default().retries as usize;
+        let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
+        replies.extend(
+            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached))
+                .take(retries + 2),
+        );
+        replies.push(Reply::empty(201));
+        let server = ScriptedServer::start(replies).await;
+        let client = server.client();
+
+        let sent = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            retries + 4,
+            "more resends than the retry count"
+        );
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|request| request.line == SEND_LINE && request.context() == Some(CURRENT))
+        );
+        sent.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_send_refused_below_the_free_space_reserve_when_the_deadline_passes_should_return_4109()
+     {
+        let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
+        replies.extend(
+            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached)).take(60),
+        );
+        let server = ScriptedServer::start(replies).await;
+        let client = server.client();
+
+        let refused = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+        assert_eq!(refused.map(drop), Err(IggyError::FreeSpaceReserveReached));
+        let requests = server.requests();
+        assert!(requests.len() < 60, "the deadline ends the resends");
+        let sends = &requests[1..];
+        let span = sends.last().unwrap().at.checked_sub(sends[0].at).unwrap();
+        // The pauses double up to one second, and none starts past the 30 s budget.
+        assert!(span < Duration::from_secs(30), "{span:?}");
+        assert!(
+            span + Duration::from_secs(1) >= Duration::from_secs(30),
+            "{span:?}"
+        );
+    }
+
+    /// A proxy can answer 507 after the server stored the send, and only the server's whole
+    /// refusal with error 4109 proves that the partition committed nothing. The 201 after the
+    /// 507 would answer a resend, which must not happen.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_507_that_is_not_the_servers_when_sending_should_report_an_unknown_outcome() {
+        let not_the_servers = [
+            (
+                "a proxy's HTML page",
+                Reply::text(
+                    507,
+                    "<html><body><h1>507 Insufficient Storage</h1></body></html>",
+                ),
+            ),
+            ("no body", Reply::empty(507)),
+            // The server renders its error as an object with an `id`.
+            ("an array that holds only 4109", Reply::text(507, "[4109]")),
+            // The server answers 58 with a 503, never with a 507.
+            (
+                "a server error other than 4109",
+                Reply::error(507, &IggyError::TransientNotAccepted),
+            ),
+            (
+                "an id that appears twice",
+                Reply::text(
+                    507,
+                    r#"{"id":57,"id":4109,"code":"free_space_reserve_reached"}"#,
+                ),
+            ),
+            (
+                "a code of another error",
+                Reply::text(507, r#"{"id":4109,"code":"other"}"#),
+            ),
+            (
+                "a body cut after the head",
+                Reply::error(507, &IggyError::FreeSpaceReserveReached).cut(),
+            ),
+            (
+                "a body that stalls after the head",
+                Reply::error(507, &IggyError::FreeSpaceReserveReached).stalled_body(),
+            ),
+            (
+                "a body over the size limit",
+                Reply::text(
+                    507,
+                    &format!(
+                        r#"{{"id":4109,"code":"free_space_reserve_reached","reason":"{}"}}"#,
+                        "x".repeat(4096)
+                    ),
+                ),
+            ),
+        ];
+        for (case, not_the_servers_507) in not_the_servers {
+            let server = ScriptedServer::start(vec![
+                Reply::topic(&[(PARTITION_ID, CURRENT)]),
+                not_the_servers_507,
+                Reply::empty(201),
+            ])
+            .await;
+            let client = server.client();
+
+            let sent = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+            assert_eq!(
+                sent.map(drop),
+                Err(IggyError::TransientNotCommitted),
+                "a send answered with a 507 with {case} must report an unknown outcome"
+            );
+            assert_eq!(
+                lines(&server.requests()),
+                [TOPIC_LINE, SEND_LINE],
+                "a send answered with a 507 with {case} must not be sent again"
+            );
+        }
+    }
+
+    /// Error 4109 proves that the partition committed nothing only with the server's 507, so its
+    /// body under another status keeps the meaning of the status.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_4109_body_under_another_status_when_sending_should_report_the_status() {
+        let server = ScriptedServer::start(vec![
+            Reply::topic(&[(PARTITION_ID, CURRENT)]),
+            Reply::error(401, &IggyError::FreeSpaceReserveReached),
+            Reply::empty(201),
+        ])
+        .await;
+        let client = server.client();
+
+        let sent = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+        assert_eq!(sent.map(drop), Err(IggyError::Unauthenticated));
+        assert_eq!(lines(&server.requests()), [TOPIC_LINE, SEND_LINE]);
+    }
+
     #[tokio::test]
     async fn given_history_unavailable_when_sending_should_refresh_the_context_and_resend_once() {
         let server = ScriptedServer::start(vec![
@@ -1075,6 +1242,61 @@ mod tests {
         assert_eq!(requests[1].context(), Some(CURRENT));
         assert_eq!(requests[3].context(), Some(RECREATED));
         sent.unwrap();
+    }
+
+    /// The resend under a fresh context is part of the same send, so it gets no budget of its own.
+    #[tokio::test(start_paused = true)]
+    async fn given_history_unavailable_between_refusals_below_the_reserve_when_sending_should_keep_one_deadline()
+     {
+        let refusals = |count| {
+            iter::repeat_with(|| Reply::error(507, &IggyError::FreeSpaceReserveReached)).take(count)
+        };
+        let mut replies = vec![Reply::topic(&[(PARTITION_ID, CURRENT)])];
+        replies.extend(refusals(20));
+        replies.push(Reply::error(400, &IggyError::HistoryUnavailable));
+        replies.push(Reply::topic(&[(PARTITION_ID, RECREATED)]));
+        replies.extend(refusals(60));
+        let server = ScriptedServer::start(replies).await;
+        let client = server.client();
+
+        let refused = send(&client, &Partitioning::partition_id(PARTITION_ID)).await;
+
+        assert_eq!(refused.map(drop), Err(IggyError::FreeSpaceReserveReached));
+        let requests = server.requests();
+        let last = requests.last().unwrap();
+        assert_eq!(last.context(), Some(RECREATED));
+        let span = last.at.checked_sub(requests[0].at).unwrap();
+        assert!(span < Duration::from_secs(30), "{span:?}");
+        assert!(
+            span + Duration::from_secs(1) >= Duration::from_secs(30),
+            "{span:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_refresh_that_outlives_the_deadline_when_sending_should_stop_it_and_not_resend()
+    {
+        let server = ScriptedServer::start(vec![
+            Reply::topic(&[(PARTITION_ID, CURRENT)]),
+            Reply::error(400, &IggyError::HistoryUnavailable),
+            Reply::stall(),
+            Reply::empty(201),
+        ])
+        .await;
+        let client = server.client();
+
+        let refused = timeout(
+            Duration::from_secs(31),
+            send(&client, &Partitioning::partition_id(PARTITION_ID)),
+        )
+        .await
+        .expect("the send ends at its 30 s deadline");
+
+        assert_eq!(refused.map(drop), Err(IggyError::HistoryUnavailable));
+        assert_eq!(
+            lines(&server.requests()),
+            [TOPIC_LINE, SEND_LINE, TOPIC_LINE]
+        );
     }
 
     #[tokio::test]
@@ -1212,6 +1434,22 @@ mod tests {
         );
         assert_eq!(requests[4].context(), Some(RECREATED));
         sent.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_created_response_when_confirmations_are_unreadable_should_succeed_without_offsets()
+     {
+        for reply in [
+            Reply::text(201, "invalid"),
+            Reply::empty(201).stalled_body(),
+        ] {
+            let server = ScriptedServer::start(vec![reply]).await;
+            let response = send(&server.client(), &Partitioning::balanced())
+                .await
+                .unwrap();
+            assert_eq!(response.confirmations, []);
+            assert_eq!(server.requests().len(), 1);
+        }
     }
 
     #[tokio::test]

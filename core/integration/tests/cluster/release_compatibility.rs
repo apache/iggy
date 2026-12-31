@@ -59,6 +59,27 @@ impl ServerBuild {
         assert_eq!(actual, expected, "wrong executable for slot {slot}");
     }
 
+    /// Run this build's preflight on a stopped `server` selected for this
+    /// build, after checking that it reads this build's configuration.
+    pub(crate) fn storage_preflight(
+        &self,
+        server: &ServerHandle,
+        slot: usize,
+        overrides: &HashMap<String, String>,
+    ) -> std::process::Output {
+        assert_eq!(
+            server
+                .preflight_envs(overrides)
+                .get("IGGY_CONFIG_PATH")
+                .map(String::as_str),
+            Some(self.config.as_str()),
+            "slot {slot} must preflight with the configuration of its next boot"
+        );
+        server
+            .storage_preflight(Path::new(&self.executable), slot, overrides)
+            .expect("run the storage preflight")
+    }
+
     pub(crate) fn assert_distinct(&self, other: &Self) {
         assert_ne!(
             fs::canonicalize(&self.executable).unwrap(),

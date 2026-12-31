@@ -18,18 +18,22 @@
 //! Shard-0 HTTP/REST listener. This root binds the listener and assembles the
 //! router; the rest is split across submodules: the `state` bridge and axum
 //! `State`, the bearer `extractor`, the `jwt` issuer and its `jwks` resolver,
-//! the route `handlers`, the `reads` gates, the `submit` write paths, `wire`
-//! request mapping, partition-write `admission`, committed-reply `reply`
-//! decoding, the rejection `error` types, and per-credential `session` state.
+//! the route `handlers`, the `node_metrics` route, the `reads` gates, the
+//! `submit` write paths, `wire` request mapping, partition-write `admission`,
+//! committed-reply `reply` decoding, the rejection `error` types, and
+//! per-credential `session` state.
 
 mod admission;
 mod error;
+mod external_auth;
 mod extractor;
 mod forward;
 mod handlers;
 mod jwks;
 mod jwt;
 mod metrics;
+mod node_metrics;
+mod peer;
 mod reads;
 mod relay_proof;
 mod reply;
@@ -62,8 +66,9 @@ use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
 use configs::server::ServerConfig;
 use iggy_common::{
-    ActivateRelease, EvacuateClusterNode, IggyError, MaintainClusterNode, MoveClusterPartition,
-    PromoteMetadataVoters, RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
+    ActivateRelease, BeginImport, BeginMigration, DecideMigration, EvacuateClusterNode, IggyError,
+    MaintainClusterNode, MoveClusterPartition, OpenImport, PrepareImport, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
 };
 use message_bus::{ConnectionCap, ConnectionPermit, client_listener};
 use send_wrapper::SendWrapper;
@@ -72,16 +77,16 @@ use tracing::{error, info, warn};
 
 use crate::cluster_meta::ClusterRoster;
 use crate::http::handlers::{
-    admit_cluster_node, cancel_cluster_admission, change_password, create_cg, create_partitions,
-    create_pat, create_stream, create_topic, create_user, delete_cg, delete_consumer_offset,
-    delete_partitions, delete_pat, delete_pat_named_login, delete_segments, delete_stream,
-    delete_topic, delete_user, describe_options, get_active_cluster_operation, get_cg, get_cgs,
-    get_client, get_clients, get_cluster_identity, get_cluster_members, get_cluster_metadata,
-    get_cluster_operation, get_cluster_operation_of_request, get_consumer_offset,
-    get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats, get_stream,
-    get_streams, get_topic, get_topics, get_user, get_users, login_user,
+    admit_cluster_node, attest_cluster_migration, cancel_cluster_operation, change_password,
+    create_cg, create_partitions, create_pat, create_stream, create_topic, create_user, delete_cg,
+    delete_consumer_offset, delete_partitions, delete_pat, delete_pat_named_login, delete_segments,
+    delete_stream, delete_topic, delete_user, describe_options, get_active_cluster_operation,
+    get_cg, get_cgs, get_client, get_clients, get_cluster_identity, get_cluster_members,
+    get_cluster_metadata, get_cluster_operation, get_cluster_operation_of_request,
+    get_consumer_offset, get_metadata_changes, get_partitions, get_pats, get_snapshot, get_stats,
+    get_stream, get_streams, get_topic, get_topics, get_user, get_users, login_user,
     login_with_personal_access_token, logout_user, manage_cluster_with, ping, poll_messages,
-    poll_messages_committing, poll_messages_deferred, refresh_token, retire_geo_origin,
+    poll_messages_committing, poll_messages_deferred, ready, refresh_token, retire_geo_origin,
     send_messages, store_consumer_offset, update_permissions, update_stream, update_topic,
     update_user,
 };
@@ -367,10 +372,12 @@ impl cyper_axum::Listener for CappedListener {
     }
 }
 
-/// Health-probe path. Public and pre-auth, and the one success route reached
-/// without proving a credential, so the `Iggy-View` layer withholds the
-/// cluster-internal view number here (see the response layer below).
 const PING_PATH: &str = "/ping";
+const READY_PATH: &str = "/ready";
+
+/// The metrics of one node of the cluster, relayed when another node gets the
+/// request ([`forward::relay_node_metrics`]).
+const NODE_METRICS_PATH: &str = "/cluster/nodes/{replica_id}/metrics";
 
 /// Assemble the shard-0 router: unauthenticated health + login routes plus the
 /// authenticated REST surface.
@@ -381,8 +388,9 @@ const PING_PATH: &str = "/ping";
 /// primary instead of failing with a transient 503 (reads under that layer
 /// still serve locally unless `?consistency=linearizable`). The partition
 /// routes go to the primary of their partition instead. The local routes
-/// never need a primary: health, the login/refresh flows (STM read + JWT
-/// mint), node-local reads, and the metadata floor another node reads here,
+/// are not relayed: health, the login/refresh flows (STM read + JWT mint; a
+/// login that needs the external auth callout answers 503 off the primary),
+/// node-local reads, and the metadata floor another node reads here,
 /// whose caller proves itself with a relay proof instead of a bearer.
 ///
 /// `max_request_size` becomes the router-wide `DefaultBodyLimit` (413 past
@@ -401,8 +409,8 @@ const PING_PATH: &str = "/ping";
 ///
 /// `metrics_endpoint`, present only when `[http.metrics]` is enabled, mounts
 /// the auth-only scrape route among the local routes (a scrape must describe
-/// the serving node, never a forwarded primary) and switches on the
-/// request-counting layer.
+/// the serving node, never a forwarded primary), mounts the route that names
+/// the node to scrape, and switches on the request-counting layer.
 fn router(
     state: HttpState,
     max_request_size: usize,
@@ -418,47 +426,17 @@ fn router(
     let http_requests = metrics_endpoint
         .is_some()
         .then(|| state.metrics.request_counter());
-    let forwardable = forwardable_routes(state.clone());
-    let partitions = partition_routes(state.clone());
-    let local = Router::new()
-        .route(PING_PATH, get(ping))
-        .route("/users/login", post(login_user))
-        .route("/users/refresh-token", post(refresh_token))
-        .route(
-            "/personal-access-tokens/login",
-            post(login_with_personal_access_token),
-        )
-        .route("/stats", get(get_stats))
-        .route("/options/{scope}", get(describe_options))
-        .route("/snapshot", post(get_snapshot))
-        .route("/metadata/changes", get(get_metadata_changes))
-        .route("/cluster/metadata", get(get_cluster_metadata))
-        .route("/cluster/identity", get(get_cluster_identity))
-        .route(
-            forward::METADATA_FLOOR_PATH,
-            get(forward::answer_metadata_floor),
-        )
-        .route("/clients", get(get_clients))
-        .route("/clients/{client_id}", get(get_client));
-    let local = match metrics_endpoint {
-        Some(endpoint) => local.route(endpoint, get(handlers::get_metrics)),
-        None => local,
-    };
     let router = Router::new()
-        .merge(forwardable)
-        .merge(partitions)
-        .merge(local)
+        .merge(forwardable_routes(state.clone()))
+        .merge(partition_routes(state.clone()))
+        .merge(local_routes())
+        .merge(metrics_routes(metrics_endpoint))
         .with_state(state)
         .layer(DefaultBodyLimit::max(max_request_size))
         .layer(from_fn(move |request: Request, next: Next| {
             let view_source = view_source.clone();
-            // `/ping` is the one success route reached without proving a
-            // credential, so it must not leak the cluster-internal view number
-            // (the anon-leak gate). Every other route - the metrics scrape
-            // included - authenticates before its handler, so a success or
-            // redirect there is an authed flow that may carry the header; the
-            // login routes prove credentials on success.
-            let suppress_view = request.uri().path() == PING_PATH;
+            // Public probes must not expose the metadata view or applied op.
+            let suppress_view = matches!(request.uri().path(), PING_PATH | READY_PATH);
             async move {
                 let response = next.run(request).await;
                 if suppress_view {
@@ -488,7 +466,50 @@ fn router(
     // `with_state` above, which would otherwise stay boxed handlers that
     // axum rebuilds per request. Identity on already-finalized routes, so
     // both the plain and the TLS serve paths share the finalized form.
-    merge_web_ui(router, web_ui).with_state(())
+    merge_web_ui(router, web_ui, metrics_endpoint).with_state(())
+}
+
+/// The routes that never need a primary: health, the login and refresh flows,
+/// node-local reads and the metadata floor.
+fn local_routes() -> Router<HttpState> {
+    Router::new()
+        .route(PING_PATH, get(ping))
+        .route(READY_PATH, get(ready))
+        .route("/users/login", post(login_user))
+        .route("/users/refresh-token", post(refresh_token))
+        .route(
+            "/personal-access-tokens/login",
+            post(login_with_personal_access_token),
+        )
+        .route("/stats", get(get_stats))
+        .route("/options/{scope}", get(describe_options))
+        .route("/snapshot", post(get_snapshot))
+        .route("/metadata/changes", get(get_metadata_changes))
+        .route("/cluster/metadata", get(get_cluster_metadata))
+        .route("/cluster/identity", get(get_cluster_identity))
+        .route("/cluster/migrations/attest", post(attest_cluster_migration))
+        .route(
+            forward::METADATA_FLOOR_PATH,
+            get(forward::answer_metadata_floor),
+        )
+        .route("/clients", get(get_clients))
+        .route("/clients/{client_id}", get(get_client))
+}
+
+/// The scrape route at `metrics_endpoint` and the route that names the node to
+/// scrape, or no route when metrics are off. The first is a local route: a
+/// scrape describes the serving node.
+#[expect(
+    clippy::option_if_let_else,
+    reason = "tests/openapi_routes.rs reads a merged router only as a `match` or a chain on `Router::new()`"
+)]
+fn metrics_routes(metrics_endpoint: Option<&str>) -> Router<HttpState> {
+    match metrics_endpoint {
+        Some(endpoint) => Router::new()
+            .route(endpoint, get(handlers::get_metrics))
+            .route(NODE_METRICS_PATH, get(node_metrics::get_node_metrics)),
+        None => Router::new(),
+    }
 }
 
 /// Every request of a partition runs on the primary of its partition group,
@@ -592,7 +613,7 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
         )
         .route(
             "/cluster/operations/{operation_id}/cancel",
-            post(cancel_cluster_admission),
+            post(cancel_cluster_operation),
         )
         .route(
             "/cluster/moves",
@@ -619,14 +640,42 @@ fn forwardable_routes(state: HttpState) -> Router<HttpState> {
             post(manage_cluster_with::<PromoteMetadataVoters>),
         )
         .route(
+            "/cluster/metadata/voters/remove",
+            post(manage_cluster_with::<RemoveMetadataVoter>),
+        )
+        .merge(lifecycle_routes())
+        .route_layer(from_fn_with_state(state, forward::forward_to_primary))
+}
+
+/// Release activation and the export and import actions of a cross-cluster
+/// migration.
+fn lifecycle_routes() -> Router<HttpState> {
+    Router::new()
+        .route(
             "/cluster/activations",
             post(manage_cluster_with::<ActivateRelease>),
         )
         .route(
-            "/cluster/metadata/voters/remove",
-            post(manage_cluster_with::<RemoveMetadataVoter>),
+            "/cluster/migrations",
+            post(manage_cluster_with::<BeginMigration>),
         )
-        .route_layer(from_fn_with_state(state, forward::forward_to_primary))
+        .route(
+            "/cluster/migrations/seal",
+            post(manage_cluster_with::<SealMigration>),
+        )
+        .route(
+            "/cluster/migrations/decisions",
+            post(manage_cluster_with::<DecideMigration>),
+        )
+        .route("/cluster/imports", post(manage_cluster_with::<BeginImport>))
+        .route(
+            "/cluster/imports/prepare",
+            post(manage_cluster_with::<PrepareImport>),
+        )
+        .route(
+            "/cluster/imports/open",
+            post(manage_cluster_with::<OpenImport>),
+        )
 }
 
 /// Close the connection after a 413, which rejects its request body unread.
@@ -663,15 +712,23 @@ fn close_connection(version: Version, mut response: Response) -> Response {
 /// The caller merges this outermost - after `with_state`, the body limit, the
 /// view-header layer, and CORS - mirroring the legacy server. Staying past the
 /// view-header layer also keeps the cluster-internal view number off these
-/// unauthenticated responses, the same anon-leak gate `/ping` gets above.
+/// unauthenticated responses, just like the public probes above.
 ///
 /// Without the `iggy-web` feature the assets are not compiled in, so an enabled
 /// flag only warns instead of serving.
-fn merge_web_ui(router: Router, web_ui: bool) -> Router {
+fn merge_web_ui(
+    router: Router,
+    web_ui: bool,
+    #[cfg_attr(
+        not(feature = "iggy-web"),
+        expect(unused_variables, reason = "only the embedded UI reads it")
+    )]
+    metrics_endpoint: Option<&str>,
+) -> Router {
     #[cfg(feature = "iggy-web")]
     let router = if web_ui {
         info!("Web UI enabled at /ui");
-        router.merge(web::router())
+        router.merge(web::router(metrics_endpoint))
     } else {
         router
     };

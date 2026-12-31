@@ -26,7 +26,13 @@
 )]
 
 mod client;
+mod cluster;
+use cluster::{
+    JoinGrantSecret, derive_join_grant_verifier, derive_join_grant_verifier_from_secret,
+    generate_cluster_request_id, generate_join_grant_secret,
+};
 mod consumer;
+mod geo_consumer;
 mod identifier;
 mod messages;
 mod pending_poll;
@@ -42,6 +48,7 @@ use client::{
     validate_metadata_changes_query,
 };
 use consumer::Consumer;
+use geo_consumer::{GeoConsumer, GeoOrigin};
 use messages::{BatchPositions, Checkpoint, Continuation, default_poll_options, make_message};
 use pending_poll::PendingPoll;
 use producer::Producer;
@@ -329,7 +336,7 @@ mod ffi {
         OnRead = 1,
         /// The reader stores the latest counted position, as the `auto_`
         /// fields of `PollOptions` say. A one-shot poll refuses it with
-        /// InvalidConfiguration (12), as it has nothing to count.
+        /// `InvalidConfiguration` (12), as it has nothing to count.
         Auto = 2,
     }
 
@@ -451,9 +458,9 @@ mod ffi {
         /// A group consumer joins only a group that exists, also when it joins
         /// again after a session loss, and creates none. A group that the
         /// lookup before the join does not find fails with
-        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
-        /// between that lookup and the join fails with ConsumerGroupIdNotFound
-        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// `ConsumerGroupNameNotFound` (5003), and a group that is deleted
+        /// between that lookup and the join fails with `ConsumerGroupIdNotFound`
+        /// (5000). Over HTTP a group consumer fails with `FeatureUnavailable` (5)
         /// either way. A standalone consumer ignores it.
         do_not_create_group: bool,
     }
@@ -466,6 +473,32 @@ mod ffi {
         message: IggyMessagePolled,
         /// The position after the message, to commit or mark it.
         checkpoint: Box<Checkpoint>,
+    }
+
+    /// The topics of a geo topic that a geo consumer reads.
+    #[derive(Debug)]
+    enum GeoSources {
+        /// The topic in this cluster and each of its shadow topics.
+        Both,
+        LocalOnly,
+        ShadowsOnly,
+    }
+
+    /// The settings of a geo consumer that an ordinary consumer does not have.
+    /// A zero-initialized value gives the defaults.
+    struct GeoConsumerOptions {
+        sources: GeoSources,
+        /// How often the consumer looks for shadow topics that appeared or went
+        /// away. Default five seconds.
+        has_discovery_interval: bool,
+        discovery_interval_micros: u64,
+    }
+
+    /// One message that a geo consumer handed over.
+    struct GeoReceivedMessage {
+        /// Where the message was written.
+        origin: Box<GeoOrigin>,
+        received: ReceivedMessage,
     }
 
     /// What a wait for a pending poll found. `batch` is empty and belongs to
@@ -489,15 +522,35 @@ mod ffi {
         /// a `Box` is never empty.
         // A `rust::Vec` holds an opaque Rust type only behind a `Box`.
         skip: Vec<Box<Continuation>>,
-        /// True for messages that a lost read committed and that the reader
-        /// could not read again. The error is then `fetch_progress_uncertain`.
+        /// True for a gap of offsets this reader skipped after a lost read and
+        /// could not deliver (which can include offsets committed by the lost
+        /// read or processed by another group member after an owner change).
+        /// The error is then `fetch_progress_uncertain`.
         has_lost: bool,
         /// The first and last offset of those messages.
         lost_first: u64,
         lost_last: u64,
+        /// True for an unresolved read from an assignment that ended.
+        revoked: bool,
+        /// The first potentially missing offset, when known.
+        has_first_missing: bool,
+        first_missing: u64,
         /// True when the reader stopped the partition after refusals in a row
         /// that a retry does not change. Only a `seek` reads it again.
         lasting_refusal: bool,
+    }
+
+    /// Local to one `next` call of a geo consumer. Read after a bridge
+    /// exception.
+    #[derive(Default)]
+    struct GeoReadErrorInfo {
+        read: ReadErrorInfo,
+        /// The origin of the topic of the error. Empty for an error of the
+        /// search for shadow topics: cxx has no `Option`, and a `Box` is never
+        /// empty.
+        origin: Vec<Box<GeoOrigin>>,
+        /// The stream of that topic. Empty when `origin` is empty.
+        stream: String,
     }
 
     /// Commit confirmation for one partition written by `send_messages`.
@@ -651,6 +704,401 @@ mod ffi {
         quic: u16,
         http: u16,
         websocket: u16,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterObserverRole {
+        Unknown,
+        Primary,
+        Backup,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterReachability {
+        Unknown,
+        Reachable,
+        Unreachable,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterActivationBlockerReason {
+        Readiness,
+        DurableCrossing,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterPlacementPhase {
+        AwaitingMetadataMembership,
+        Moving,
+        Completed,
+        Cancelled,
+        Maintaining,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationChoice {
+        Cancel,
+        Wait,
+        AddNode,
+        RestoreNode,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterGroupMovePhase {
+        Planned,
+        Staging,
+        CutCommitted,
+        Confirmed,
+        Completed,
+        Abandoned,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterStoreBlockerReason {
+        UnverifiedRoot,
+        UnreadableSegment,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationBlocker {
+        None,
+        AwaitingJoiner,
+        Expired,
+        NoEligibleDestination,
+        FailureBudget,
+        GroupBusy,
+        AwaitingMetadataMembership,
+        AwaitingMoves,
+        StorageUnknown,
+        HistoryFull,
+        PrimaryDuties,
+        UnavailableVoter,
+        RackLoss,
+        UniqueRepairSource,
+        StoreDuty,
+        ConfigurationEpochExhausted,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterMemberIntent {
+        Voter,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterCommittedRole {
+        None,
+        Voter,
+        Learner,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterNodeStopKind {
+        Removed,
+        Assessed,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationKind {
+        Admission,
+        PartitionMove,
+        Evacuation,
+        Redistribution,
+        Replacement,
+        Maintenance,
+        MetadataMembership,
+        ReleaseActivation,
+        Unknown,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterOperationState {
+        Pending,
+        Bound,
+        Cancelled,
+        Expired,
+        InProgress,
+        Completed,
+        Abandoned,
+    }
+
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum ClusterSelectorKind {
+        Active,
+        Operation,
+        Request,
+    }
+
+    struct ClusterNodeEndpoint {
+        name: String,
+        ip: String,
+        tcp: u16,
+        quic: u16,
+        http: u16,
+        websocket: u16,
+        replica: u16,
+    }
+
+    struct ClusterObservation {
+        observer: u8,
+        observer_role: ClusterObserverRole,
+        metadata_view: u32,
+        configuration_epoch: u64,
+        served_at: u64,
+    }
+
+    struct MemberObservation {
+        reachability: ClusterReachability,
+        ready: bool,
+        answer_age: Vec<u64>,
+    }
+
+    struct ClusterMember {
+        node_id: u8,
+        endpoint: ClusterNodeEndpoint,
+        rack: Vec<String>,
+        intent: ClusterMemberIntent,
+        committed_role: ClusterCommittedRole,
+        storage_incarnation: String,
+        observation: MemberObservation,
+    }
+
+    struct ClusterMemberPage {
+        items: Vec<ClusterMember>,
+        next: Vec<String>,
+    }
+
+    struct ClusterMembers {
+        cluster_id: String,
+        revision: u64,
+        observation: ClusterObservation,
+        active_operation: Vec<u64>,
+        members: ClusterMemberPage,
+    }
+
+    struct ClusterActivationBlocker {
+        reason: ClusterActivationBlockerReason,
+        namespace_id: u64,
+        incarnation: u64,
+        configuration_epoch: u64,
+        node_id: u8,
+        storage_incarnation: String,
+    }
+
+    struct ClusterActivationStatus {
+        source_level: u32,
+        target_level: u32,
+        groups_total: u64,
+        groups_crossed: u64,
+        used_entries: u64,
+        reserved_entries: u64,
+        remaining_entries: u64,
+        used_bytes: u64,
+        reserved_bytes: u64,
+        remaining_bytes: u64,
+        blocker: Vec<ClusterActivationBlocker>,
+    }
+
+    struct ClusterNodeStop {
+        kind: ClusterNodeStopKind,
+        node_id: u8,
+        incarnation: String,
+        decided_op: u64,
+        safe: bool,
+        primaries: u32,
+        revision: u64,
+    }
+
+    struct ClusterPlacementStatus {
+        phase: ClusterPlacementPhase,
+        operation_revision: u64,
+        subject_nodes: Vec<u8>,
+        awaiting_voters: Vec<u8>,
+        groups_remaining: u64,
+        moves_in_flight: u32,
+        moves_started: u64,
+        moves_completed: u64,
+        moves_abandoned: u64,
+        last_progress_op: u64,
+        blocked_group: Vec<u64>,
+        blocked_node: Vec<u8>,
+        choices: Vec<ClusterOperationChoice>,
+        cancellable: bool,
+        stop: Vec<ClusterNodeStop>,
+    }
+
+    struct ClusterMetadataTransition {
+        phase: ClusterGroupMovePhase,
+        target_epoch: u64,
+        source_voters: Vec<u8>,
+        target_voters: Vec<u8>,
+        primary_node: u8,
+        staged_nodes: Vec<u8>,
+        cut_op: u64,
+        confirm_op: u64,
+    }
+
+    struct ClusterStoreBlocker {
+        node: u8,
+        reason: ClusterStoreBlockerReason,
+        start_offset: Vec<u64>,
+    }
+
+    struct ClusterGroupMovement {
+        phase: ClusterGroupMovePhase,
+        operation_id: u64,
+        target_epoch: u64,
+        target_nodes: Vec<u8>,
+        primary_node: Vec<u8>,
+        cut_op: u64,
+        confirm_op: u64,
+        witnesses_needed: u8,
+        witnesses_present: Vec<u8>,
+        missing_nodes: Vec<u8>,
+        released_nodes: Vec<u8>,
+        store_blocker: Vec<ClusterStoreBlocker>,
+    }
+
+    struct ClusterGroupActivation {
+        barrier_op: u64,
+        crossed: bool,
+    }
+
+    struct ClusterGroupProgress {
+        namespace_id: u64,
+        created_revision: u64,
+        view: u32,
+        commit: u64,
+        age: u64,
+        stale: bool,
+        movement: Vec<ClusterGroupMovement>,
+        activation: Vec<ClusterGroupActivation>,
+    }
+
+    struct ClusterGroupPage {
+        items: Vec<ClusterGroupProgress>,
+        next: Vec<String>,
+    }
+
+    struct ClusterOperation {
+        operation_id: u64,
+        request_id: String,
+        kind: ClusterOperationKind,
+        state: ClusterOperationState,
+        revision: u64,
+        node_id: u8,
+        created_at: u64,
+        expires_at: u64,
+        updated_op: u64,
+        bound_incarnation: String,
+        blocker: ClusterOperationBlocker,
+        observation: ClusterObservation,
+        placement: Vec<ClusterPlacementStatus>,
+        metadata: Vec<ClusterMetadataTransition>,
+        activation: Vec<ClusterActivationStatus>,
+        groups: ClusterGroupPage,
+    }
+
+    struct ClusterMutation {
+        operation_id: u64,
+        revision: u64,
+        node_id: u8,
+        existing: bool,
+    }
+
+    struct ClusterOperationSelector {
+        kind: ClusterSelectorKind,
+        operation_id: u64,
+        request_id: String,
+    }
+
+    struct AdmitClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        // An empty vector omits the slot. A present slot has exactly one entry.
+        requested_slot: Vec<u8>,
+        endpoint: ClusterNodeEndpoint,
+        // An empty vector omits the rack. A present rack has exactly one entry.
+        rack: Vec<String>,
+        grant_verifier: String,
+        expires_at: u64,
+    }
+
+    struct CancelClusterOperation {
+        request_id: String,
+        expected_revision: u64,
+        operation_id: u64,
+    }
+
+    struct MoveClusterPartition {
+        request_id: String,
+        expected_revision: u64,
+        stream_id: u32,
+        topic_id: u32,
+        partition_id: u32,
+        target_nodes: Vec<u8>,
+        primary_node: u8,
+    }
+
+    struct EvacuateClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+    }
+
+    struct RedistributeClusterNodes {
+        request_id: String,
+        expected_revision: u64,
+        node_ids: Vec<u8>,
+    }
+
+    struct ReplaceClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+        spare_node_id: u8,
+    }
+
+    struct MaintainClusterNode {
+        request_id: String,
+        expected_revision: u64,
+        node_id: u8,
+    }
+
+    struct PromoteMetadataVoters {
+        request_id: String,
+        expected_revision: u64,
+        nodes: Vec<u8>,
+        primary_node: u8,
+    }
+
+    struct RemoveMetadataVoter {
+        request_id: String,
+        expected_revision: u64,
+        node: u8,
+        primary_node: u8,
+    }
+
+    struct ActivateRelease {
+        request_id: String,
+        expected_revision: u64,
+        source_level: u32,
+        target_level: u32,
     }
 
     struct ClusterNode {
@@ -808,6 +1256,7 @@ mod ffi {
         has_tls_validate_certificate: bool,
         tls_validate_certificate: bool,
         no_delay: bool,
+        client_rack: String,
         has_pending_operations: bool,
         pending_max_operations: u64,
         pending_max_bytes: u64,
@@ -1074,7 +1523,7 @@ mod ffi {
     }
 
     /// One list page query. The cursor travels as bytes, so the bridge refuses
-    /// text that is not UTF-8 with InvalidCommand. The flag keeps an absent
+    /// text that is not UTF-8 with `InvalidCommand`. The flag keeps an absent
     /// cursor apart from an empty one, which is refused.
     struct PageQuery {
         order: PageOrder,
@@ -1144,6 +1593,11 @@ mod ffi {
         /// a change of the partition history fails with HistoryUnavailable
         /// (87).
         type Continuation;
+        type GeoConsumer;
+        /// Where a message of a geo consumer was written: the topic in this
+        /// cluster, or the shadow topic of another datacenter.
+        type GeoOrigin;
+        type JoinGrantSecret;
         type PartitionReader;
         /// A poll that runs in the background, from `start_poll_messages`.
         /// Destroying it cancels the poll.
@@ -1318,6 +1772,7 @@ mod ffi {
             offset: u64,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        /// Empty when the consumer has no stored offset in the partition.
         fn get_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1326,7 +1781,7 @@ mod ffi {
             consumer_kind: String,
             consumer_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<ConsumerOffsetInfo>;
+        ) -> Result<Vec<ConsumerOffsetInfo>>;
         fn delete_consumer_offset(
             self: &Client,
             stream_id: Identifier,
@@ -1372,10 +1827,12 @@ mod ffi {
         /// ConsumerGroupPartitionNotOwned (5009) for a consumer group. The
         /// failed route is dropped and the next call routes again.
         ///
-        /// With `CommitPolicy::OnRead`, a lost reply fails with
-        /// FetchProgressUncertain (14010) and blocks the partition on this
-        /// client: later polls of it fail with PartitionLaneBlocked (14009)
-        /// until `abandon_operation` of the operation that the error names.
+        /// With `CommitPolicy::OnRead`, a lost reply returns
+        /// `FetchProgressUncertain` (14010). Progress calls on that partition
+        /// return `PartitionLaneBlocked` (14009) until a definitive late binary
+        /// reply or `abandon_operation` releases the block. If the reply
+        /// arrived first, `abandon_operation` returns `OperationNotRetained`
+        /// (14008).
         fn poll_messages(
             self: &Client,
             stream_id: Identifier,
@@ -1547,11 +2004,12 @@ mod ffi {
         ) -> Result<SendMessagesResponse>;
         fn get_stats(self: &Client, error_info: &mut ErrorInfo) -> Result<Stats>;
         fn get_me(self: &Client, error_info: &mut ErrorInfo) -> Result<ClientInfoDetails>;
+        /// Empty when no connected client has the id.
         fn get_client(
             self: &Client,
             client_id: u32,
             error_info: &mut ErrorInfo,
-        ) -> Result<ClientInfoDetails>;
+        ) -> Result<Vec<ClientInfoDetails>>;
         fn get_clients(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<ClientInfo>>;
         /// Serves the option catalog of one scope, named "topic", "stream" or
         /// "user". A scope with no keys yet answers with an empty vector, which
@@ -1640,11 +2098,12 @@ mod ffi {
             segments_count: u32,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        /// Empty when the user does not exist.
         fn get_user(
             self: &Client,
             user_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<UserInfoDetails>;
+        ) -> Result<Vec<UserInfoDetails>>;
         fn get_users(self: &Client, error_info: &mut ErrorInfo) -> Result<Vec<UserInfo>>;
         fn get_users_page(
             self: &Client,
@@ -1686,6 +2145,75 @@ mod ffi {
             new_password: String,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
+        fn generate_cluster_request_id() -> Result<String>;
+        fn generate_join_grant_secret() -> Result<Box<JoinGrantSecret>>;
+        fn expose_hex(self: &JoinGrantSecret) -> String;
+        fn derive_join_grant_verifier_from_secret(
+            cluster_id: &str,
+            secret: &JoinGrantSecret,
+        ) -> Result<String>;
+        fn derive_join_grant_verifier(cluster_id: &str, secret: &str) -> Result<String>;
+        fn get_cluster_members_page(
+            self: &Client,
+            query: PageQuery,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMembers>;
+        fn get_cluster_operation(
+            self: &Client,
+            selector: &ClusterOperationSelector,
+            query: PageQuery,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterOperation>;
+        fn admit_cluster_node(
+            self: &Client,
+            request: AdmitClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn cancel_cluster_operation(
+            self: &Client,
+            request: &CancelClusterOperation,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn move_cluster_partition(
+            self: &Client,
+            request: MoveClusterPartition,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn evacuate_cluster_node(
+            self: &Client,
+            request: &EvacuateClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn redistribute_cluster_nodes(
+            self: &Client,
+            request: RedistributeClusterNodes,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn replace_cluster_node(
+            self: &Client,
+            request: &ReplaceClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn maintain_cluster_node(
+            self: &Client,
+            request: &MaintainClusterNode,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn promote_metadata_voters(
+            self: &Client,
+            request: PromoteMetadataVoters,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn remove_metadata_voter(
+            self: &Client,
+            request: &RemoveMetadataVoter,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
+        fn activate_release(
+            self: &Client,
+            request: &ActivateRelease,
+            info: &mut ErrorInfo,
+        ) -> Result<ClusterMutation>;
         fn get_cluster_metadata(
             self: &Client,
             error_info: &mut ErrorInfo,
@@ -1716,7 +2244,13 @@ mod ffi {
             name: &str,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        // fn login_with_personal_access_token(self: &Client, token: String) -> Result<IdentityInfo>;
+        /// Signs the connected client in with a personal access token, as
+        /// `login_user` does with a password.
+        fn login_with_personal_access_token(
+            self: &Client,
+            token: &str,
+            error_info: &mut ErrorInfo,
+        ) -> Result<LoginInfo>;
 
         unsafe fn delete_client(client: *mut Client);
 
@@ -1779,9 +2313,65 @@ mod ffi {
             continuation: &Continuation,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
-        /// Stops the consumer and stores as its commit policy says, as a
-        /// reader does. A second call does nothing.
+        /// Stops the consumer. With Auto, returns an error if storing the final
+        /// counted offsets fails or times out. A second call does nothing.
         fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
+
+        /// Builds and initializes a member of the consumer group `name` that
+        /// reads a geo topic together with its shadow topics. `options` apply to
+        /// the consumer of each topic. It fails with InvalidConfiguration (2)
+        /// for a topic that is not a geo topic and for a shadow stream, and with
+        /// FeatureUnavailable (5) over HTTP.
+        fn geo_consumer(
+            self: &Client,
+            name: String,
+            stream_id: Identifier,
+            topic_id: Identifier,
+            geo_options: GeoConsumerOptions,
+            options: ConsumerOptions,
+            error_info: &mut ErrorInfo,
+        ) -> Result<Box<GeoConsumer>>;
+        /// As `next` of a consumer. An error of one topic stops no other topic.
+        fn next(
+            self: &GeoConsumer,
+            timeout_micros: u64,
+            error_info: &mut GeoReadErrorInfo,
+        ) -> Result<Vec<GeoReceivedMessage>>;
+        /// Stores the offset of a checkpoint in the topic that handed it over.
+        fn commit(
+            self: &GeoConsumer,
+            checkpoint: &Checkpoint,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        fn mark(
+            self: &GeoConsumer,
+            checkpoint: &Checkpoint,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        /// Sets the next read position of a partition in the topic of `origin`.
+        fn seek(
+            self: &GeoConsumer,
+            origin: &GeoOrigin,
+            partition_id: u32,
+            start: PollingStrategy,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        #[cxx_name = "seek"]
+        fn seek_to(
+            self: &GeoConsumer,
+            origin: &GeoOrigin,
+            partition_id: u32,
+            continuation: &Continuation,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
+        /// Stops the consumer of each topic, as `close` of a consumer does.
+        fn close(self: &GeoConsumer, error_info: &mut ErrorInfo) -> Result<()>;
+        fn is_local(self: &GeoOrigin) -> bool;
+        /// The origin of the datacenter that wrote the message. Empty for the
+        /// topic in this cluster.
+        fn name(self: &GeoOrigin) -> &str;
+        fn copy(self: &GeoOrigin) -> Box<GeoOrigin>;
+        fn equals(self: &GeoOrigin, other: &GeoOrigin) -> bool;
 
         // Producer methods
         // fn stream(self: &Producer) -> Result<Identifier>;

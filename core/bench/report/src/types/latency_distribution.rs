@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::utils::round_float;
+use crate::utils::{round_float, round_optional_float};
 use serde::{Deserialize, Serialize};
 
 /// Distribution of the batch latencies of all actors of a group.
@@ -69,4 +69,50 @@ pub struct DistributionPercentiles {
     /// 99th percentile.
     #[serde(serialize_with = "round_float")]
     pub p99_ms: f64,
+    /// 99.9th percentile, absent in older reports.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "round_optional_float"
+    )]
+    pub p999_ms: Option<f64>,
+    /// 99.99th percentile, absent in older reports.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "round_optional_float"
+    )]
+    pub p9999_ms: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_preserves_tail_percentile_order() {
+        let percentiles = DistributionPercentiles {
+            p05_ms: 1.0005,
+            p50_ms: 1.005,
+            p95_ms: 1.0095,
+            p99_ms: 1.0099,
+            p999_ms: Some(1.009_99),
+            p9999_ms: Some(1.009_999),
+        };
+        let report = serde_json::to_value(percentiles).unwrap();
+        assert_eq!(report["p99_ms"], 1.010);
+        assert_eq!(report["p999_ms"], report["p99_ms"]);
+        assert_eq!(report["p9999_ms"], report["p99_ms"]);
+    }
+
+    #[test]
+    fn older_reports_keep_unknown_tail_percentiles_absent() {
+        let legacy = serde_json::json!({
+            "p05_ms": 0.1, "p50_ms": 0.2, "p95_ms": 0.5, "p99_ms": 1.0,
+        });
+        let parsed: DistributionPercentiles = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.p999_ms, None);
+        assert_eq!(parsed.p9999_ms, None);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    }
 }

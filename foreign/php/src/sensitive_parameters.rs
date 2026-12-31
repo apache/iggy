@@ -52,6 +52,8 @@ const SUCCESS: i32 = 0;
 const SENSITIVE_PARAMETERS: &[(&str, &str, u32)] = &[
     ("Iggy\\Client", "fromConnectionString", 0),
     ("Iggy\\Client", "loginUser", 1),
+    ("Iggy\\Client", "deriveJoinGrantVerifier", 1),
+    ("Iggy\\Client", "admitClusterNode", 3),
     ("Iggy\\Client", "sendBinaryRequest", 1),
     ("Iggy\\Client", "sendBinaryRequestToReplica", 1),
     ("Iggy\\Client", "createStream", 1),

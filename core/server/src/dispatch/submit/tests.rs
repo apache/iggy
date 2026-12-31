@@ -141,6 +141,23 @@ fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporte
     };
     assert!(reports_for_itself(&cut, 0));
     assert!(reports_for_itself(&confirmed, 31));
+    for cleanup in [
+        ReportClusterTransitionRequest::AbandonedDonorsReleased { operation_id: 20 },
+        ReportClusterTransitionRequest::MetadataTransitionPruned { operation_id: 20 },
+        ReportClusterTransitionRequest::ReleasedDiskRecorded {
+            node: 0,
+            incarnation: 0x10,
+        },
+        ReportClusterTransitionRequest::StoreReleaseDropped {
+            node: 0,
+            incarnation: 0x10,
+        },
+    ] {
+        assert!(
+            !reports_for_itself(&cleanup, 0),
+            "only the primary itself proposes a cleanup"
+        );
+    }
 }
 
 /// The whole classification in one table: only a successful commit hands
@@ -276,6 +293,7 @@ impl CreateFixture {
             },
             derived_options: WireOptions::empty(),
             partitions,
+            initial_segments_count: 1,
         };
         Self {
             shard: Rc::new(shard),
@@ -1221,6 +1239,7 @@ async fn given_a_retention_decision_when_this_node_leads_metadata_should_commit_
         topic_id: WireIdentifier::numeric(0),
         partition_id: 0,
         up_to_offset: DECIDED + 2,
+        delete_first_offset: false,
         expected_history: Some(created_revision + 1),
     };
     assert_eq!(
@@ -1317,6 +1336,7 @@ fn retention_truncation(
         topic_id: WireIdentifier::numeric(u32::try_from(namespace.topic_id()).unwrap()),
         partition_id: u32::try_from(namespace.partition_id()).unwrap(),
         up_to_offset,
+        delete_first_offset: false,
         expected_history: Some(created_revision),
     }
 }
@@ -1758,6 +1778,13 @@ fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refu
     };
     assert!(reports_for_itself(&release(BACKUP), BACKUP));
     assert!(!reports_for_itself(&release(2), BACKUP));
+    let bound_release = |node| ReportClusterTransitionRequest::BoundSourceReleased {
+        operation_id: 9,
+        node,
+        incarnation: 7,
+    };
+    assert!(reports_for_itself(&bound_release(BACKUP), BACKUP));
+    assert!(!reports_for_itself(&bound_release(2), BACKUP));
 
     let placement = ReportClusterTransitionRequest::AdvancePlacement {
         operation_id: 9,
@@ -2113,4 +2140,18 @@ async fn given_relayed_revocation_when_primary_resolved_it_should_propose_nothin
             "the relay of {case}"
         );
     }
+}
+
+#[test]
+fn given_a_migration_producer_blocker_when_forwarded_should_require_its_own_node() {
+    let report = ReportClusterTransitionRequest::MigrationProducerState {
+        operation_id: 7,
+        namespace: 1,
+        incarnation: 2,
+        configuration_epoch: 3,
+        node: 4,
+        disk: 5,
+    };
+    assert!(reports_for_itself(&report, 4));
+    assert!(!reports_for_itself(&report, 2));
 }

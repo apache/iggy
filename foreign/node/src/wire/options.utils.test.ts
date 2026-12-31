@@ -22,6 +22,7 @@ import {
   deserializePrefixedOptions
 } from './options.utils.js';
 import { HeaderValue } from './message/header.utils.js';
+import { DeserializeError } from './error.utils.js';
 
 const prefixed = (block: Buffer): Buffer => {
   const length = Buffer.alloc(4);
@@ -125,6 +126,15 @@ describe('deserializePrefixedOptions', () => {
     assert.deepEqual(options, { segment_size: 1_048_576n });
   });
 
+  it('rejects a buffer that ends inside the length prefix', () => {
+    // The prefix read would raise a RangeError, which no caller can tell from a
+    // truncated reply.
+    assert.throws(
+      () => deserializePrefixedOptions(Buffer.alloc(3)),
+      DeserializeError
+    );
+  });
+
   it('rejects a block whose declared length runs past the payload', () => {
     // `subarray` clamps instead of throwing, so without the bounds check the
     // truncated value comes back as raw bytes through the forward-compat catch
@@ -133,9 +143,31 @@ describe('deserializePrefixedOptions', () => {
       { key: 'segment_size', value: HeaderValue.Uint64(1_048_576n) }
     ]));
 
-    assert.throws(
-      () => deserializePrefixedOptions(block.subarray(0, block.length - 4)),
-      /overruns the payload/
-    );
+    const cut = () => deserializePrefixedOptions(block.subarray(0, block.length - 4));
+
+    assert.throws(cut, DeserializeError);
+    assert.throws(cut, /overruns the payload/);
+  });
+
+  it('reports the needed byte count, not the end offset, at a nonzero pos', () => {
+    // `cause.lookup` is the number of bytes the read needs at `pos`, the way
+    // every sibling decoder reports it. Reporting the absolute end offset
+    // instead makes it exceed `buffer_size` and misstate the shortfall.
+    const pos = 34;
+    const declared = 10;
+    const prefixSize = 4;
+    const buffer = Buffer.alloc(pos + prefixSize + 5);
+    buffer.writeUInt32LE(declared, pos);
+
+    try {
+      deserializePrefixedOptions(buffer, pos);
+      assert.fail('expected a DeserializeError');
+    } catch (error) {
+      assert.ok(error instanceof DeserializeError);
+      const cause = error.cause as Record<string, unknown>;
+      assert.equal(cause.position, pos);
+      assert.equal(cause.buffer_size, buffer.length);
+      assert.equal(cause.lookup, prefixSize + declared);
+    }
   });
 });

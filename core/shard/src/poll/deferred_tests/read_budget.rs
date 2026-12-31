@@ -16,6 +16,91 @@
 // under the License.
 
 use super::*;
+use server_common::disk_io::DiskIo;
+use server_common::poll::IMMEDIATE_REPLY_BYTES;
+
+#[compio::test]
+async fn given_two_resident_batches_when_both_fit_the_wire_limit_should_return_both_in_either_mode()
+{
+    for mode in [DiskIo::Buffered, DiskIo::Direct] {
+        let owner = owner(&["first"]).await;
+        commit(&owner, &["second"], 2).await;
+        owner
+            .plane
+            .partitions()
+            .get_mut_by_ns(&namespace())
+            .unwrap()
+            .set_disk_io(mode);
+        let mut poll = request(&owner, 2, false, false);
+        poll.options.max_bytes = 1024;
+        let replies = submit(&owner, poll).await;
+        assert_eq!(offsets(&replies), [0, 1], "{mode:?}");
+    }
+}
+
+#[compio::test]
+async fn given_a_deferred_http_poll_when_reply_memory_is_full_should_refuse_before_auto_commit() {
+    let mut owner = owner(&["first"]).await;
+    owner.poll_completions = PollCompletionLane::new(1, &owner.metrics, DiskIo::Direct);
+    let budget = owner.poll_completions.reply_budget().unwrap();
+    let occupied = budget.try_acquire(IMMEDIATE_REPLY_BYTES).unwrap();
+    let poll = || {
+        let mut poll = request(&owner, 1, false, true);
+        poll.context.quota = PollQuotaIdentity::User(0);
+        poll.deadline = 0;
+        poll
+    };
+    let rejected = submit(&owner, poll()).await;
+    assert!(matches!(
+        rejected.try_recv(),
+        Ok(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted
+        ))
+    ));
+    assert_eq!(stored_offset(&owner, poll().consumer), None);
+    drop(occupied);
+    let replies = submit(&owner, poll()).await;
+    let PartitionReadReply::Poll { fragments, .. } = replies.try_recv().unwrap() else {
+        panic!("expected an admitted poll");
+    };
+    let permit = fragments[0].permit().unwrap().clone();
+    drop(fragments);
+    assert!(budget.used() > 0);
+    drop(permit);
+    assert_eq!(budget.used(), 0);
+}
+
+#[compio::test]
+async fn given_a_large_http_selection_when_packing_should_recheck_cancellation_before_auto_commit()
+{
+    let payload = "a".repeat(IMMEDIATE_REPLY_BYTES / 4);
+    let mut owner = owner(&[&payload, &payload]).await;
+    owner.set_deferred_poll_config(DeferredPollConfig {
+        max_read_bytes: IMMEDIATE_REPLY_BYTES,
+        ..Default::default()
+    });
+    owner.poll_completions = PollCompletionLane::new(1, &owner.metrics, DiskIo::Direct);
+    let mut poll = request(&owner, 1, false, true);
+    poll.context.quota = PollQuotaIdentity::User(0);
+    poll.deadline = 0;
+    let consumer = poll.consumer;
+    let replies = submit(&owner, poll).await;
+    pending(&replies);
+    assert_eq!(stored_offset(&owner, consumer), None);
+    let pack = owner
+        .bus
+        .spawned_tasks
+        .borrow_mut()
+        .pop()
+        .expect("off-pump reply copy");
+    drop(replies);
+    pack.await;
+    let completion = owner.poll_completions.try_recv().unwrap();
+    owner.on_poll_completed(*completion).await;
+    assert_eq!(stored_offset(&owner, consumer), None);
+    assert_eq!(owner.poll_completions.reply_budget().unwrap().used(), 0);
+    assert_released(&owner);
+}
 
 /// Fills the read budget with reservations the size of a fixture read, so
 /// that dropping one makes room for exactly one such read.
@@ -147,7 +232,8 @@ async fn disk_reads_reserve_three_parts_of_their_max_bytes_or_one_chunk() {
         let mut owner = owner(&["first"]).await;
         let per_read = READ_BUDGET_PARTS * part;
         let reads = owner.deferred_polls.config.borrow().max_inflight_bytes / per_read;
-        owner.poll_completions = PollCompletionLane::new(reads + 1, &owner.metrics);
+        owner.poll_completions =
+            PollCompletionLane::new(reads + 1, &owner.metrics, DiskIo::Buffered);
         evict_messages_for_disk_dispatch(&owner, namespace());
         let mut replies = Vec::with_capacity(reads + 1);
         for _ in 0..=reads {
@@ -179,6 +265,56 @@ async fn disk_reads_reserve_three_parts_of_their_max_bytes_or_one_chunk() {
     }
 }
 
+#[compio::test]
+async fn disk_read_of_a_small_count_reserves_the_bytes_that_its_count_selects() {
+    const MAX_BYTES: u32 = 4 << 20;
+    let whole = READ_BUDGET_PARTS * MAX_BYTES as usize;
+    for (count, min_count, reserved) in [
+        (1, 1, READ_BUDGET_PARTS * READ_PART_MIN_BYTES),
+        (u32::MAX, 1, whole),
+        // A short reply would leave it waiting for the rest.
+        (2, 2, whole),
+    ] {
+        let owner = owner(&["first"]).await;
+        evict_messages_for_disk_dispatch(&owner, namespace());
+        let mut request = request(&owner, count, false, false);
+        request.options.min_count = min_count;
+        request.options.max_bytes = MAX_BYTES;
+        pending(&submit(&owner, request).await);
+        assert_eq!(
+            owner.deferred_polls.inflight_bytes.load(Ordering::Relaxed),
+            reserved,
+            "count {count}, min_count {min_count}"
+        );
+    }
+}
+
+#[compio::test]
+async fn refused_read_of_a_small_count_starts_once_its_own_bytes_fit() {
+    const MAX_BYTES: u32 = 4 << 20;
+    let small = READ_BUDGET_PARTS * READ_PART_MIN_BYTES;
+    let owner = owner(&["first"]).await;
+    evict_messages_for_disk_dispatch(&owner, namespace());
+    let room = owner.deferred_polls.config.borrow().max_inflight_bytes;
+    let _held = owner.deferred_polls.reserve_read(room - small).unwrap();
+    let last = owner.deferred_polls.reserve_read(small).unwrap();
+    let mut request = request(&owner, 1, false, false);
+    request.options.max_bytes = MAX_BYTES;
+    let refused = submit(&owner, request).await;
+    owner.service_deferred_polls().await;
+    pending(&refused);
+    assert_eq!(owner.deferred_polls.state.borrow().read_queue.len(), 1);
+    assert_eq!(owner.deferred_polls.metrics.read_waits.get(), 1);
+
+    drop(last);
+    owner.service_deferred_polls().await;
+    pending(&refused);
+    let state = owner.deferred_polls.state.borrow();
+    assert!(state.waiters[&1].running);
+    assert!(state.read_queue.is_empty());
+    assert_eq!(owner.deferred_polls.metrics.read_waits.get(), 1);
+}
+
 #[test]
 fn disk_walk_holds_the_reservation_but_one_minimum_part_each_for_index_and_snapshot() {
     // A walk held a third of the reservation, so a 16 MiB reply could never
@@ -206,7 +342,7 @@ async fn disk_read_reserves_at_most_max_read_bytes() {
         (ceiling, max_read_bytes),
         (u32::MAX, max_read_bytes),
     ];
-    owner.poll_completions = PollCompletionLane::new(cases.len(), &owner.metrics);
+    owner.poll_completions = PollCompletionLane::new(cases.len(), &owner.metrics, DiskIo::Buffered);
     evict_messages_for_disk_dispatch(&owner, namespace());
     let mut replies = Vec::with_capacity(cases.len());
     for (max_bytes, reserved) in cases {
@@ -239,7 +375,7 @@ async fn disk_read_reserves_at_most_max_read_bytes() {
 #[compio::test]
 async fn refused_large_read_keeps_smaller_reads_behind_it_waiting() {
     let mut owner = owner(&["first"]).await;
-    owner.poll_completions = PollCompletionLane::new(2, &owner.metrics);
+    owner.poll_completions = PollCompletionLane::new(2, &owner.metrics, DiskIo::Buffered);
     evict_messages_for_disk_dispatch(&owner, namespace());
     let config = *owner.deferred_polls.config.borrow();
     // Room for a fixture read, but not for one at `max_read_bytes`.
@@ -277,4 +413,33 @@ async fn refused_large_read_keeps_smaller_reads_behind_it_waiting() {
     assert!(state.waiters[&1].running);
     assert!(state.waiters[&2].running);
     assert!(state.read_queue.is_empty());
+}
+
+/// A batch from the store and its copy are in memory at once.
+#[compio::test]
+async fn given_less_than_the_whole_reservation_when_limiting_a_read_should_leave_room_for_both_copies()
+ {
+    const MAX_BYTES: u32 = 4 << 20;
+    let owner = owner(&["first"]).await;
+    let mut request = request(&owner, 2, false, false);
+    request.options.max_bytes = MAX_BYTES;
+    pending(&submit(&owner, request).await);
+    let state = owner.deferred_polls.state.borrow();
+    let limits = |reserved| {
+        owner
+            .deferred_polls
+            .batch_limits(&state.waiters[&1], reserved)
+    };
+
+    for reserved in [3 << 20, 6 << 20, 11 << 20] {
+        let (held, first_batch) = limits(reserved);
+        assert_eq!(first_batch, Some(held), "{reserved}");
+        assert!(2 * held <= reserved, "{reserved}");
+        assert!(
+            held >= reserved / READ_BUDGET_PARTS,
+            "{reserved} covers what the count selects"
+        );
+    }
+    let whole = READ_BUDGET_PARTS * MAX_BYTES as usize;
+    assert_eq!(limits(whole), (walk_bytes(whole), None));
 }

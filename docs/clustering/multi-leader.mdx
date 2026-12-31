@@ -7,7 +7,9 @@ A primary orders writes for one consensus group. Iggy has one metadata group and
 
 ## Place partition primaries
 
-New partitions spread their primaries across eligible nodes. The metadata primary also rebalances existing primaries one at a time. This restores the distribution after changes such as a failed node returning. Each partition still has one primary at a time, and its messages retain a partition-local order.
+New partitions spread their primaries across eligible nodes. The metadata primary also rebalances existing primaries after changes such as a failed node returning. Before granting a move, it captures the source's commit point and checks that the target has applied messages through that point. A view-change quorum must confirm the same partition and view. The metadata primary moves no primary of a partition until its replica move ends. Each partition still has one primary at a time, and its messages retain a partition-local order.
+
+An overloaded node hands off a partition primary only when enough backups confirm a view-change quorum with it. It takes no new primaries until it recovers. A node that took a moved primary and lost it, or stopped answering as ready within the next 4 minutes, gets further moves only after a growing wait. A node that lost a primary in a view change that no move planned, for example when its backups stopped hearing it, gets no moves for 4 minutes. See [Overloaded nodes](/docs/clustering/configuration#overloaded-nodes).
 
 ```mermaid
 flowchart LR
@@ -34,6 +36,12 @@ default_replication_factor = 3
 This configuration requires at least three cluster nodes. A topic can override it at creation. Increasing the number of partitions does not change the factor.
 
 A factor of one provides no replica redundancy. A factor of two stops writes when either copy is unavailable. With three copies, the partition can tolerate one unavailable replica. See [Durability](/docs/clustering/durability) for the quorum rules and persistence policies.
+
+When creating a topic, the coordinator checks the write quorum for the requested replication factor or the cluster default if you omit it. When adding partitions, it uses the topic's stored factor when available. A peer can decline primaries because it is recovering or shutting down. As soon as the coordinator starts handing off its primaries for shutdown, it stops counting its own copy toward the write quorum for new partitions. If it cannot confirm enough copies, it returns `TransientNotAccepted`.
+
+At startup and after a metadata view change, the coordinator waits for each voter to answer its first readiness probe or for the probe to fail or time out. The readiness report expires as soon as the oldest positive peer answer expires. Until the coordinator refreshes the report, `CreateTopic` and `CreatePartitions` can return `TransientNotAccepted` even if enough other voters are ready.
+
+On `TransientNotAccepted`, retry the same request with backoff. Placement can resume once the coordinator has a fresh report for the current view, an eligible primary and a write quorum.
 
 ## Route clients
 

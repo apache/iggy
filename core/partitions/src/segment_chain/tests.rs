@@ -21,12 +21,13 @@
 )]
 
 use super::{
-    Chain, ChainError, ChainRecord, EvictionFailure, EvictionJob, HEADER_SIZE, HashSource,
-    LiveChain, ObjectPrefix, RECORD_SIZE, SegmentChain, SegmentDigest, SegmentHashes,
+    Chain, ChainError, ChainRecord, EmptyFrontTrim, EvictionFailure, EvictionJob, HEADER_SIZE,
+    HashSource, LiveChain, ObjectPrefix, RECORD_SIZE, SegmentChain, SegmentDigest, SegmentHashes,
     SegmentRecord, append_record, chain_path, create_chain, decode_chain, encode_header,
     hash_segment_file, read_chain,
 };
 use crate::state_transfer::ChunkHasher;
+use std::time::{Duration, Instant};
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
     stream_id: 3,
@@ -275,6 +276,7 @@ async fn given_a_torn_tail_when_appending_at_the_valid_length_should_overwrite_i
 async fn given_a_log_already_unlinked_when_the_directory_cannot_be_synced_should_fail_the_eviction()
 {
     let directory = tempfile::tempdir().unwrap();
+    let storage = crate::WalStorage::default();
     let evict = |messages_path: std::path::PathBuf| EvictionJob {
         start_offset: 0,
         append: None,
@@ -282,15 +284,15 @@ async fn given_a_log_already_unlinked_when_the_directory_cannot_be_synced_should
     };
 
     let unsynced = evict(directory.path().join("missing").join("0.log"))
-        .execute()
+        .execute(&storage)
         .await;
     assert_eq!(unsynced.outcome, Err(EvictionFailure::Sync));
 
     let log = directory.path().join("0.log");
     std::fs::write(&log, b"log").unwrap();
-    assert_eq!(evict(log.clone()).execute().await.outcome, Ok(()));
+    assert_eq!(evict(log.clone()).execute(&storage).await.outcome, Ok(()));
     assert!(!log.exists());
-    assert_eq!(evict(log).execute().await.outcome, Ok(()));
+    assert_eq!(evict(log).execute(&storage).await.outcome, Ok(()));
 }
 
 #[compio::test]
@@ -303,14 +305,26 @@ async fn given_a_segment_file_when_hashed_from_disk_should_match_its_bytes() {
     std::fs::write(&path, &bytes).unwrap();
     let path = path.to_string_lossy().into_owned();
 
-    let whole = hash_segment_file(&path, bytes.len() as u64).await.unwrap();
+    let whole = hash_segment_file(
+        &path,
+        bytes.len() as u64,
+        server_common::disk_io::DiskIo::Buffered,
+    )
+    .await
+    .unwrap();
     assert_eq!(whole, hashes_of(&bytes));
-    let prefix = hash_segment_file(&path, 1000).await.unwrap();
+    let prefix = hash_segment_file(&path, 1000, server_common::disk_io::DiskIo::Buffered)
+        .await
+        .unwrap();
     assert_eq!(prefix, hashes_of(&bytes[..1000]));
     assert!(
-        hash_segment_file(&path, bytes.len() as u64 + 1)
-            .await
-            .is_err()
+        hash_segment_file(
+            &path,
+            bytes.len() as u64 + 1,
+            server_common::disk_io::DiskIo::Buffered
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -332,6 +346,47 @@ fn given_a_floor_advance_when_encoded_should_decode_to_the_same_record() {
 }
 
 #[test]
+fn reanchor_only_extends_an_existing_trim_over_an_empty_front() {
+    let load = |records: &[ChainRecord]| {
+        let chain = decode_chain(&chain_bytes(records)).unwrap();
+        SegmentChain::load(String::new(), LiveChain::new(&chain), None).0
+    };
+    let trim = ChainRecord::TrimPoint(9);
+    let retired = ChainRecord::Sealed(segment(0, HashSource::CommitPath));
+    let chain = load(&[retired, trim]);
+    assert!(matches!(
+        chain.prepare_empty_front_trim(10, 100, Some(9)),
+        Ok(EmptyFrontTrim::Append(append)) if append.record == ChainRecord::TrimPoint(99)
+    ));
+    assert!(chain.prepare_empty_front_trim(11, 100, None).is_err());
+    assert!(chain.prepare_empty_front_trim(10, 100, Some(20)).is_err());
+    assert!(chain.prepare_empty_front_trim(0, 9, None).is_err());
+    assert!(matches!(
+        load(&[]).prepare_empty_front_trim(0, 100, None),
+        Ok(EmptyFrontTrim::Untracked)
+    ));
+    assert!(matches!(
+        load(&[ChainRecord::TrimPoint(99)]).prepare_empty_front_trim(10, 100, None),
+        Ok(EmptyFrontTrim::Covered)
+    ));
+    for live in [
+        ChainRecord::Sealed(segment(20, HashSource::Disk)),
+        ChainRecord::Remote(segment(20, HashSource::Disk)),
+        ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+            start: 20,
+            up_to: 29,
+            hash: [7; 32],
+        }),
+    ] {
+        assert!(
+            load(&[trim, live])
+                .prepare_empty_front_trim(10, 100, None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn given_advances_waiting_for_segments_when_one_seals_should_settle_only_those_it_holds() {
     let advanced = |up_to| {
         ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
@@ -347,7 +402,7 @@ fn given_advances_waiting_for_segments_when_one_seals_should_settle_only_those_i
         valid_len: HEADER_SIZE as u64,
         torn_tail: false,
     };
-    let mut chain = SegmentChain::load(String::new(), LiveChain::new(&empty), None);
+    let (mut chain, _) = SegmentChain::load(String::new(), LiveChain::new(&empty), None);
     // The first ends its segment, the second ends inside the next one, and
     // the third is two segments ahead.
     for up_to in [9, 14, 29] {
@@ -369,7 +424,38 @@ fn given_advances_waiting_for_segments_when_one_seals_should_settle_only_those_i
         Vec::<u64>::new()
     );
     assert_eq!(waiting(&chain), Vec::<u64>::new());
-    assert_eq!(chain.diverged().iter().copied().collect::<Vec<_>>(), [14]);
+    assert_eq!(chain.diverged().keys().copied().collect::<Vec<_>>(), [14]);
+}
+
+/// Boot settles every recorded advance again, and reports each one that a
+/// sealed segment contradicts, as an append does.
+#[test]
+fn given_an_advance_a_sealed_segment_contradicts_when_loading_should_return_and_carry_it() {
+    let advanced = |up_to, hash| {
+        ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+            start: up_to,
+            up_to,
+            hash,
+        })
+    };
+    let records = [
+        ChainRecord::Sealed(segment(0, HashSource::CommitPath)),
+        ChainRecord::Sealed(segment(10, HashSource::CommitPath)),
+        advanced(9, [7; 32]),
+        advanced(19, [9; 32]),
+    ];
+    let chain = decode_chain(&chain_bytes(&records)).unwrap();
+
+    let (chain, diverged) = SegmentChain::load(String::new(), LiveChain::new(&chain), None);
+
+    assert_eq!(diverged, [19]);
+    assert!(chain.evictable(0, 9));
+    let snapshot = chain.snapshot(&[], 20, std::iter::empty());
+    assert!(
+        snapshot.records.contains(&advanced(19, [9; 32])),
+        "{:?}",
+        snapshot.records
+    );
 }
 
 #[test]
@@ -381,4 +467,85 @@ fn given_a_digest_when_fed_in_pieces_should_cover_and_hash_the_whole_bytes() {
     assert!(!digest.covers(20, 12));
     assert!(!digest.covers(0, 13));
     assert_eq!(digest.finalize(), hashes_of(b"segment bytes"));
+}
+
+/// The segment cleaner asks every replica on every pass which segments at
+/// or below the floor wait for a proof that the store holds them. A replica
+/// whose whole history is confirmed answers that without walking it.
+#[test]
+fn given_a_long_confirmed_history_when_asked_for_unconfirmed_segments_should_not_walk_it() {
+    const SEGMENTS: u64 = 100_000;
+    const PASSES: u32 = 100;
+    let records: Vec<ChainRecord> = (0..SEGMENTS)
+        .flat_map(|index| {
+            let sealed = segment(index * 10, HashSource::CommitPath);
+            [
+                ChainRecord::Sealed(sealed),
+                ChainRecord::Advanced(crate::tiered_floor::AdvanceTieredFloor {
+                    start: sealed.start_offset,
+                    up_to: sealed.end_offset,
+                    hash: sealed.hash,
+                }),
+            ]
+        })
+        .collect();
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    };
+    let (chain, _) = SegmentChain::load(String::new(), LiveChain::new(&chain), None);
+    let floor = SEGMENTS * 10 - 1;
+
+    let started = Instant::now();
+    for _ in 0..PASSES {
+        assert_eq!(chain.unconfirmed_through(floor, None).next(), None);
+    }
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "{PASSES} passes over {SEGMENTS} confirmed segments took {elapsed:?}"
+    );
+}
+
+/// A power loss can leave a sealed record that reaches past its segment, and
+/// the chain then records the segment again, shorter. Retention through the
+/// end of the shorter record retires the segment, the longer record too.
+#[test]
+fn given_a_shorter_record_that_replaced_a_segment_when_the_trim_point_reaches_it_should_retire_the_segment()
+ {
+    let longer = SegmentRecord {
+        start_offset: 2,
+        end_offset: 3,
+        ..segment(2, HashSource::CommitPath)
+    };
+    let shorter = SegmentRecord {
+        end_offset: 2,
+        hash: [8; 32],
+        ..longer
+    };
+    let after = segment(3, HashSource::CommitPath);
+    let records = vec![
+        ChainRecord::Sealed(longer),
+        ChainRecord::Sealed(shorter),
+        ChainRecord::Remote(after),
+        ChainRecord::TrimPoint(2),
+    ];
+    let chain = Chain {
+        prefix: PREFIX,
+        valid_len: (HEADER_SIZE + records.len() * RECORD_SIZE) as u64,
+        records,
+        torn_tail: false,
+    };
+
+    assert_eq!(
+        chain.live_segments().into_keys().collect::<Vec<_>>(),
+        [3],
+        "the record the shorter one replaced came back"
+    );
+    let live = LiveChain::new(&chain);
+    assert_eq!(live.sealed.keys().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(live.remote_segments(), [after]);
 }

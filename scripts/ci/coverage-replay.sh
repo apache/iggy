@@ -181,7 +181,7 @@ read_manifest() {
 # jobs upload the flag.
 gate_of() {
   case "$1" in
-    rust | rust-bdd) echo rust ;;
+    rust) echo rust ;;
     node | node-e2e) echo node ;;
     java | csharp | python | php | go | cpp) echo "$1" ;;
     *) return 1 ;;

@@ -99,6 +99,48 @@ async fn given_a_lost_membership_when_the_join_fails_should_report_it_for_the_wh
     );
 }
 
+/// The check passes before the join and finds another topic after it, so the member leaves.
+#[tokio::test(start_paused = true)]
+async fn given_a_topic_replaced_during_a_rejoin_when_reading_should_leave_and_report_it_missing() {
+    let (client, cluster) = connect_to_three_replicas().await;
+    cluster.script(
+        &endpoint(METADATA_PRIMARY),
+        GET_CONSUMER_GROUP_CODE,
+        repeat_n(existing_group(), 2),
+    );
+    let mut reader = member(client).build().await.unwrap();
+    let checks = AtomicUsize::new(0);
+    reader
+        .shared
+        .membership
+        .as_ref()
+        .unwrap()
+        .check_rejoins(Box::new(move || {
+            let passes = checks.fetch_add(1, ORDERING) == 0;
+            let checked = passes
+                .then_some(())
+                .ok_or_else(|| IggyError::StreamIdNotFound(identifier(STREAM_ID)));
+            ready(checked).boxed()
+        }));
+    forget_membership(&reader);
+
+    let refused = timeout(POLL_TIMEOUT, reader.next()).await.unwrap();
+
+    assert!(
+        matches!(
+            refused,
+            Err(ReadError {
+                partition_id: None,
+                error: IggyError::StreamIdNotFound(_),
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(cluster.count(JOIN_CONSUMER_GROUP_CODE), 2);
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
+}
+
 /// A join after a lost session has an unknown outcome, and the reader closes before the next
 /// refresh. The join abandoned it at once, so it does not block the leave.
 #[tokio::test(start_paused = true)]

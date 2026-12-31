@@ -18,8 +18,8 @@
 //! Poll reads complete under the partition owner's control.
 //!
 //! 1. The owner snapshots the history identity and read resources.
-//! 2. Resident reads complete inline. Disk reads reserve completion capacity
-//!    before detached I/O and return through the owner's completion lane.
+//! 2. Disk reads and large reply copies reserve completion capacity before
+//!    detaching. Other resident reads complete inline.
 //! 3. The owner checks the reply connection, history, and recovery state, admits
 //!    any automatic commit, and updates progress before releasing the reply.
 //!
@@ -43,13 +43,16 @@ use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
-use iggy_binary_protocol::{Operation, RoutedRequestHeader};
+use iggy_binary_protocol::{Operation, RoutedRequestHeader, WireConsumer, WireDecode};
 use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::stream::PollMetadata;
-use partitions::{IggyPartition, PollCompletion, PollPlan, PollReadResult, PollingConsumer};
+use metadata::stm::stream::{PollMetadata, Streams};
+use metadata::stm::user::Users;
+use partitions::{
+    IggyPartition, PollCompletion, PollPlan, PollReadResult, PollingConsumer, ReservedPollReply,
+};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -112,6 +115,9 @@ pub struct PollCompleted {
     /// Snapshot facts that have not yet been accepted as consumer progress.
     result: PollReadResult,
     target: PollTarget,
+    /// Whether the read ran off the pump, so its partition can have changed
+    /// since the owner allowed the read.
+    detached: bool,
     /// Inbox enqueue time for disk diagnostics, or `None` for resident completion.
     #[cfg(feature = "poll-diagnostics")]
     queued_at: Option<std::time::Instant>,
@@ -125,6 +131,9 @@ pub enum PollTarget {
     Deferred {
         request_id: u64,
         _reservation: deferred::ReadReservation,
+    },
+    DeferredReply {
+        request_id: u64,
     },
 }
 
@@ -233,6 +242,93 @@ impl HeldReads {
     }
 }
 
+/// Authorize a partition-plane write (`SendMessages`, `StoreConsumerOffset`,
+/// `DeleteConsumerOffset`) on `(stream_id, topic_id)` for `user_id`, including
+/// the `manage_link_group` gate on `geo_link` topics.
+///
+/// Every other [`Operation`] bypasses this check and returns `Ok(())`, so its
+/// caller must authorize it elsewhere.
+///
+/// # Errors
+/// Returns `IggyError::Unauthorized` when the user lacks the required grant.
+pub fn authorize_partition_operation(
+    streams: &Streams,
+    users: &Users,
+    operation: Operation,
+    body: &[u8],
+    user_id: u32,
+    stream_id: usize,
+    topic_id: usize,
+) -> Result<(), IggyError> {
+    let link_group = matches!(
+        operation,
+        Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+    ) && WireConsumer::decode(body)
+        .is_ok_and(|(consumer, _)| streams.offset_names_link_group(stream_id, topic_id, &consumer));
+    users.authorize(|permissioner| match operation {
+        Operation::SendMessages => permissioner.append_messages(user_id, stream_id, topic_id),
+        Operation::StoreConsumerOffset => {
+            permissioner.store_consumer_offset(user_id, stream_id, topic_id)?;
+            if link_group {
+                permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+            }
+            Ok(())
+        }
+        Operation::DeleteConsumerOffset => {
+            permissioner.delete_consumer_offset(user_id, stream_id, topic_id)?;
+            if link_group {
+                permissioner.manage_link_group(user_id, stream_id, topic_id)?;
+            }
+            Ok(())
+        }
+        Operation::Reserved
+        | Operation::Register
+        | Operation::NonReplicated
+        | Operation::Logout
+        | Operation::CreateTopicWithAssignments
+        | Operation::CreatePartitionsWithAssignments
+        | Operation::RemoveConsumerGroupMember
+        | Operation::CompleteConsumerGroupRevocation
+        | Operation::TruncatePartition
+        | Operation::FinalizeSession
+        | Operation::CompleteLifecycle
+        | Operation::UpdateStreamResolved
+        | Operation::UpdateTopicResolved
+        | Operation::UpdateUserResolved
+        | Operation::RewrapStreamKeys
+        | Operation::ShadowTopic
+        | Operation::ManageClusterResolved
+        | Operation::BindClusterNode
+        | Operation::ReportClusterTransition
+        | Operation::CreateStream
+        | Operation::DeleteStream
+        | Operation::CreateTopic
+        | Operation::DeleteTopic
+        | Operation::CreatePartitions
+        | Operation::DeletePartitions
+        | Operation::DeleteSegments
+        | Operation::CreateConsumerGroup
+        | Operation::DeleteConsumerGroup
+        | Operation::CreateUser
+        | Operation::DeleteUser
+        | Operation::ChangePassword
+        | Operation::UpdatePermissions
+        | Operation::CreatePersonalAccessToken
+        | Operation::DeletePersonalAccessToken
+        | Operation::JoinConsumerGroup
+        | Operation::LeaveConsumerGroup
+        | Operation::UpdateResource
+        | Operation::RetireGeoOrigin
+        | Operation::ManageCluster
+        | Operation::RetireSession
+        | Operation::InstallConsumerGroupOwner
+        | Operation::TransitionPartitionHistory
+        | Operation::RetireConsumerGroupOwners
+        | Operation::StateMachineCommand
+        | Operation::RollSegment => Ok(()),
+    })
+}
+
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
     B: MessageBus + 'static,
@@ -240,6 +336,78 @@ where
     M: StreamsFrontend,
     SB: SuperblockStore,
 {
+    /// Re-verify metadata freshness, attached session validity, and write
+    /// permission before a partition write enters consensus (including after
+    /// parking, mode-switch/backlog holds, or fresh-object upload staging).
+    pub(crate) fn authorize_partition_write(
+        &self,
+        request: &Message<RoutedRequestHeader>,
+        attachment: Option<&ConsumerAttachment>,
+    ) -> Result<(), IggyError> {
+        if let Some(attachment) = attachment {
+            attachment.validate_write(request.header().operation, self.bus.realtime_micros())?;
+        }
+        self.authorize_validated_partition_write(request, attachment)
+    }
+
+    /// [`Self::authorize_partition_write`] for a caller that validated the
+    /// attached session and operation itself, with no suspension since.
+    pub(crate) fn authorize_validated_partition_write(
+        &self,
+        request: &Message<RoutedRequestHeader>,
+        attachment: Option<&ConsumerAttachment>,
+    ) -> Result<(), IggyError> {
+        if !self.partition_requests_allowed() {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        let header = request.header();
+        let namespace = IggyNamespace::from_raw(header.group);
+        let streams = self.plane.metadata().mux_stm.streams();
+        if attachment
+            .is_some_and(|attached| !attached.metadata.is_valid_for_offset(streams, namespace))
+        {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        let users = self.plane.metadata().mux_stm.users();
+        let user_id = attachment.map_or(header.user_id, |attached| attached.session.user_id());
+        authorize_partition_operation(
+            streams,
+            users,
+            header.operation,
+            request.body(),
+            user_id,
+            namespace.stream_id(),
+            namespace.topic_id(),
+        )
+    }
+
+    pub(crate) fn validate_partition_readiness(
+        &self,
+        namespace: IggyNamespace,
+        metadata: &PollMetadata,
+    ) -> Result<(), IggyError> {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                let consensus = partition.consensus();
+                if consensus.is_normal_backup() {
+                    return Err(IggyError::NotPrimary);
+                }
+                let admissible = !partition.requires_state_transfer()
+                    && consensus.is_primary()
+                    && consensus.is_normal()
+                    && !consensus.is_transferring()
+                    && metadata.matches_partition(self.shards_table.epoch_for(namespace));
+                if admissible {
+                    Ok(())
+                } else {
+                    Err(IggyError::TransientNotAccepted)
+                }
+            })
+            .unwrap_or(Err(IggyError::TransientNotAccepted))
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_partition_attachment(
         &self,
         request: &Message<RoutedRequestHeader>,
@@ -253,27 +421,7 @@ where
         {
             return Err(IggyError::TransientNotAccepted);
         }
-        self.plane
-            .partitions()
-            .with_partition(&namespace, |partition| {
-                let consensus = partition.consensus();
-                if consensus.is_normal_backup() {
-                    return Err(IggyError::NotPrimary);
-                }
-                let admissible = !partition.requires_state_transfer()
-                    && consensus.is_primary()
-                    && consensus.is_normal()
-                    && !consensus.is_transferring()
-                    && attachment
-                        .metadata
-                        .matches_partition(self.shards_table.epoch_for(namespace));
-                if admissible {
-                    Ok(())
-                } else {
-                    Err(IggyError::TransientNotAccepted)
-                }
-            })
-            .unwrap_or(Err(IggyError::TransientNotAccepted))
+        self.validate_partition_readiness(namespace, &attachment.metadata)
     }
 
     /// Execute a routed read on the partition owner's pump.
@@ -437,30 +585,20 @@ where
             PartitionRead::Poll { consumer, args, .. }
             | PartitionRead::PollOnPrimary { consumer, args, .. }
             | PartitionRead::UnboundPollOnPrimary { consumer, args, .. } => {
-                match partitions.build_poll_snapshot_within(&namespace, consumer, &args, usize::MAX)
-                {
+                match partitions.build_poll_snapshot_within(
+                    &namespace,
+                    consumer,
+                    &args,
+                    self.poll_completions.reply_limit(),
+                ) {
                     None => PartitionReadReply::NotFound,
                     Some(plan) if plan.needs_off_pump_io() => {
                         self.dispatch_disk_poll(namespace, plan, reply, attachment);
                         return;
                     }
                     Some(plan) => {
-                        #[cfg(feature = "poll-diagnostics")]
-                        tracing::debug!(
-                            target: "iggy.shard.poll_diagnostics",
-                            namespace_raw = namespace.inner(),
-                            phase = "dispatch",
-                            tier = "resident",
-                            "partition poll dispatch"
-                        );
-                        self.on_poll_completed(PollCompleted {
-                            namespace,
-                            result: plan.execute_resident(),
-                            target: PollTarget::Immediate { reply, attachment },
-                            #[cfg(feature = "poll-diagnostics")]
-                            queued_at: None,
-                        })
-                        .await;
+                        self.dispatch_resident_poll(namespace, plan, reply, attachment)
+                            .await;
                         return;
                     }
                 }
@@ -542,6 +680,47 @@ where
             .unwrap_or(PartitionReadReply::NotFound)
     }
 
+    async fn dispatch_resident_poll(
+        &self,
+        namespace: IggyNamespace,
+        plan: PollPlan,
+        reply: Sender<PartitionReadReply>,
+        attachment: Option<PollAttachment>,
+    ) {
+        #[cfg(feature = "poll-diagnostics")]
+        tracing::debug!(
+            target: "iggy.shard.poll_diagnostics",
+            namespace_raw = namespace.inner(),
+            phase = "dispatch",
+            tier = "resident",
+            "partition poll dispatch"
+        );
+        let Some(reserved) = self
+            .poll_completions
+            .reserve_reply(plan.execute_resident(), &reply)
+        else {
+            return;
+        };
+        let ReservedPollReply::Ready(result) = reserved else {
+            if let Some(completion) = self
+                .poll_completions
+                .try_reserve(namespace, reply, attachment)
+            {
+                self.bus.spawn(completion.complete_reserved(reserved));
+            }
+            return;
+        };
+        self.on_poll_completed(PollCompleted {
+            namespace,
+            result,
+            target: PollTarget::Immediate { reply, attachment },
+            detached: false,
+            #[cfg(feature = "poll-diagnostics")]
+            queued_at: None,
+        })
+        .await;
+    }
+
     /// Starts the read of a poll that needs I/O off the pump. The result comes
     /// back to the pump through the completion lane. The poll is rejected when
     /// the lane cannot take it.
@@ -577,6 +756,7 @@ where
         let Some(completion) = self
             .poll_completions
             .try_reserve(namespace, reply, attachment)
+            .and_then(|completion| completion.reserve_snapshot(&plan, cold.as_ref()))
         else {
             return;
         };
@@ -641,12 +821,7 @@ where
     /// Every insert and removal of a partition passes here, so the committed
     /// lookup runs only for a namespace with held reads.
     pub(crate) fn release_settled_reads(&self, namespace: IggyNamespace) {
-        if !self
-            .held_reads
-            .borrow()
-            .by_namespace
-            .contains_key(&namespace)
-        {
+        if !self.holds_reads(namespace) {
             return;
         }
         let waits = self.awaits_start(namespace)
@@ -661,6 +836,14 @@ where
         if !waits {
             self.release_held_reads(namespace);
         }
+    }
+
+    /// Whether a read of `namespace` waits here until its partition can serve.
+    pub(crate) fn holds_reads(&self, namespace: IggyNamespace) -> bool {
+        self.held_reads
+            .borrow()
+            .by_namespace
+            .contains_key(&namespace)
     }
 
     /// Whether the partition of `namespace` cannot serve yet and will
@@ -761,7 +944,7 @@ where
     /// tests that before a read reaches this shard, and a hold can end after
     /// the proof does. Session and permission tests on stale metadata prove
     /// nothing, so a held read must not serve then.
-    fn partition_requests_allowed(&self) -> bool {
+    pub(crate) fn partition_requests_allowed(&self) -> bool {
         self.plane
             .metadata()
             .applied_frontier()
@@ -824,10 +1007,13 @@ where
             .with_partition(&namespace, |partition| {
                 let consensus = partition.consensus();
                 let view = consensus.view();
+                let local_primary = consensus.primary_index(view) == consensus.replica();
                 if consensus.is_normal()
                     && !consensus.is_transferring()
-                    && !(consensus.has_ceded_primaryship()
-                        && consensus.primary_index(view) == consensus.replica())
+                    && (!local_primary
+                        || (!consensus.has_ceded_primaryship()
+                            && !consensus.has_observed_newer_view()
+                            && consensus.has_quorum_lease()))
                 {
                     PartitionReadReply::Primary {
                         configuration_epoch: consensus.configuration_epoch(),
@@ -958,14 +1144,16 @@ where
     }
 
     /// `created_revision` of `partition` when it is the primary of a normal
-    /// view that refuses reads until its view write and its view start land.
-    /// A partition created in a view above 0 starts so.
+    /// view that refuses reads until its view write, its view start, and its
+    /// initial quorum heartbeat lease land.
     fn starting_revision(partition: &IggyPartition<B, SB>) -> Option<u64> {
         let consensus = partition.consensus();
         (consensus.is_primary()
             && consensus.is_normal()
             && !consensus.is_transferring()
-            && (consensus.needs_superblock_persist() || !consensus.applied_view_start()))
+            && (consensus.needs_superblock_persist()
+                || !consensus.applied_view_start()
+                || consensus.awaiting_initial_quorum_lease()))
         .then(|| partition.created_revision())
     }
 
@@ -1090,43 +1278,15 @@ where
         let partitions = self.plane.partitions();
         partitions
             .with_partition(&namespace, |partition| {
-                if read.requires_primary() {
-                    let consensus = partition.consensus();
-                    if consensus.is_normal_backup() {
-                        return Some(IggyError::NotPrimary);
-                    }
-                    // The quorum check of a primary waits for its view write, so
-                    // until the write lands nothing bounds how long a primary cut
-                    // off from a newer view serves.
-                    if !consensus.is_primary()
-                        || !consensus.is_normal()
-                        || consensus.is_transferring()
-                        || consensus.needs_superblock_persist()
-                    {
-                        return Some(IggyError::TransientNotAccepted);
-                    }
+                if let Some(error) = Self::partition_state_rejection(
+                    partition,
+                    read.requires_primary(),
+                    read.reads_messages_or_offset(),
+                ) {
+                    return Some(error);
                 }
-                if partition.requires_state_transfer() || partition.read_history_is_changing() {
-                    return Some(IggyError::TransientNotAccepted);
-                }
-                // A learner holds history it was only served, and a sealed
-                // source hands the partition to its target at the cut.
-                if read.reads_messages_or_offset()
-                    && (partition.consensus().is_learner() || partition.sealed_source())
-                {
-                    return Some(IggyError::TransientNotAccepted);
-                }
-                // The merged log of a new view can hold a message append or an
-                // offset store that the old view acknowledged. The new primary
-                // applies it only after the view starts, so until then a poll
-                // can miss acknowledged messages and a stored offset can be
-                // older. The head is current only on the primary that started
-                // the view.
-                if read.reads_messages_or_offset()
-                    && partition.consensus().is_primary()
-                    && !partition.consensus().applied_view_start()
-                {
-                    return Some(IggyError::TransientNotAccepted);
+                if let Some(error) = Self::authority_lookup_rejection(read, partition) {
+                    return Some(error);
                 }
                 if let PartitionRead::ConsumerOffsetOnPrimary { metadata, .. }
                 | PartitionRead::ExternalGroupOffsetOnPrimary { metadata, .. } = &read
@@ -1147,13 +1307,9 @@ where
                     ..
                 } = &read
                 {
-                    let consensus = partition.consensus();
-                    if !consensus.is_primary()
-                        || !consensus.is_normal()
-                        || consensus.is_transferring()
-                        || !attachment
-                            .metadata
-                            .matches_partition(self.shards_table.epoch_for(namespace))
+                    if !attachment
+                        .metadata
+                        .matches_partition(self.shards_table.epoch_for(namespace))
                     {
                         return Some(IggyError::TransientNotAccepted);
                     }
@@ -1196,6 +1352,30 @@ where
             })
     }
 
+    /// The rejection of a primary lookup or a segment-delete offset lookup,
+    /// which carry the partition's read authority without reading its
+    /// messages so the message-and-offset gate skips them. A sealed source
+    /// handed the partition to its target, and a copy whose history this
+    /// fence deleted no longer owns the old incarnation: neither may name
+    /// itself the primary or resolve a delete against stale history.
+    fn authority_lookup_rejection(
+        read: &PartitionRead,
+        partition: &IggyPartition<B, SB>,
+    ) -> Option<IggyError> {
+        if !matches!(
+            read,
+            PartitionRead::Primary | PartitionRead::ResolveSegmentDeleteOffset { .. }
+        ) {
+            return None;
+        }
+        if partition.sealed_source() {
+            return Some(IggyError::TransientNotAccepted);
+        }
+        partition
+            .history_deleted()
+            .then_some(IggyError::HistoryUnavailable)
+    }
+
     /// A [`PartitionRead::ConsumerOffsetOnPrimary`] of a partition that this
     /// shard owns, run in place.
     pub(crate) fn consumer_offset_on_primary(
@@ -1207,7 +1387,10 @@ where
         }: ConsumerOffsetRead,
     ) -> PartitionReadReply {
         let read = PartitionRead::ConsumerOffsetOnPrimary { consumer, metadata };
-        if let Some(error) = self.partition_read_rejection(namespace, &read) {
+        if let Some(error) = self
+            .partition_read_rejection(namespace, &read)
+            .or_else(|| self.geo_read_refusal(namespace, &read))
+        {
             return PartitionReadReply::Rejected(error);
         }
         let Some(consumer) = consumer else {
@@ -1248,6 +1431,7 @@ where
             namespace,
             result,
             target,
+            detached,
             #[cfg(feature = "poll-diagnostics")]
             queued_at,
         } = completion;
@@ -1271,11 +1455,31 @@ where
                 self.on_deferred_poll_completed(request_id, result).await;
                 return;
             }
+            PollTarget::DeferredReply { request_id } => {
+                self.on_deferred_reply_packed(request_id, result).await;
+                return;
+            }
         };
         if reply.is_disconnected() {
             return;
         }
         if let Some(attachment) = &attachment {
+            if !self.partition_requests_allowed() {
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply
+                    .try_send(PartitionReadReply::Rejected(
+                        IggyError::TransientNotAccepted,
+                    ))
+                    .ok();
+                return;
+            }
+            if detached && let Some(error) = self.primary_poll_completion_rejection(namespace) {
+                // The only reply on this channel of one slot: an error means
+                // that the requester stopped waiting.
+                let _: Option<()> = reply.try_send(PartitionReadReply::Rejected(error)).ok();
+                return;
+            }
             let now_micros = self.bus.realtime_micros();
             let authorization = self.plane.metadata().mux_stm.users().read(|users| {
                 let (user_id, metadata, account_valid) = match attachment {
@@ -1326,6 +1530,61 @@ where
             .await;
     }
 
+    /// Re-check primary serving authority before an attached immediate poll
+    /// completes (and potentially auto-commits) after detached disk I/O.
+    fn primary_poll_completion_rejection(&self, namespace: IggyNamespace) -> Option<IggyError> {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                Self::partition_state_rejection(partition, true, true)
+            })
+            .unwrap_or(Some(IggyError::TransientNotAccepted))
+    }
+
+    /// The state of `partition` that refuses a read, if any. Asked before the
+    /// read runs, and again before a poll that left the pump completes.
+    fn partition_state_rejection(
+        partition: &IggyPartition<B, SB>,
+        requires_primary: bool,
+        reads_messages_or_offset: bool,
+    ) -> Option<IggyError> {
+        let consensus = partition.consensus();
+        if requires_primary {
+            if consensus.is_normal_backup() {
+                return Some(IggyError::NotPrimary);
+            }
+            // The quorum check of a primary waits for its view write, so
+            // until the write lands nothing bounds how long a primary cut
+            // off from a newer view serves.
+            if !consensus.is_primary()
+                || !consensus.is_normal()
+                || consensus.is_transferring()
+                || consensus.needs_superblock_persist()
+                || consensus.has_observed_newer_view()
+                || !consensus.has_quorum_lease()
+            {
+                return Some(IggyError::TransientNotAccepted);
+            }
+        }
+        if partition.requires_state_transfer() || partition.read_history_is_changing() {
+            return Some(IggyError::TransientNotAccepted);
+        }
+        // A learner holds history it was only served, and a sealed source
+        // hands the partition to its target at the cut.
+        if reads_messages_or_offset && (consensus.is_learner() || partition.sealed_source()) {
+            return Some(IggyError::TransientNotAccepted);
+        }
+        // The merged log of a new view can hold a message append or an offset
+        // store that the old view acknowledged. The new primary applies it
+        // only after the view starts, so until then a poll can miss
+        // acknowledged messages and a stored offset can be older. The head is
+        // current only on the primary that started the view.
+        if reads_messages_or_offset && consensus.is_primary() && !consensus.applied_view_start() {
+            return Some(IggyError::TransientNotAccepted);
+        }
+        None
+    }
+
     async fn accept_poll_result(
         &self,
         namespace: IggyNamespace,
@@ -1335,10 +1594,12 @@ where
     ) {
         let partitions = self.plane.partitions();
         let consumer_kind = result.consumer_kind();
+        let missing_remote_segment = result.missing_remote_segment();
         match partitions.complete_poll(&namespace, result) {
             Ok(PollCompletion {
                 context,
                 fragments,
+                empty_permit,
                 current_offset,
                 replication,
                 encryptor,
@@ -1352,6 +1613,7 @@ where
                     .try_send(PartitionReadReply::Poll {
                         context,
                         fragments,
+                        empty_permit,
                         current_offset,
                         encryptor,
                         next_offset,
@@ -1364,6 +1626,8 @@ where
                 }
             }
             Err(error) => {
+                let error =
+                    self.remap_missing_shadow_object(namespace, missing_remote_segment, error);
                 if matches!(error, IggyError::TooManyConsumerOffsets) {
                     self.metrics.record_consumer_offset_denied(consumer_kind);
                 }
@@ -1456,11 +1720,11 @@ fn group_owner_rejection(
 async fn read_poll(
     namespace: IggyNamespace,
     plan: PollPlan,
-    completion: completion::PollCompletionSender,
+    mut completion: completion::PollCompletionSender,
     cold: Option<completion::ColdPollPermit>,
 ) {
     let poll_started = std::time::Instant::now();
-    let result = plan.execute().await;
+    let result = completion.execute(plan).await;
     drop(cold);
     let elapsed = poll_started.elapsed();
     if elapsed > std::time::Duration::from_secs(1) {
@@ -1470,5 +1734,5 @@ async fn read_poll(
             "slow partition poll; gather side may have timed out"
         );
     }
-    completion.complete(result);
+    completion.complete(result).await;
 }

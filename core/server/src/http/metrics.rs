@@ -522,7 +522,7 @@ impl HttpMetrics {
 /// # Errors
 ///
 /// Returns [`IggyError::InvalidConfiguration`] when metrics are enabled and
-/// the endpoint does not start with `/`.
+/// the endpoint lacks a leading `/` or conflicts with a public probe.
 pub(in crate::http) fn validated_endpoint(
     config: &HttpMetricsConfig,
 ) -> Result<Option<String>, IggyError> {
@@ -533,6 +533,16 @@ pub(in crate::http) fn validated_endpoint(
         error!(
             endpoint = %config.endpoint,
             "invalid http.metrics.endpoint: the path must start with '/'"
+        );
+        return Err(IggyError::InvalidConfiguration);
+    }
+    if matches!(
+        config.endpoint.as_str(),
+        super::PING_PATH | super::READY_PATH
+    ) {
+        error!(
+            endpoint = %config.endpoint,
+            "invalid http.metrics.endpoint: the path is reserved for a health probe"
         );
         return Err(IggyError::InvalidConfiguration);
     }
@@ -1026,6 +1036,16 @@ mod tests {
             output.contains(r#"topic_messages{stream="a\"b",topic="c\\d\ne"} 20"#),
             "label values must be escaped:\n{output}"
         );
+    }
+
+    #[test]
+    fn validated_endpoint_rejects_probe_paths() {
+        for path in ["/ready", "/ping"] {
+            assert!(matches!(
+                validated_endpoint(&metrics_config(true, path)),
+                Err(IggyError::InvalidConfiguration)
+            ));
+        }
     }
 
     #[test]

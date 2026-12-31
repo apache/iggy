@@ -65,6 +65,8 @@ type Client interface {
 	RetireGeoOrigin(ctx context.Context, origin string) error
 
 	// GetStream get the info about a specific stream by unique ID or name.
+	// If the stream does not exist, it returns a nil stream and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the streams.
 	GetStream(ctx context.Context, streamId Identifier) (*StreamDetails, error)
 
@@ -102,6 +104,8 @@ type Client interface {
 	DeleteStream(ctx context.Context, id Identifier) error
 
 	// GetTopic Get the info about a specific topic by unique ID or name.
+	// If the topic does not exist, it returns a nil topic and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the topics.
 	GetTopic(ctx context.Context, streamId, topicId Identifier) (*TopicDetails, error)
 
@@ -222,7 +226,7 @@ type Client interface {
 	// deferred polls at once, and a call waits for a free slot within its
 	// deadline.
 	//
-	// Uncompressed payloads and user headers alias the reply buffer; copy
+	// Payloads and user headers alias the reply buffer; copy
 	// those bytes to retain only the message you need.
 	PollMessages(
 		ctx context.Context,
@@ -309,6 +313,10 @@ type Client interface {
 	DeleteConsumerPosition(ctx context.Context, consumer Consumer, streamId Identifier, topicId Identifier, position ConsumerPosition) error
 
 	// GetConsumerGroup get the info about a specific consumer group by unique ID or name for the given stream and topic by unique IDs or names.
+	// If the stream and the topic exist but the group does not, it returns a
+	// nil group and no error, as the Rust SDK returns None. A missing stream
+	// returns ierror.ErrStreamIdNotFound and a missing topic returns
+	// ierror.ErrTopicIdNotFound.
 	// Authentication is required, and the permission to read the streams or topics.
 	GetConsumerGroup(
 		ctx context.Context,
@@ -402,6 +410,8 @@ type Client interface {
 	) error
 
 	// GetUser get the info about a specific user by unique ID or username.
+	// If the user does not exist, it returns a nil user and no error, as the
+	// Rust SDK returns None.
 	// Authentication is required, and the permission to read the users, unless the provided user ID is the same as the authenticated user.
 	GetUser(ctx context.Context, identifier Identifier) (*UserInfoDetails, error)
 
@@ -465,13 +475,28 @@ type Client interface {
 	// GetPersonalAccessTokens get the info about all the personal access tokens of the currently authenticated user.
 	GetPersonalAccessTokens(ctx context.Context) ([]PersonalAccessTokenInfo, error)
 
-	// LoginWithPersonalAccessToken login the user with the provided personal access token.
+	// LoginWithPersonalAccessToken logs in the user with the provided personal
+	// access token. When a session is already bound, the client attempts to
+	// log out the previous session within a bounded timeout before signing in;
+	// if no node answers within that cap, the old session can linger until its
+	// lease expires.
 	LoginWithPersonalAccessToken(ctx context.Context, token string) (*IdentityInfo, error)
 
-	// LoginUser login a user by username and password.
+	// LoginUser logs in a user by username and password. When a session is
+	// already bound, the client attempts to log out the previous session
+	// within a bounded timeout before signing in; if no node answers within
+	// that cap, the old session can linger until its lease expires.
 	LoginUser(ctx context.Context, username string, password string) (*IdentityInfo, error)
 
-	// LogoutUser logout the currently authenticated user.
+	// LogoutUser logs out the currently authenticated user. It signs the
+	// client out locally on success, on a committed server outcome, on an
+	// uncertain outcome (OperationUncertain), or when stopping an in-progress
+	// automatic recovery on an already-unbound session. Pre-admission and
+	// uncommitted refusals (such as ErrTransientNotAccepted, ErrLifecycleBusy,
+	// ErrFreeSpaceReserveReached, ErrNotConnected, ErrClientShutdown,
+	// ErrPendingOperationsFull, ErrPendingOperationTooLarge, LaneBlocked,
+	// context.Canceled, or context.DeadlineExceeded) preserve the sign-in and
+	// any automatic recovery.
 	LogoutUser(ctx context.Context) error
 
 	// GetStats get the stats of the system such as PID, memory usage, streams count etc.
@@ -486,6 +511,8 @@ type Client interface {
 	GetClients(ctx context.Context) ([]ClientInfo, error)
 
 	// GetClient get the info about a specific client by unique ID (not to be confused with the user).
+	// If the client does not exist, it returns a nil client and no error, as
+	// the Rust SDK returns None.
 	// Authentication is required, and the permission to read the server info.
 	GetClient(ctx context.Context, clientId uint32) (*ClientInfoDetails, error)
 
@@ -511,4 +538,35 @@ type Client interface {
 	// The replica's own refusal, such as ierror.ErrNotPrimary, is returned and never
 	// retried on another replica.
 	SendBinaryRequestToReplica(ctx context.Context, code uint32, payload []byte, replicaID uint8) ([]byte, error)
+}
+
+// ClusterClient manages cluster membership and placement on a supported transport.
+// Read the membership revision with GetClusterMembersPage. For each new mutation,
+// ExpectedRevision must match that revision. Retry a request with the same
+// RequestID, arguments and ExpectedRevision to recover the original operation.
+type ClusterClient interface {
+	// GetClusterMembersPage reads a page of nodes and the cluster membership revision.
+	GetClusterMembersPage(ctx context.Context, query PageQuery) (*ClusterMembers, error)
+	// GetClusterOperation reads the selected operation and one page of partition progress.
+	GetClusterOperation(ctx context.Context, selector ClusterOperationSelector, query PageQuery) (*ClusterOperation, error)
+	// AdmitClusterNode reserves a learner slot for a joining node.
+	AdmitClusterNode(ctx context.Context, request AdmitClusterNode) (*ClusterMutation, error)
+	// CancelClusterOperation requests cancellation of an operation that still allows it.
+	CancelClusterOperation(ctx context.Context, request CancelClusterOperation) (*ClusterMutation, error)
+	// MoveClusterPartition moves a partition to the specified replicas and primary.
+	MoveClusterPartition(ctx context.Context, request MoveClusterPartition) (*ClusterMutation, error)
+	// EvacuateClusterNode moves copies off a node before removing it.
+	EvacuateClusterNode(ctx context.Context, request EvacuateClusterNode) (*ClusterMutation, error)
+	// RedistributeClusterNodes balances partition copies across the selected nodes.
+	RedistributeClusterNodes(ctx context.Context, request RedistributeClusterNodes) (*ClusterMutation, error)
+	// ReplaceClusterNode moves a node's copies to a spare before removal.
+	ReplaceClusterNode(ctx context.Context, request ReplaceClusterNode) (*ClusterMutation, error)
+	// MaintainClusterNode opens a maintenance window so the caller can assess whether the node may stop.
+	MaintainClusterNode(ctx context.Context, request MaintainClusterNode) (*ClusterMutation, error)
+	// PromoteMetadataVoters adds bound learners to the metadata voter set.
+	PromoteMetadataVoters(ctx context.Context, request PromoteMetadataVoters) (*ClusterMutation, error)
+	// RemoveMetadataVoter removes a node from the metadata voter set.
+	RemoveMetadataVoter(ctx context.Context, request RemoveMetadataVoter) (*ClusterMutation, error)
+	// ActivateRelease requests activation of a new release level.
+	ActivateRelease(ctx context.Context, request ActivateRelease) (*ClusterMutation, error)
 }

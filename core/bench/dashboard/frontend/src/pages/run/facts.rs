@@ -34,7 +34,8 @@ use bench_report::group_metrics_summary::BenchmarkGroupMetricsSummary;
 use bench_report::hardware::BenchmarkHardware;
 use bench_report::numeric_parameter::BenchmarkNumericParameter;
 use bench_report::options::{
-    BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOptions, BenchmarkTopicStorage,
+    BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOffsets, BenchmarkOptions,
+    BenchmarkTopicStorage,
 };
 use bench_report::params::{BenchmarkDataVolume, BenchmarkParams};
 use bench_report::server_stats::BenchmarkServerStats;
@@ -191,6 +192,7 @@ pub fn option_groups(params: &BenchmarkParams) -> Vec<FactGroup> {
                 fact("Max wait", duration_text(consumer.max_wait_us)),
                 fact("Min count", group_digits(consumer.min_count.into())),
                 fact("Max bytes", max_bytes_text(consumer.max_bytes)),
+                fact("Offsets", offsets_text(consumer.offsets)),
             ],
         });
     }
@@ -208,6 +210,7 @@ pub fn option_groups(params: &BenchmarkParams) -> Vec<FactGroup> {
             facts: vec![
                 fact("No delay", yes_no(options.tcp.nodelay)),
                 fact("TLS", yes_no(options.tcp.tls)),
+                fact("Shared memory link", yes_no(options.tcp.ipc)),
             ],
         });
     }
@@ -284,6 +287,10 @@ pub fn field_value(field: WorkloadField, key: &WorkloadKey) -> FieldValue {
             size: options.max_bytes.map(u64::from),
             text: max_bytes_text(options.max_bytes),
         }),
+        WorkloadField::Offsets => poll.map_or_else(not_polled, |options| FieldValue {
+            size: None,
+            text: offsets_text(options.offsets),
+        }),
         WorkloadField::WarmupTime => amount(
             key.client.warmup_time_us,
             duration_text(key.client.warmup_time_us),
@@ -292,6 +299,7 @@ pub fn field_value(field: WorkloadField, key: &WorkloadKey) -> FieldValue {
         WorkloadField::ReuseStreams => flag(key.client.reuse_streams),
         WorkloadField::NoDelay => flag(key.tcp.nodelay),
         WorkloadField::Tls => flag(key.tcp.tls),
+        WorkloadField::Ipc => flag(key.tcp.ipc),
         WorkloadField::Workload => word(key.workload.as_deref().unwrap_or(NO_LABEL)),
     }
 }
@@ -588,6 +596,10 @@ fn max_bytes_text(bytes: Option<u32>) -> String {
     )
 }
 
+fn offsets_text(offsets: Option<BenchmarkOffsets>) -> String {
+    offsets.map_or_else(|| BENCH_DEFAULT.to_owned(), |value| value.to_string())
+}
+
 const fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -703,11 +715,13 @@ mod tests {
                 ("Max wait", "1 s"),
                 ("Min count", "1"),
                 ("Max bytes", "bench default"),
+                ("Offsets", "bench default"),
                 ("Warmup", "2 s"),
                 ("High-level API", "no"),
                 ("Reuse streams", "no"),
                 ("No delay", "no"),
                 ("TLS", "no"),
+                ("Shared memory link", "no"),
             ]
         );
         assert!(option_groups(&consumer()).is_empty(), "no recorded options");
@@ -716,6 +730,23 @@ mod tests {
         assert_eq!(topic_note(&summary, &options), Some(REUSED_STREAMS_NOTE));
         let fresh = BenchmarkOptions::legacy(BenchmarkKind::PinnedProducer);
         assert_eq!(topic_note(&summarize(producer()), &fresh), None);
+    }
+
+    #[test]
+    fn given_random_offsets_when_grouping_should_show_the_start_and_seed() {
+        let mut params = consumer();
+        let mut options = BenchmarkOptions::legacy(BenchmarkKind::PinnedConsumer);
+        options.consumer.as_mut().unwrap().offsets = Some(BenchmarkOffsets::Random {
+            start_offset: 11,
+            seed: 42,
+        });
+        params.options = Some(options);
+        let key = WorkloadKey::from(&params);
+        let value = field_value(WorkloadField::Offsets, &key);
+        assert_eq!(value.text, "random from 11 (seed 42)");
+        assert!(option_groups(&params).iter().any(|group| {
+            group.title == "Consumer" && group.facts.contains(&fact("Offsets", &value.text))
+        }));
     }
 
     #[test]

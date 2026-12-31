@@ -36,11 +36,7 @@
         "extension-name": "iggy_php",
         "support-zts": false,
         "support-nts": true,
-        "configure-options": [],
-        "download-url-method": [
-            "pre-packaged-binary",
-            "composer-default"
-        ]
+        "download-url-method": ["composer-default"]
     },
     "scripts": {
         "test": "phpunit"

@@ -23,7 +23,7 @@
 //! cap allows.
 
 use bytemuck::Pod;
-use consensus::{Pipeline, PipelineEntry, VsrAction, VsrConsensus};
+use consensus::{Consensus, Pipeline, PipelineEntry, VsrAction, VsrConsensus};
 use iggy_binary_protocol::{
     COMMIT_BATCH_FRAME_MAX, Command, CommitEntry, CommitHeader, CommitReplyEntry,
     CommitReplyHeader, ConsensusHeader, HEADER_SIZE, batch_entries, batch_frame_size,
@@ -183,31 +183,49 @@ where
     }
 }
 
-/// Queue the reply that `consensus` owes for the accepted `commit`.
+/// Queue the reply if the backup still belongs to the view that accepted the heartbeat.
 pub(crate) fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,
     consensus: &VsrConsensus<B, P>,
-    commit: &CommitEntry,
-    leaving: bool,
+    action: &VsrAction,
+    flags: u8,
 ) where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
 {
-    if consensus.is_learner() {
-        return;
-    }
-    let Some(peer) = consensus.members().node(commit.replica) else {
+    let VsrAction::SendCommitReply {
+        view,
+        group,
+        timestamp_monotonic,
+        target,
+        configuration_epoch,
+        partition_incarnation,
+    } = *action
+    else {
         return;
     };
-    let mut reply = commit_reply_entry(
-        consensus,
-        commit.group,
-        commit.view,
-        commit.timestamp_monotonic,
-    );
-    if leaving {
-        reply.flags |= CommitReplyEntry::LEAVING;
+    if consensus.is_learner()
+        || !consensus.is_normal()
+        || consensus.is_primary()
+        || group != consensus.group()
+        || view != consensus.view()
+        || configuration_epoch != consensus.configuration_epoch()
+        || partition_incarnation != consensus.partition_incarnation()
+    {
+        return;
     }
+    debug_assert!(
+        !consensus.needs_superblock_persist(),
+        "durable-before-send violated: queueing CommitReply for namespace {} \
+         while the superblock is behind the in-memory view {}",
+        consensus.group(),
+        consensus.view(),
+    );
+    let Some(peer) = consensus.members().node(target) else {
+        return;
+    };
+    let mut reply = commit_reply_entry(consensus, group, view, timestamp_monotonic);
+    reply.flags |= flags;
     outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
 }
 
@@ -385,11 +403,22 @@ mod tests {
         for (recovering, leaving) in [(false, false), (true, false), (false, true), (true, true)] {
             let consensus =
                 VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+            consensus.init();
             if recovering {
                 consensus.begin_storage_recovery();
             }
             let outbox = ReplyOutbox::default();
-            queue_commit_reply(&outbox, &consensus, &entry(7), leaving);
+            let flags = if leaving {
+                CommitReplyEntry::LEAVING
+            } else {
+                0
+            };
+            let heartbeat = CommitEntry::new(7, 0, 0, 0, 4, HeartbeatState::Busy, 0, 0);
+            let reply = consensus
+                .handle_commit(&heartbeat)
+                .reply(&heartbeat)
+                .unwrap();
+            queue_commit_reply(&outbox, &consensus, &reply, flags);
 
             let queued = outbox.take().expect("the reply is queued");
             let replies: Vec<_> = queued.peers.into_values().flatten().collect();
@@ -397,6 +426,22 @@ mod tests {
             assert_eq!(replies[0].storage_recovering(), recovering);
             assert_eq!(replies[0].flags & CommitReplyEntry::LEAVING != 0, leaving);
         }
+    }
+
+    #[test]
+    fn given_a_deferred_heartbeat_when_the_partition_is_replaced_should_drop_its_reply() {
+        let consensus = VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+        consensus.init();
+        consensus.set_partition_incarnation(1);
+        let heartbeat = CommitEntry::new(7, 1, 0, 0, 4, HeartbeatState::Busy, 0, 0);
+        let reply = consensus
+            .handle_commit(&heartbeat)
+            .reply(&heartbeat)
+            .unwrap();
+        consensus.set_partition_incarnation(2);
+        let outbox = ReplyOutbox::default();
+        queue_commit_reply(&outbox, &consensus, &reply, 0);
+        assert!(outbox.is_empty());
     }
 
     #[test]

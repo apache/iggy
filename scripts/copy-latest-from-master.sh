@@ -26,7 +26,7 @@ set -euo pipefail
 #   apply   - Apply previously saved files to current working directory
 #
 # Examples:
-#   copy-latest-from-master.sh save .github scripts web/Dockerfile
+#   copy-latest-from-master.sh save .github scripts core/web_ui/Dockerfile
 #   copy-latest-from-master.sh apply
 
 COMMAND="${1:-}"
@@ -81,7 +81,7 @@ case "$COMMAND" in
                 fi
 
                 # Copy the file or directory
-                cp -r "$TMP_REPO/$path" "$TMP_SAVED/$path"
+                cp -R "$TMP_REPO/$path" "$TMP_SAVED/$path"
                 echo "  ✅ Saved: $path"
             else
                 echo "  ⚠️  Not found in master: $path"

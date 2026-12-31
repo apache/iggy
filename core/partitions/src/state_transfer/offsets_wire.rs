@@ -20,15 +20,20 @@
 //! consumer group owners, the producers and the machines' snapshot.
 
 use super::{
-    CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_MAGIC,
-    CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire,
-    ConsumerOffsetsWireError, DEDUP_ENTRY_LEN, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX,
-    PRODUCER_BATCH_LEN, PRODUCER_ENTRY_PREFIX_LEN,
+    AppendReservation, CONSUMER_OFFSETS_ACTIVATED_VERSION, CONSUMER_OFFSETS_ANCHORED_VERSION,
+    CONSUMER_OFFSETS_ENTRIES_MAX, CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
+    CONSUMER_OFFSETS_HANDOVER_VERSION, CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
+    CONSUMER_OFFSETS_MAGIC, CONSUMER_OFFSETS_RESERVATION_VERSION,
+    CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION, CONSUMER_OFFSETS_VERSION,
+    CONSUMER_OFFSETS_VERSION_MIN, ConsumerOffsetsWire, ConsumerOffsetsWireError, DEDUP_ENTRY_LEN,
+    LocalExpiry, OWNERSHIP_ENTRY_LEN, PARTITION_RECEIPT_BYTES_MAX, PRODUCER_BATCH_LEN,
+    PRODUCER_ENTRY_PREFIX_LEN, TransferProofs,
 };
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::producer_state::{
     PRODUCER_BATCHES_RETAINED, PRODUCERS_MAX, ProducerBatch, ProducerEntry,
 };
+use crate::segment_anchor::{ANCHOR_ENCODED_LEN, SegmentAnchor};
 use crate::state_machine::{SNAPSHOT_BYTES_MAX, SnapshotDecodeError, StateMachineSnapshot};
 use consensus::client_table::CLIENTS_TABLE_SLOT_MAX;
 use consensus::le_cursor::{LeCursor, split_verified_trailer};
@@ -43,7 +48,34 @@ use iggy_binary_protocol::{WireDecode, WireEncode};
 use iggy_common::ConsumerKind;
 
 impl ConsumerOffsetsWire {
-    /// Encode: `magic | version u8 | next_offset u64 | emptied_at u64 |
+    #[cfg(test)]
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_anchors(&[])
+    }
+
+    /// Include the verified gaps between populated segments in a transfer.
+    /// Version 15 prefixes the original layout with its version selector,
+    /// a little-endian count and the ordered, checksummed anchor records.
+    ///
+    /// # Panics
+    /// If the anchor count exceeds the per-section transfer limit.
+    #[must_use]
+    pub fn encode_with_anchors(&self, anchors: &[SegmentAnchor]) -> Vec<u8> {
+        self.encode_with_reservation(self.reserved_append_offset, anchors, None)
+    }
+
+    pub(super) fn encode_for_checkpoint(&self) -> Vec<u8> {
+        // The superblock and WAL cursor carry the reservation on disk.
+        self.encode_with_reservation(None, &[], None)
+    }
+
+    pub(crate) fn encode_with_expiry(&self, expiry: LocalExpiry) -> Vec<u8> {
+        self.encode_with_reservation(self.reserved_append_offset, &[], Some(expiry))
+    }
+
+    /// Encode: `magic | version u8 | next_offset u64 | [reserved_append_offset u64 [sealed_start u64]] |
+    /// emptied_at u64 |
     /// required_metadata_frontier u64 | dedup_capacity u32 |
     /// consumer_count u32 | group_count u32 | external_group_count u32 |
     /// dedup_count u32 | {id u32, offset u64}xN | {id u32, offset u64}xM |
@@ -58,13 +90,48 @@ impl ConsumerOffsetsWire {
     /// last_sequence u32, base_offset u64}xB}xP | [machines_length u32 |
     /// state machine snapshot] | XxHash3_64 trailer`.
     /// Little-endian throughout.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let reserved = self.encoded_size();
+    fn encode_with_reservation(
+        &self,
+        reservation: Option<AppendReservation>,
+        anchors: &[SegmentAnchor],
+        expiry: Option<LocalExpiry>,
+    ) -> Vec<u8> {
+        let count = u32::try_from(anchors.len()).unwrap_or(u32::MAX);
+        assert!(
+            count <= CONSUMER_OFFSETS_ENTRIES_MAX,
+            "too many segment anchors"
+        );
+        let reserved = self.encoded_size(reservation)
+            + usize::from(!anchors.is_empty()) * (size_of::<u8>() + size_of::<u32>())
+            + anchors.len() * ANCHOR_ENCODED_LEN
+            + expiry.map_or(0, |proof| size_of::<u8>() + proof.encoded_len());
         let mut out = Vec::with_capacity(reserved);
         out.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
-        out.push(self.release_version());
+        let layout = self.release_version(reservation);
+        if let Some(expiry) = expiry {
+            let version = if expiry.start == 0 {
+                CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION
+            } else {
+                CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION
+            };
+            out.extend_from_slice(&[version, layout]);
+            out.extend_from_slice(&expiry.encode());
+        } else if anchors.is_empty() {
+            out.push(layout);
+        } else {
+            out.extend_from_slice(&[CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION, layout]);
+            out.extend_from_slice(&count.to_le_bytes());
+            for anchor in anchors {
+                out.extend_from_slice(&anchor.to_bytes());
+            }
+        }
         out.extend_from_slice(&self.next_offset.to_le_bytes());
+        if let Some(reservation) = reservation {
+            out.extend_from_slice(&reservation.offset.to_le_bytes());
+            if let Some(start) = reservation.sealed_start {
+                out.extend_from_slice(&start.to_le_bytes());
+            }
+        }
         out.extend_from_slice(&self.emptied_at.to_le_bytes());
         out.extend_from_slice(&self.required_metadata_frontier.to_le_bytes());
         #[expect(
@@ -109,7 +176,7 @@ impl ConsumerOffsetsWire {
         );
         out.extend_from_slice(&self.checkpoint_prepare);
         out.extend_from_slice(&self.retirement_paid_through.to_le_bytes());
-        self.encode_producer_section(&mut out);
+        Self::encode_producer_section(&self.producers, &mut out);
         self.encode_machine_section(&mut out);
         debug_assert_eq!(out.len() + size_of::<u64>(), reserved, "encode reservation");
         let trailer = state_artifact_checksum(&out);
@@ -143,9 +210,22 @@ impl ConsumerOffsetsWire {
         }
     }
 
-    fn release_version(&self) -> u8 {
+    fn release_version(&self, reservation: Option<AppendReservation>) -> u8 {
+        if let Some(reservation) = reservation {
+            return if reservation.sealed_start.is_some() {
+                CONSUMER_OFFSETS_ANCHORED_VERSION
+            } else {
+                CONSUMER_OFFSETS_RESERVATION_VERSION
+            };
+        }
         if crate::release_activation::release_part(self.machines.as_ref()).is_some() {
             CONSUMER_OFFSETS_ACTIVATED_VERSION
+        } else if self.machines.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .machines()
+                .any(|(id, _)| id == crate::handover::HANDOVER_MACHINE)
+        }) {
+            CONSUMER_OFFSETS_HANDOVER_VERSION
         } else {
             CONSUMER_OFFSETS_VERSION
         }
@@ -202,18 +282,29 @@ impl ConsumerOffsetsWire {
         }
     }
 
-    fn encode_producer_section(&self, out: &mut Vec<u8>) {
+    pub(crate) fn producer_section_encoded_size<'a>(
+        producers: impl Iterator<Item = (u64, &'a ProducerEntry)>,
+    ) -> usize {
+        size_of::<u32>()
+            + producers
+                .map(|(_, entry)| {
+                    PRODUCER_ENTRY_PREFIX_LEN + entry.batches().len() * PRODUCER_BATCH_LEN
+                })
+                .sum::<usize>()
+    }
+
+    pub(crate) fn encode_producer_section(producers: &[(u64, ProducerEntry)], out: &mut Vec<u8>) {
         #[expect(
             clippy::expect_used,
             reason = "`ProducerTable::expire` keeps at most `PRODUCERS_MAX` (4096) producers, \
                       and decode caps a decoded table the same"
         )]
         out.extend_from_slice(
-            &u32::try_from(self.producers.len())
+            &u32::try_from(producers.len())
                 .expect("bounded producer count")
                 .to_le_bytes(),
         );
-        for (producer_id, entry) in &self.producers {
+        for (producer_id, entry) in producers {
             out.extend_from_slice(&producer_id.to_le_bytes());
             out.extend_from_slice(&entry.epoch.to_le_bytes());
             out.extend_from_slice(&entry.last_timestamp.to_le_bytes());
@@ -243,6 +334,16 @@ impl ConsumerOffsetsWire {
     /// Any [`ConsumerOffsetsWireError`]; the input is never partially
     /// trusted.
     pub fn decode(bytes: &[u8]) -> Result<Self, ConsumerOffsetsWireError> {
+        Self::decode_with_proofs(bytes).map(|(offsets, _)| offsets)
+    }
+
+    /// Decode the offsets and any transferred predecessor anchors or expiry record.
+    ///
+    /// # Errors
+    /// Returns an error if the artifact or its proof records are invalid.
+    pub(super) fn decode_with_proofs(
+        bytes: &[u8],
+    ) -> Result<(Self, TransferProofs), ConsumerOffsetsWireError> {
         let content = split_verified_trailer(bytes).map_err(|mismatch| match mismatch {
             None => ConsumerOffsetsWireError::Truncated,
             Some((expected, actual)) => {
@@ -255,10 +356,97 @@ impl ConsumerOffsetsWire {
         if magic != CONSUMER_OFFSETS_MAGIC {
             return Err(ConsumerOffsetsWireError::BadMagic);
         }
-        if !(CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ACTIVATED_VERSION).contains(&version) {
-            return Err(ConsumerOffsetsWireError::UnsupportedVersion { version });
+        let mut proofs = TransferProofs::default();
+        let layout = match version {
+            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION | CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION => {
+                let layout = cursor.u8()?;
+                if !matches!(
+                    layout,
+                    CONSUMER_OFFSETS_VERSION
+                        | CONSUMER_OFFSETS_HANDOVER_VERSION
+                        | CONSUMER_OFFSETS_ACTIVATED_VERSION
+                        | CONSUMER_OFFSETS_RESERVATION_VERSION
+                ) {
+                    return Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout });
+                }
+                let len = if version == CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION {
+                    LocalExpiry::PREFIX_LEN
+                } else {
+                    LocalExpiry::RANGE_LEN
+                };
+                proofs.local_expiry = Some(
+                    LocalExpiry::decode(cursor.take(len)?)
+                        .ok_or(ConsumerOffsetsWireError::InvalidAppendReservation)?,
+                );
+                layout
+            }
+            CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION => {
+                let layout = cursor.u8()?;
+                if !matches!(
+                    layout,
+                    CONSUMER_OFFSETS_VERSION
+                        | CONSUMER_OFFSETS_HANDOVER_VERSION
+                        | CONSUMER_OFFSETS_ACTIVATED_VERSION
+                        | CONSUMER_OFFSETS_RESERVATION_VERSION
+                        | CONSUMER_OFFSETS_ANCHORED_VERSION
+                ) {
+                    return Err(ConsumerOffsetsWireError::UnsupportedVersion { version: layout });
+                }
+                proofs.anchors = Self::decode_segment_anchors(&mut cursor)?;
+                layout
+            }
+            CONSUMER_OFFSETS_VERSION_MIN..=CONSUMER_OFFSETS_ANCHORED_VERSION => version,
+            _ => return Err(ConsumerOffsetsWireError::UnsupportedVersion { version }),
+        };
+        let offsets = Self::decode_layout(cursor, layout)?;
+        if proofs
+            .local_expiry
+            .is_some_and(|expiry| expiry.through.checked_add(1) != Some(offsets.next_offset))
+        {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation);
         }
+        Ok((offsets, proofs))
+    }
+
+    fn decode_segment_anchors(
+        cursor: &mut LeCursor<'_>,
+    ) -> Result<Vec<SegmentAnchor>, ConsumerOffsetsWireError> {
+        let count = cursor.u32()?;
+        if count == 0 {
+            return Err(ConsumerOffsetsWireError::InvalidSegmentAnchor);
+        }
+        if count > CONSUMER_OFFSETS_ENTRIES_MAX {
+            return Err(ConsumerOffsetsWireError::TooManyEntries {
+                section: "segment anchors",
+                count,
+                max: CONSUMER_OFFSETS_ENTRIES_MAX,
+            });
+        }
+        let records = cursor.take(count as usize * ANCHOR_ENCODED_LEN)?;
+        let mut anchors = Vec::with_capacity(count as usize);
+        let mut previous_start = None;
+        for record in records.as_chunks::<ANCHOR_ENCODED_LEN>().0 {
+            let anchor = SegmentAnchor::from_bytes(record)
+                .ok_or(ConsumerOffsetsWireError::InvalidSegmentAnchor)?;
+            if anchor.sealed_start > anchor.sealed_end
+                || anchor.planted_start <= anchor.sealed_end.saturating_add(1)
+                || previous_start.is_some_and(|start| start >= anchor.planted_start)
+            {
+                return Err(ConsumerOffsetsWireError::InvalidSegmentAnchor);
+            }
+            previous_start = Some(anchor.planted_start);
+            anchors.push(anchor);
+        }
+        Ok(anchors)
+    }
+
+    fn decode_layout(
+        mut cursor: LeCursor<'_>,
+        version: u8,
+    ) -> Result<Self, ConsumerOffsetsWireError> {
         let next_offset = cursor.u64()?;
+        let reserved_append_offset =
+            Self::decode_append_reservation(&mut cursor, version, next_offset)?;
         let emptied_at = cursor.u64()?;
         let required_metadata_frontier = cursor.u64()?;
         let dedup_capacity = cursor.u32()? as usize;
@@ -306,7 +494,9 @@ impl ConsumerOffsetsWire {
             Self::decode_machine_section(&mut cursor)?
         };
         let release_floor = crate::release_activation::release_part(machines.as_ref());
-        if (version == CONSUMER_OFFSETS_ACTIVATED_VERSION) != release_floor.is_some()
+        if (version < CONSUMER_OFFSETS_RESERVATION_VERSION
+            && matches!(version, 10 | CONSUMER_OFFSETS_ACTIVATED_VERSION)
+                != release_floor.is_some())
             || release_floor.is_some_and(|floor| {
                 crate::release_activation::PartitionReleaseFloor::decode(floor)
                     .is_none_or(|floor| floor.metadata_op() > required_metadata_frontier)
@@ -330,6 +520,7 @@ impl ConsumerOffsetsWire {
             prepare_checksum,
             checkpoint_prepare,
             next_offset,
+            reserved_append_offset,
             emptied_at,
             consumers,
             groups,
@@ -342,6 +533,27 @@ impl ConsumerOffsetsWire {
             producers,
             machines,
         })
+    }
+
+    fn decode_append_reservation(
+        cursor: &mut LeCursor<'_>,
+        version: u8,
+        next_offset: u64,
+    ) -> Result<Option<AppendReservation>, ConsumerOffsetsWireError> {
+        if version < CONSUMER_OFFSETS_RESERVATION_VERSION {
+            return Ok(None);
+        }
+        let offset = cursor.u64()?;
+        let sealed_start = (version == CONSUMER_OFFSETS_ANCHORED_VERSION)
+            .then(|| cursor.u64())
+            .transpose()?;
+        if offset <= next_offset || sealed_start.is_some_and(|start| start >= next_offset) {
+            return Err(ConsumerOffsetsWireError::InvalidAppendReservation);
+        }
+        Ok(Some(AppendReservation {
+            offset,
+            sealed_start,
+        }))
     }
 
     /// `[length u32 | snapshot bytes]`, absent without machines.
@@ -384,7 +596,7 @@ impl ConsumerOffsetsWire {
     /// within its maximum, and each producer has at least one batch. Only the
     /// newest [`PRODUCER_BATCHES_RETAINED`] batches are kept, so a writer with
     /// another window needs no new version.
-    fn decode_producer_section(
+    pub(crate) fn decode_producer_section(
         cursor: &mut LeCursor<'_>,
     ) -> Result<Vec<(u64, ProducerEntry)>, ConsumerOffsetsWireError> {
         let count = cursor.u32()?;
@@ -448,10 +660,16 @@ impl ConsumerOffsetsWire {
         [&self.consumers, &self.groups, &self.external_groups]
     }
 
-    fn encoded_size(&self) -> usize {
+    fn encoded_size(&self, reservation: Option<AppendReservation>) -> usize {
         CONSUMER_OFFSETS_MAGIC.len()
             + size_of::<u8>()
             + 3 * size_of::<u64>()
+            + usize::from(reservation.is_some()) * size_of::<u64>()
+            + usize::from(
+                reservation
+                    .and_then(|reserved| reserved.sealed_start)
+                    .is_some(),
+            ) * size_of::<u64>()
             + (ConsumerKind::COUNT + 2) * size_of::<u32>()
             + self
                 .offset_sections()
@@ -480,14 +698,9 @@ impl ConsumerOffsetsWire {
                 .owner_retirement
                 .as_ref()
                 .map_or(0, WireEncode::encoded_size)
-            + size_of::<u32>()
-            + self
-                .producers
-                .iter()
-                .map(|(_, entry)| {
-                    PRODUCER_ENTRY_PREFIX_LEN + entry.batches().len() * PRODUCER_BATCH_LEN
-                })
-                .sum::<usize>()
+            + Self::producer_section_encoded_size(
+                self.producers.iter().map(|(id, entry)| (*id, entry)),
+            )
             + self
                 .machines
                 .as_ref()

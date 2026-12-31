@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::time_series::{TimePoint, TimeSeries};
-use serde::Serializer;
+use serde::{Serialize, Serializer};
 use terminal_size::{Width, terminal_size};
 
 /// Terminal width threshold for switching between narrow and wide table layouts
@@ -42,7 +42,22 @@ pub(crate) fn round_float<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Err
 where
     S: Serializer,
 {
-    serializer.serialize_f64((value * 1000.0).round() / 1000.0)
+    serializer.serialize_f64(rounded(*value))
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde `serialize_with` passes the field by reference"
+)]
+pub(crate) fn round_optional_float<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    value.map(rounded).serialize(serializer)
+}
+
+fn rounded(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
 }
 
 /// Calculate the minimum value from a `TimeSeries`

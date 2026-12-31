@@ -565,6 +565,107 @@ async fn replacement_history_in_a_push_rejects_a_parked_wait() {
 }
 
 #[compio::test]
+async fn given_a_wait_parked_on_a_mirror_when_the_owner_seals_or_loses_its_primary_role_should_answer_at_the_next_push()
+ {
+    for seal in [false, true] {
+        let (watcher, owner, inboxes) = watched_pair(&[&["first"]]).await;
+        mirror(&watcher, &owner, &inboxes, 0).await;
+        let target = readiness_target(&watcher, 0, PollingStrategy::offset(1));
+        let (ready, ()) = futures::join!(
+            watcher.wait_for_messages(
+                readiness_caller(),
+                vec![target],
+                PARTITION_READ_TIMEOUT,
+                ANY_MESSAGE,
+                None
+            ),
+            async {
+                pump(&watcher, &inboxes[0]).await;
+                pump(&owner, &inboxes[1]).await;
+                pump(&watcher, &inboxes[0]).await;
+                assert_eq!(
+                    watcher.deferred_polls.state.borrow().readiness.len(),
+                    1,
+                    "the wait parks on the watcher"
+                );
+                assert!(
+                    owner.deferred_polls.state.borrow().watches[&namespace()]
+                        .parked
+                        .contains(&WATCHER),
+                    "the owner knows of the parked wait before the change"
+                );
+                if seal {
+                    seal_source(&owner).await;
+                } else {
+                    lose_primary_role(&owner).await;
+                }
+                pump(&owner, &inboxes[1]).await;
+                pump(&watcher, &inboxes[0]).await;
+                assert!(
+                    watcher.deferred_polls.state.borrow().readiness.is_empty(),
+                    "seal {seal}: the next push ends the wait"
+                );
+            }
+        );
+        assert!(
+            matches!(ready, Err(IggyError::TransientNotAccepted)),
+            "seal {seal}: {ready:?}"
+        );
+        assert_released(&watcher);
+    }
+}
+
+#[compio::test]
+async fn given_a_wait_parked_on_a_mirror_when_the_partition_leaves_its_owner_or_the_routing_should_answer_at_once()
+ {
+    for fenced in [false, true] {
+        let (watcher, owner, inboxes) = watched_pair(&[&["first"]]).await;
+        mirror(&watcher, &owner, &inboxes, 0).await;
+        let target = readiness_target(&watcher, 0, PollingStrategy::offset(1));
+        let (ready, ()) = futures::join!(
+            watcher.wait_for_messages(
+                readiness_caller(),
+                vec![target],
+                PARTITION_READ_TIMEOUT,
+                ANY_MESSAGE,
+                None
+            ),
+            async {
+                pump(&watcher, &inboxes[0]).await;
+                pump(&owner, &inboxes[1]).await;
+                pump(&watcher, &inboxes[0]).await;
+                assert_eq!(
+                    watcher.deferred_polls.state.borrow().readiness.len(),
+                    1,
+                    "the wait parks on the watcher"
+                );
+                if fenced {
+                    fence_for_rebuild(&owner);
+                    pump(&owner, &inboxes[1]).await;
+                } else {
+                    apply_reconcile_op(
+                        &watcher,
+                        ReconcileOp::RemoveRouted {
+                            namespace: namespace(),
+                        },
+                    );
+                }
+                pump(&watcher, &inboxes[0]).await;
+                assert!(
+                    watcher.deferred_polls.state.borrow().readiness.is_empty(),
+                    "fenced {fenced}: the departure ends the wait"
+                );
+            }
+        );
+        assert!(
+            matches!(ready, Err(IggyError::TransientNotAccepted)),
+            "fenced {fenced}: {ready:?}"
+        );
+        assert_released(&watcher);
+    }
+}
+
+#[compio::test]
 async fn refused_push_goes_at_the_next_flush() {
     let (watcher, owner, inboxes) = watched_pair(&[&["first"]]).await;
     mirror(&watcher, &owner, &inboxes, 0).await;

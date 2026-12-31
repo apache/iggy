@@ -51,6 +51,7 @@ x-iggy-node: &iggy-node
     - SYS_NICE
   security_opt:
     - seccomp:unconfined
+    - label=disable
   ulimits:
     memlock:
       soft: -1

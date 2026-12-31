@@ -389,24 +389,34 @@ async fn given_an_idle_shard_when_a_batch_commits_should_store_one_object_of_its
     owner.set_fresh_uploader(Some(uploader.clone()));
     owner.set_fresh_confirm_after(crate::FRESH_CONFIRM_AFTER);
 
-    let waited = pumped(&owner, async {
+    let elapsed = pumped(&owner, async {
+        let sent = owner.bus.monotonic_micros();
         let _first = submit_send(&owner, 1, 100);
-        until(&owner, |owner| committed_sends(owner) == 1).await;
-        let committed_at = std::time::Instant::now();
+        until(&owner, |owner| {
+            committed_sends(owner) == 1 && owner.fresh_uploads_deadline().is_some()
+        })
+        .await;
+        // The pump can start the wait before this task observes the commit.
+        let due = owner.fresh_uploads_deadline().expect("proof deadline");
+        let delay = Duration::from_micros(due - sent);
+        assert!(
+            delay >= crate::FRESH_CONFIRM_AFTER,
+            "proof due after {delay:?}"
+        );
         until(&owner, |_| uploader.store().keys().len() == 2).await;
-        let waited = committed_at.elapsed();
+        let stored = owner.bus.monotonic_micros();
+        assert!(
+            stored >= due,
+            "proof stored at {stored} before deadline {due}"
+        );
         compio::time::sleep(2 * crate::FRESH_CONFIRM_AFTER).await;
-        waited
+        Duration::from_micros(stored - sent)
     })
     .await;
 
     assert!(
-        waited + TASK_POLL_INTERVAL >= crate::FRESH_CONFIRM_AFTER,
-        "the rows waited for an object with data first: {waited:?}"
-    );
-    assert!(
-        waited < crate::FRESH_CONFIRM_AFTER + Duration::from_millis(500),
-        "the rows went out within the wait and one upload: {waited:?}"
+        elapsed < crate::FRESH_CONFIRM_AFTER + Duration::from_millis(500),
+        "the rows went out within the wait and one upload: {elapsed:?}"
     );
     let objects = Box::pin(stored_objects(uploader.store())).await;
     assert_eq!(objects.len(), 2, "one object of rows alone, and no more");

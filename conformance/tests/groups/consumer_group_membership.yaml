@@ -1,0 +1,184 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An SDK lists the consumer groups of a topic, joins and leaves a group, and stores the offset of its
+  group as a member.
+initial_data:
+  - name: create_stream
+    arguments: {name: orders}
+  - name: create_topic
+    arguments: {stream_id: orders, name: events, partitions_count: 2, message_expiry: never}
+  - name: create_consumer_group
+    arguments: {stream_id: orders, topic_id: events, name: readers}
+    expect_result: {id: {$$capture: readers_id}}
+  - name: send_messages
+    arguments:
+      stream_id: orders
+      topic_id: events
+      partitioning: {partition_id: 0}
+      messages:
+        - {payload: first}
+        - {payload: second}
+        - {payload: third}
+
+tests:
+  - description: The list of the groups of a topic names each group in id order.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_consumer_group
+        arguments: {stream_id: orders, topic_id: events, name: auditors}
+        expect_result: {id: {$$capture: auditors_id}}
+      - object: client0
+        name: get_consumer_groups
+        arguments: {stream_id: orders, topic_id: events}
+        expect_result:
+          - {id: {$$ref: readers_id}, name: readers, partitions_count: 2, members_count: 0}
+          - {id: {$$ref: auditors_id}, name: auditors, partitions_count: 2, members_count: 0}
+
+  - description: A topic without groups lists none.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_topic
+        arguments: {stream_id: orders, name: bare, partitions_count: 1, message_expiry: never}
+      - object: client0
+        name: get_consumer_groups
+        arguments: {stream_id: orders, topic_id: bare}
+        expect_result: []
+
+  - description: A client that joins a group becomes its only member and owns every partition.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result:
+          members_count: 1
+          members:
+            - {partitions_count: 2, partitions: {$$unordered: [0, 1]}}
+
+  - description: A join of a group that does not exist fails.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: missing}
+        expect_error: {name: consumer_group_id_not_found}
+
+  - description: A group has no member after its only member leaves.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result: {members_count: 1}
+      - object: client0
+        name: leave_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result: {members_count: 0, members: []}
+
+  - description: Two members split the partitions, and the one that stays takes both back.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+      - client: {id: client1}
+    operations:
+      - object: client0
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client1
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result:
+          members_count: 2
+          members:
+            $$unordered:
+              - {partitions_count: 1, partitions: [0]}
+              - {partitions_count: 1, partitions: [1]}
+      - object: client1
+        name: leave_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result:
+          members_count: 1
+          members:
+            - {partitions_count: 2, partitions: {$$unordered: [0, 1]}}
+
+  - description: A member stores, reads and deletes the offset of its group.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result:
+          members:
+            - {partitions_count: 2}
+      - object: client0
+        name: store_consumer_offset
+        arguments: {consumer: {group: readers}, stream_id: orders, topic_id: events, partition_id: 0, offset: 2}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {group: readers}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: {partition_id: 0, current_offset: 2, stored_offset: 2}
+      - object: client0
+        name: delete_consumer_offset
+        arguments: {consumer: {group: readers}, stream_id: orders, topic_id: events, partition_id: 0}
+      - object: client0
+        name: get_consumer_offset
+        arguments: {consumer: {group: readers}, stream_id: orders, topic_id: events, partition_id: 0}
+        expect_result: null

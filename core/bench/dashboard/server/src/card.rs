@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 use bench_dashboard_shared::card::{CARD_SIZE, CardNumber, RunCard};
 use bench_dashboard_shared::html::escape;
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree};
+use resvg::usvg::{self, FontdbResolver, Options, Resolvers, Tree};
 
 /// White text, for the dark background of the card.
 const LOGO_SVG: &str = include_str!("../../frontend/assets/iggy-light.svg");
@@ -61,21 +61,31 @@ struct Line<'a> {
 
 /// The fonts and the logo, loaded once for every card.
 pub struct CardRenderer {
-    options: Options<'static>,
+    parser: SvgParser,
     logo: Tree,
+}
+
+/// Parses SVG text with the system fonts.
+struct SvgParser {
+    options: Options,
+    fonts: FontdbResolver,
 }
 
 impl CardRenderer {
     pub fn new() -> Result<Self, String> {
-        let mut options = Options::default();
-        options.fontdb_mut().load_system_fonts();
-        let logo = Tree::from_str(LOGO_SVG, &options).map_err(|e| format!("card logo SVG: {e}"))?;
-        Ok(Self { options, logo })
+        let parser = SvgParser::new();
+        let logo = parser
+            .parse(LOGO_SVG)
+            .map_err(|e| format!("card logo SVG: {e}"))?;
+        Ok(Self { parser, logo })
     }
 
     pub fn render(&self, card: &RunCard) -> Result<Vec<u8>, String> {
         let svg = self.svg(card);
-        let tree = Tree::from_str(&svg, &self.options).map_err(|e| format!("card SVG: {e}"))?;
+        let tree = self
+            .parser
+            .parse(&svg)
+            .map_err(|e| format!("card SVG: {e}"))?;
         let mut pixmap = Pixmap::new(CARD_SIZE.width(), CARD_SIZE.height())
             .ok_or_else(|| "card size".to_owned())?;
         resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
@@ -235,10 +245,28 @@ impl CardRenderer {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{MEASURE_WIDTH}" height="{MEASURE_WIDTH}"><text x="0" y="{size}" font-family="{FONT_FAMILY}" font-size="{size}" font-weight="{weight}">{}</text></svg>"#,
             escape(text)
         );
-        Tree::from_str(&svg, &self.options)
+        self.parser
+            .parse(&svg)
             .ok()
             .and_then(|tree| tree.root().abs_bounding_box())
             .map_or_default(|bbox| bbox.width())
+    }
+}
+
+impl SvgParser {
+    fn new() -> Self {
+        Self {
+            options: Options::default(),
+            fonts: FontdbResolver::system(),
+        }
+    }
+
+    fn parse(&self, svg: &str) -> Result<Tree, usvg::Error> {
+        let resolvers = Resolvers {
+            font: &self.fonts,
+            ..Resolvers::default()
+        };
+        Tree::from_str(svg, &self.options, &resolvers)
     }
 }
 

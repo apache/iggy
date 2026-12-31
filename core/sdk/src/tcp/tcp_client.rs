@@ -21,7 +21,7 @@ use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use iggy_common::{
     AutoLogin, ConnectionString, ConnectionStringUtils, IggyError, NonZeroIggyDuration,
-    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol,
+    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol, validate_client_rack,
 };
 use std::str::FromStr;
 use std::sync::Arc;
@@ -103,8 +103,9 @@ impl TcpClient {
     ///
     /// # Errors
     ///
-    /// None: every TCP config is accepted.
+    /// [`IggyError::InvalidConfiguration`] when the client rack is empty.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
+        validate_client_rack(config.client_rack.as_deref())?;
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;
         // WebSocket and QUIC already default to validation disabled.
@@ -112,6 +113,13 @@ impl TcpClient {
             warn!(
                 "TCP TLS certificate validation is disabled. \
                  The server identity will not be verified."
+            );
+        }
+        #[cfg(not(all(feature = "ipc", target_os = "linux")))]
+        if config.ipc_enabled {
+            warn!(
+                "This build has no shared memory link, so the client uses TCP. \
+                 The link needs the ipc feature on Linux."
             );
         }
         let session = Arc::new(SessionOwner::with_pending_operations(
@@ -124,10 +132,30 @@ impl TcpClient {
             ReconnectPolicy::from(&config.reconnection),
             session,
         );
-        Ok(Self {
-            config,
-            driver: OperationDriver::new(links),
-        })
+        let driver = OperationDriver::new(links).with_client_rack(config.client_rack.clone());
+        Ok(Self { config, driver })
+    }
+
+    /// Whether the connection to the server on the host of this client uses
+    /// the shared memory link. A client moves at most one connection, the
+    /// first one whose server accepts the move, because it shares a host with
+    /// at most one server of the cluster. The connections to the other
+    /// servers stay on TCP. False before the move, while that connection is
+    /// down or back on TCP, and always on a system that is not Linux.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn uses_ipc(&self) -> bool {
+        self.driver.links().uses_ipc()
+    }
+
+    /// Counts TCP starts on the connection that moved to shared memory,
+    /// bootstrap TCP links and roster changes that remove or replace the
+    /// owner of the link. A change means traffic may have used TCP even
+    /// when [`Self::uses_ipc`] returns true at both observations.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn tcp_link_starts(&self) -> u64 {
+        self.driver.links().tcp_link_starts()
     }
 
     #[cfg(test)]
@@ -166,8 +194,8 @@ mod tests {
     };
     use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier};
     use iggy_common::{
-        BinaryTransport, Client, ClientState, CommitPolicy, Consumer, Credentials, Identifier,
-        IggyDuration, IggyMessage, MessageClient, PartitionContext, Partitioning,
+        BinaryTransport, Client, ClientState, CommitPolicy, Consumer, Credentials, DiagnosticEvent,
+        Identifier, IggyDuration, IggyMessage, MessageClient, PartitionContext, Partitioning,
         PersonalAccessTokenClient, PollOptions, PollingStrategy, SystemClient,
         TcpClientReconnectionConfig, TopicClient, TopicUpdateOptions, UserClient,
         UserUpdateOptions, with_binary_deadline,
@@ -551,6 +579,197 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_an_automatic_login_when_connecting_again_after_logout_should_stay_signed_out() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        client.logout_user().await.unwrap();
+        client.connect().await.unwrap();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        assert_eq!(client.get_state().await, ClientState::Connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_sent_logout_when_cancelled_should_publish_signed_out_and_stop_recovery() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        let mut events = client.driver.links().subscribe();
+        while events.try_recv().is_ok() {}
+        cluster.hold(LOGOUT_USER_CODE);
+        let mut logout = Box::pin(client.logout_user());
+        tokio::select! {
+            result = &mut logout => panic!("logout finished early: {result:?}"),
+            () = eventually("logout sent", || cluster.count(LOGOUT_USER_CODE) == 1) => {}
+        }
+        cluster
+            .reject_rebind_on_connection
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(logout);
+        assert!(!client.driver.session().epoch().bound);
+        assert_eq!(events.try_recv().unwrap(), DiagnosticEvent::SignedOut);
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
+        client.keepalive().await.unwrap();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        cluster.release(LOGOUT_USER_CODE);
+        client.login_user("other", "password").await.unwrap();
+        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_unauthenticated_logout_when_reconnecting_should_stay_signed_out() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        cluster.script(
+            &endpoint(0),
+            LOGOUT_USER_CODE,
+            [Answer::Refuse(IggyError::Unauthenticated)],
+        );
+        assert_eq!(client.logout_user().await, Err(IggyError::Unauthenticated));
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
+        client.connect().await.unwrap();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        assert_eq!(client.get_state().await, ClientState::Connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_committed_logout_when_its_reply_is_lost_should_not_sign_in_again() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        cluster.hold(LOGOUT_USER_CODE);
+
+        let (logged_out, ()) = tokio::join!(client.logout_user(), async {
+            eventually("logout reaches the server", || {
+                cluster.count(LOGOUT_USER_CODE) == 1
+            })
+            .await;
+            // The server committed the logout and ended the session before the link dropped.
+            *cluster.session.lock().unwrap() = None;
+            cluster.drop_connections(&endpoint(0));
+        });
+
+        assert_eq!(logged_out, Err(IggyError::TransientNotCommitted));
+        sleep(TEST_BUDGET).await;
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        assert_ne!(client.get_state().await, ClientState::Authenticated);
+        assert!(!client.driver.session().epoch().bound);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_owed_sign_in_when_logging_out_while_register_is_held_should_sign_out_locally()
+    {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        // Force session loss so automatic recovery owes a sign-in and sends Register.
+        let fence = client.driver.session().fence();
+        cluster.hold(LOGIN_REGISTER_CODE);
+        let _: Option<u64> = client.driver.session().reset_if_fence(fence, true).unwrap();
+        cluster.drop_connections(&endpoint(0));
+        let (keepalive_result, ()) = tokio::join!(client.keepalive(), async {
+            eventually("recovery Register in flight", || {
+                cluster.count(LOGIN_REGISTER_CODE) == 2
+            })
+            .await;
+            client.logout_user().await.unwrap();
+            assert!(!client.driver.session().epoch().sign_in_owed);
+            assert!(!client.driver.session().epoch().bound);
+            cluster.release(LOGIN_REGISTER_CODE);
+        });
+        let _: Option<_> = keepalive_result.ok();
+        sleep(TEST_BUDGET).await;
+        assert!(!client.driver.session().epoch().bound);
+        assert_ne!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_slot_register_when_logged_out_before_reply_should_logout_mismatched_session() {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        // Expire the server session so the slot task's bind fails as session-lost and re-registers.
+        *cluster.session.lock().unwrap() = None;
+        cluster.hold(LOGIN_REGISTER_CODE);
+        cluster.drop_connections(&endpoint(0));
+        eventually("slot recovery Register in flight", || {
+            cluster.count(LOGIN_REGISTER_CODE) == 2
+        })
+        .await;
+
+        client.logout_user().await.unwrap();
+        assert!(!client.driver.session().epoch().sign_in_owed);
+        assert!(!client.driver.session().epoch().bound);
+
+        cluster.release(LOGIN_REGISTER_CODE);
+        eventually("mismatched Register session logged out", || {
+            cluster.count(LOGOUT_USER_CODE) >= 1
+        })
+        .await;
+        assert!(!client.driver.session().epoch().bound);
+        assert_ne!(client.get_state().await, ClientState::Authenticated);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_owed_sign_in_after_temporary_failure_when_logging_out_should_stop_keepalive_recovery()
+     {
+        let cluster = FakeCluster::new(1);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        let fence = client.driver.session().fence();
+        let _: Option<u64> = client.driver.session().reset_if_fence(fence, true).unwrap();
+        client.driver.links().set_state(ClientState::Connected);
+        assert!(client.driver.session().epoch().sign_in_owed);
+
+        client.logout_user().await.unwrap();
+
+        assert!(!client.driver.session().epoch().sign_in_owed);
+        assert!(!client.driver.session().epoch().bound);
+        client.keepalive().await.unwrap();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_two_overlapping_logins_on_an_unbound_client_when_both_run_should_keep_the_second_signed_in()
+     {
+        let cluster = FakeCluster::new(1);
+        cluster
+            .reject_rebind_on_connection
+            .store(true, std::sync::atomic::Ordering::Release);
+        let client = manual_client(&cluster);
+        client.connect().await.unwrap();
+        cluster
+            .held_registers
+            .lock()
+            .unwrap()
+            .insert("alice".to_owned());
+
+        let (first, second) = tokio::join!(client.login_user("alice", "password"), async {
+            eventually("first Register reaches the server", || {
+                cluster.count(LOGIN_REGISTER_CODE) == 1
+            })
+            .await;
+            let (second, ()) = tokio::join!(client.login_user("bob", "password"), async {
+                // Yield so bob starts its explicit sign-in while alice's Register is held.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                cluster.held_registers.lock().unwrap().clear();
+            });
+            second
+        });
+
+        assert!(first.is_err());
+        assert!(second.is_ok(), "second login failed: {second:?}");
+        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert!(
+            matches!(client.driver.session().sign_in_credentials(), Some(Credentials::UsernamePassword(username, _)) if username == "bob")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_a_roster_deadline_when_explicit_policy_finishes_should_preserve_best_effort_success()
      {
         let cluster = FakeCluster::new(1);
@@ -814,6 +1033,39 @@ mod tests {
             assert_eq!(client.get_state().await, ClientState::Authenticated);
             assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_seed_endpoints_when_the_first_leaves_an_explicit_sign_in_unanswered_should_sign_in_on_the_next()
+     {
+        for connect_first in [false, true] {
+            let cluster = FakeCluster::new(2);
+            cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+            let client = TcpClient::from_links(ReplicaLinks::new(
+                cluster.dialer(),
+                format!("{},{}", endpoint(0), endpoint(1)),
+                policy(),
+                Arc::new(SessionOwner::new(AutoLogin::Disabled)),
+            ));
+            if connect_first {
+                client.connect().await.unwrap();
+            }
+            let started = Instant::now();
+
+            client.login_user(USERNAME, PASSWORD).await.unwrap();
+
+            assert!(
+                started.elapsed() < OPERATION_TIMEOUT,
+                "connect_first={connect_first}: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                cluster.codes(&endpoint(1)).first(),
+                Some(&LOGIN_REGISTER_CODE),
+                "connect_first={connect_first}"
+            );
         }
     }
 
@@ -1091,6 +1343,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_an_unanswered_register_when_connect_signs_in_should_return_58() {
+        let cluster = FakeCluster::new(1);
+        cluster.script(&endpoint(0), LOGIN_REGISTER_CODE, [Answer::Silence]);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        let started = Instant::now();
+
+        assert_eq!(client.connect().await, Err(IggyError::TransientNotAccepted));
+
+        assert_eq!(Instant::now(), started + OPERATION_TIMEOUT);
+        assert_eq!(client.get_state().await, ClientState::Disconnected);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_stop_during_explicit_login_when_reply_is_pending_should_not_restore_session() {
         for shutdown in [false, true] {
             let cluster = FakeCluster::new(1);
@@ -1284,6 +1549,44 @@ mod tests {
         assert_eq!(client.get_state().await, ClientState::Disconnected);
         assert!(!client.driver.session().epoch().bound);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_logout_in_flight_when_another_link_reconnects_should_leave_no_server_session()
+    {
+        let cluster = FakeCluster::new(3);
+        let client = TcpClient::from_links(links(&cluster, &endpoint(0), policy()));
+        client.connect().await.unwrap();
+        eventually("all three replicas are ready", || {
+            client.driver.links().ready_replicas().len() == 3
+        })
+        .await;
+        cluster.hold(LOGOUT_USER_CODE);
+        cluster
+            .held_registers
+            .lock()
+            .unwrap()
+            .insert(USERNAME.to_owned());
+
+        let (logged_out, ()) = tokio::join!(client.logout_user(), async {
+            eventually("logout reaches the server", || {
+                cluster.count(LOGOUT_USER_CODE) == 1
+            })
+            .await;
+            // Server committed the logout and ended the session while another link drops.
+            *cluster.session.lock().unwrap() = None;
+            cluster.drop_connections(&endpoint(1));
+            // Give the dropped slot time to redial and hit Unauthenticated on BindSession.
+            sleep(Duration::from_secs(5)).await;
+            cluster.release(LOGOUT_USER_CODE);
+        });
+
+        assert_eq!(logged_out, Ok(()));
+        cluster.held_registers.lock().unwrap().clear();
+        sleep(Duration::from_secs(5)).await;
+        let _: Option<bool> = client.keepalive().await.ok();
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
+        assert!(cluster.session.lock().unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]

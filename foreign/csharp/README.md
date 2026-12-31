@@ -28,18 +28,13 @@ The package installation and API examples target server/SDK 0.9.0. For source bu
 from the same checkout. The SDK targets .NET 8 and .NET 10. Repository examples require .NET 10.
 `0.9.0` includes the independent message and consumer-offset durability options.
 
-This checkout uses binary protocol 0.12.4. Servers and applicable SDKs must deploy together. Mixed versions and
-rolling upgrades are unsupported. This checkout refuses incompatible data directories
-without modification. `--fresh` deletes existing data in the configured directory.
-See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
-Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the
-parent's identity and proof. A disconnect removes its binding without ending the session. Logout or committed expiry
-ends it. A new session must not replay an unresolved mutation from the old one.
-GetPartitionRoute (105) discovers partition primaries. Commands 14, 103, 104 and 123 are retired.
-Ordinary SDK sends and explicit offset mutations support the configured durability, including the Replicated default.
-Crash-safe send retries require Persisted message durability. Crash-safe explicit offset retries require Persisted
-offset durability and Quorum acknowledgement. Weaker policies can lose data and receipts on a crash. HTTP NoAck's
-202 confirms dispatch, not partition admission or commit, and supplies no recoverable caller receipt.
+This checkout uses binary protocol 0.12.5. Servers and applicable SDKs must deploy together. Mixed versions and rolling upgrades are unsupported. This checkout refuses incompatible data directories without modification. `--fresh` deletes existing data in the configured directory. See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
+
+Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the parent's identity and proof. A disconnect removes its binding without ending the session. Logout or committed expiry ends it. A new session must not replay an unresolved mutation from the old one.
+
+The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes. Commands 14, 103, 104 and 123 are retired.
+
+Ordinary SDK sends and explicit offset mutations support the configured durability, including the Replicated default. Crash-safe send retries require Persisted message durability. Crash-safe explicit offset retries require Persisted offset durability and Quorum acknowledgement. Weaker policies can lose data and receipts on a crash. HTTP NoAck's 202 confirms dispatch, not partition admission or commit, and supplies no recoverable caller receipt.
 
 ### Supported Protocols
 
@@ -259,8 +254,8 @@ await client.ConnectAsync();
   fails with `Unauthenticated` and the client signs in again. Otherwise the session, its retained operations and
   its consumer-group memberships stay.
   With server 0.10.1-edge.2, a password change keeps only the binary session that submitted it. A valid PAT can open a new session after a password change. Deleting or expiring it ends access for sessions opened with it.
-  A terminal BindSession refusal (`Unauthenticated` or `StaleClient`) permits a fresh login. A transient refusal
-  retains the identity while that replica's background reconnect retries the bind. An unresolved mutation
+  A terminal BindSession refusal (`Unauthenticated` or `StaleClient`) permits a fresh login. On a transient refusal,
+  the client retries the bind on the same connection until the request deadline. An unresolved mutation
   cannot be replayed under a fresh session. The older 0.9.0 connection-lifetime rule does not apply to this checkout.
 - **Replica links are independent.** The client proactively opens one shared session link per roster replica.
   Calls use the advertised metadata or partition primary. Replies are matched by request id, so concurrent
@@ -283,11 +278,15 @@ await client.ConnectAsync();
 
 ### Retries and failed requests
 
-HTTP retries 429 and 503 responses, including `relay_refused`, within its existing
-30-second retry budget. It uses the delta value of `Retry-After`, or 50 ms when
-that value is absent. Retained-operation recovery below applies to TCP. After a
-5xx other than 503, a lost connection, or a timeout, an HTTP offset store or
-delete can have landed and throws `VsrRequestOutcomeUnknownException`.
+HTTP retries a 429, a 503 (including `relay_refused`) and a 507 with error 4109. It waits for the `Retry-After` delay or 50 ms when the header is absent. Error 4109 means the primary refused the send before committing it because of the free-space reserve. With `geo` and `[geo] recover_unproven`, origin recovery can still recover both the original batch and its resend from object storage.
+
+A 507 without error 4109 can come from a proxy after a commit. The SDK reports an unknown outcome for that reply and for other 5xx errors except 503.
+
+An HTTP message send has a 30-second deadline that includes partition discovery and retries. Canceling before dispatch or while waiting to retry a refusal raises `OperationCanceledException`.
+
+Once an HTTP send, offset store or offset delete is in flight, a cancellation, timeout or lost reply can leave the outcome unknown. The SDK throws `VsrRequestOutcomeUnknownException` in that case, including for a 502, a 504 or an unreadable send confirmation. Check the stored state before you send again. A new request can duplicate a committed write.
+
+Retained-operation recovery applies to TCP.
 
 On a multi-node cluster, an HTTP call often reaches a node that is not the
 partition primary. For message sends, polls and consumer offset calls, that
@@ -352,7 +351,8 @@ them again by offset without a commit, up to the end that the server stored. A r
 while no read was lost, because the application or another session stored that offset, delivers from there. If the
 partition moves to another member before the reader reads a lost range again, the reader reports that range. If the
 server deleted part of a lost range, for example after retention, the reader reports that part and delivers the
-messages after it. `ReadException.Lost` is an `OffsetRange` with the first and the last offset of a reported range.
+messages after it. `ReadException.Lost` is an `OffsetRange` with the first offset and a nullable last offset
+(null when the partition stopped or moved before the end of the lost read was known).
 
 Background `IggyPublisher` sends report unknown outcomes through the message-batch-failed event. Direct sends throw
 them to the caller.
@@ -377,10 +377,7 @@ created. A replica can answer a route lookup, a send, a poll or an offset reques
 retries. If the 30-second call deadline ends first, the call fails with `IggyInvalidStatusCodeException` and
 status 58. A mutation with an unknown earlier outcome ends with `VsrRequestOutcomeUnknownException` instead.
 
-Only a "not found" reply from the metadata primary is final. A leader change can leave the client with an old view
-of the metadata primary. When the client believes that the replica that replied is the metadata primary, it reads
-the cluster roster from that replica. When it has no ready link to the metadata primary, it does the same. If that
-roster names this replica as the metadata primary, the reply is final. Otherwise the call retries.
+When a route lookup or metadata read returns a missing stream, topic or partition, the TCP client asks the answering node which replica leads. If the node names itself, the client consults one other ready link when available. It keeps the roster with the higher metadata commit and accepts the latest reply at an equal commit. A miss from the selected primary is final. A miss from a backup triggers another attempt. The client remembers the decision for each answering link during the call.
 
 `SendBinaryRequestToReplicaAsync(code, payload, replicaId)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns.
 
@@ -419,19 +416,19 @@ The deferred poll (106), deferred cancel (108) and fetch (109) codes fail with s
 - Clients built with `IggyConsumerBuilder` / `IggyPublisherBuilder` now auto-login with the credentials passed
   to `WithConnection`. Before, a builder-created client came back from a
   reconnect unauthenticated. Now the credentials are held for the lifetime of the connection and replayed.
-- The TCP client pings each ready replica every `HeartbeatInterval` (5 seconds). Each replica reconnects
-  independently, with at most four concurrent dials, a two-second dial and TLS deadline, and jittered
-  backoff capped at ten seconds. `MaxRetries` bounds one burst of consecutive retries per replica, and zero
-  allows unlimited retries. While the client is signed in, each heartbeat restarts a replica link that used
-  up its burst, with a fresh budget, so the client recovers from a longer outage without an application call.
-  Logout and `Dispose` stop the restarts. Invalid local CA configuration and rejected credentials surface as
-  errors. A caller's cancellation stops that call while the link owner continues reconnecting. Request replay
-  has its own deadline.
-  Reconnecting signs in with the last successful username/password or PAT login, or with the configured
-  auto-login credentials if the caller never signed in. Without either, reconnecting cannot restore the
-  authenticated session.
-  A committed password change or rename of the signed-in user updates these credentials. This includes a
-  change that `ResolveOperationAsync` proves. A committed rejection leaves them unchanged.
+- The TCP client pings each ready replica every `HeartbeatInterval` (5 seconds) and closes a silent idle link after two consecutive timed-out pings with no reply bytes received. Each replica reconnects independently, with at most four concurrent dials, a two-second dial and TLS deadline, and jittered backoff capped at ten seconds.
+- `MaxRetries` bounds direct `ConnectAsync` retries and one burst of consecutive retries per replica link and per session recovery pass, and zero allows unlimited retries. Between failed sweeps (when `MaxRetries` is 0) and between failed bursts (when `MaxRetries > 0`), session recovery releases the connect gate so a manual reconnect can intervene.
+- While the client is signed in, each heartbeat restarts a replica link that used up its burst, with a fresh budget, so the client recovers from a longer outage without an application call. Logout and `Dispose` stop the restarts. Invalid local CA configuration and rejected credentials stop recovery and surface as errors. Canceling a request leaves reconnection active. Each request has its own replay deadline.
+- `IIggyClient.State` exposes the current `ConnectionState` with a default implementation returning `Authenticated` (custom `IIggyClient` implementations keep compiling and can override `State` to report disconnects; HTTP always reports `Authenticated`).
+- On TCP, `LoginUserAsync` and `LoginWithPersonalAccessTokenAsync` require a successful `ConnectAsync` and throw `NotConnectedException` after a disconnect. HTTP accepts either login directly.
+- Over HTTP, message sends, offset stores and offset deletes now throw `VsrRequestOutcomeUnknownException` on HTTP 500/502/504, caller cancellation while in flight, or a malformed 2xx response. Pre-send HTTP failures (connection, DNS, TLS, proxy tunnel) still surface as `HttpRequestException`. An HTTP send whose 30-second deadline expires before dispatch throws the last refusal or status 58. Over TCP, partition offset writes run in sequence per partition.
+- `OffsetRange.Last` is now `ulong?` (`null` when the end of a lost read is unknown).
+- `PartitionReader.CommitAsync` throws `ObjectDisposedException` on a closed reader (after validating foreign checkpoints and `OnRead`).
+- Calling `IggyConsumer.ShutdownAsync` from the active `ConsumeAsync` handler (including a task started by that handler, because the tracking `AsyncLocal` flows into `Task.Run`) now returns immediately and defers closing the reader and storing final offsets until the handler returns. Keep any `CancellationTokenSource` passed to `ShutdownAsync` alive until `ConsumeAsync` completes the deferred close.
+- `IggyConsumerBuilder` requires `ConsumerGroupName` for a numeric consumer group ID regardless of `CreateConsumerGroupIfNotExists` (the consumer joins by group name, not by the numeric ID).
+- With `EnableRetry` set, `IggyPublisher` and `IggyPublisherBuilder` validate retry delays, attempt counts and a non-negative `RetryBackoffMultiplier`.
+- A failed handler in `IggyConsumer.ConsumeAsync` rewinds the batch cursor so the next `ConsumeAsync` delivers that message again under `CommitAfter.Processing`, `CommitAfter.Marked` and `CommitPolicy.Manual` (under `CommitAfter.Delivery`, the message is already counted before the handler runs).
+- Reconnecting signs in with the last successful username/password or PAT login, or with the configured auto-login credentials if the caller never signed in. Without either, reconnecting cannot restore the authenticated session. A committed password change or rename of the signed-in user updates these credentials. This includes a change that `ResolveOperationAsync` proves. A committed rejection leaves them unchanged.
 - `AutoLoginSettings` properties are now `init`-only, as is `IggyClientConfigurator.HeartbeatInterval`. Build
   them with an object initializer or the `AutoLoginSettings.For` / `AutoLoginSettings.ForPersonalAccessToken`
   factories instead of assigning after construction.
@@ -856,22 +853,8 @@ while (true)
   write of a message from an earlier session also carries owner generation 0. Such a write carries the latest
   metadata op of the client, so the server takes it for the owner that the new session installed. A read keeps its
   metadata op.
-- If its partition left the assignment, an offset write refused with status 5009 fails. Otherwise the reader
-  asks for the assignment again and reads the partition once without a commit. When that read is served in the
-  incarnation of the write, the reader sends the write once more under the owner of the reply. That read needs
-  only the context of its reply, so a message in the reply that does not decode does not fail the write. After a
-  transient refusal of that read, the reader repeats the read after the retry interval. After any other failure,
-  also an unknown outcome, the write fails with status 5009. When the token of the caller is canceled, the read
-  stops and the write fails. When `CloseAsync` starts, the read stops for an
-  automatic store and for a seek after its caller left. It also stops for a `CommitAsync` of the application.
-  That commit fails with status 5009, its store does not go again, and the close does not wait for it. The
-  writes of the close repeat the read until the token of
-  the first `CloseAsync` call is canceled or 10 seconds after the close started. Then the refusal stands, and each
-  later write of the close goes once without the read. The close still leaves the group. The writes of the close
-  go one at a time. So during an outage a close can take about one request timeout for each partition with a
-  pending store. `CloseAsync()` and
-  `DisposeAsync` pass a token that is never canceled, so only the 10 seconds end the read. A later call waits for
-  the first close and ends as it does.
+- After status 5009, the reader checks the assignment and reads the partition without a commit to learn its current owner. It retries the write only if the partition still belongs to the same assignment and the reply names the same history. A transient refusal of the read triggers another lookup. If the partition leaves or the lookup fails, the original refusal stands.
+- `CloseAsync` stops the owner lookups of pending application commits, background stores and seeks. With `CommitMode.Auto`, stores for one partition run in sequence. Close waits for a pending store before it writes a higher counted offset. The first call's token or a ten-second limit ends the owner lookups for the final writes. The reader still leaves the group. During an outage, each pending write can take one request timeout. Later calls share the result of the first close.
 - For a message that does not decode, `ReadException` carries `Skip`, `Offset` and `Record`. `Record` is the
   record as the reply carried it, its 48-byte frame header, payload and user headers before decryption, so a
   message that does not decrypt can be kept or inspected. When the framing of the reply is malformed, `Offset`
@@ -909,12 +892,7 @@ while (true)
   after it returns at once, and the seek ends in the background: its writes complete, and if they succeed, the
   reader moves. The seeks of one partition run one at a time, in the order they start, and `CloseAsync` waits for
   them.
-- With `CommitPolicy.OnRead`, a partition that leaves the assignment of the member still hands over the batches
-  that the server stored for it. A lost read of that partition can store a range that a later read shows. If the
-  reader did not read that range again before the partition left, `NextAsync` throws a `ReadException` with status
-  14010 that names it. Its `Lost` is an `OffsetRange` with the first and the last offset of the range. Then
-  `NextAsync` returns the batch after the range. `CloseAsync` does not move the offset of a partition that left. So
-  the batches of that partition that `NextAsync` did not return before `CloseAsync` are lost for the group.
+- With `CommitPolicy.OnRead`, the reader keeps committed batches after a partition leaves. If the partition leaves before the reader recovers a lost read, `NextAsync` throws a `ReadException` with status 14010. Its `Lost` range starts at the first unread offset. `OffsetRange.Last` is null if the end is unknown. A loss from a previous assignment does not stop the current one. `CloseAsync` cannot rewind a partition that left, so the group can lose unread batches from that partition.
 - With `CommitPolicy.Auto(new AutoCommit { Interval, Every, After })` the reader counts each batch, when
   `NextAsync` returns it (`CommitAfter.Delivery`), at the next `NextAsync` or `CloseAsync`
   (`CommitAfter.Processing`), or on `Mark` (`CommitAfter.Marked`), and stores the latest counted position at the
@@ -1182,7 +1160,7 @@ await client.DeleteSegmentsAsync(
 
 ## Event Subscription
 
-Subscribe to connection events:
+`client.State` reports the current TCP connection state. Each subscriber has its own queue. Callbacks run in order outside client locks, so a slow handler delays only its own events. A queued event can still arrive after `Dispose`. HTTP reports `Authenticated` to keep the publisher active and emits no connection events.
 
 ```c#
 Func<ConnectionStateChangedEventArgs, Task> handler = async args =>
@@ -1332,12 +1310,9 @@ A join that landed keeps the member in the group until the session ends.
   lost for the group. The polling strategy applies only to a partition without a stored offset. A partition with
   one resumes after it. A consumer with an encryptor refuses it, because a batch that does not decrypt would be
   stored.
-- `CommitPolicy.Auto`: the consumer counts each message and stores the latest counted position at the interval
-  or the event of the policy, before a rebalance takes a partition away, and on shutdown. With
-  `CommitAfter.Delivery` a message counts when it is handed over. With `CommitAfter.Processing` it counts once
-  the receive stream advances, a later loop starts, or the handler of `ConsumeAsync` returns with success. A handler
-  that throws ends `ConsumeAsync` with its error, and its message does not count, so it is delivered again. With
-  `CommitAfter.Marked` only `Mark(checkpoint)` counts.
+- `CommitPolicy.Auto` stores the latest counted position at the configured interval or event, when a partition leaves, and on shutdown. `CommitAfter.Delivery` counts each message on delivery. `CommitAfter.Processing` counts it when the receive stream advances, another loop starts or the handler succeeds. `CommitAfter.Marked` counts only calls to `Mark(checkpoint)`.
+
+If a handler throws, `ConsumeAsync` reports its error. Under `CommitAfter.Processing`, `CommitAfter.Marked` or `CommitPolicy.Manual`, the next loop delivers that message again. Use `SeekAsync` to skip a message that always fails.
 
 A read error that the reader retries by itself does not end the loop, it reaches `SubscribeToErrorEvents`. An error
 that stops a partition (`StopsPartition`) ends the loop with its `ReadException`, as a message that does not decode
@@ -1346,16 +1321,14 @@ for a position whose history is gone, status 96 (TieredReadFailed) at the first 
 a read. The partition reads nothing until `SeekAsync`, and `IsResumable` says that a seek to `PollingStrategy.Next()`
 reads it again after its stored offset. A stop while a committing read that lost its reply is still pending reports
 that read as status 14010 instead, since a seek to Next would skip what it stored.
-A lost range (`ReadException.Lost`, status 14010) also ends the loop with its `ReadException`. It stops no
-partition, so the next loop reads on after the range. A stop during the read again of a lost range reports that
-range first. The batch that the reader holds follows, then the stop with its own status.
-`DisposeAsync` calls `ShutdownAsync()`. It waits for a handler of `ConsumeAsync` that runs, unless that handler calls
-it, counts the last message of `ReceiveAsync` under `CommitAfter.Processing`, stores or rewinds the offsets, and
-leaves the group. `ShutdownAsync(token)` closes the reader with that token. So a cancel ends the reads for the owner
-of a refused store of the close, as for `CloseAsync`, and the refusal stands. Those reads also end 10 seconds after
-the close started. During an outage a shutdown can take about one request timeout for each partition with a
-pending store. The token does not end the wait for a running handler. `ShutdownAsync()` passes a token that is
-never canceled. A later call waits for the first shutdown and ends as it does.
+
+A lost read ends the loop with `ReadException` and status 14010. The `First` field of `ReadException.Lost` gives the first offset at risk. `Last` is `null` when the end is unknown. If `StopsPartition` is true, use `SeekAsync` before you read that partition again. Otherwise the next loop can continue. A loss from an earlier assignment never stops the current assignment.
+
+`DisposeAsync` calls `ShutdownAsync()`. Shutdown waits for a running handler, counts the last streamed message under `CommitAfter.Processing`, stores or rewinds offsets and leaves the group.
+
+If a handler calls `ShutdownAsync`, the call requests shutdown and returns immediately. After the handler succeeds, `ConsumeAsync` counts the message under `CommitAfter.Processing`, closes the reader and reports any close error. If both the handler and the close fail, `ConsumeAsync` reports the handler error. A later `ShutdownAsync` call reports the close error.
+
+The first call supplies the token for `CloseAsync`. Cancellation stops retries of a refused write's owner lookup. Those retries also stop ten seconds after close starts. The refusal still reaches the caller. The token does not interrupt a handler or an offset write already in progress. During an outage, shutdown can take one request timeout per partition with a pending write.
 
 For automatic deserialization:
 
@@ -1387,6 +1360,32 @@ class OrderDeserializer : IDeserializer<OrderEvent>
 {
     public OrderEvent Deserialize(ReadOnlyMemory<byte> data) =>
         JsonSerializer.Deserialize<OrderEvent>(data.Span)!;
+}
+```
+
+### Geo consumer
+
+`IggyConsumerBuilder.WithShadows()` builds an `IggyGeoConsumer`, which reads a
+[geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its
+own group of the same name, with its own offsets. A `GeoReceivedMessage` names the `Origin` of its message, and a
+`GeoReadException` the origin and the stream of the topic that failed:
+
+```c#
+await using var consumer = IggyConsumerBuilder.Create(
+    client,
+    Identifier.String("orders"),
+    Identifier.String("payments"),
+    Consumer.Group("billing")
+)
+.WithShadows()
+.Build();
+
+await consumer.InitAsync();
+
+await foreach (var message in consumer.ReceiveAsync())
+{
+    Console.WriteLine($"{message.Origin}: {message.CurrentOffset}");
+    await consumer.CommitAsync(message.Checkpoint);
 }
 ```
 

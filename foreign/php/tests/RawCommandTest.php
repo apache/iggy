@@ -80,6 +80,8 @@ final class RawCommandTest extends TestCase
         $throwable = assert_throws(static fn () => $client->sendBinaryRequest($code, ''));
 
         assert_instance_of(IggyException::class, $throwable);
+        assert_same(self::INVALID_COMMAND_CODE, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     #[TestDox('An unknown command code is rejected by the server')]
@@ -90,6 +92,8 @@ final class RawCommandTest extends TestCase
         $throwable = assert_throws(static fn () => $client->sendBinaryRequest(self::UNKNOWN_CODE, ''));
 
         assert_instance_of(IggyException::class, $throwable);
+        assert_same(self::INVALID_COMMAND_CODE, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     #[TestDox('A raw get-stats command sent to the server replica returns a non-empty response')]
@@ -113,6 +117,7 @@ final class RawCommandTest extends TestCase
 
         assert_instance_of(IggyException::class, $throwable);
         assert_same(6, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid identifier'), $throwable->getMessage());
     }
 
     #[TestDox('A replicated command sent to a replica is rejected before reaching the server')]
@@ -126,6 +131,7 @@ final class RawCommandTest extends TestCase
 
         assert_instance_of(IggyException::class, $throwable);
         assert_same(3, $throwable->getCode());
+        assert_true(str_contains(strtolower($throwable->getMessage()), 'invalid command'), $throwable->getMessage());
     }
 
     public static function sessionControlCodes(): array
@@ -216,6 +222,33 @@ final class RawCommandTest extends TestCase
         foreach (['18446744073709551616', 1.5, true] as $invalid) {
             assert_throws(static fn () => new PendingOperationsConfig($invalid), 'max_operations');
             assert_throws(static fn () => new PendingOperationsConfig(null, $invalid), 'max_bytes');
+        }
+    }
+
+    public function testInvalidGeoOptionsThrowIggyExceptionsBeforeConnecting(): void
+    {
+        $client = new Client('127.0.0.1:1');
+        $invalid = [
+            ['tombstone_grace_micros', static fn () => $client->createTopic(
+                's', 't', 1, topic_type: 'geo', tombstone_grace_micros: -1,
+            )],
+            ['tombstone_grace_micros', static fn () => $client->updateTopic('s', 't', tombstone_grace_micros: -1)],
+            ['geo_mode', static fn () => $client->updateTopic('s', 't', geo_mode: 'tiered')],
+        ];
+        foreach ($invalid as [$field, $call]) {
+            assert_instance_of(IggyException::class, assert_throws($call, $field));
+        }
+    }
+
+    public function testClientRackConstructsClientAndRefusesBlankRack(): void
+    {
+        assert_instance_of(Client::class, new Client('127.0.0.1:1', client_rack: 'zone-a'));
+        assert_instance_of(Client::class, new Client('127.0.0.1:1', null, null));
+        foreach (['', '   '] as $blank) {
+            assert_throws(
+                static fn () => new Client('127.0.0.1:1', client_rack: $blank),
+                'Invalid configuration',
+            );
         }
     }
 

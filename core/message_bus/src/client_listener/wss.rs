@@ -41,7 +41,7 @@ use crate::AcceptedWssClientFn;
 use crate::accept::pause_after_accept_error;
 use crate::lifecycle::ShutdownToken;
 use crate::socket_opts::bind_reusable_tcp_listener;
-use crate::transports::tls::{TlsServerCredentials, install_default_crypto_provider};
+use crate::transports::tls::{TlsServerCredentials, server_config_builder};
 use compio::net::TcpListener;
 use futures::FutureExt;
 use iggy_common::IggyError;
@@ -65,8 +65,8 @@ pub fn bind(
     addr: SocketAddr,
     credentials: TlsServerCredentials,
 ) -> Result<(TcpListener, Arc<rustls::ServerConfig>, SocketAddr), IggyError> {
-    install_default_crypto_provider();
-    let mut cfg = rustls::ServerConfig::builder()
+    let mut cfg = server_config_builder()
+        .map_err(|e| IggyError::IoError(format!("WSS server config build failed: {e}")))?
         .with_no_client_auth()
         .with_single_cert(credentials.cert_chain, credentials.key_der)
         .map_err(|e| IggyError::IoError(format!("WSS server config build failed: {e}")))?;

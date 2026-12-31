@@ -16,7 +16,8 @@
 // under the License.
 
 use super::{
-    PipelineEntry, REPLICAS_MAX, Sequencer, StateTransferStage, Status, VsrAction, VsrConsensus,
+    PipelineEntry, REPLICAS_MAX, SentHeartbeat, Sequencer, StateTransferStage, Status, VsrAction,
+    VsrConsensus,
 };
 
 use crate::vsr_timeout::{TimeoutKind, jitter_salt};
@@ -106,6 +107,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // A merge parked for the superseded view may describe a different log, so
         // drop it and let the new attempt re-derive from the DVCs it collects.
         *self.pending_view_log.borrow_mut() = None;
+        self.release_waiters();
+    }
+
+    /// Wake every client waiting on this replica's pipeline with `Canceled`,
+    /// drop the requests it queued, and forget the acknowledgements and commit
+    /// announcements of the view it leaves. The prepare queue stays for the
+    /// `DoViewChange`.
+    pub(super) fn release_waiters(&self) {
         self.loopback_queue.borrow_mut().clear();
         self.commit_announcements.borrow_mut().reset();
         let mut pipeline = self.pipeline.borrow_mut();
@@ -158,7 +167,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let mut actions = Vec::new();
         let mut timeouts = self.timeouts.borrow_mut();
 
-        if timeouts.fired(TimeoutKind::CheckQuorum) {
+        if timeouts.fired(TimeoutKind::CheckQuorum)
+            || (self.is_acting_primary() && !self.has_check_quorum_monotonic_lease())
+        {
             drop(timeouts);
             self.handle_check_quorum_timeout();
             timeouts = self.timeouts.borrow_mut();
@@ -380,6 +391,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 "heartbeat timed out behind a newer view; probing to catch up"
             );
             self.begin_view_probe();
+            // Normal in its view until now, so its journal holds every op it
+            // acknowledged there, unless a repair is still filling the log.
+            self.probing_acknowledged_log
+                .set(!self.view_log_unproven.get());
             return Vec::new();
         }
 
@@ -409,8 +424,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             && self.sequencer.current_sequence() == 0
             && self.log_view() == 0
             && self
-                .recovery_view
-                .get()
+                .recovery_view()
                 .is_some_and(|recovery| recovery.established && recovery.trusted == 0)
         {
             // A fresh static roster elects its configured first primary after every disk reports.
@@ -520,6 +534,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn joins_view_change_vote(&self, voter: u8, view: u32) -> bool {
         let current = self.view.get();
         view >= self.start_view_change_view.get()
+            // In a view below one this life voted in, every ack is fenced.
+            && view >= self.vote_view.get()
             && !self.has_observed_newer_view()
             && (self.status.get() == Status::ViewChange
                 || self.votes_to_leave_view()
@@ -560,9 +576,28 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// restarts the timer and so ends it.
     #[must_use]
     pub fn heartbeat_timed_out(&self) -> bool {
-        self.status.get() == Status::Normal
-            && !self.is_acting_primary()
-            && self.timeouts.borrow().fired(TimeoutKind::NormalHeartbeat)
+        self.expired_heartbeat_tick().is_some()
+    }
+
+    /// The original vote deadline, including while a local vote is held.
+    /// A backup behind a newer view probes instead of voting.
+    #[must_use]
+    pub fn expired_heartbeat_tick(&self) -> Option<u64> {
+        if self.status.get() != Status::Normal
+            || self.is_learner()
+            || self.is_acting_primary()
+            || self.has_observed_newer_view()
+        {
+            return None;
+        }
+        self.timeouts.borrow().expired_heartbeat_tick()
+    }
+
+    /// A peer asked for the next view before this heartbeat expired.
+    /// Only affects scheduling once the local heartbeat vote is due.
+    #[must_use]
+    pub fn declined_early_vote(&self) -> bool {
+        self.timeouts.borrow().early_view_change && !self.has_observed_newer_view()
     }
 
     /// Drop the vote of this replica to leave its view, and the votes it counted
@@ -608,6 +643,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(new_view);
         self.status.set(Status::ViewChange);
+        self.probing_acknowledged_log.set(false);
         self.reset_view_change_state();
         self.unprove_superseded_merge();
         self.sent_own_start_view_change.set(true);
@@ -619,6 +655,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         {
             let mut timeouts = self.timeouts.borrow_mut();
             timeouts.stop(TimeoutKind::NormalHeartbeat);
+            // Nothing is resent until a primary of the new view rebuilds its
+            // pipeline.
+            timeouts.stop(TimeoutKind::Prepare);
             timeouts.start(TimeoutKind::StartViewChangeMessage);
             timeouts.start_view_change_status();
             timeouts.start(TimeoutKind::RequestStartViewMessage);
@@ -783,6 +822,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // member can answer yet.
             Status::Normal if self.is_acting_primary() => {
                 self.timeouts.borrow_mut().reset(TimeoutKind::CheckQuorum);
+                self.quorum_window_started_micros
+                    .set(self.message_bus.monotonic_micros());
             }
             Status::Normal | Status::ViewChange | Status::Recovering => {}
         }
@@ -987,13 +1028,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// The tick of [`Self::tick_clock`] at which a tick next has timer work,
     /// provided no frame and no request reaches the group before: the
-    /// earliest timeout deadline, `u64::MAX` when every timeout is stopped.
+    /// earliest timeout deadline, `u64::MAX` for learners or when every timeout is stopped.
     ///
     /// `None` while the next tick can have work that no timeout announces: a
     /// heartbeat that waits for its grid tick, an eager Commit, or an idle
     /// group whose `view` or `commit_min` moved.
     #[must_use]
     pub fn next_timer_deadline(&self) -> Option<u64> {
+        if self.is_learner() {
+            return Some(u64::MAX);
+        }
         if self.heartbeat_due.get() || self.eager_commit.get() || self.idle_group_moved() {
             return None;
         }
@@ -1092,18 +1136,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let ts = self.heartbeat_watermark.get().1 + 1;
         self.heartbeat_watermark.set((self.view.get(), ts));
         let now = self.now_ticks();
-        let window = self
-            .heartbeat_schedule
-            .get()
-            .quorum_window_ticks(self.group_idle.get());
+        let now_micros = self.message_bus.monotonic_micros();
+        let schedule = self.heartbeat_schedule.get();
+        let idle = self.group_idle.get();
+        let window = schedule.quorum_window_ticks(idle);
+        let window_micros = schedule.quorum_window_micros(idle);
         let mut sent = self.heartbeats_sent.borrow_mut();
-        while sent
-            .front()
-            .is_some_and(|&(_, tick)| tick.saturating_add(window) <= now)
-        {
-            let _: Option<(u64, u64)> = sent.pop_front();
+        while sent.front().is_some_and(|hb| {
+            hb.sent_tick.saturating_add(window) <= now
+                || hb.sent_micros.saturating_add(window_micros) <= now_micros
+        }) {
+            let _: Option<SentHeartbeat> = sent.pop_front();
         }
-        sent.push_back((ts, now));
+        sent.push_back(SentHeartbeat {
+            seq: ts,
+            sent_tick: now,
+            sent_micros: now_micros,
+        });
 
         VsrAction::SendCommit {
             view: self.view.get(),

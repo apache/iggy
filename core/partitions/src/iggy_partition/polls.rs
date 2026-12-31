@@ -25,8 +25,8 @@ use crate::poll_plan::PollReadResult;
 use crate::producer_state::{ProducerAdmission, StampedBatch};
 use consensus::client_table::CachedReply;
 use consensus::{
-    AutoCommitRequestContext, Consensus, LocalRequestOrder, PlaneKind, Project, Sequencer,
-    build_reply_from_request,
+    AutoCommitRequestContext, Consensus, LocalRequestOrder, Pipeline, PlaneKind, Project,
+    Sequencer, build_reply_from_request,
 };
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
@@ -44,7 +44,6 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-
 use tracing::warn;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -153,6 +152,7 @@ where
                 self.encryptor.clone()
             },
             fragments: result.fragments,
+            empty_permit: result.empty_permit,
             current_offset: result.commit_offset,
             replication,
         })
@@ -188,18 +188,16 @@ where
         (
             self.poll_history,
             PollVisibility {
-                offset: self
-                    .offset_space
-                    .committed_seeded
+                offset: (self.offset_space.committed_seeded && !self.peer_log_awaiting_replay())
                     .then(|| self.offset.load(Ordering::Acquire)),
                 committed_bytes: self.committed_bytes,
             },
         )
     }
 
-    /// The notifier runs inside partition mutations whenever [`Self::poll_visibility`]
-    /// or an installed group owner can change. It must only record the change,
-    /// and it must not re-enter the partition.
+    /// The notifier runs inside partition mutations whenever [`Self::poll_visibility`],
+    /// an installed group owner or the serving role can change. It must only
+    /// record the change, and it must not re-enter the partition.
     pub fn set_poll_notifier(&mut self, notifier: Option<Rc<dyn Fn()>>) {
         self.poll_notifier = notifier;
     }
@@ -264,6 +262,14 @@ where
         }
     }
 
+    /// A view change, or a view that is not durable yet, can end the role a
+    /// parked read was admitted under.
+    pub(crate) fn publish_poll_role_change(&self) {
+        if !self.consensus.is_normal() || self.consensus.needs_superblock_persist() {
+            self.publish_poll_visibility();
+        }
+    }
+
     pub(super) fn discard_queued_auto_commits(&self) {
         self.consensus.with_pipeline_mut(|pipeline| {
             pipeline.retain_requests(|request| request.auto_commit().is_none());
@@ -281,6 +287,9 @@ where
         consumer_id: u32,
         offset: u64,
     ) -> Result<Option<PollReplication>, IggyError> {
+        if self.migration_sealing() {
+            return Err(IggyError::ClusterOperationActive);
+        }
         if !self.auto_commit_admission_ready(kind, consumer_id) {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -317,9 +326,9 @@ where
         {
             return Err(IggyError::TransientNotAccepted);
         }
-        // A payment starts only from an empty pipeline. A consumer committing
-        // on every read would otherwise keep a prepare queued at each pay read
-        // and hold the partition's sessions off until it drained its backlog.
+        // Automatic commits pass the session gate. A consumer committing on
+        // every read would otherwise keep queueing prepares ahead of the
+        // payment, and could fill the request queue it needs a place in.
         if self.owes_session_retirement() {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -343,6 +352,9 @@ where
             return Err(IggyError::TransientNotAccepted);
         }
         let order = self.next_local_request_order()?;
+        if !self.reserve_request_floor(&request) {
+            return Err(IggyError::TransientNotAccepted);
+        }
         if self.local_request_must_queue()
             || self.consumer_offset_is_blocked(kind, consumer_id, Some(offset), true)
         {
@@ -355,11 +367,16 @@ where
                 consensus::RequestEntry::with_auto_commit(request, context),
                 order,
             )
-            .map_err(|_| IggyError::TransientNotAccepted)?;
+            .map_err(|_| {
+                self.log.journal().inner.release_drained_floor();
+                IggyError::TransientNotAccepted
+            })?;
             Ok(None)
         } else {
-            self.reserve_consumer_offset(kind, consumer_id)
-                .map_err(|error| self.consumer_offset_capacity_error(error))?;
+            if let Err(error) = self.reserve_consumer_offset(kind, consumer_id) {
+                self.log.journal().inner.release_drained_floor();
+                return Err(self.consumer_offset_capacity_error(error));
+            }
             let prepare = self.pipeline_local_request(request, None, Some(order));
             Ok(Some(PollReplication {
                 prepare,
@@ -399,7 +416,7 @@ where
             return Err(request);
         }
         self.consensus.with_pipeline_mut(|pipeline| {
-            let Some(queued) = pipeline.last_request_mut(|queued| {
+            let Some(mut queued) = pipeline.last_request_mut(|queued| {
                 Self::parse_consumer_offset_request(
                     queued.message.header().operation,
                     &queued.message,
@@ -447,7 +464,7 @@ where
         reason = "`prepare_head` and `prepare_tail` read the front and the back of the same \
                   `prepare_queue`, borrowed for the whole closure, so a head means a tail"
     )]
-    pub(super) fn consumer_offset_is_blocked(
+    pub(crate) fn consumer_offset_is_blocked(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,
@@ -647,8 +664,23 @@ where
         Ok(batches)
     }
 
+    pub(super) fn local_pipeline_full(&self) -> bool {
+        if self.consensus.pipeline_is_full() {
+            return true;
+        }
+        if !(self.keeps_long_term_log()
+            || self.peer_log().is_some()
+            || self.linked
+            || self.runtime_options.geo_link_origin)
+        {
+            return false;
+        }
+        let depth = self.consensus.with_pipeline(Pipeline::prepare_queue_max);
+        depth > 1 && self.consensus.pipeline_len() + 1 == depth
+    }
+
     pub(crate) fn local_request_must_queue(&self) -> bool {
-        self.consensus.pipeline_is_full()
+        self.local_pipeline_full()
             || self
                 .consensus
                 .with_pipeline(|pipeline| !pipeline.request_queue_is_empty())
@@ -742,7 +774,7 @@ where
         error.into()
     }
 
-    pub(super) fn build_poll_auto_commit_request(
+    pub(crate) fn build_poll_auto_commit_request(
         &self,
         kind: ConsumerKind,
         consumer_id: u32,
@@ -774,8 +806,7 @@ where
         let size = u32::try_from(total_size).map_err(|_| IggyError::InvalidConfiguration)?;
         // Reserve the owner trailer without exposing it to request decoders before projection.
         let mut message = Message::<RoutedRequestHeader>::new(
-            total_size
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE,
+            total_size + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OFFSET_OVERHEAD,
         );
         message.as_mut_slice()[header_size..total_size].copy_from_slice(&body);
         Ok(

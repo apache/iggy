@@ -65,7 +65,9 @@ public final class Agent {
             "metadata_changes",
             "connection_info",
             "cluster_metadata",
-            "wire_operation_ids");
+            "cluster_scaling",
+            "wire_operation_ids",
+            "client_rack");
 
     private static final Logger log = LoggerFactory.getLogger(Agent.class);
     private static final JsonMapper JSON = JsonMapper.builder().build();
@@ -148,14 +150,18 @@ public final class Agent {
             String op = text(request, "op");
             return switch (op) {
                 case "create" -> create(test, text(request, "kind"), text(request, "entity"), request.get("args"));
-                case "call" ->
-                    invoke(
+                case "call" -> {
+                    Call call = test.scope().open();
+                    Reply reply = invoke(
                             test,
-                            test.scope().open(),
+                            call,
                             text(request, "entity"),
                             text(request, "method"),
                             request.get("args"),
                             optionalText(request, "save_as"));
+                    call.answered();
+                    yield reply;
+                }
                 case "start" ->
                     start(
                             test,
@@ -194,7 +200,7 @@ public final class Agent {
         if (!kind.equals("client")) {
             throw new Reply.NotSupported("creating a " + kind + " with create");
         }
-        Args args = Args.of(raw, "transport", "address", "login");
+        Args args = Args.of(raw, "transport", "address", "login", "rack");
         String transport = args.text("transport");
         if (!transport.equals("tcp")) {
             throw new Reply.NotSupported("the " + transport + " transport");
@@ -206,6 +212,7 @@ public final class Agent {
                 .port(Integer.parseInt(address.substring(colon + 1)))
                 // Netty's default quiet period would hold every close of a client for 2 seconds.
                 .shutdownQuietPeriod(Duration.ZERO)
+                .clientRack(args.optionalText("rack").orElse(null))
                 .build();
         Call call = test.scope().open();
         try {
@@ -244,7 +251,9 @@ public final class Agent {
             return Reply.failure("no task " + name);
         }
         try {
-            return task.reply().get();
+            Reply reply = task.reply().get();
+            task.call().answered();
+            return reply;
         } catch (ExecutionException error) {
             return Reply.of(error);
         } catch (InterruptedException interrupted) {

@@ -39,9 +39,32 @@ constexpr std::array<std::string_view, 15> kKindNames = {"raw",    "string", "bo
                                                          "uint32", "uint64", "uint128", "float32", "float64"};
 
 // The u64 fields of the result forms and of the metadata changes form.
-constexpr std::array<std::string_view, 8> kResultFields    = {"checksum",       "created_at", "current_offset",
-                                                              "messages_count", "offset",     "origin_timestamp",
-                                                              "size_bytes",     "timestamp"};
+constexpr std::array<std::string_view, 24> kResultFields = {
+    "available_memory",
+    "checksum",
+    "created_at",
+    "current_offset",
+    "expiry_at",
+    "free_disk_space",
+    "hits",
+    "memory_usage",
+    "messages_count",
+    "messages_size_bytes",
+    "misses",
+    "offset",
+    "open_files_count",
+    "open_files_limit",
+    "origin_timestamp",
+    "read_bytes",
+    "run_time",
+    "size_bytes",
+    "start_time",
+    "stored_offset",
+    "timestamp",
+    "total_disk_space",
+    "total_memory",
+    "written_bytes",
+};
 constexpr std::array<std::string_view, 12> kMetadataFields = {
     "created_at",       "expiry",         "head_op", "oldest_op",         "op",
     "requested_op",     "retained_since", "session", "stream_created_op", "timestamp",
@@ -261,20 +284,41 @@ Json TopicFields(const Topic &topic) {
     };
 }
 
+template <typename Group>
+Json GroupFields(const Group &group) {
+    return {
+        {"id", group.id},
+        {"name", std::string(group.name)},
+        {"partitions_count", group.partitions_count},
+        {"members_count", group.members_count},
+    };
+}
+
+template <typename User>
+Json UserFields(const User &user) {
+    return {
+        {"id", user.id},
+        {"username", std::string(user.username)},
+        {"status", StatusName(user.status)},
+        {"created_at", user.created_at},
+        {"options", OptionsJson(user.options, user.derived_options)},
+    };
+}
+
+template <typename Client>
+Json ClientFields(const Client &client) {
+    return {
+        {"client_id", client.client_id},
+        {"user_id", client.has_user_id ? Json(client.user_id) : Json(nullptr)},
+        {"address", std::string(client.address)},
+        {"transport", std::string(client.transport)},
+        {"consumer_groups_count", client.consumer_groups_count},
+    };
+}
+
 // A header key or value as its kind and its reversible text.
 Json HeaderFieldJson(const ffi::HeaderField &field) {
     return {{"kind", KindName(field.kind)}, {"value", ValueText(field)}};
-}
-
-Json PartitionJson(const ffi::Partition &partition) {
-    return {
-        {"id", partition.id},
-        {"created_at", partition.created_at},
-        {"segments_count", partition.segments_count},
-        {"current_offset", partition.current_offset},
-        {"size_bytes", partition.size_bytes},
-        {"messages_count", partition.messages_count},
-    };
 }
 
 }  // namespace
@@ -305,6 +349,17 @@ Json TopicDetailsJson(const ffi::TopicDetails &topic) {
     auto view          = TopicFields(topic);
     view["partitions"] = std::move(partitions);
     return view;
+}
+
+Json PartitionJson(const ffi::Partition &partition) {
+    return {
+        {"id", partition.id},
+        {"created_at", partition.created_at},
+        {"segments_count", partition.segments_count},
+        {"current_offset", partition.current_offset},
+        {"size_bytes", partition.size_bytes},
+        {"messages_count", partition.messages_count},
+    };
 }
 
 Json PolledJson(const ffi::PolledMessages &polled) {
@@ -347,12 +402,20 @@ Json GroupJson(const ffi::ConsumerGroupDetails &group) {
         };
         members.push_back(std::move(view));
     }
+    auto view       = GroupFields(group);
+    view["members"] = std::move(members);
+    return view;
+}
+
+Json GroupSummaryJson(const ffi::ConsumerGroup &group) {
+    return GroupFields(group);
+}
+
+Json ConsumerOffsetJson(const ffi::ConsumerOffsetInfo &offset) {
     return {
-        {"id", group.id},
-        {"name", std::string(group.name)},
-        {"partitions_count", group.partitions_count},
-        {"members_count", group.members_count},
-        {"members", std::move(members)},
+        {"partition_id", offset.partition_id},
+        {"current_offset", offset.current_offset},
+        {"stored_offset", offset.stored_offset},
     };
 }
 
@@ -369,14 +432,13 @@ Json UserJson(const ffi::UserInfoDetails &user) {
     if (user.has_permissions) {
         permissions = {{"global", GlobalPermissionsJson(user.permissions.global)}};
     }
-    return {
-        {"id", user.id},
-        {"username", std::string(user.username)},
-        {"status", StatusName(user.status)},
-        {"created_at", user.created_at},
-        {"permissions", std::move(permissions)},
-        {"options", OptionsJson(user.options, user.derived_options)},
-    };
+    auto view           = UserFields(user);
+    view["permissions"] = std::move(permissions);
+    return view;
+}
+
+Json UserSummaryJson(const ffi::UserInfo &user) {
+    return UserFields(user);
 }
 
 Json GlobalPermissionsJson(const ffi::GlobalPermissions &global) {
@@ -397,6 +459,73 @@ std::string StatusName(ffi::UserStatus status) {
             return "inactive";
     }
     throw AgentFailure("result: an unknown user status " + std::to_string(static_cast<int>(status)));
+}
+
+Json PersonalAccessTokenJson(const ffi::PersonalAccessTokenInfo &token) {
+    return {
+        {"name", std::string(token.name)},
+        {"expiry_at", token.has_expiry ? Json(token.expiry) : Json(nullptr)},
+    };
+}
+
+Json ClientJson(const ffi::ClientInfo &client) {
+    return ClientFields(client);
+}
+
+Json ClientDetailsJson(const ffi::ClientInfoDetails &client) {
+    auto groups = Json::array();
+    for (const auto &group : client.consumer_groups) {
+        groups.push_back({{"stream_id", group.stream_id}, {"topic_id", group.topic_id}, {"group_id", group.group_id}});
+    }
+    auto view               = ClientFields(client);
+    view["consumer_groups"] = std::move(groups);
+    return view;
+}
+
+Json StatsJson(const ffi::Stats &stats) {
+    auto cache_metrics = Json::array();
+    for (const auto &entry : stats.cache_metrics) {
+        cache_metrics.push_back({
+            {"stream_id", entry.stream_id},
+            {"topic_id", entry.topic_id},
+            {"partition_id", entry.partition_id},
+            {"hits", entry.hits},
+            {"misses", entry.misses},
+            {"hit_ratio", entry.hit_ratio},
+        });
+    }
+    return {
+        {"process_id", stats.process_id},
+        {"cpu_usage", stats.cpu_usage},
+        {"total_cpu_usage", stats.total_cpu_usage},
+        {"memory_usage", stats.memory_usage},
+        {"total_memory", stats.total_memory},
+        {"available_memory", stats.available_memory},
+        {"run_time", stats.run_time_micros},
+        {"start_time", stats.start_time_epoch_micros},
+        {"read_bytes", stats.read_bytes},
+        {"written_bytes", stats.written_bytes},
+        {"messages_size_bytes", stats.messages_size_bytes},
+        {"streams_count", stats.streams_count},
+        {"topics_count", stats.topics_count},
+        {"partitions_count", stats.partitions_count},
+        {"segments_count", stats.segments_count},
+        {"messages_count", stats.messages_count},
+        {"clients_count", stats.clients_count},
+        {"consumer_groups_count", stats.consumer_groups_count},
+        {"hostname", std::string(stats.hostname)},
+        {"os_name", std::string(stats.os_name)},
+        {"os_version", std::string(stats.os_version)},
+        {"kernel_version", std::string(stats.kernel_version)},
+        {"iggy_server_version", std::string(stats.iggy_server_version)},
+        {"iggy_server_semver", stats.has_server_semver ? Json(stats.iggy_server_semver) : Json(nullptr)},
+        {"cache_metrics", std::move(cache_metrics)},
+        {"threads_count", stats.threads_count},
+        {"free_disk_space", stats.free_disk_space},
+        {"total_disk_space", stats.total_disk_space},
+        {"open_files_count", stats.open_files_count},
+        {"open_files_limit", stats.open_files_limit},
+    };
 }
 
 // The bridge names a role and a status by their lowercase Display text, which is their serde name.

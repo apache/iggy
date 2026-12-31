@@ -8,6 +8,10 @@
 
 # Swift SDK for Iggy
 
+[apache/iggy-swift-sdk](https://github.com/apache/iggy-swift-sdk) is a mirror of
+[apache/iggy/foreign/swift](https://github.com/apache/iggy/tree/master/foreign/swift).
+Open issues and pull requests in [apache/iggy](https://github.com/apache/iggy).
+
 Official Swift client SDK for [Apache Iggy](https://iggy.apache.org) message streaming.
 
 The client is a TCP connection with optional TLS that speaks the consensus protocol,
@@ -15,10 +19,11 @@ signs in, keeps the session alive with a heartbeat, reconnects, and follows the 
 leader. It manages streams, topics, partitions, segments, users, personal access tokens,
 and consumer groups, sends and polls messages, stores consumer offsets, produces with a
 batching producer, and consumes with a consumer that tracks and commits its position.
-A runnable producer and consumer live in [`examples/swift`](../../examples/swift), and the
-scenarios every SDK shares run against this one from [`bdd/swift`](../../bdd/swift).
+A runnable producer and consumer live in [`examples/swift`](https://github.com/apache/iggy/tree/master/examples/swift), and the
+conformance corpus that every SDK shares runs against this one through
+[`conformance/agents/swift`](https://github.com/apache/iggy/tree/master/conformance/agents/swift).
 
-Swift supports the consensus wire protocol and checks commitment proof during
+The development branch supports the consensus wire protocol and checks commitment proof during
 automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
 outcome in its lane until the caller resolves or abandons it. The metadata writes share
 one lane, and the sends and offset writes of one partition share another. A lane takes
@@ -29,7 +34,7 @@ Rust SDK. Unlike the Rust SDK, it keeps no offset store or delete with an unknow
 
 - Swift 6.0 or later (Swift 6 language mode, strict concurrency)
 - macOS 13, iOS 16, tvOS 16, watchOS 9, visionOS 1, or Linux with a Swift 6 toolchain
-- An Iggy server that speaks the consensus protocol (`iggy-server` from this repository)
+- An Iggy server that speaks the consensus protocol (`iggy-server` from `apache/iggy`)
 
 The SDK depends on [SwiftNIO](https://github.com/apple/swift-nio),
 [swift-nio-ssl](https://github.com/apple/swift-nio-ssl),
@@ -38,32 +43,37 @@ The SDK depends on [SwiftNIO](https://github.com/apple/swift-nio),
 
 ## Installation
 
-Swift Package Manager resolves a package from the root of a git repository, so the Iggy repository root carries a `Package.swift` that publishes this SDK. Depend on the Iggy repository itself.
-
-There is no stable Swift release yet. Until there is, pin a development snapshot exactly, replacing `0.1.10-edge.1` with the newest `vX.Y.Z-edge.N` tag:
+Add the SDK to your Swift package and the `Iggy` product to your target.
 
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/apache/iggy.git", exact: "0.1.10-edge.1")
+    .package(url: "https://github.com/apache/iggy-swift-sdk.git", exact: "0.2.0")
 ],
 targets: [
-    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy")])
+    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy-swift-sdk")])
 ]
 ```
 
-Stable Swift releases use `vX.Y.Z` tags after PMC approval. An `X.Y.Z-edge.N` tag is a development snapshot of unreleased changes, not an Apache release, and a version range never selects one. Once a stable release exists, depend on it with `.upToNextMinor(from: "X.Y.Z")`: while the SDK is 0.x, `from:` would also take the next minor release. A requirement must start at the first stable `v0.1.x` tag, because the repository's `0.0.4` to `0.0.52` tags predate the Swift SDK and have no root manifest.
+If you previously depended on `apache/iggy`, change the URL and the package identity
+from `iggy` to `iggy-swift-sdk`, then run `swift package resolve`. Keep `import Iggy`.
+SwiftPM versions are available only in the SDK mirror.
 
-The first resolve mirror-clones the whole Iggy repository, about 145 MiB with every pull request ref, and checks out its 67 MiB tree for a 0.8 MiB SDK. SwiftPM keeps the clone in its cache, so later resolves fetch only new commits.
+For SDK 0.2.0 and Iggy server 0.10.0, see the
+[Swift installation and usage guide](https://github.com/apache/iggy/blob/master/docs/sdk/swift/intro.mdx).
+The examples below follow the development branch.
 
-From a checkout of this repository, depend on its root by path. SwiftPM names a path dependency after its directory, so the package is `iggy` for a checkout in `../iggy`:
+For development, replace `exact: "0.2.0"` with `branch: "main"` or pin an
+[edge snapshot](https://github.com/apache/iggy-swift-sdk/tags) such as `exact: "0.2.1-edge.4"`.
+
+For local development in a checkout of `apache/iggy`, SwiftPM names a path dependency after its directory.
 
 ```swift
 dependencies: [
-    .package(path: "../iggy")
+    .package(path: "../iggy/foreign/swift")
 ],
 targets: [
-    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy")])
+    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "swift")])
 ]
 ```
 
@@ -82,17 +92,15 @@ let topic = try await client.createTopic(streamID: "orders", name: "created", op
 await client.shutdown()
 ```
 
-One client owns one connection and is safe to share between tasks. The connection carries
-many requests at once. The server holds a deferred poll or fetch until messages arrive or its
-wait ends. Meanwhile, the other requests of the client go on, one after another. In a cluster,
-the client opens one more connection to each primary that it polls or stores offsets on, bound
-to the same session. Without automatic reconnection, it does not dial such a connection again
-after it closed, until the next `connect()`. `disconnect()` cancels the polls and fetches that
-the server holds and closes the connections until the next `connect()`, `shutdown()` is final.
+One client can serve many tasks. While the server holds a deferred poll or fetch, the client can send other requests on the same connection. In a cluster, sends go to the partition primary. A send reuses the coordinator connection when its endpoint and session match the primary. Otherwise the client opens a data connection to that primary and binds it to the same session. Polls and offset writes also use data connections in a cluster.
+
+With automatic reconnection disabled, a closed data connection stays closed until the next `connect()`. Calling `disconnect()` cancels outstanding polls and fetches and closes the connections until the next `connect()`. Calling `shutdown()` closes the client for good.
 
 A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
-A logout is the exception. The server can end the session before it answers. So the client
-closes the connection, and the next request binds the session again or signs in. If the server
+A logout is the exception. Once a logout frame may have been written, the server may already have
+ended the session before answering, so a failed logout withdraws automatic sign-in and resets the
+session locally: the next request fails with `disconnected` or `unauthenticated` and never signs
+back in automatically. If the server
 goes silent, the client closes the connection, and the next request dials again. A deferred poll
 or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
 One that reads from `.next` and every request with `.onRead` fail instead.
@@ -191,6 +199,8 @@ The server stores it wrapped and never returns it: reads report `encryptionKeySo
 
 ### List pages
 
+The paginated API requires a development build. With SDK 0.2.0, use `getStreams()` to read all streams.
+
 `getStreams()`, `getTopics(streamID:)`, `getConsumerGroups(streamID:topicID:)` and `getUsers()` return a whole list. Each of them reads the list in pages of at most 1,000 items, so the result is not one consistent read. An entity that someone creates or deletes during the read can appear or not appear. The read keeps the sign-in it started with, and one request timeout covers every page. If the server answers with the cursor it was sent, the read fails with `invalidCommand`.
 
 `getStreamsPage(_:)`, `getTopicsPage(streamID:query:)`, `getPartitionsPage(streamID:topicID:query:)`, `getConsumerGroupsPage(streamID:topicID:query:)` and `getUsersPage(_:)` return one page. To read the next page, send the same query with the `next` of the page as its `cursor`. A page can be empty and still have a `next`:
@@ -284,7 +294,10 @@ goes again: a read, a ping, or a request that the server never admitted. If the 
 refuses a request as a stale client, the request fails with `staleClient` (30). The
 next call binds the same session again, and signs in only if the server no longer holds it.
 
-If the connection of a sent replicated write drops, or an eviction ends its session, the
+In SDK 0.2.0, a replicated write with an unknown outcome fails with `transientNotCommitted`.
+Check the server state before retrying. This version does not retain the write for replay.
+
+On the development branch, if the connection of a sent replicated write drops, or an eviction ends its session, the
 outcome of the write is unknown. Only a reconnect that binds the same session sends the
 write again. If the outcome is still unknown at the deadline, the write fails with
 `operationUncertain` (14006), whose `operationID` is the request number of its frame. The
@@ -306,8 +319,7 @@ place until a resolution, an abandon, or a new session takes it.
 
 If a timeout or an outage leaves the client disconnected, the next call or heartbeat
 reconnects it. The reconnect needs credentials to sign in with. It signs in as the caller
-last signed in. Before the caller signs in, it uses the configured `autoLogin`. After
-`logout()`, the client does not sign in by itself. Only the next `login`, or the first
+last signed in. Before the caller signs in, it uses the configured `autoLogin`. After `logout()` (including a failed logout whose frame may have been written), the client signs out locally and does not sign in by itself. Only the next `login`, or the first
 `connect()` after `disconnect()`, ends this. In a cluster, the client signs in, reads the
 roster, and moves to the leader. If a node answers that it is not the primary, the client
 moves to the next node.
@@ -320,22 +332,32 @@ sent. If the outcome of the call is unknown, it fails with `operationUncertain` 
 session that sent it is still bound, and with `transientNotCommitted` once that session
 ended. Otherwise it fails with `unauthenticated`.
 
-If the server refuses the credentials of the automatic sign-in, a call that waits for it
-fails with `unauthenticated`. The error has the refusal as its context. For example, the
-server refuses a wrong password, or a personal access token that is invalid or expired.
-Then the client stays signed out, and only a sign-in by the caller ends this.
+If the server refuses the credentials for automatic sign-in, `connect()` closes the
+connection, sets the state to `.disconnected` and throws that refusal. It does not try
+another node. Calls that waited for that automatic sign-in fail with `unauthenticated`
+and the reason for the refusal; later calls while disconnected fail with `disconnected`.
+Only a successful explicit `login()` enables automatic sign-in again. After a refusal
+with automatic reconnection disabled, a later `connect()` connects without signing in;
+then sign in with `login()`.
 
-An explicit `login` supersedes automatic sign-in and uses the credentials supplied by
-the caller. Any failed explicit attempt, including invalid input or a timeout, disables
-automatic sign-in until another explicit sign-in succeeds. A disconnect followed by a
-connect does not lift that restriction. Older or queued sign-ins cannot restore credentials
-after a newer attempt has failed. A public sign-in failure also discards any session
-that Register already created and closes its connection, so reconnect cannot bind that
-session. Best-effort roster discovery does not turn a successful sign-in into a failure.
+An explicit `login()` supersedes automatic sign-in. A failed explicit attempt, including invalid input or a timeout, also disables automatic sign-in. A disconnect followed by a connect leaves this restriction in place. The client discards any session that Register created for the failed attempt. An older sign-in cannot restore the credentials.
+
+The client publishes `signedIn` after the leader check. Calls that arrive during an explicit sign-in wait within their own deadlines. A refusal to provide the roster alone does not fail sign-in. A lost connection or an expired sign-in deadline can still fail `login()` before it returns.
 
 ### Messages
 
 `sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after an unknown outcome carries the same ids.
+
+Balanced and keyed sends cache the topic's partition count for 30 seconds. Concurrent
+sends on a missing or invalidated entry share one topic lookup; once the 30-second TTL
+expires, sends keep using the cached count while one background lookup refreshes it. If
+the partition route disagrees with the cached count, the partition disappeared, or its
+history changed after topic recreation, the client invalidates the cache and chooses a
+partition again once while the write is still safe to retry. A second partition-count
+mismatch stops the send with `transientNotAccepted`
+(`"the partition count changed during routing"`). Because recreating a topic with a
+different partition count can map a `messagesKey` to another partition, per-key ordering
+does not span a topic recreation. An explicit `.partition` keeps its id.
 
 `pollMessages` reads one partition with one request, starting where the strategy says, within the limits of `PollOptions`:
 
@@ -418,7 +440,9 @@ The partitions that a read served go last in the next read of their group, so a 
   Unless a later message was delivered, `close()` stores that offset again. A partition whose start found no stored offset, and that delivered nothing, gets no stored offset again at the close. A store with an unknown outcome can move the stored offset back. Until a new batch arrives, `close()` then stores the offset from before that store. For a group member, an unknown outcome that ends after a new session, or after the partition left the assignment, changes nothing.
 
   A seek cancelled before its first store or delete moves nothing. A seek cancelled after that throws `CancellationError` at once. The seek still finishes, and it moves on success. The reader then logs a failure as a warning. A later seek and `close()` wait for it.
-  A seek after the start of the close fails with `invalidCommand`. A seek to another strategy stores nothing. The seeks of a partition move it in the order of their calls. Each seek waits for the writes of the seeks before it. A seek that stores nothing waits too.
+  A seek fails with `invalidCommand` if the reader starts to close before the seek or the partition leaves the assignment while the seek waits. Every seek under `.onRead` waits for committing reads of the current assignment and earlier seeks of that partition.
+
+  If the server stored messages that the reader did not deliver, a seek to `.next` stores the last delivered offset. For example, after delivery through 5, the reader stores 5 and resumes at 6. If it delivered nothing, it restores the offset before the start or deletes the stored offset for a start at zero. With nothing to restore, `.next` stores nothing. A seek to `.last` or to a timestamp without a matching message also stores nothing.
 
   A partition that a lost read of another caller on the same client blocks reports `partitionLaneBlocked` once and reads again after that operation was abandoned.
 
@@ -426,19 +450,17 @@ The partitions that a read served go last in the next read of their group, so a 
 
   `AutoCommit.default` stores every 10,000 messages or 5 seconds after `.processing`. A store only moves forward, and a position of an older generation is dropped.
 
-A failed read is thrown as a `ReadError` with the partition, the `IggyError` and, for a message that does not decode, its offset, its record and `skip`, the continuation after it. For a lost range it has `lost`.
-The reader reads its partitions again after `retryInterval`. A message that does not decode, `historyUnavailable` for a position read in a history that is gone, and `tieredReadFailed` for tiered data that the object store refuses for good, stop the partition until a seek. A lost range itself does not stop the partition and needs no seek.
-A read refused with `tieredReadFailed` is never sent again.
+A failed read throws a `ReadError` with the partition and the `IggyError`. Check `stopsPartition` before a seek. A record that fails to decode can stop an assigned partition. The error then includes the offset, the record and a `skip` continuation when available. A missing history (`historyUnavailable`) or a permanent tiered storage failure (`tieredReadFailed`) also stops the partition until a seek.
 
-`consumerGroupPartitionNotOwned` on a read of a group member is not a leave. A new session and a move of the partition away and back look the same. The partition keeps its position and what `close()` needs of it. The reader syncs its assignment and reads the partition again after `retryInterval`.
-Each further refusal in a row doubles that wait, up to 32 times `retryInterval` at the sixth. The sixth refusal in a row also makes `next()` throw one `ReadError` for the partition, the partition reads on, and the count starts again.
+If a partition leaves the assignment after a committing read, the reader delivers any valid prefix of the reply and reports the known lost offsets in `ReadError.lost`. A lost range needs no seek. The reader can continue with the other partitions.
 
-When the reader joins again after a new session or a lost membership, the count starts again and the partition reads at once. If the application joins the member (`autoJoinConsumerGroup` is `false`), a new session starts the count again in the same way. Only a leave that a sync shows drops the state of the partition.
+A read refused with `consumerGroupPartitionNotOwned` triggers an assignment sync. The reader retries after `retryInterval` and doubles the delay for each consecutive refusal, up to 32 times the interval. After six refusals, `next()` reports one error for that partition and the count starts again. Rejoining the group or starting a new session also resets the count.
 
-After a new session, the server installs the owner again under a new generation. Until a read of the new session names that owner, the reads and offset writes of the partition name owner generation 0. If such a write carries a metadata op at or after the install, the server binds it to the installed owner. When the client sends such a write, it raises the metadata op of the write to the newest op that it saw. A read keeps its op.
+A partition can leave a member and return between syncs. After a session change or an ownership refusal, the reader compares the stored offset with its starting point, confirmed stores and possible results of unresolved operations. If another member advanced the offset, the reader discards stale checkpoints and resumes from that progress. An offset alone cannot distinguish another member's store from a lost read that could have stored the same offset.
 
-A store or delete refused as not owned is not a leave either. Another member can own a partition that left, or can have read it while it was away. So if the reader no longer reads the partition, or the write belongs to an assignment of the partition that ended, the write fails with the refusal.
-Otherwise the reader syncs its assignment, reads the partition once without a commit, and sends the write once more under the owner of that read. Only the context of that read counts, so a message that does not decode does not fail it. If that read fails other than by a transient refusal, or reads another history of the partition, the write fails with the refusal.
+A store or delete refused as not owned can retry once. The reader first checks the assignment, reads the installed owner without a commit and checks the stored offset. It retries only when the assignment, history and offset still match. If another member made progress, the reader discards obsolete automatic stores and close rewinds. A refused explicit write can return the ownership error.
+
+Once a read identifies the installed owner, writes carry that generation so a later move makes the server refuse them. Until then, a verified write after a session change can name owner generation zero with the latest metadata operation.
 
 While a transient refusal or `notPrimary` answers that read, the reader reads again after `retryInterval`. A cancel of the caller of the write ends that retry, and so does the start of `close()`. Then the write fails with the refusal, and the answer of a read in flight at that end sends no write. So `close()` waits for a `commit(_:)` no longer than one request in flight.
 The same rule holds for a seek write and an `.auto` store in the background. If no caller waits for such a failure, the reader logs it.
@@ -477,13 +499,17 @@ try await background.send(["queued"])
 await background.shutdown()
 ```
 
-A direct send splits a batch into requests of at most `batchLength` messages, each
-within the server's 64 MiB frame limit, and returns their confirmations; a failure,
-cancellation included, throws `ProducerSendError` with the confirmations so far and the
-unconfirmed tail. A background send returns once queued and reports write failures to
-`errorHandler`; `shutdown()` writes what is still buffered, and the producer is closed
-by then, so a resend from `errorHandler` during that final flush fails with
-`producerClosed`.
+A direct send splits the batch at `batchLength`, the server's 64 MiB frame limit or a timestamp span above `UInt32.max` microseconds. It returns the confirmations in order. A failure during the send, including cancellation, throws `ProducerSendError` with the confirmations so far and the unconfirmed tail.
+
+A background send rejects an invalid key with `invalidKeyValueLength` or an excessive timestamp span with `invalidMessageTimestampDelta` before it queues anything. Configuring a producer with a `.messagesKey` outside 1 to 255 bytes also throws `invalidKeyValueLength` when building the producer. It queues an accepted batch as one request and reports later write failures to `errorHandler`.
+
+Calling `shutdown()` stops a direct send before its next write, including a first
+request that waits for topic discovery, linger or a retry. The in-flight direct send
+throws `ProducerSendError` with `cause` set to `producerClosed` (a send started after
+`shutdown()` throws a plain `IggyError` with `producerClosed`). An earlier request can
+still finish or need resolution. A stream or topic creation that `initialize()` already
+sent can also finish. A background producer drains its queue during shutdown. A resend
+from `errorHandler` during that drain fails with `producerClosed`.
 
 The producer retries only a request the server refused to admit or that found no
 connection, since a retry is a new request: anything that may have committed, such as
@@ -528,10 +554,30 @@ A handler that throws leaves its message uncounted and ends `consumeMessages(_:)
 
 It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read of another caller blocks the partition until `abandonOperation(_:)` takes that operation, after which the reader reads it again by itself. Without `allowReplay` a message at or below the last one handed over from the same partition history is skipped, unless `seek(partitionID:to:)` moved the partition back.
 
-`shutdown()` counts the last message under `.processing` and closes the reader. The close stores the counted positions under `.auto`. Under `.onRead`, it moves the offset of each partition back to the last message handed over. Then it leaves the group. At `offsetDrainTimeout`, `shutdown()` cancels the close and waits for its end, as described for `PartitionReader`.
+Consumer shutdown interrupts initialization retries and stops new group creates and joins. It lets an outstanding group write finish. It waits for active `consumeMessages(_:)` handlers within `offsetDrainTimeout`.
+
+Under `.processing`, the handler must return successfully before the final flush for its message to count. A handler that calls `shutdown()` from the handler task or tasks it creates (not detached tasks) does not wait for itself, so its message can replay. Once the handlers finish or the timeout expires, `commit(_:)` and `mark(_:)` on `IggyConsumer` fail with `invalidCommand`.
+
+Closing the reader stores the counted positions under `.auto`, rewinds undelivered messages under `.onRead` and leaves the group. If the drain deadline expires, the consumer cancels the close, waits for it to end and logs any late error.
+
 After that, `shutdown()` can wait up to 30 seconds for each offset write and lookup in flight or not sent yet. It can also wait up to the request timeout of `pollOptions` for each read in flight. The leave first waits for a join in flight, which sends up to three requests. So the leave can take up to four times the client `requestTimeout`.
 
 Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create, join or leave whose reply was lost: it abandons that write, and the next build joins again. A store of a partition waits for a read in flight that reads or moves the stored offset of that partition. No such read starts while the store waits. Then the store waits for the send of the partition in flight. While the client keeps a send of the partition with an unknown outcome, the store fails with `laneBlocked`.
+
+### Geo consumer
+
+`geoConsumerGroup` builds an `IggyGeoConsumer`, which reads a [geo topic](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A received message names its `origin`, and a `GeoReadError` the origin and the stream of the topic that failed:
+
+```swift
+let consumer = try client.geoConsumerGroup(name: "billing", streamID: "orders", topicID: "payments")
+try await consumer.initialize()
+for try await received in consumer {
+    print(received.origin, received.message.payloadString)
+    try await consumer.commit(received.checkpoint)
+}
+```
+
+A thrown `GeoReadError` leaves the consumer usable: call `next()` again. `shutdown()` waits for any in-flight `next()` hand-over within `offsetDrainTimeout`, forgets its topics, and leaves the group of each topic. Commit any outstanding message before shutdown.
 
 ### Raw requests
 
@@ -562,10 +608,17 @@ func handle(_ error: IggyError) {
 }
 ```
 
-Three codes tell what happened to a request that did not complete:
+These codes tell what happened to a request that did not complete:
 
 - `transientNotAccepted` (58): the server did not admit the request, so a retry is
   safe.
+- `freeSpaceReserveReached` (4109): the free space on the data disk of the partition
+  primary would fall below `[node] free_space_reserve` once the batch is written,
+  and the partition committed nothing of it. The client already sent the request
+  again until its request timeout. A retry is safe, and it succeeds once the space
+  returns. A topic in the `geo` mode stores the batch in the object store before
+  the reserve check, so an origin recovery with `[geo] recover_unproven` can take
+  back the refused batch and its retry.
 - `operationUncertain` (14006): the outcome of a write is unknown, and the client keeps
   the write. Its lane refuses later writes with `laneBlocked` (14007) until
   `resolveOperation(_:timeout:)` or `abandonOperation(_:)` takes the operation.
@@ -581,15 +634,18 @@ Three codes tell what happened to a request that did not complete:
 A lost reply followed by session end remains uncertain, including after account
 reactivation or a new login. No resolution reaches a write of a session that ended, so
 a fresh send can duplicate the earlier write. See the server's
-[session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).
+[session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
 
 Each node counts the messages in its stream, topic and system stats. After a
 successful send, a node that is not the partition primary shows the new count
 only after the next prepare or commit broadcast. When no other write follows,
 this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
-See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+See [metadata freshness and counters](https://github.com/apache/iggy/blob/master/core/server/README.md#metadata-freshness-and-counters).
 
 ## Testing
+
+Run the development commands below in `apache/iggy`. The server, Rust fixture generator
+dependencies and conformance tests live there. The mirror can run `swift test` from its root.
 
 ```bash
 cd foreign/swift
@@ -632,11 +688,17 @@ The resource options tests compare against `Tests/IggyTests/Fixtures/resource_op
 
 The metadata changes scenario that churns the change log past its capacity runs only when `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY` is set for both the server and the test run, for example to 64.
 
-The shared scenarios in `bdd/scenarios` run through `bdd/swift/tests`, a package with a
-small Gherkin runner. CI runs it in Docker with `scripts/run-bdd-tests.sh swift`. Against a
-local server started as above, run one feature with
-`IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy
-BDD_FEATURE=deferred_polling swift run iggy-bdd` from `bdd/swift/tests`. The examples run with
+The shared corpus in `conformance/tests` runs through the agent in
+`conformance/agents/swift`. The run script starts binaries that it does not build, so build them
+first from the repository root:
+
+```bash
+cargo build --bin iggy-server --bin iggy --bin iggy-conformance
+scripts/run-conformance-tests.sh swift
+```
+
+On macOS, the cluster tests also need a loopback alias for the proxy host. See
+[Run the suite](https://github.com/apache/iggy/blob/master/conformance/README.md#run-the-suite) for both steps. The examples run with
 `scripts/run-examples-from-readme.sh --language swift`.
 
 ## Contributing
@@ -650,23 +712,30 @@ swift format lint --strict --recursive Sources Tests Package.swift
 swift build -Xswiftc -warnings-as-errors
 ```
 
-The same configuration covers the examples, the BDD runner and the root manifest, from the repository root:
+To check the examples, run this command from the root of `apache/iggy`.
 
 ```bash
-for package in examples/swift/getting-started bdd/swift/tests; do
-  swift format lint --strict --recursive --configuration foreign/swift/.swift-format "$package/Sources" "$package/Package.swift"
-done
-swift format lint --strict --configuration foreign/swift/.swift-format Package.swift
+swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
+  examples/swift/getting-started/Sources examples/swift/getting-started/Package.swift
 ```
 
 ### Releasing
 
-`IggyVersion.sdkVersion` in `Sources/Iggy/Iggy.swift` is the SDK version. Change it only with `scripts/bump-version.sh sdk-swift` from the repository root, which also regenerates the golden vectors that embed it: `--edge` for the next development snapshot, `--patch --edge` for the first snapshot after a stable release, `--strip-edge` for the version that goes to a release vote.
+Run `scripts/bump-version.sh sdk-swift` in `apache/iggy` to update `IggyVersion.sdkVersion`
+and regenerate its golden vectors. Use `--edge` for the next snapshot, `--patch --edge`
+for the first snapshot after a stable release, or `--strip-edge` to prepare a vote.
 
-After a merge to master, CI tags an untagged `X.Y.Z-edge.N` version as `vX.Y.Z-edge.N`.
+The [mirror](https://github.com/apache/iggy-swift-sdk/actions/workflows/mirror.yml)
+checks `master` every 15 minutes. It tags the first SDK snapshot for each new
+`X.Y.Z-edge.N` version as `vX.Y.Z-edge.N`. Later commits with the same version
+advance `main` without moving the tag.
 
-For a stable release, the PMC vote must cover the Swift version and source archive, including the root manifest. The release manager verifies the vote result and publishes the signed source release through Apache's release process. The workflow does not verify the vote automatically. Merging a plain `X.Y.Z` version to master does not publish a stable Swift tag.
+Stable releases require PMC approval of the source archive, including `foreign/swift/Package.swift`.
+The release manager verifies the vote and publishes the signed source release.
+The workflow checks the source and version but cannot verify the vote.
 
-After that, run the Publish workflow on the voted commit with `publish_other=swift` and `create_edge_docker_tag=false`. Run with `dry_run=true` first, then `dry_run=false` and `skip_tag_creation=false` to publish the tag.
-
-The root `Package.swift` declares only the library. Its tools version, platforms, dependencies and `Iggy` target must match this package's manifest, and CI fails when they differ.
+1. Open [Publish](https://github.com/apache/iggy-swift-sdk/actions/workflows/publish.yml)
+   in `apache/iggy-swift-sdk` and select `main`.
+2. Enter the full approved `apache/iggy` commit SHA and version `X.Y.Z` without a `v` prefix.
+3. Run with `dry_run=true` to validate the commit and build the package.
+4. Repeat with the same inputs and `dry_run=false` to create `vX.Y.Z` in the mirror.

@@ -17,6 +17,9 @@ Rust, .NET, Java, Python, Go, C++, Node.js, Swift. The connectors
   - [Contents](#contents)
   - [STOP and ask the user before](#stop-and-ask-the-user-before)
   - [Helping someone contribute](#helping-someone-contribute)
+  - [Helping someone run, tune or benchmark Iggy](#helping-someone-run-tune-or-benchmark-iggy)
+    - [Prepare Kubernetes nodes and Pods](#prepare-kubernetes-nodes-and-pods)
+    - [Package Helm charts](#package-helm-charts)
   - [Quick reference](#quick-reference)
   - [Structure](#structure)
   - [Where to look](#where-to-look)
@@ -54,6 +57,42 @@ Most PRs from people new to Iggy are written with an agent. The person opening t
 - New contributors keep one open PR at a time.
 - If you found a vulnerability, follow SECURITY.md and open no public issue or PR. For any other bug, the user opens an issue and waits until a maintainer agrees on the approach and assigns it. Then you can write one PR with the test and the fix. If the fix is hard, the PR can hold only the test, marked `#[ignore]`.
 
+## Helping someone run, tune or benchmark Iggy
+
+People ask agents how to prepare a host, tune it and run `iggy-bench`. The docs distinguish measured changes from experiments. Read them before you advise, and never answer from memory, because settings move between releases.
+
+- Read `docs/server/linux-tuning.mdx`, `docs/server/cpu-placement.mdx`, `docs/server/benchmarking.mdx` and `core/bench/README.md` first. Check every server setting you name against `core/server/config.toml`.
+- Build natively, in release mode, for the CPU of the host: `RUSTFLAGS="-C target-cpu=native" cargo build --release --bin iggy-server --bin iggy-bench`. Run `./target/release/iggy-server` and `./target/release/iggy-bench` directly. A `cargo run` without the same `RUSTFLAGS` rebuilds them with other flags. Never report a number from a dev build.
+- `iggy-bench` connects to a running server and never starts one. `./scripts/run-benches.sh` deletes `local_data` and signals `iggy-server` and `iggy-bench` processes by name, so run it only in a disposable checkout.
+- Start the server with `MIMALLOC_ALLOW_THP=0` in its environment, with an inline environment assignment or a systemd `Environment=` line. The server's `.env` file is read too late for allocator options. On a mimalloc build, confirm `THP_enabled: 0` in `/proc/PID/status` where available. Memory compaction for transparent huge pages can stall shard threads.
+- `MIMALLOC_RESERVE_HUGE_OS_PAGES` counts 1 GiB per unit. Never copy the page count of `vm.nr_hugepages` into it.
+- Read the host before you change it: the THP mode, `vm.dirty_*`, the mount options and I/O scheduler of the data disk, the CPU topology. "Inspect the host first" in the Linux tuning page has the commands.
+- Host settings need root and affect every process on the machine: sysctl values, THP files, a remount, IRQ affinity, systemd units. Show the user the command and the value it replaces, and wait for their approval before you run it. Never change them on a machine you were not asked to tune.
+- Change one setting at a time. Keep the workload, both durability policies, the CPU allocation and the storage identical between the runs you compare.
+- Report p50, p99 and p99.9 latency and throughput together with the hardware, the kernel, the build flags, the exact `iggy-bench` command and the host settings. Read `compact_stall` from `/proc/vmstat` before and after the run and report the difference. The counter covers the whole host. Redact credentials from commands and configuration before sharing results.
+- Never present a number as Iggy's performance without those conditions. For published results, point to <https://benchmarks.iggy.apache.org>.
+- For the Kafka gateway, read `docs/gateways/kafka.mdx` and `gateways/kafka/README.md`. Measure it with the load tools of the Kafka distribution, `kafka-producer-perf-test.sh` and `kafka-consumer-perf-test.sh`. `iggy-bench` speaks the native protocols and does not measure the gateway.
+- `cargo run -p iggy-gateway-kafka` is a debug build. For a measurement, add `--bin iggy-gateway-kafka` to the release build above and run `./target/release/iggy-gateway-kafka`. The `MIMALLOC_*` variables configure `iggy-server`, not the gateway.
+- Check the gateway release before you name an `IGGY_KAFKA_*` variable. Gateway 0.2.0 does not start on a variable it does not know, and on `master` the bridge and idempotent producers are on by default where 0.2.0 had them off.
+- Consumer latency through the gateway depends on what wakes a waiting Fetch. "Latency and throughput" in `docs/gateways/kafka.mdx` gives the rules, the `IGGY_KAFKA_RECORD_WAITS`, `IGGY_KAFKA_FETCH_SLOTS` and `IGGY_KAFKA_PRODUCE_SESSIONS` limits and the gateway metrics to read.
+
+### Prepare Kubernetes nodes and Pods
+
+Read `docs/server/helm.mdx` and `helm/charts/iggy/examples/low-latency.yaml` before recommending Kubernetes values. Render the chart with the user's values. Inspect the resulting Pod and the process on its node. A resource limit alone does not reserve a physical core.
+
+- Use the same server image on every voter. If the binary targets a specific CPU, use `server.nodeSelector` to restrict the Pod to compatible nodes. Compare the same binary on the host and in the image before attributing a difference to Kubernetes.
+- Check the VM type, CPU steal time, NUMA layout, SMT siblings, NIC queues, IRQ placement and the storage path. On dedicated nodes, check the kubelet CPU Manager policy, reserved system CPUs and topology policy. Inspect the actual CPU and memory node masks inside the container.
+- Set server requests and limits in the top-level `resources` field. For exclusive CPUs, use whole CPU requests, Guaranteed Pods and the static CPU Manager policy with `full-pcpus-only=true`. Four CPUs with two threads per core give two physical cores. Pin at most one shard per physical core and leave capacity for other threads. On shared CPUs, test `IGGY_SHARDING_PIN_CORES=false`. Check cgroup throttling under load.
+- The server chart supplies `MIMALLOC_ALLOW_THP=0` even when you replace `server.env`. An explicit entry overrides it. Keep HugeTLB experiments separate. Do not change node sysctls, IRQs, mounts or huge page pools from a Pod.
+- Check kernel support for `io_uring`, the runtime seccomp policy and the process limits for locked memory and open files. Check the storage class, volume throughput and sustained write latency. Spread voters across failure domains and give each voter its own persistent disk. Never scale the server with an autoscaler.
+- Record the replica count, leader placement, network path, volume type, image version, CPU set and client placement alongside the benchmark conditions above. Keep the load generator off the server CPUs. Check each node for throttling, compaction and disk stalls.
+
+### Package Helm charts
+
+Read the [Helm release guide](helm/README.md) for the publisher setup and release process. Keep the server and Kafka gateway charts here. The connectors chart lives in `apache/iggy-connectors`. Run `scripts/ci/test-helm.sh validate` and `python3 scripts/ci/test-helm-release.py` with the pinned Helm and helm-docs tools. Release tests also need Python 3.11 or newer, PyYAML, GnuPG and gpgv.
+
+Both repositories publish development snapshots to separate ASF Nightlies directories. Keep them out of Artifact Hub and the stable index. Include the chart archives, signatures and checksums in the release vote. After approval, use `scripts/prepare-helm-release.py` with the current local copy of the ASF Helm repository, the signed archives and the verified project KEYS file. Publish the exact approved files. A Git tag alone does not authorize distribution.
+
 ## Quick reference
 
 ```bash
@@ -80,7 +119,7 @@ cargo test -p <crate>                                      # step 4
 # Run things
 cargo run --bin iggy-server -- --with-default-root-credentials
 cargo run --bin iggy -- <subcommand>
-./scripts/run-bdd-tests.sh
+./scripts/run-conformance-tests.sh <sdk>
 ./scripts/run-benches.sh
 ```
 
@@ -105,16 +144,17 @@ iggy/
 │   ├── simulator/        Deterministic simulator
 │   ├── consensus/        Raft (Miri-checked unsafe iobuf)
 │   ├── journal/          WAL / journal
+│   ├── ipc/              Shared memory link (iceoryx2)
 │   ├── message_bus/      In-process bus
 │   ├── shard/            Shard runtime
 │   ├── harness_derive/   #[iggy_harness] proc macro
+│   ├── web_ui/           Web UI (Dioxus, WASM, embedded by the server)
 │   └── metadata, partitions, server_common, configs_derive, clock, tools
 ├── foreign/              Java / .NET / Python / Go / C++ / Node.js / Swift SDKs
-├── bdd/                  Cross-language BDD (Gherkin)
+├── conformance/          Cross-SDK conformance corpus and agents
 ├── docs/                 Docs pages (MDX) of iggy.apache.org/docs
 ├── examples/             Per-SDK runnable examples
 ├── helm/                 Helm charts
-├── web/                  Web UI
 └── scripts/              CI + release + dev scripts
 ```
 
@@ -127,8 +167,10 @@ iggy/
 | Rust client SDK       | `core/sdk/src/`                          |
 | Connectors            | apache/iggy-connectors (separate repo)   |
 | Integration tests     | `core/integration/tests/`                |
-| Cross-SDK BDD         | `bdd/`                                   |
+| Cross-SDK conformance | `conformance/`                           |
 | Benchmark suite       | `core/bench/`                            |
+| Host tuning guides    | `docs/server/linux-tuning.mdx`           |
+| Kafka gateway         | `gateways/kafka/`                        |
 | Docs pages            | `docs/`                                  |
 
 ## Skills
@@ -145,7 +187,7 @@ explicit invocation. When a non-trivial change passes verification,
 suggest `/team-review <target>` in Claude Code or `$team-review <target>`
 in Codex.
 
-- [team-review](.claude/skills/team-review/SKILL.md) - four expert review of a PR, branch, or ref range
+- [team-review](.claude/skills/team-review/SKILL.md) - five experts review code and docs, then independent agents verify critical findings and warnings
 - [fix-review-comments](.claude/skills/fix-review-comments/SKILL.md) - walk through a PR's review comments one at a time, fixes run in background agents
 
 `team-review` reads its [execution instructions](.claude/skills/team-review/references/execution.md)
@@ -175,13 +217,14 @@ for target preparation and client-specific agent tools. Run
 | --------------------------------------------- | ------------------------------------------- |
 | `cargo fmt`, `cargo sort`, `cargo clippy`     | pre-commit + CI                             |
 | `cargo machete`                               | CI `machete` task                           |
+| `cargo deny`                                  | pre-push + CI `deny` task                   |
 | `cargo nextest` + `cargo-rail`                | CI `test-*` DAG-scoped                      |
 | `cargo llvm-cov`                              | CI coverage                                 |
 | `cargo http-registry`                         | CI `verify-publish`                         |
 | Miri                                          | CI `miri` (`binary_protocol` + `consensus`) |
 | `taplo`, `markdownlint-cli`, `shellcheck`     | pre-commit + CI                             |
 | `typos`                                       | pre-commit                                  |
-| `cargo about` + `license-checker-rseidelsohn` | `scripts/ci/third-party-licenses.sh`        |
+| `cargo about`                                 | `scripts/ci/third-party-licenses.sh`        |
 | HawkEye / `license-headers.sh`                | pre-commit + CI                             |
 | `uv`, `ruff`                                  | pre-commit (Python)                         |
 | `golangci-lint`                               | pre-push (Go)                               |
@@ -205,9 +248,10 @@ for target preparation and client-specific agent tools. Run
   `ServerHandle::stop_dependents` and `TestBinaryError::FixtureSetup`.
   In core, only the `connectors_harness/` suite compiles the attribute
   and a fixture, so do not remove these items as unused.
-- **Cross-SDK BDD:** `bdd/`. Gherkin features against every SDK. Driver: `scripts/run-bdd-tests.sh`.
+- **Cross-SDK conformance:** `conformance/tests/` holds the YAML corpus and
+  `conformance/agents/` one agent per SDK. Driver: `scripts/run-conformance-tests.sh <sdk>`.
 
-BDD test naming: `given_X_when_Y_should_Z` (3-part). Promote to 4-part `given_X_when_Y_then_Z_should_W` only with a distinct "then" intermediate. Be consistent inside a file.
+BDD-style test naming: `given_X_when_Y_should_Z` (3-part). Promote to 4-part `given_X_when_Y_then_Z_should_W` only with a distinct "then" intermediate. Be consistent inside a file.
 
 Filter a single integration test by path. Build the binaries the harness launches first: it runs
 whatever is already in `target/`, so a stale one fails as though the change under test broke it.

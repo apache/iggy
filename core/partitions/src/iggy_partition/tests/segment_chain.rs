@@ -82,9 +82,13 @@ async fn assert_records_hash_the_logs<B: MessageBus>(
             (segment.end_offset, segment.size.as_bytes_u64())
         );
         let log = directory.join(format!("{start_offset:020}.log"));
-        let on_disk = hash_segment_file(&log.to_string_lossy(), record.size)
-            .await
-            .unwrap();
+        let on_disk = hash_segment_file(
+            &log.to_string_lossy(),
+            record.size,
+            server_common::disk_io::DiskIo::Buffered,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (record.hash, record.crc32c),
             (on_disk.blake3, on_disk.crc32c),
@@ -111,6 +115,96 @@ async fn given_a_tiered_partition_when_segments_seal_should_record_the_hash_of_e
         .collect();
     assert_eq!(chain.records, expected);
     assert!(!chain.torn_tail);
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_failed_directory_sync_when_retention_continues_should_keep_both_trim_records() {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let first = partition.log.segments()[0].end_offset;
+    let second = partition.log.segments()[1].end_offset;
+    let mut expected = super::eviction::chain_records(directory.path()).await;
+    expected.extend([
+        ChainRecord::TrimPoint(first),
+        ChainRecord::TrimPoint(second),
+    ]);
+    let first_log = directory.path().join(format!("{:020}.log", 0));
+    assert!(first_log.is_file());
+    let config = repair_config();
+    Box::pin(partition.remove_sealed_segments_up_to(second)).await;
+    let crate::PartitionIoStep::Ready(plan) = Box::pin(partition.resume_io(&config)).await else {
+        panic!("retention must schedule the first segment removal");
+    };
+    let captured = partition.capture_io(plan, &config).unwrap().unwrap();
+    let storage = crate::WalStorage::Injected(Rc::new(FailingPathStorage(directory.path().into())));
+    let result = Box::pin(
+        captured
+            .job
+            .execute_with_storage(&storage, partition.consensus().message_bus()),
+    )
+    .await;
+    assert!(!first_log.exists());
+    assert!(matches!(
+        result,
+        crate::PartitionIoResult::Retention(crate::io::RetentionIoResult::LogPending)
+    ));
+    partition.accept_io(captured.identity, result).unwrap();
+    if let Some(gate) = captured.gate {
+        gate.release();
+    }
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.chain_trim_point(), Some(first));
+
+    let deadline = partition.retention_retry_deadline().unwrap();
+    let clock = partition.consensus.tick_clock();
+    while clock.now() < deadline {
+        clock.advance();
+    }
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.chain_trim_point(), Some(second));
+    assert_eq!(
+        super::eviction::chain_records(directory.path()).await,
+        expected
+    );
+}
+
+#[compio::test]
+async fn given_failed_trim_append_when_retaining_should_leave_the_segment_on_disk() {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let job = partition.capture_segment_removal().unwrap();
+    std::fs::remove_file(chain_path(&directory.path().to_string_lossy())).unwrap();
+    let result = Box::pin(job.execute(&partition.storage())).await;
+    assert!(matches!(result, crate::io::RetentionIoResult::TrimFailed));
+    assert_eq!(
+        partition.accept_segment_removal(result),
+        Err(IggyError::CannotWriteToFile)
+    );
+    assert!(directory.path().join(format!("{:020}.log", 0)).is_file());
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_failed_directory_sync_when_removing_a_segment_should_fail_only_unbacked_installs() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = crate::WalStorage::Injected(Rc::new(FailingPathStorage(directory.path().into())));
+    let log = directory.path().join(format!("{:020}.log", 0));
+    for (has_backup, expected) in [(true, Ok(())), (false, Err(IggyError::CannotSyncFile))] {
+        std::fs::write(&log, b"segment").unwrap();
+        let job: crate::PartitionIoJob = crate::PartitionIoJob::RemoveSegment {
+            namespace: IggyNamespace::new(1, 1, 0),
+            log: Some(log.to_str().unwrap().into()),
+            has_backup,
+        };
+        let crate::PartitionIoResult::SegmentRemoved(result) =
+            Box::pin(job.execute_with_storage(&storage, &crate::read_runtime::CompioRuntime)).await
+        else {
+            panic!("expected a segment removal result");
+        };
+        assert_eq!(result, expected);
+        assert!(!log.exists());
+    }
 }
 
 /// The production path: the WAL writes the bodies at prepare time, and the
@@ -243,9 +337,13 @@ async fn given_a_chain_opened_mid_segment_when_that_segment_seals_should_hash_it
     let first = partition.sealed_segment_record(0).unwrap();
     assert_eq!(first.source, HashSource::Disk);
     let log = directory.path().join(format!("{:020}.log", 0));
-    let on_disk = hash_segment_file(&log.to_string_lossy(), first.size)
-        .await
-        .unwrap();
+    let on_disk = hash_segment_file(
+        &log.to_string_lossy(),
+        first.size,
+        server_common::disk_io::DiskIo::Buffered,
+    )
+    .await
+    .unwrap();
     assert_eq!((first.hash, first.crc32c), (on_disk.blake3, on_disk.crc32c));
     assert_records_hash_the_logs(&partition, directory.path(), &[2]).await;
 }
@@ -311,4 +409,63 @@ async fn given_a_chain_whose_directory_sync_failed_when_reopened_should_sync_bef
         .await
         .unwrap();
     assert_eq!(partition.object_prefix(), Some(PREFIX));
+}
+
+/// Retention removed the first segment of a replica with peers before its
+/// topic kept a chain, and the replica restarted after the topic turned
+/// tiering on and before its first chain write, so boot withholds the trim
+/// point below its front. The chain starts without it, and as the primary
+/// the replica commits no truncation and sends no floor advance, so it
+/// uploads nothing, until a committed truncation reaches that front.
+#[compio::test]
+async fn given_a_withheld_trim_point_when_tiering_starts_should_record_commit_and_upload_nothing_until_a_committed_truncation_reaches_it()
+ {
+    let config = repair_config();
+    let (directory, mut partition) = Box::pin(disk_poll_partition_with_replicas(&config, 3)).await;
+    let batch_len = build_segment_record(partition.namespace(), 0).len() as u64;
+    let segment_size = IggyByteSize::from(BATCHES_PER_SEGMENT * batch_len);
+    partition.runtime_options.segment_size = Some(segment_size);
+    partition.log.active_segment_mut().max_size = segment_size;
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    Box::pin(commit_records(
+        &mut partition,
+        1,
+        &segment_records(RECEIVER_OPS),
+    ))
+    .await;
+    Box::pin(partition.remove_sealed_segments_up_to(1)).await;
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+    assert_eq!(partition.log.segments()[0].start_offset, 2);
+    partition.withhold_trim_point(1);
+
+    partition.enable_tiering(PREFIX);
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert!(partition.is_tiered());
+    let records = read_chain(&directory.path().to_string_lossy())
+        .await
+        .unwrap()
+        .unwrap()
+        .records;
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(record, ChainRecord::TrimPoint(_))),
+        "{records:?}"
+    );
+    assert_eq!(partition.withheld_trim_point(), Some(1));
+    assert_eq!(partition.trim_point_to_commit(None), None);
+    assert!(partition.begin_segment_upload().is_none());
+    assert_eq!(partition.pending_floor_advance(), None);
+
+    partition.note_committed_truncation(Some(1));
+    Box::pin(settle_partition_io(&mut partition, &config)).await;
+
+    assert_eq!(partition.withheld_trim_point(), None);
+    assert_eq!(partition.chain_trim_point(), Some(1));
+    let (upload, _, _) = partition.begin_segment_upload().unwrap();
+    assert_eq!(upload.record.start_offset, 2);
 }

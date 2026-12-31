@@ -67,7 +67,11 @@ func consume(ctx context.Context, cli iggcon.Client) error {
 	stream, _ := iggcon.NewIdentifier(uint32(0))
 	topic, _ := iggcon.NewIdentifier(uint32(0))
 	group, _ := iggcon.NewIdentifier(groupName)
-	if _, err := cli.GetConsumerGroup(ctx, stream, topic, group); err != nil {
+	existing, err := cli.GetConsumerGroup(ctx, stream, topic, group)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
 		if _, err := cli.CreateConsumerGroup(ctx, stream, topic, groupName); err != nil {
 			return err
 		}

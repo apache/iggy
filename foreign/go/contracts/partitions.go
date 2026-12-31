@@ -27,24 +27,40 @@ import (
 const PartitionContextSize = 24
 
 const PartitionRouteSize = 25
+const PartitionEpochRouteSize = 33
 
 type PartitionRoute struct {
-	Incarnation     uint64
-	MetadataOp      uint64
-	View            uint32
-	PartitionsCount uint32
-	PrimaryReplica  uint8
+	ConfigurationEpoch uint64
+	Incarnation        uint64
+	MetadataOp         uint64
+	View               uint32
+	PartitionsCount    uint32
+	PrimaryReplica     uint8
 }
 
 func (r *PartitionRoute) UnmarshalBinary(data []byte) error {
 	if len(data) != PartitionRouteSize {
 		return errors.New("invalid partition route size")
 	}
+	r.ConfigurationEpoch = 0
 	r.Incarnation = binary.LittleEndian.Uint64(data)
 	r.MetadataOp = binary.LittleEndian.Uint64(data[8:])
 	r.View = binary.LittleEndian.Uint32(data[16:])
 	r.PartitionsCount = binary.LittleEndian.Uint32(data[20:])
 	r.PrimaryReplica = data[24]
+	return nil
+}
+
+func (r *PartitionRoute) UnmarshalEpochBinary(data []byte) error {
+	if len(data) != PartitionEpochRouteSize {
+		return errors.New("invalid partition epoch route size")
+	}
+	r.Incarnation = binary.LittleEndian.Uint64(data)
+	r.ConfigurationEpoch = binary.LittleEndian.Uint64(data[8:])
+	r.MetadataOp = binary.LittleEndian.Uint64(data[16:])
+	r.View = binary.LittleEndian.Uint32(data[24:])
+	r.PartitionsCount = binary.LittleEndian.Uint32(data[28:])
+	r.PrimaryReplica = data[32]
 	return nil
 }
 

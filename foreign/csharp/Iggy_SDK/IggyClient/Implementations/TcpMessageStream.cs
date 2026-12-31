@@ -22,6 +22,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Apache.Iggy.Configuration;
 using Apache.Iggy.Contracts;
@@ -62,7 +63,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     [
         CommandCodes.POLL_MESSAGES_DEFERRED_CODE,
         CommandCodes.CANCEL_DEFERRED_REQUEST_CODE,
-        CommandCodes.FETCH_MESSAGES_CODE
+        CommandCodes.FETCH_MESSAGES_CODE,
+        CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE
     ];
 
     /// <summary>The first page of a whole list read: ascending id order, in the largest pages.</summary>
@@ -77,6 +79,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     private readonly MutationLanes _mutations;
     private readonly SemaphoreSlim _connectGate = new(1, 1);
     private readonly CancellationTokenSource _clientLifetime = new();
+    private CancellationTokenSource _disconnectCancellation = new();
+    private CancellationTokenSource _signInConnectCancellation = new();
     private CancellationTokenSource? _sessionRecoveryCancellation;
     private Task? _sessionRecovery;
     private readonly EventAggregator<ConnectionStateChangedEventArgs> _connectionEvents;
@@ -88,6 +92,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
 
     private string _connectedAddress = string.Empty;
     private volatile bool _disposed;
+    private bool _isOpen;
+    private int _activeConnects;
     private Task? _heartbeatTask;
     private int _stateValue = (int)ConnectionState.Disconnected;
 
@@ -104,7 +110,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     private AutoLoginSettings? _rememberedLogin;
     private bool _signInWithdrawn;
 
-    private ConnectionState State => (ConnectionState)Volatile.Read(ref _stateValue);
+    /// <inheritdoc />
+    public ConnectionState State => (ConnectionState)Volatile.Read(ref _stateValue);
 
     internal MutationLanes Mutations => _mutations;
 
@@ -115,7 +122,14 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         _mutations = new MutationLanes(_consensusSession, configuration, SignInRecovery);
         _logger = loggerFactory.CreateLogger<TcpMessageStream>();
         _sendingSemaphore = new SemaphoreSlim(1, 1);
-        _connectionEvents = new EventAggregator<ConnectionStateChangedEventArgs>(loggerFactory);
+        _connectionEvents = new EventAggregator<ConnectionStateChangedEventArgs>(
+            loggerFactory, maxBufferedItems: 1024);
+        _connectionEvents.Subscribe(change =>
+        {
+            _logger.LogInformation("Connection state changed: {PreviousState} -> {CurrentState}",
+                change.PreviousState, change.CurrentState);
+            return Task.CompletedTask;
+        });
     }
 
     /// <summary>
@@ -135,6 +149,16 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
 
         _disposed = true;
         _clientLifetime.Cancel();
+        CancellationTokenSource disconnectToCancel;
+        CancellationTokenSource signInConnectToCancel;
+        lock (_pollRoutingGate)
+        {
+            _isOpen = false;
+            disconnectToCancel = SwapDisconnectCancellationLocked();
+            signInConnectToCancel = SwapSignInConnectCancellationLocked();
+        }
+        disconnectToCancel.Cancel();
+        signInConnectToCancel.Cancel();
         CancelSessionRecovery();
         StopHeartbeat();
         StopReplicaLinks();
@@ -155,6 +179,9 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         SetConnectionState(ConnectionState.Disconnected);
         _connectionEvents.Clear();
     }
+
+    internal Task DrainConnectionEventsAsync(CancellationToken token = default) =>
+        _connectionEvents.DrainAsync(token);
 
     /// <inheritdoc />
     public void SubscribeConnectionEvents(Func<ConnectionStateChangedEventArgs, Task> callback)
@@ -233,7 +260,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     {
         var message = TcpMessageStreamHelpers.GetBytesFromIdentifier(streamId);
         await SendAckAsync(CommandCodes.DELETE_STREAM_CODE, message, token);
-        _groupState.InvalidateTopicDiscovery();
+        _groupState.InvalidateTopicDiscovery(clearFloors: true);
+        _groupState.InvalidateAssignments(streamId);
     }
 
     /// <inheritdoc />
@@ -297,7 +325,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     {
         var message = TcpContracts.DeleteTopic(streamId, topicId);
         await SendAckAsync(CommandCodes.DELETE_TOPIC_CODE, message, token);
-        _groupState.InvalidateTopicDiscovery();
+        _groupState.InvalidateTopicDiscovery(clearFloors: true);
+        _groupState.InvalidateAssignments(streamId, topicId);
     }
 
     /// <inheritdoc />
@@ -309,7 +338,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
             return SendMessagesResolvedAsync(streamId, topicId, partitioning, messages, token);
         }
 
-        return SendMessagesCoreAsync(streamId, topicId, partitioning, AsSpan(messages), token);
+        var generation = _consensusSession.Generation;
+        return SendMessagesCoreAsync(streamId, topicId, partitioning, AsSpan(messages), token, startedUnder: generation);
     }
 
     /// <inheritdoc />
@@ -322,7 +352,8 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         }
 
         ReadOnlySpan<Message> span = [message];
-        return SendMessagesCoreAsync(streamId, topicId, partitioning, span, token);
+        return SendMessagesCoreAsync(streamId, topicId, partitioning, span, token,
+            startedUnder: _consensusSession.Generation);
     }
 
     /// <inheritdoc />
@@ -467,6 +498,11 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         Identifier topicId, IReadOnlyList<uint> partitions, CancellationToken token)
     {
         return ReadinessGroupsAsync(streamId, topicId, partitions, token);
+    }
+
+    ulong IPartitionFetchClient.DestinationsGeneration(Identifier streamId, Identifier topicId)
+    {
+        return _configuration.ClientRack is null ? 0 : _racks.DestinationsGeneration(new TopicKey(streamId, topicId));
     }
 
     private Task<PolledMessagesRental> PollRentedAsync(Identifier streamId, Identifier topicId, uint? partitionId,
@@ -727,9 +763,11 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     /// <inheritdoc />
     public async Task<ClusterMetadata?> GetClusterMetadataAsync(CancellationToken token = default)
     {
+        var startedUnder = _consensusSession.Generation;
         var message = Array.Empty<byte>();
         using IMemoryOwner<byte> responseBuffer
-            = await SendWithResponseAsync(CommandCodes.GET_CLUSTER_METADATA_CODE, message, token: token);
+            = await SendWithResponseAsync(CommandCodes.GET_CLUSTER_METADATA_CODE, message, token: token,
+                startedUnder: startedUnder);
 
         if (responseBuffer.Memory.Length == 0)
         {
@@ -737,7 +775,7 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         }
 
         var metadata = BinaryMapper.MapClusterMetadata(responseBuffer.Memory.Span);
-        RememberRoster(metadata);
+        RememberRoster(metadata, RosterCommit(responseBuffer), startedUnder, RosterCluster(responseBuffer));
         return metadata;
     }
 
@@ -837,8 +875,23 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     /// <inheritdoc />
     public Task DisconnectAsync()
     {
-        CancelSessionRecovery();
-        return ResetConsensusSessionAsync(stops: true, interrupt: true).AsTask();
+        ulong disconnectOwner;
+        CancellationTokenSource disconnectToCancel;
+        CancellationTokenSource signInConnectToCancel;
+        CancellationTokenSource? recoveryToCancel;
+        lock (_pollRoutingGate)
+        {
+            _isOpen = false;
+            disconnectOwner = _consensusSession.BeginDisconnect();
+            disconnectToCancel = SwapDisconnectCancellationLocked();
+            signInConnectToCancel = SwapSignInConnectCancellationLocked();
+            recoveryToCancel = _sessionRecoveryCancellation;
+        }
+        disconnectToCancel.Cancel();
+        signInConnectToCancel.Cancel();
+        recoveryToCancel?.Cancel();
+
+        return ResetConsensusSessionAsync(stops: true, owner: disconnectOwner, interrupt: true).AsTask();
     }
 
     /// <inheritdoc />
@@ -955,7 +1008,7 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     /// <inheritdoc />
     public async Task LogoutUserAsync(CancellationToken token = default)
     {
-        var owner = BeginExplicitSignIn();
+        var (owner, _, _) = BeginExplicitSignIn();
         var acquired = false;
         try
         {
@@ -976,14 +1029,23 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
 
     private async Task LogoutCoreAsync(CancellationToken token, ulong owner)
     {
+        var identity = _consensusSession.BindSnapshot();
+        var sent = false;
         try
         {
-            using var response = await SendWithResponseAsync(CommandCodes.LOGOUT_USER_CODE,
-                ReadOnlyMemory<byte>.Empty, token, startedUnder: owner);
+            using var response = await SendSessionControlAsync(CommandCodes.LOGOUT_USER_CODE,
+                ReadOnlyMemory<byte>.Empty, token, owner, onSending: () => sent = true);
         }
         finally
         {
-            await ResetConsensusSessionAsync(owner: owner, continues: true);
+            if (sent && identity is { } loggedOut)
+            {
+                await ResetConsensusSessionByIdentityAsync(loggedOut.ClientId, loggedOut.Session, continues: true);
+            }
+            else
+            {
+                await ResetConsensusSessionAsync(owner: owner, continues: true);
+            }
         }
     }
 
@@ -1034,31 +1096,103 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
 
     private async Task ConnectAsync(bool autoLogin, CancellationToken token)
     {
-        var owner = _consensusSession.Generation;
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
-        token = cancellation.Token;
-        await _connectGate.WaitAsync(token);
-        try
+        SignInOwner owner;
+        CancellationToken disconnectToken;
+        bool continues;
+        lock (_pollRoutingGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (ReadyReplicaLinks().Length > 0)
+            owner = new SignInOwner(_consensusSession.Generation);
+            disconnectToken = _disconnectCancellation.Token;
+            continues = RecoveryActive;
+            _activeConnects++;
+        }
+
+        using var queueCancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token,
+            disconnectToken);
+        var acquired = false;
+        CancellationToken signInConnectToken = default;
+        try
+        {
+            await _connectGate.WaitAsync(queueCancellation.Token);
+            acquired = true;
+            lock (_pollRoutingGate)
             {
-                return;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                queueCancellation.Token.ThrowIfCancellationRequested();
+                if (ReadyReplicaLinks().Length > 0)
+                {
+                    _isOpen = true;
+                    return;
+                }
+                EnsureSignInOwner(owner.Generation);
+                signInConnectToken = _signInConnectCancellation.Token;
             }
+            using var dialCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                queueCancellation.Token, signInConnectToken);
+            var linkedToken = dialCancellation.Token;
             StopReplicaLinks();
             SetConnectionState(ConnectionState.Connecting);
-            await TryEstablishConnectionAsync(autoLogin, token, owner);
+            await TryEstablishConnectionAsync(autoLogin, linkedToken, owner, continues: continues);
             if (_disposed)
             {
                 await DropConnectionAsync();
                 throw new ObjectDisposedException(nameof(TcpMessageStream));
             }
+            CancellationTokenSource? recoveryToCancel = null;
+            lock (_pollRoutingGate)
+            {
+                if (!_disposed && !disconnectToken.IsCancellationRequested && !signInConnectToken.IsCancellationRequested)
+                {
+                    _isOpen = true;
+                    if (continues && _consensusSession.IsBound
+                        && _pendingRecoveryGeneration != _consensusSession.Generation)
+                    {
+                        recoveryToCancel = _sessionRecoveryCancellation;
+                    }
+                }
+            }
+            recoveryToCancel?.Cancel();
             StartHeartbeat();
+        }
+        catch (Exception) when ((disconnectToken.IsCancellationRequested || signInConnectToken.IsCancellationRequested)
+            && !token.IsCancellationRequested && !_disposed)
+        {
+            if (_consensusSession.Ended(owner.Generation) is { } ended)
+            {
+                ExceptionDispatchInfo.Throw(ended);
+            }
+            throw new NotConnectedException();
+        }
+        catch (Exception) when (_disposed && !token.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(TcpMessageStream));
         }
         finally
         {
-            _connectGate.Release();
+            if (acquired)
+            {
+                _connectGate.Release();
+            }
+            lock (_pollRoutingGate)
+            {
+                _activeConnects--;
+            }
         }
+    }
+
+    private CancellationTokenSource SwapDisconnectCancellationLocked()
+    {
+        var previous = _disconnectCancellation;
+        _disconnectCancellation = new CancellationTokenSource();
+        return previous;
+    }
+
+    private CancellationTokenSource SwapSignInConnectCancellationLocked()
+    {
+        var previous = _signInConnectCancellation;
+        _signInConnectCancellation = new CancellationTokenSource();
+        return previous;
     }
 
     private void StartHeartbeat()
@@ -1076,12 +1210,14 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
 
     private void StopHeartbeat()
     {
+        CancellationTokenSource? cancellation;
         lock (_pollRoutingGate)
         {
-            _heartbeatCancellation?.Cancel();
+            cancellation = _heartbeatCancellation;
             _heartbeatCancellation = null;
             _heartbeatTask = null;
         }
+        cancellation?.Cancel();
     }
 
     private async Task RunHeartbeatAsync(TimeSpan interval, CancellationToken token)
@@ -1187,45 +1323,78 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
 
     private Task<SendMessagesResponse> SendMessagesCoreAsync(Identifier streamId, Identifier topicId,
         Partitioning partitioning, ReadOnlySpan<Message> messages, CancellationToken token, long? deadline = null,
-        ulong? startedUnder = null)
+        ulong? startedUnder = null, SendSelection? selection = null)
     {
         var encryptor = _configuration.MessageEncryptor;
 
         // With an encryptor this is an upper bound. The fill reports the size actually written and only that
-        // prefix is sent.
+        // prefix is sent. Reserve the 256-byte VSR header headroom up front so MutationLanes frames in place
+        // without allocating or copying the batch a second time.
         var metadataLength = 2 + streamId.Length + 2 + topicId.Length
                              + 2 + partitioning.Length + 4 + 4;
         var maxMessageBufferSize = TcpMessageStreamHelpers.CalculateMessageBytesCount(messages, encryptor)
                                    + metadataLength;
 
-        IMemoryOwner<byte> payloadBuffer = MemoryPool<byte>.Shared.Rent(maxMessageBufferSize);
+        var frameBuffer = PooledFrameBuffer.Rent(maxMessageBufferSize);
         int bodySize;
         try
         {
-            bodySize = TcpContracts.CreateMessage(payloadBuffer.Memory.Span[..maxMessageBufferSize], streamId,
+            bodySize = TcpContracts.CreateMessage(
+                frameBuffer.RawBuffer.AsSpan(VsrHeader.HEADER_SIZE, maxMessageBufferSize), streamId,
                 topicId, partitioning, messages, encryptor);
+            frameBuffer.BodyLength = bodySize;
         }
         catch
         {
-            payloadBuffer.Dispose();
+            frameBuffer.Dispose();
             throw;
         }
 
-        return SendConfirmedAndDisposeAsync(payloadBuffer, bodySize, token, deadline, startedUnder);
+        return SendConfirmedAndDisposeAsync(frameBuffer, streamId, topicId, partitioning, token, deadline, startedUnder,
+            selection);
     }
 
-    private async Task<SendMessagesResponse> SendConfirmedAndDisposeAsync(IMemoryOwner<byte> payloadBuffer,
-        int bodySize, CancellationToken token, long? deadline, ulong? startedUnder)
+    private async Task<SendMessagesResponse> SendConfirmedAndDisposeAsync(PooledFrameBuffer frameBuffer,
+        Identifier streamId, Identifier topicId, Partitioning partitioning, CancellationToken token, long? deadline,
+        ulong? startedUnder, SendSelection? selection = null)
     {
         try
         {
-            using IMemoryOwner<byte> responseBuffer = await SendWithResponseAsync(CommandCodes.SEND_MESSAGES_CODE,
-                payloadBuffer.Memory[..bodySize], token: token, deadline: deadline, startedUnder: startedUnder);
+            var body = frameBuffer.BodyMemory;
+            SendTarget target;
+            if (partitioning.Kind == Enums.Partitioning.PartitionId && partitioning.Bytes.Length == sizeof(uint))
+            {
+                var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(partitioning.Bytes);
+                target = new SendTarget(new PartitionRouteKey(streamId, topicId, partitionId), null);
+                if (selection?.KeyHash is not null)
+                {
+                    var partitionOffset = 4 + 2 + streamId.Length + 2 + topicId.Length + 2;
+                    selection.EncodedPartition = body.Slice(partitionOffset, sizeof(uint));
+                }
+            }
+            else
+            {
+                target = ParseSendTarget(body.Span, out var partitionOffset);
+                if (selection?.KeyHash is not null)
+                {
+                    selection.EncodedPartition = body.Slice(partitionOffset, sizeof(uint));
+                }
+            }
+            TimeSpan? left = deadline is { } end ? TimeSpan.FromMilliseconds(end - Environment.TickCount64) : null;
+            if (left <= TimeSpan.Zero)
+            {
+                token.ThrowIfCancellationRequested();
+                throw PollNotAccepted();
+            }
+
+            using var responseBuffer = await RunClientOperationAsync(CommandCodes.SEND_MESSAGES_CODE, body, null,
+                target, token, timeout: left, startedUnder: startedUnder, selection: selection,
+                preFramed: frameBuffer);
             return BinaryMapper.MapSendMessages(responseBuffer.Memory.Span);
         }
         finally
         {
-            payloadBuffer.Dispose();
+            frameBuffer.Dispose();
         }
     }
 
@@ -1239,85 +1408,106 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         };
     }
 
-    private async Task TryEstablishConnectionAsync(bool autoLogin, CancellationToken token, ulong? startedUnder = null,
+    private async Task TryEstablishConnectionAsync(bool autoLogin, CancellationToken token, SignInOwner owner,
         bool continues = false)
     {
-        var owner = startedUnder ?? _consensusSession.Generation;
         var attempts = 0;
         var candidates = DialCandidates();
-        while (true)
+        try
         {
-            Exception? lastError = null;
-            Exception? configurationError = null;
-            foreach (var endpoint in candidates)
+            while (true)
             {
-                VsrConnection connection;
-                try
+                EnsureSignInOwner(owner.Generation);
+                Exception? lastError = null;
+                Exception? configurationError = null;
+                foreach (var endpoint in candidates)
                 {
-                    connection = await DialReplicaAsync(endpoint, token);
-                }
-                catch (Exception error) when (!token.IsCancellationRequested && !_disposed)
-                {
-                    lastError = error;
-                    if (IsConnectionConfigurationFault(error))
-                    {
-                        configurationError = error;
-                    }
-                    continue;
-                }
-                lock (_pollRoutingGate)
-                {
+                    EnsureSignInOwner(owner.Generation);
+                    VsrConnection connection;
                     try
                     {
-                        EnsureSignInOwner(owner);
+                        connection = await DialReplicaAsync(endpoint, token);
+                    }
+                    catch (Exception error) when (!token.IsCancellationRequested && !_disposed)
+                    {
+                        lastError = error;
+                        if (IsConnectionConfigurationFault(error))
+                        {
+                            configurationError = error;
+                        }
+                        continue;
+                    }
+                    lock (_pollRoutingGate)
+                    {
+                        try
+                        {
+                            EnsureSignInOwner(owner.Generation);
+                        }
+                        catch
+                        {
+                            connection.Dispose();
+                            throw;
+                        }
+                        _connection = connection;
+                        _connectedAddress = endpoint;
+                        _currentAddress = endpoint;
+                        SetConnectionState(ConnectionState.Connected);
+                    }
+                    try
+                    {
+                        if (autoLogin && SignInSettings() is { } settings)
+                        {
+                            if (await ResumeSessionAsync(token, owner.Generation))
+                            {
+                                var rosterGeneration = _consensusSession.Generation;
+                                var roster = await ReadClusterMetadataOnReadyLinkAsync(token);
+                                if (roster is { } discovered)
+                                {
+                                    RememberRoster(discovered.Metadata, discovered.Commit, rosterGeneration,
+                                        discovered.Cluster);
+                                }
+                            }
+                            else
+                            {
+                                await AutoLoginAsync(settings, token, owner, continues);
+                            }
+                        }
+                        return;
                     }
                     catch
                     {
-                        connection.Dispose();
+                        await DropConnectionAsync();
+                        if (_consensusSession.Ended(owner.Generation) is null)
+                        {
+                            SetConnectionState(ConnectionState.Disconnected);
+                        }
                         throw;
                     }
-                    _connection = connection;
-                    _connectedAddress = endpoint;
-                    _currentAddress = endpoint;
-                    SetConnectionState(ConnectionState.Connected);
                 }
-                try
+                if (configurationError is not null)
                 {
-                    if (autoLogin && SignInSettings() is { } settings)
-                    {
-                        if (await ResumeSessionAsync(token, owner))
-                        {
-                            var roster = await ReadClusterMetadataOnReadyLinkAsync(token);
-                            if (roster is not null)
-                            {
-                                RememberRoster(roster);
-                            }
-                        }
-                        else
-                        {
-                            await AutoLoginAsync(settings, token, owner, continues);
-                        }
-                    }
-                    return;
+                    throw configurationError;
                 }
-                catch
+                if (!_configuration.ReconnectionSettings.Enabled
+                    || _configuration.ReconnectionSettings.MaxRetries > 0 && attempts >= _configuration.ReconnectionSettings.MaxRetries)
                 {
-                    await DropConnectionAsync();
-                    SetConnectionState(ConnectionState.Disconnected);
-                    throw;
+                    owner.DialRetriesExhausted = true;
+                    throw lastError ?? new NotConnectedException();
                 }
+                if (continues && _configuration.ReconnectionSettings.MaxRetries == 0)
+                {
+                    // Release the connect gate between candidate sweeps during background recovery so a manual
+                    // ConnectAsync can intervene instead of blocking for the whole outage.
+                    throw lastError ?? new NotConnectedException();
+                }
+                EnsureSignInOwner(owner.Generation);
+                await Task.Delay(ReconnectDelay(attempts++), token);
             }
-            if (configurationError is not null)
-            {
-                throw configurationError;
-            }
-            if (!_configuration.ReconnectionSettings.Enabled
-                || _configuration.ReconnectionSettings.MaxRetries > 0 && attempts >= _configuration.ReconnectionSettings.MaxRetries)
-            {
-                SetConnectionState(ConnectionState.Disconnected);
-                throw lastError ?? new NotConnectedException();
-            }
-            await Task.Delay(ReconnectDelay(attempts++), token);
+        }
+        catch
+        {
+            SetConnectionState(ConnectionState.Disconnected, ConnectionState.Connecting);
+            throw;
         }
     }
 
@@ -1365,7 +1555,7 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         return candidates.ToArray();
     }
 
-    private async Task AutoLoginAsync(AutoLoginSettings settings, CancellationToken token, ulong owner,
+    private async Task AutoLoginAsync(AutoLoginSettings settings, CancellationToken token, SignInOwner owner,
         bool continues = false)
     {
         var personalAccessToken = !string.IsNullOrEmpty(settings.PersonalAccessToken);
@@ -1407,7 +1597,18 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
         ValidateCertificatePath(tlsSettings.CertificatePath);
 
         var customCaStore = new X509Certificate2Collection();
-        customCaStore.ImportFromPemFile(tlsSettings.CertificatePath);
+        try
+        {
+            customCaStore.ImportFromPemFile(tlsSettings.CertificatePath);
+        }
+        catch (CryptographicException error)
+        {
+            throw new InvalidCertificatePathException(tlsSettings.CertificatePath, error.Message, error);
+        }
+        if (customCaStore.Count == 0)
+        {
+            throw new InvalidCertificatePathException(tlsSettings.CertificatePath, "No PEM certificates found.");
+        }
         var stream = new NetworkStream(socket, true);
         var sslStream = new SslStream(stream, false, (sender, certificate, chain, errors) =>
             RemoteCertificateValidationCallback(sender, certificate, chain, errors, customCaStore));
@@ -1457,16 +1658,16 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     ///     sign-in and the deadline that the walk started with.
     /// </summary>
     private async Task<IReadOnlyList<T>> ReadWholeListAsync<T>(int code, Identifier[] parents,
-        PageItemReader<T> readItem, CancellationToken token)
+        PageItemReader<T> readItem, CancellationToken token, long? deadline = null)
     {
-        var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
+        var walkDeadline = deadline ?? Environment.TickCount64 + VsrRequestTimeoutMs;
         var generation = _consensusSession.Generation;
         var items = new List<T>();
         var query = WholeListQuery;
         Page<T> page;
         do
         {
-            page = await ReadPageAsync(code, parents, query, readItem, token, deadline, generation);
+            page = await ReadPageAsync(code, parents, query, readItem, token, walkDeadline, generation);
             if (page.Next is { } next && next.Equals(query.Page.Cursor))
             {
                 throw new MalformedResponseException(
@@ -1507,7 +1708,7 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     }
 
     private async Task<IMemoryOwner<byte>> SendSessionControlAsync(int code, ReadOnlyMemory<byte> body,
-        CancellationToken token, ulong? owner)
+        CancellationToken token, ulong? owner, Action? onSending = null)
     {
         var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -1527,12 +1728,38 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
             }
             var connection = _connection is { IsReady: true } bootstrap
                 ? bootstrap : ReadyReplicaLinks().FirstOrDefault() ?? throw new NotConnectedException();
+            onSending?.Invoke();
             // The attempt keeps the deadline itself and returns the refusal it holds at the deadline. A timer token
             // would end its retry pause with a cancellation, which reads as an unknown outcome.
             var attempt = await connection.SendAttemptAsync(code, body, deadline, deadline, HasSensitiveReply(code),
                 token, retainedFrame: frame);
             if (attempt.Error is null)
             {
+                if (VsrOperations.ForCode(code) == VsrOperation.Register)
+                {
+                    try
+                    {
+                        var registered = LoginRegister.Deserialize(attempt.Response!.Memory.Span);
+                        var protocol = LoginRegister.Negotiate(registered.ServerProtocolVersion);
+                        connection.Protocol = LoginRegister.PROTOCOL_VERSION_MIN;
+                        if (protocol != LoginRegister.PROTOCOL_VERSION_MIN)
+                        {
+                            var binding = await BindSessionAsync(connection, frame.ClientId, registered.Session,
+                                token, protocol, LoginRegister.ReadBindSecret(body.Span));
+                            if (binding.Error is { } error)
+                            {
+                                ExceptionDispatchInfo.Throw(CallerError(error));
+                            }
+                            binding.Response!.Dispose();
+                        }
+                        connection.SessionBound = true;
+                    }
+                    catch
+                    {
+                        attempt.Response!.Dispose();
+                        throw;
+                    }
+                }
                 return attempt.Response!;
             }
             if (VsrOperations.ForCode(code) == VsrOperation.Register
@@ -1562,20 +1789,21 @@ public sealed partial class TcpMessageStream : IIggyClient, IPartitionFetchClien
     }
 
     /// <summary>
-    ///     Link and session owners transition independently. An atomic swap preserves the previous state
-    ///     and prevents duplicate notifications when several links change together.
+    ///     Swaps the state and enqueues the event under <see cref="_pollRoutingGate" />.
     /// </summary>
-    /// <param name="newState">The new connection state</param>
-    private void SetConnectionState(ConnectionState newState)
+    private void SetConnectionState(ConnectionState next, ConnectionState? expected = null)
     {
-        var previousState = (ConnectionState)Interlocked.Exchange(ref _stateValue, (int)newState);
-        if (previousState == newState)
+        lock (_pollRoutingGate)
         {
-            return;
-        }
+            var previous = State;
+            if (previous == next || expected is not null && previous != expected)
+            {
+                return;
+            }
 
-        _logger.LogInformation("Connection state changed: {PreviousState} -> {CurrentState}", previousState, newState);
-        _connectionEvents.Publish(new ConnectionStateChangedEventArgs(previousState, newState));
+            Volatile.Write(ref _stateValue, (int)next);
+            _connectionEvents.Publish(new ConnectionStateChangedEventArgs(previous, next));
+        }
     }
 
     private void ValidateCertificatePath(string tlsCertificatePath)

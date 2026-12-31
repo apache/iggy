@@ -30,6 +30,7 @@ public interface CommandCode {
     enum System implements CommandCode {
         PING(1),
         GET_STATS(10),
+        GET_SNAPSHOT(11),
         GET_CLUSTER_METADATA(12),
         DESCRIBE_OPTIONS(13),
         BIND_SESSION(15),
@@ -39,7 +40,13 @@ public interface CommandCode {
         GET_CLUSTER_IDENTITY(19),
         GET_ME(20),
         GET_CLIENT(21),
-        GET_ALL_CLIENTS(22);
+        GET_ALL_CLIENTS(22),
+        GET_NODE_RACKS(24),
+        GET_CLUSTER_MEMBERS(700),
+        GET_CLUSTER_OPERATION(701),
+        MANAGE_CLUSTER(702),
+        ATTEST_MIGRATION(703),
+        IMPORT_PARTITION(704);
 
         private final int value;
 
@@ -104,7 +111,8 @@ public interface CommandCode {
         POLL_DEFERRED(106),
         CANCEL_DEFERRED_REQUEST(108),
         FETCH_MESSAGES(109),
-        GET_PARTITION_EPOCH_ROUTE(110);
+        GET_PARTITION_EPOCH_ROUTE(110),
+        FETCH_MESSAGES_FROM_REPLICA(111);
 
         private final int value;
 
@@ -182,6 +190,21 @@ public interface CommandCode {
         private final int value;
 
         Partition(int value) {
+            this.value = value;
+        }
+
+        @Override
+        public int getValue() {
+            return value;
+        }
+    }
+
+    enum Segment implements CommandCode {
+        DELETE(503);
+
+        private final int value;
+
+        Segment(int value) {
             this.value = value;
         }
 

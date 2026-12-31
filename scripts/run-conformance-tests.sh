@@ -187,7 +187,8 @@ start_no_quorum() {
 }
 
 # Replica 0 leads the cluster in its first view, and the orchestrator waits
-# until it does before the first test. Each node advertises the proxy host
+# until it does before the first test. Each node has a rack of its own, which
+# the rack tests read from. Each node advertises the proxy host
 # only to clients from the proxy host. The orchestrator dials the nodes from
 # that host, so every SDK client stays behind the proxy, and its own admin
 # client gets the real address.
@@ -211,6 +212,7 @@ start_cluster_node() {
       IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA=18191 \
       IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESSES_0_CLIENT_CIDR="$PROXY_HOST/32" \
       IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESSES_0_ADDRESS="$PROXY_HOST" \
+      IGGY_CLUSTER_NODES_0_RACK=zone-leader \
       IGGY_CLUSTER_NODES_1_NAME=follower-node \
       IGGY_CLUSTER_NODES_1_IP="$HOST" \
       IGGY_CLUSTER_NODES_1_REPLICA_ID=1 \
@@ -221,6 +223,7 @@ start_cluster_node() {
       IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA=18192 \
       IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESSES_0_CLIENT_CIDR="$PROXY_HOST/32" \
       IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESSES_0_ADDRESS="$PROXY_HOST" \
+      IGGY_CLUSTER_NODES_1_RACK=zone-follower \
       IGGY_CLUSTER_AUTH_ENABLED=true \
       IGGY_CLUSTER_AUTH_SHARED_SECRET=conformance-cluster-shared-secret-0123456789 \
       IGGY_TCP_ADDRESS="$HOST":"$((18091 + replica))" \
@@ -296,7 +299,7 @@ else
       (cd conformance/agents/java && ./gradlew --no-daemon -q installDist)
       AGENT="conformance/agents/java/build/install/iggy-conformance-agent/bin/iggy-conformance-agent" ;;
     swift)
-      # Without a local Swift, the agent builds and runs in the Swift image of the BDD tests.
+      # Without a local Swift, the agent builds and runs in the Swift image of the Linux CI lanes.
       if command -v swift > /dev/null; then
         swift build --package-path conformance/agents/swift/agent -Xswiftc -warnings-as-errors
         AGENT="conformance/agents/swift/agent/.build/debug/iggy-agent"
@@ -326,7 +329,7 @@ else
       AGENT=$(shell_quote "$WORK_DIR/cpp-agent/iggy-agent") ;;
     php)
       # The extension builds for one version of PHP. Without the PHP headers, it builds in Docker,
-      # and the agent runs there with the PHP of the BDD tests.
+      # and the agent runs there with PHP 8.3, the lowest PHP that the SDK supports.
       if command -v "${PHP_CONFIG:-php-config}" > /dev/null; then
         # The configuration of the extension holds its macOS linker flags.
         cargo build --manifest-path foreign/php/Cargo.toml --config foreign/php/.cargo/config.toml
@@ -341,12 +344,25 @@ else
   esac
 fi
 
+no_quorum_client="$NO_QUORUM_ADDRESS"
+previous=""
+for argument in "$@"; do
+  if [[ "$previous" == "--transport" || "$argument" == --transport=* ]]; then
+    case "${argument#--transport=}" in
+      http) no_quorum_client="$HOST:13003" ;;
+      quic) no_quorum_client="$HOST:18083" ;;
+      websocket) no_quorum_client="$HOST:18073" ;;
+    esac
+  fi
+  previous="$argument"
+done
+
 mkdir -p "$REPORTS_DIR"
 status=0
 "$CONFORMANCE" run \
   --tests conformance/tests \
   --server "$SINGLE_ADDRESS" \
-  --no-quorum "$NO_QUORUM_ADDRESS" \
+  --no-quorum "$no_quorum_client" \
   --leader "$LEADER_ADDRESS" \
   --follower "$FOLLOWER_ADDRESS" \
   --cluster-proxy-host "$PROXY_HOST" \

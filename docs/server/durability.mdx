@@ -30,7 +30,7 @@ The former `enforce_fsync` topic option is rejected. Use `durability` for messag
 
 ## The single-node write path
 
-With `replicated`, the server commits and applies the operation locally. Message batches can remain in the in-memory partition journal after success. Ordinary segment writes still happen when a flush trigger fires, and a write that triggers a flush can wait for that I/O, but success does not require stable-storage synchronization.
+Each disk-backed partition has a prepare WAL, including on a single node. With `replicated`, the server can commit, apply and acknowledge a send while its segment and WAL writes are still queued. A process crash can lose that send. This applies to both [buffered and direct I/O](/docs/server/configuration#direct-io).
 
 With `persisted`, successful message completion follows this path:
 
@@ -41,9 +41,9 @@ local commit
   -> reply to the producer
 ```
 
-The committed batches are flushed even below the ordinary flush thresholds. **Setting `durability=persisted` is sufficient. Setting `messages_required_to_save=1` is not required.** A single-replica partition does not use the cluster's prepare WAL.
+The committed batches are flushed even below the ordinary flush thresholds. **Setting `durability=persisted` is sufficient. Setting `messages_required_to_save=1` is not required.**
 
-For explicit offset changes, `consumer_offset_durability=persisted` similarly waits for the required local file and directory synchronization before success. On a singleton, persisting an offset does not force earlier `replicated` messages to be flushed. Select both policies as `persisted` when both messages and their stored offsets need that protection.
+For explicit offset changes, `consumer_offset_durability=persisted` waits for recoverable WAL history before success. Its barrier can also cover earlier messages. A crash before that barrier can still lose a send acknowledged under `replicated`. Select both policies as `persisted` when both messages and their stored offsets need that protection.
 
 ## Flush scheduling is separate
 
@@ -67,7 +67,7 @@ This table describes acknowledged messages on one node, with no later retention 
 | Machine crash, kernel panic, or power loss | Unflushed messages and unsynchronized file writes can be lost | Acknowledged messages are recoverable if the storage honors synchronization |
 | Storage device lost or irreparably damaged | No surviving local copy is guaranteed | No surviving local copy is guaranteed |
 
-Completed buffered file writes normally remain in Linux's page cache after the server process dies. Messages still in the process's journal do not. Page cache alone does not protect against machine or power failure.
+Recovery can keep complete records beyond the published WAL frontier when their checksums, chain and referenced segment bodies verify. Direct I/O bypasses the page cache. A completed direct write still needs a storage barrier for power-loss protection.
 
 A graceful shutdown drains work and forces a final flush of committed messages, regardless of the thresholds. This depends on the shutdown finishing and its I/O succeeding. A container or service termination that expires its grace period and sends `SIGKILL` is a process crash, not a completed graceful shutdown.
 

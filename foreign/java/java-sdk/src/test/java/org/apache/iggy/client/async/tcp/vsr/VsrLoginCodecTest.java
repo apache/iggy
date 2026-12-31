@@ -43,9 +43,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class VsrLoginCodecTest {
 
     @Test
-    void protocolVersionMatchesRustPlacementStatusVersion() throws IOException {
+    void protocolVersionMatchesRustReleaseActivationVersion() throws IOException {
         Matcher version = Pattern.compile(
-                        "pub const PLACEMENT_STATUS_PROTOCOL:\\s*u32\\s*=\\s*pack_protocol_version\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)")
+                        "pub const RELEASE_ACTIVATION_PROTOCOL:\\s*u32\\s*=\\s*pack_protocol_version\\((\\d+),\\s*(\\d+),\\s*(\\d+)\\)")
                 .matcher(RustSources.read("core/binary_protocol/src/version.rs"));
         assertThat(version.find()).as("Rust wire protocol version declaration").isTrue();
         int major = Integer.parseInt(version.group(1));
@@ -108,7 +108,7 @@ class VsrLoginCodecTest {
         ByteBuf body = VsrLoginCodec.rewriteUserLogin(
                 UnpooledByteBufAllocator.DEFAULT, loginPayload, new byte[ConsensusSession.BIND_SECRET_BYTES]);
         try {
-            assertThat(body.readIntLE()).isEqualTo(VsrLoginCodec.PROTOCOL_VERSION);
+            assertThat(body.readIntLE()).isEqualTo(VsrLoginCodec.MIN_PROTOCOL_VERSION);
             assertThat(readShortField(body)).isEqualTo(VsrLoginCodec.SDK_NAME);
             assertThat(readShortField(body)).isNotEmpty();
             byte[] secret = new byte[ConsensusSession.BIND_SECRET_BYTES];
@@ -159,7 +159,7 @@ class VsrLoginCodecTest {
         Arrays.fill(secret, (byte) 0x5a);
         ByteBuf body = VsrRequestEncoder.bindSession(UnpooledByteBufAllocator.DEFAULT, 7, 9, 11, 13, secret);
         try {
-            assertThat(body.readIntLE()).isEqualTo(VsrLoginCodec.PROTOCOL_VERSION);
+            assertThat(body.readIntLE()).isEqualTo(VsrLoginCodec.MIN_PROTOCOL_VERSION);
             assertThat(readShortField(body)).isEqualTo(VsrLoginCodec.SDK_NAME);
             assertThat(readShortField(body)).isNotEmpty();
             assertThat(body.readLongLE()).isEqualTo(7);

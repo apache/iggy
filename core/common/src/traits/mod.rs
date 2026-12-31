@@ -36,7 +36,8 @@ pub mod user_client;
 pub mod validatable;
 
 pub use binary_impls::{
-    BinarySendPartitioning, decode_send_confirmations, fetch_binary_messages,
+    BinarySendPartitioning, SendTransforms, decode_send_confirmations, fetch_binary_messages,
+    look_up_partition_count, preferred_send_partitions, select_counted_partition,
     select_send_partition, send_binary_messages,
 };
 pub use binary_impls::{binary_sign_in, rust_sdk_version_info, sign_in_request};

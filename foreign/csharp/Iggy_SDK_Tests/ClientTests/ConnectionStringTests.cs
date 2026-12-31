@@ -124,6 +124,26 @@ public sealed class ConnectionStringTests
     }
 
     [Fact]
+    public void FromConnectionString_WithAClientRack_MapsItAndRefusesAnEmptyOne()
+    {
+        var withoutRack = IggyClientConfigurator.FromConnectionString("iggy://iggy:secret@localhost:8090");
+        var withRack = IggyClientConfigurator.FromConnectionString(
+            "iggy://iggy:secret@localhost:8090?client_rack=zone-a");
+
+        Assert.Null(withoutRack.ClientRack);
+        Assert.Equal("zone-a", withRack.ClientRack);
+        var exception = Assert.Throws<FormatException>(() => IggyClientConfigurator.FromConnectionString(
+            "iggy://iggy:secret@localhost:8090?client_rack="));
+        Assert.Contains("Option \"client_rack\" must not be empty", exception.Message);
+        Assert.Throws<ArgumentException>(() => IggyClientFactory.CreateClient(new IggyClientConfigurator
+        {
+            BaseAddress = "127.0.0.1:8090",
+            Protocol = Protocol.Tcp,
+            ClientRack = ""
+        }));
+    }
+
+    [Fact]
     public void FromConnectionString_WithPartialPendingOperationLimits_KeepsTheOtherDefault()
     {
         var countOnly = IggyClientConfigurator.FromConnectionString(
@@ -375,6 +395,16 @@ public sealed class ConnectionStringTests
     }
 
     [Theory]
+    [InlineData(1)]
+    [InlineData(65535)]
+    public void FromConnectionString_WithPortAtTheEdgeOfTheRange_Accepts(int port)
+    {
+        var config = IggyClientConfigurator.FromConnectionString($"iggy://iggy:secret@localhost:{port}");
+
+        Assert.Equal($"localhost:{port}", config.BaseAddress);
+    }
+
+    [Theory]
     [InlineData("iggy+quic://iggy:secret@localhost:8090")]
     [InlineData("iggy+ws://iggy:secret@localhost:8090")]
     [InlineData("iggy+http://iggy:secret@localhost:3000")]
@@ -418,6 +448,8 @@ public sealed class ConnectionStringTests
     [InlineData("iggy+tcp://user:secret@127.0.0.1:")]
     [InlineData("iggy://user:secret@127.0.0.1")]
     [InlineData("iggy://user:secret@localhost:port")]
+    [InlineData("iggy://user:secret@localhost:0")]
+    [InlineData("iggy://user:secret@[::1]:0")]
     [InlineData("iggy://user:secret@localhost:70000")]
     [InlineData("iggy://user:secret@localhost:-1")]
     [InlineData("iggy://user:secret@localhost:+80")]

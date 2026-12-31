@@ -109,7 +109,11 @@ func BenchmarkSendMessage(b *testing.B) {
 
 func ensureInfrastructureIsInitialized(cli iggcon.Client, streamId uint32) error {
 	streamIdentifier, _ := iggcon.NewIdentifier(streamId)
-	if _, streamErr := cli.GetStream(context.Background(), streamIdentifier); streamErr != nil {
+	stream, streamErr := cli.GetStream(context.Background(), streamIdentifier)
+	if streamErr != nil {
+		return streamErr
+	}
+	if stream == nil {
 		_, streamErr = cli.CreateStream(context.Background(), "benchmark"+fmt.Sprint(streamId), nil)
 		if streamErr != nil {
 			panic(streamErr)
@@ -117,7 +121,11 @@ func ensureInfrastructureIsInitialized(cli iggcon.Client, streamId uint32) error
 	}
 
 	topicIdentifier, _ := iggcon.NewIdentifier(uint32(0))
-	if _, topicErr := cli.GetTopic(context.Background(), streamIdentifier, topicIdentifier); topicErr != nil {
+	topic, topicErr := cli.GetTopic(context.Background(), streamIdentifier, topicIdentifier)
+	if topicErr != nil {
+		return topicErr
+	}
+	if topic == nil {
 		partitions := uint32(1)
 		compression := iggcon.CompressionAlgorithmNone
 		expiry := iggcon.IggyExpiryServerDefault

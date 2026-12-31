@@ -223,6 +223,7 @@ fn quic_config(args: Args, auto_login: bool) -> Result<QuicClientConfig, IggyErr
         keep_alive_interval: args.quic_keep_alive_interval,
         max_idle_timeout: args.quic_max_idle_timeout,
         validate_certificate: args.quic_validate_certificate,
+        client_rack: None,
     })
 }
 
@@ -235,6 +236,7 @@ fn tcp_config(args: Args, auto_login: bool) -> Result<TcpClientConfig, IggyError
         tls_ca_file: args.tcp_tls_ca_file,
         tls_validate_certificate: true,
         nodelay: args.tcp_nodelay,
+        ipc_enabled: false,
         heartbeat_interval: NonZeroIggyDuration::from_str(&args.tcp_heartbeat_interval)
             .map_err(|_| IggyError::InvalidConfiguration)?,
         reconnection: TcpClientReconnectionConfig {
@@ -246,6 +248,7 @@ fn tcp_config(args: Args, auto_login: bool) -> Result<TcpClientConfig, IggyError
                 .map_err(|_| IggyError::InvalidConfiguration)?,
         },
         auto_login: auto_login_of(auto_login, args.username, args.password),
+        client_rack: None,
     })
 }
 
@@ -271,6 +274,7 @@ fn websocket_config(args: Args, auto_login: bool) -> Result<WebSocketClientConfi
         tls_domain: args.websocket_tls_domain,
         tls_ca_file: args.websocket_tls_ca_file,
         tls_validate_certificate: args.websocket_tls_validate_certificate,
+        client_rack: None,
     })
 }
 

@@ -18,26 +18,25 @@
 mod authority;
 mod record;
 
-pub(crate) use authority::ServerJoinAuthority;
-pub(crate) use record::JOIN_RECORD_FILE;
-pub use record::JoinRecord;
-
 use crate::STORAGE_FORMAT;
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::replica_credentials::{load_replica_auth, replica_tls_client};
 use crate::shell::heartbeat_timings;
-use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError};
+use crate::storage_identity::{self, LoadedIdentity, STORAGE_IDENTITY_FILE, StorageIdentityError};
+pub(crate) use authority::ServerJoinAuthority;
 use configs::ConfigurationError;
 use configs::server::ServerConfig;
 use consensus::ConfigurationInstallError;
 use iggy_common::IggyError;
+use iggy_common::ReplicaEndpoint;
 use message_bus::MessageBusConfig;
 use message_bus::replica::auth;
 use message_bus::replica::handshake::{CompatibleRelease, binary_identity};
 use message_bus::replica::join::{JoinAcceptance, JoinDecision, JoinRefusal, JoinRequest};
 use message_bus::replica::join_handshake::{JoinerCtx, join_seed};
+pub(crate) use record::JOIN_RECORD_FILE;
+pub use record::JoinRecord;
 use std::io;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -125,6 +124,14 @@ pub enum JoinError {
         /// The join record file, kept as it is.
         path: PathBuf,
     },
+    /// A valid record from a release with a different layout.
+    #[error("the join record at {path} has unsupported version {version}. The record is kept")]
+    RecordVersion {
+        /// The join record file.
+        path: PathBuf,
+        /// The version stored in the record.
+        version: u16,
+    },
     /// The join record names another cluster, slot or storage incarnation
     /// than this node and its disk.
     #[error("the join record at {path} names {field} {found}, this node has {expected}")]
@@ -143,11 +150,23 @@ pub enum JoinError {
     #[error("seed {seed} refused admission operation {operation_id}: {refusal}")]
     Refused {
         /// The seed that refused.
-        seed: SocketAddr,
+        seed: ReplicaEndpoint,
         /// The admission operation of the request.
         operation_id: u64,
         /// Why the seed refused.
         refusal: JoinRefusal,
+    },
+    /// An evacuation or a replacement released this disk from the slot.
+    #[error(
+        "admission operation {operation_id} cannot bind the disk in {directory}: slot {slot} released it before. Join with an empty data directory"
+    )]
+    DiskReleased {
+        /// The admission operation of the request.
+        operation_id: u64,
+        /// The slot that the disk left.
+        slot: u8,
+        /// The data directory that holds the released disk.
+        directory: PathBuf,
     },
     /// The admission operation reserved another slot than `--replica-id`.
     #[error(
@@ -173,9 +192,9 @@ pub enum JoinError {
         /// The slot of this node.
         slot: u8,
         /// The replica endpoint in the join record.
-        recorded: SocketAddr,
+        recorded: ReplicaEndpoint,
         /// The replica endpoint from `cluster.join.endpoint`.
-        configured: SocketAddr,
+        configured: ReplicaEndpoint,
     },
     /// A joiner reached boot without a join record, so no seed admitted it.
     #[error(
@@ -275,7 +294,10 @@ async fn join_with(
     }
     let secret = cluster.join.secret.parse().map_err(JoinError::Secret)?;
     let ctx = joiner_ctx(config)?;
-    let identity = storage_identity::load_or_mint(&directory, cluster_id, slot).await?;
+    let LoadedIdentity {
+        identity,
+        minted: disk_minted,
+    } = storage_identity::load_or_mint(&directory, cluster_id, slot).await?;
     let request = JoinRequest {
         operation_id: cluster.join.operation_id,
         slot,
@@ -295,6 +317,16 @@ async fn join_with(
                 identity: directory.join(STORAGE_IDENTITY_FILE),
             });
         }
+        Err(JoinError::Refused {
+            refusal: JoinRefusal::DiskReleased,
+            ..
+        }) => {
+            return Err(JoinError::DiskReleased {
+                operation_id: request.operation_id,
+                slot,
+                directory,
+            });
+        }
         outcome => outcome?,
     };
     if acceptance.members.iter().any(|member| member.slot == slot) {
@@ -304,6 +336,7 @@ async fn join_with(
         });
     }
     let record = JoinRecord {
+        directory_revision: acceptance.directory_revision,
         configuration: acceptance.configuration,
         cluster: cluster_id,
         operation_id: request.operation_id,
@@ -316,6 +349,7 @@ async fn join_with(
             .filter(|member| !member.storage_incarnation.is_bound())
             .map(|member| (member.slot, member.endpoint))
             .collect(),
+        disk_minted,
     };
     if !voters_match(config, &record) {
         return Err(JoinError::SeedVoterMismatch {
@@ -376,7 +410,7 @@ async fn boot_from_record(
     directory: &Path,
     record: JoinRecord,
     slot: u8,
-    endpoint: SocketAddr,
+    endpoint: ReplicaEndpoint,
 ) -> Result<JoinRecord, JoinError> {
     let cluster_id = auth::cluster_domain_id(&config.cluster.name);
     check_record(directory, &record, cluster_id, slot)?;
@@ -418,7 +452,7 @@ async fn boot_from_record(
 /// a timeout and an acceptance of another slot or endpoint count against that
 /// seed alone, since nothing authenticates them or the seed broke the protocol.
 async fn admit(
-    seeds: &[SocketAddr],
+    seeds: &[ReplicaEndpoint],
     ctx: &JoinerCtx,
     request: &JoinRequest,
     schedule: JoinSchedule,
@@ -426,7 +460,7 @@ async fn admit(
     let operation_id = request.operation_id;
     let mut wait = schedule.first_retry;
     loop {
-        for &seed in seeds {
+        for seed in seeds {
             match join_seed(seed, ctx, request, schedule.attempt_timeout).await {
                 Ok(JoinDecision::Accepted(acceptance))
                     if acceptance.slot == request.slot
@@ -456,9 +490,16 @@ async fn admit(
                 }
                 Ok(JoinDecision::Refused(refusal)) => {
                     return Err(JoinError::Refused {
-                        seed,
+                        seed: seed.clone(),
                         operation_id,
                         refusal,
+                    });
+                }
+                Ok(JoinDecision::Removed(_)) => {
+                    return Err(JoinError::Refused {
+                        seed: seed.clone(),
+                        operation_id,
+                        refusal: JoinRefusal::Cancelled,
                     });
                 }
                 Err(error) => warn!(

@@ -24,6 +24,7 @@ import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.partition.PartitionContext;
 
 import java.math.BigInteger;
@@ -58,5 +59,16 @@ final class ConsumerOffsetsTcpClient implements ConsumerOffsetsClient {
     public Optional<ConsumerOffsetInfo> getConsumerOffset(
             StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
         return FutureUtil.resolve(delegate.getConsumerOffset(streamId, topicId, partitionId, consumer));
+    }
+
+    @Override
+    public void deleteConsumerOffset(
+            StreamId streamId, TopicId topicId, Optional<Long> partitionId, Consumer consumer) {
+        FutureUtil.resolve(delegate.deleteConsumerOffset(streamId, topicId, partitionId, consumer));
+    }
+
+    @Override
+    public void deleteConsumerPosition(StreamId streamId, TopicId topicId, Consumer consumer, Checkpoint checkpoint) {
+        FutureUtil.resolve(delegate.deleteConsumerPosition(streamId, topicId, consumer, checkpoint));
     }
 }

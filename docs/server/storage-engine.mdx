@@ -37,7 +37,7 @@ local_data/
                     └── {partition_id}/
                         ├── superblock.a                  # Partition consensus superblock pair
                         ├── superblock.b
-                        ├── prepares-{created_revision}/  # Prepare WAL, when a cluster topic policy is persisted
+                        ├── prepares-{created_revision}/  # Partition prepare WAL
                         ├── offsets/
                         │   ├── consumers/                # Stored offsets of individual consumers
                         │   └── groups/                   # Stored offsets of consumer groups
@@ -47,7 +47,17 @@ local_data/
                         └── 00000000000016000000.index
 ```
 
-Stream, topic, and partition ids are numeric and **0-based**. Each partition directory holds pairs of `.log` and `.index` files. The filename is the segment's start offset, zero-padded to 20 digits. Recovery can create an empty active segment at a reserved offset beyond the last stored message. Next to the segments, every partition keeps its own superblock pair (replica identity and consensus state for that partition) and an `offsets/` tree for consumer offset storage. Multi-replica partitions also keep a prepare WAL when either topic durability policy is `persisted`.
+Stream, topic, and partition ids are numeric and **0-based**. Each partition directory holds pairs of `.log` and `.index` files. The filename is the segment's start offset, zero-padded to 20 digits. Recovery can create an empty active segment at a reserved offset beyond the last stored message.
+
+Each disk-backed partition keeps its own superblock pair (replica identity and consensus state for that partition), a prepare write-ahead log (WAL) and an `offsets/` tree for consumer offset storage.
+
+When a backup already holds committed records that cannot enter its WAL, it can ask the primary to pause sends to that backup. The primary continues serving other replicas and resumes the paused one through ordered replay. The WAL budget limits admitted work. Records already in flight and records needed to complete quorum or repair can still occupy additional memory.
+
+One partition can hold several file descriptors at once. The log can have separate readers and writers, and the index, WAL and frontier files also use descriptors. Check `open_files_count` and `open_files_limit` in server stats during writes and recovery. The count after a restart can be lower than the peak under load.
+
+On Linux the server tries to raise its soft `RLIMIT_NOFILE` to the hard limit at startup. By default, the client connection cap is half the resulting soft limit. Storage can still exhaust the remaining descriptors. If a committed operation cannot be applied, the server can exit with `DescriptorsExhausted`. Preserve the data directory for recovery.
+
+The metadata has its own WAL (`metadata/journal.wal`). Every startup scans it and rewrites a nonempty WAL into a temporary file before replacing the original, so the data volume needs enough free space for a second copy of the file. Without that space, boot fails with exit status 1 and leaves the original WAL intact. Failures before a rewrite replaces the file, such as syncing a temporary file, leave the original WAL usable so the server can continue. When a failure or cancellation poisons the journal by leaving the on-disk WAL and in-memory index out of sync, such as a rewrite failing at or after rename or an append that cannot complete or roll back, the server logs the failing step, WAL path, and I/O error and exits with `MetadataJournalPoisoned`, exit status 5. In a cluster, if the stopped node was the metadata primary and the remaining voters still form a view-change quorum, they elect a new primary. The next start scans the WAL again. Check the storage for errors before you restart the node.
 
 ## Segmented log
 
@@ -56,6 +66,24 @@ Stream, topic, and partition ids are numeric and **0-based**. Each partition dir
 Each partition is a segmented log: an ordered list of **sealed** (read-only) segments plus one **active** (writable) segment. When the active segment reaches the topic's `segment_size` (default 1 GiB), it is sealed and a new active segment starts at the next offset.
 
 `segment_size` is a per-topic creation option, bounded to a 512-byte multiple between 1 MiB and 1 GiB. It's a **soft limit**: rotation fires after the append that crosses it, so the crossing batch lands whole and a sealed segment may run one batch past the configured size. `preallocate_segments` (also per topic) reserves each segment's bytes up front on filesystems that support it. See [Topic options](/docs/server/topic-options).
+
+## Disk I/O
+
+The default `[partition] disk_io = "buffered"` uses the operating system's page cache. Experimental [direct I/O](/docs/server/configuration#direct-io) uses Linux `O_DIRECT` for segment `.log` files and partition WAL data files. Indexes, WAL frontiers, consumer offsets and metadata stay buffered. Replicas can switch one at a time on restart. Both modes use the same file format and honor the same [durability policies](/docs/server/durability).
+
+The startup probe runs once, so a separate mount below the streams directory can still fail during use. Iggy reports the I/O error without falling back to buffered I/O. Avoid copying live data files with tools such as `cp` or `rsync` because buffered reads can bring those pages back into the cache.
+
+Direct writes use 4096-byte blocks. Batches still sit back to back. Only the segment at the WAL tail can have zero padding after its last record. The next append reuses that space. Before the WAL moves to another segment, Iggy truncates the previous file to its exact length and synchronizes it. Polls stop at the committed end, even when the file contains padding or uncommitted batches.
+
+For persisted sends, the server synchronizes the WAL and segment files in parallel. After both files and any new directory entries are durable, it overwrites and synchronizes one buffered frontier slot. A segment that was already synchronized when sealed skips the redundant barrier. Replicated sends keep their existing acknowledgment policy.
+
+### Reading in direct mode
+
+An offset poll can read recent committed batches from a **memory window** that spans the latest flushed batches and the resident journal. Replicated partitions reuse the bodies held for repair. A single replica keeps flushed batches for polls only. The window can shrink under memory pressure. A poll that starts before the window reads the older records from storage and continues in memory.
+
+For older records, local segment reads share the shard's [read cache](/docs/server/topic-options#read-cache) with object store reads. The cache reads ahead for sequential polls up to the committed end. It skips caching the incomplete block at the end of the active segment because the next append can change it. Setting `read_cache_size` to zero disables caching and readahead for these reads. The memory window remains available.
+
+Sequential local readers share the space for unread blocks, up to one eighth of the shard cache. As more readers become active on a shard, the server shortens their read-ahead windows to limit evictions. A poll can reuse a local read already submitted to disk. If read-ahead is still waiting for a file or memory, the poll can issue its own read immediately.
 
 ## On-disk batch format
 
@@ -81,6 +109,10 @@ Each segment has an accompanying `.index` file holding a **sparse index**: one 2
 | position | 16..24 | u64 | Byte position of the batch start in the `.log` file |
 
 Little-endian, no header, no padding. To serve a poll, the server binary-searches the index for the closest entry at or below the target offset (or timestamp), seeks to its `position`, and walks batch records from there. Because the index is a sparse hint, a lookup below the indexed range falls back to the segment start rather than failing.
+
+For an evicted segment keyed by its start offset alone, the first poll that needs a missing local index checks the remote hint. If the hint is missing or belongs to an earlier log at that offset, the server scans the remote log to rebuild the index on disk. For long-term segments keyed by both offsets, the server fetches the index named by that range. Concurrent polls share the fetch or rebuild. If the index fetch observes a change of object version, it returns a retryable error.
+
+A state transfer may install an evicted segment whose remote index is missing if the full log matches its sealed record. The receiver checks the log version again before discarding a local backup.
 
 There is no index caching configuration: the in-memory index cache is an internal per-segment structure the server manages itself.
 
@@ -111,17 +143,23 @@ The flush thresholds and completion policies are **per-topic creation options**:
 - `durability` (default `replicated`): message completion policy. `persisted` requires recoverable stable storage at the replication quorum.
 - `consumer_offset_durability` (default `replicated`): the independent policy for explicit offset stores and deletes.
 
-A full active segment also triggers an ordinary flush. These are soft limits: a flush writes whole committed batches, so the actual count or size can overshoot. Required persistence, capacity pressure, and lifecycle operations can flush below the thresholds. The settings do not define a periodic flush interval. The `MessagesWriter` uses **vectored I/O** with up to 1024 buffers per syscall, so many buffered batches can land in one write.
+A full active segment also triggers an ordinary flush. These are soft limits: a flush writes whole committed batches, so the actual count or size can overshoot. Required persistence, capacity pressure, and lifecycle operations can flush below the thresholds. The settings do not define a periodic flush interval.
 
 With `replicated`, completion does not wait for an additional stable-storage barrier. With `persisted`, a single-replica partition flushes and synchronizes committed segment state before success. A multi-replica partition instead gates the required prepare acknowledgements on recoverable WAL history, so persisted success can precede an ordinary segment flush. `messages_required_to_save=1` is not required.
 
-For multi-replica partitions, the disk prepare WAL is enabled when either policy is `persisted` and includes message payloads even if only the offset policy is persisted. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
+Under both policies, the partition WAL references message bodies in segment files and retains those files by hard link until reclamation. Checkpoints synchronize materialized files before reclaiming WAL history. See [Durability](/docs/server/durability) and [Cluster Durability](/docs/clustering/durability) for completion guarantees and failure behavior.
+
+Preserve hard links when backing up and restoring a stopped replica's data directory. Recovery may require the WAL's retained segment and the corresponding `.log` to be two names for the same file.
 
 ## Boot-time segment recovery
 
-At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because buffered writeback can preserve later pages before earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
+At startup, recovery validates batch checksums, partition identity, and the segment chain before serving data. With message durability `replicated`, it walks the log from byte zero because a crash can leave later writes intact while losing earlier ones. With `persisted`, completed durable segment flushes allow an index-anchored recovery path.
+
+Each shard loads existing copies one at a time during initial startup. During the boot reconciliation pass, it can load up to two deferred copies concurrently, or one if `sharding.partition_io_capacity` is 1.
 
 A missing or torn sparse index can be rebuilt from valid log data. An incomplete tail can be truncated, but an interior gap, intact records after damage, or a contradiction with durable history can require recovery refusal. Recovery does not blindly truncate at the first invalid batch.
+
+A crash after a tiered partition records a trim can leave retired segment files on disk. Recovery checks that the trim covers the whole log and that the retained segments agree with the WAL checkpoint. It removes the retired files only after opening the live chain. A log that crosses the trim boundary stays on disk for inspection.
 
 When a prepare WAL exists, recovery reconciles it with materialized segment and offset state. Unrecoverable partition data is fenced and repaired from peers when available. It must not be replaced by an empty healthy partition. A singleton has no peer copy to fetch.
 
@@ -134,7 +172,9 @@ Disk reads are verified before they reach a consumer:
 validate_checksum = true
 ```
 
-With `validate_checksum = true` (the default), every batch a disk poll reads is re-hashed and compared against its stored checksum. A mismatch stops the disk walk and logs an error on the server. The consumer receives any valid prefix already read. If none was read, the poll fails with `CannotReadMessage` (4011) and stores no offset, and a retry fails the same way. A poll also fails with it if the index entry that it starts from, in a sealed segment, does not match the batch at its position. Setting `validate_checksum` to `false` skips the re-hash and serves whatever decodes, which can hand a consumer bytes provably not the ones written. Only disable it with a corruption guard elsewhere in the stack.
+With `validate_checksum = true` (the default), every batch read from local disk is re-hashed and compared against its stored checksum. A mismatch stops the disk walk and logs an error on the server. The consumer receives any valid prefix already read. If none was read, the poll fails with `CannotReadMessage` (4011) and stores no offset, and a retry fails the same way. A poll also fails with it if the index entry that it starts from, in a sealed segment, does not match the batch at its position. Setting `validate_checksum` to `false` skips the re-hash and serves whatever decodes, which can hand a consumer bytes provably not the ones written. Only disable it with a corruption guard elsewhere in the stack.
+
+Remote log reads always verify batch checksums. A damaged remote batch stops the walk with `TieredReadFailed` if there is no valid prefix to return. For an evicted segment of an ordinary tiered topic, a mismatch between a retained local index entry and the remote batch first returns `TransientNotAccepted` (58). The retry fetches or rebuilds the index. A fetched entry that still disagrees with the batch returns `CannotReadMessage`.
 
 Binary polls reuse the stored batch layout. A reply may slice a larger stored batch and rewrite its header, and at-rest encryption requires decryption before the reply. HTTP additionally serializes the result as JSON.
 
@@ -165,7 +205,29 @@ interval = "1 m"          # default
 
 **Time-based retention** (`message_expiry`): sealed segments whose newest message is older than the expiry are deleted.
 
-Both policies can be active at once. They only ever touch sealed segments. Deletion also stops at the minimum committed consumer or consumer-group offset, and pending persistence checkpoints can defer it. The active segment is **never deleted by retention**, even if its messages have expired.
+Both policies can be active at once. The cleaner removes only sealed segments. When deleting messages, it stops at the minimum committed consumer or consumer-group offset. When removing a local copy whose messages remain readable from long-term storage, it can proceed past that offset. A pending persistence checkpoint can defer either removal.
+
+For local storage, when the newest message in a nonempty active segment expires, the primary can replicate a request to seal it. This lets the cleaner remove expired messages even if the producer never sends again. The replacement active segment and the partition's consensus group remain. Expiring every message in many partitions can therefore cause a burst of writes and file deletions while the number of partitions stays the same.
+
+## Tiered segment repair
+
+A replica of a tiered topic evicts the local `.log` of an uploaded segment, whose messages stay readable from the object store, only after its `remote.chain` file records that the store holds the segment, and it evicts segments in offset order. This holds for local eviction only: message expiry and the topic size limit still delete segments whether or not the chain records them as stored. A replica can hold segments at or below the tiered floor without that record, for example when a full disk stopped a chain append before a restart, or under a chain file that boot started again after the old one was lost. No node uploads such a segment again. On each run of the message cleaner, the replica sends a HEAD for the `.log` and the `.index` of up to 64 such segments and confirms each one that the store holds as the replica recorded it. A node with `cleaner_enabled = false` checks none.
+
+A confirmed segment leaves the disk as the topic's local retention allows. Only the largest timestamp in the store's metadata may differ from the replica's. The replica records a larger one first, and checks the segment again when the check reaches it in turn, which can take more than one run when other segments wait too. An upload that finds the segment already in the store records a larger largest timestamp the same way before the primary tells the replicas that the store holds it. A replica that records a segment by hashing its `.log` takes the largest timestamp from the batch headers it reads, so an advance that confirms the segment by its hash evicts it with that value.
+
+A segment whose HEAD shows it missing, or with another size, CRC32C or metadata than the replica recorded, stays on disk with every later segment, and the server logs a warning with its start and end offsets. The check sees only what a HEAD reports. On the `fs` backend a HEAD reports the CRC32C that the backend computed when it stored the object, so bytes changed in place later still pass. To let the segments leave the disk, restore the segment in the store:
+
+1. Find the partition's segment objects under `tiered_storage.prefix`, the stream, topic and partition ids, and the revision of the partition. Each segment has a `.log` and an `.index` object, named by its start offset in 20 digits.
+2. Put back the `.log` from a backup of the store with the user metadata it was uploaded with: `metadata-version`, `start-offset`, `end-offset`, `start-timestamp`, `end-timestamp`, `max-timestamp`, `size`, `blake3` and, for a segment that starts after a gap, `after-gap`. Its size and BLAKE3 hash must match the segment that the replica holds.
+3. Put back its `.index`, which holds a whole number of index entries.
+
+The replica checks the segment again once the tiered floor moves, or otherwise after two cleaner runs. The wait doubles after each job that finds a segment missing or different, up to 64 runs. A segment that the store does not answer for ends its run's check, and the next run starts with the segment after it and asks for it again when the check comes around to it. Boot never waits for this check.
+
+### Trim point when tiering turns on
+
+Before a topic is tiered, retention trims each replica on its own and commits no truncation. When tiering turns on, each replica records the offset before its first segment as its trim point, and the primary commits its trim point as a truncation of every replica. A replica of a replicated partition whose `remote.chain` file is missing or records no trim point, while its log starts above the first offset that the committed truncation kept and nothing shows an eviction, cannot tell retention from a loss. Every replica that restarts after the tiering update and before its first chain write is in this state. Such a replica serves its log from where it starts and keeps the trim point out of its chain. While it is the primary, it commits no truncation and sends no floor advance, since an advance would declare offsets that its peers may still hold as stored, so it uploads nothing. It keeps this state across restarts and leaves it once a committed truncation or the tiered floor covers the offsets before its first segment. While a replica that is not in this state leads, uploads run as usual.
+
+If every replica is in this state, or the one that leads stays in it, uploads wait until retention of the topic commits a truncation that covers the offsets before the leader's first segment, as when that segment expires. To resume them sooner, run `iggy segment delete <stream> <topic> <partition> 1`. It deletes the oldest sealed segment of the primary on every replica, and the truncation it commits reaches past the primary's first segment. A replica whose log starts above that truncation stops the uploads again whenever it leads, until another truncation covers the offsets before its first segment.
 
 ## Metadata plane
 
@@ -178,7 +240,7 @@ Metadata operations (create stream, delete topic, create user, and so on) do not
 
 Boot stops when a segment file that the snapshot lists is missing or fails its checksum. Boot does not replace such a file, and the node cannot get it from the other replicas, because boot stops before the node joins them. Restore the data directory from a verified, consistent backup of the same disk.
 
-Without a backup, `--fresh` is a remedy only for a configured voter of a cluster, while the other voters hold quorum. It deletes the whole data directory of that node, partition data included, and the node refills by transfer. Use it only when every partition that this node stores has a copy on another member or in a verified backup. A metadata quorum does not show that: a topic with `replication_factor = 1` keeps each partition on one node, and `--fresh` on that node deletes the only copy.
+`--fresh` empties the data directory, deleting the disk identity and partition data while keeping the directory itself. A metadata quorum cannot guarantee a surviving partition copy. With `replication_factor = 1`, wiping the hosting node deletes the only copy. Even when every partition has a surviving copy, transfer can leave a static voter with a mismatched disk binding.
 
 Do not use `--fresh` on an admitted node. It deletes `storage.identity` and `join.record`, and the admission then refuses the disk, see [Clustering configuration](/docs/clustering/configuration). Restore an admitted node from a backup. The loss of a metadata directory is outside the automatic recovery guarantee, so treat each case as a manual recovery.
 
@@ -190,9 +252,9 @@ Partition directories carry the same superblock mechanism for their own consensu
 
 Boot refuses a file written for another cluster or another node ID. The node then points at another node's data directory, or its configuration names the wrong cluster or node ID, so fix the path or the configuration.
 
-Boot also refuses a file that does not verify, and never replaces it on its own. Restore it from a backup of the same disk. Without a copy, and only when you know the data directory belongs to this node, delete `storage.identity`: the next boot mints a new identity over the existing data, as the first boot after an upgrade from a build without the file does.
+Boot also refuses a file that does not verify. Restore it from a backup of the same disk. Deleting `storage.identity` causes the next boot to mint a new identity. An admitted node then refuses to start because its `join.record` names the old identity. See [Clustering configuration](/docs/clustering/configuration).
 
-An admitted node then refuses to start because its `join.record` names the old identity, see [Clustering configuration](/docs/clustering/configuration). In a cluster, `--fresh` removes the file with the rest of the data directory, and the node refills by transfer from the other replicas.
+A static voter can serve transferred data while the metadata snapshot still names its previous disk. Compare the startup log's storage incarnation with the original inventory. Run `iggy-server --storage-preflight --replica-id N` on the stopped disk with the intended configuration. Preflight checks the binding after replaying the committed metadata WAL over the snapshot in memory. On a mismatch, preserve all copies and recover the original disk or restore a consistent backup.
 
 `storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with a missing initialization record or one from an earlier incarnation on this node counts as lost with its storage, and this node waits for a member that kept its history.
 
@@ -208,7 +270,7 @@ The creation operation and `storage.birth` distinguish a copy this disk never bu
 
 The pending value in `storage.revision` is the maximum `u64`. See [Release compatibility](/docs/server/upgrading#release-compatibility) for the restart sequence and refused-copy procedures.
 
-Use an existing valid access token for HTTP `/cluster/metadata` during recovery. This node cannot issue a new token until storage verification finishes. A new binary client cannot bind a session for that read. The binary protocol still serves ping, describe options and deferred request cancellation. HTTP also serves `/ping`.
+Use an existing valid access token for HTTP `/cluster/metadata` during recovery. This node cannot issue a new token until storage verification finishes. A new binary client cannot bind a session for that read. The binary protocol still serves ping, describe options and deferred request cancellation. During storage verification, HTTP `/ping` returns 200 and `/ready` returns 503.
 
 Logins, token refresh, stats, message polls, snapshot collection and metrics wait for storage verification. A request refused by this gate receives `TransientNotAccepted` over the binary protocol or HTTP 503. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
 

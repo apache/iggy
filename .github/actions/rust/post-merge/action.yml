@@ -51,12 +51,12 @@ runs:
 
         # Single cargo metadata invocation reused for presence check, version,
         # and manifest path. --no-deps keeps all three fields we read and
-        # avoids walking the dep graph, saving ~30-60s across a 4-crate release.
+        # avoids walking the dep graph, saving ~30-60s across a 5-crate release.
         #
         # Reuse the cache written by _publish_rust_crates.yml's `Extract
         # versions and tags` step if present (propagated via $GITHUB_ENV).
-        # Saves ~8s per crate on a 36-crate workspace; across 4 crates in
-        # the chain, ~30s per release. Falls back to a fresh cargo metadata
+        # Saves ~8s per crate on a 36-crate workspace; across 5 crates in
+        # the chain, ~40s per release. Falls back to a fresh cargo metadata
         # fork if the cache is missing (e.g., the composite is invoked from
         # a different workflow that doesn't set up the cache).
         if [[ -n "${IGGY_CARGO_METADATA_FILE:-}" ]] && [[ -r "${IGGY_CARGO_METADATA_FILE}" ]]; then

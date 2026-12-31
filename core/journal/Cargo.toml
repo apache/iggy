@@ -28,6 +28,9 @@ repository = "https://github.com/apache/iggy"
 readme = "../../../README.md"
 publish = false
 
+[features]
+simulator = []
+
 [dependencies]
 bytemuck = { workspace = true }
 compio = { workspace = true }
@@ -41,7 +44,7 @@ twox-hash = { workspace = true }
 
 [dev-dependencies]
 nix = { workspace = true }
-server_common = { workspace = true, features = ["tracing-capture"] }
+server_common = { workspace = true, features = ["direct-io-tests", "tracing-capture"] }
 tempfile = { workspace = true }
 
 [lints]

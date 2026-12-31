@@ -129,7 +129,7 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Consumer positions that move between datacenters                              | Yes             |
 | Positions of plain consumers, and of Kafka groups through the Kafka gateway   | Yes             |
 | One consumer group over a topic and its shadow topics, in the Rust SDK        | Yes             |
-| Create a geo topic in mode `geo_link`, which replicates first and tiers later | Yes             |
+| Create a geo topic in mode `geo_link`, which replicates first and can tier    | Yes             |
 | A link between clusters that adopts each `geo_link` topic in the peers        | Yes             |
 | Pull the messages of a `geo_link` topic over that link into each peer         | Yes             |
 | Consumer positions of a `geo_link` topic that move over that link             | Yes             |
@@ -176,9 +176,7 @@ shadow topic. A message becomes readable in another datacenter once its origin p
    commits it to the shadow partition. Its shadow partitions then serve the messages that the
    manifest lists, from the long-term segments. The manifest is the only thing another datacenter
    reads of a partition: it never reads the fresh objects.
-7. Once every message of a fresh object is in long-term segments, no record names the object
-   any more. A sweep that runs every minute deletes it 10 minutes after it first finds it so, once
-   the long-term segments also hold every batch its proof rows name.
+7. A sweep runs every minute. It starts a 10-minute grace period when no local placement references the fresh object above its partition's long-term floor. Each proof row also keeps the object until the floor covers its batch. After a partition move, the former holder checks the new assignment's manifest before it starts a separate 10-minute grace period.
 
 The rest of the long-term work runs on the same primary: small segments are merged, the topic's
 retention trims the oldest segments, and the objects that the log no longer lists are deleted
@@ -409,14 +407,17 @@ of the metadata primary checks which cluster the link reaches, then lists the pe
 the `geo_link` topics in them. It adopts each of them as a shadow topic, in the same shadow stream
 as a topic read from the peer's bucket, and skips the peer's own shadow streams. A peer with a
 bucket and a link gives its `geo_link` topics through the link and its `geo` topics through the
-bucket. A peer with a bucket and no link still gives its `geo_link` topics through the bucket:
+bucket. A peer with a bucket and no link still gives its `geo_link` topics that tier through the bucket:
 they are adopted, nothing pulls their messages, and the node logs it and counts them in
 `geo_shadow_topics_unlinked`.
 
 A topic that a listing no longer shows is detached only once a read of the topic itself confirms
 that it is gone or created again. The shadow topic is then removed after this cluster's
 `[geo] tombstone_grace`, counted from that confirmation, and a topic created again is adopted as a
-new shadow topic once the old one is removed. A listing that fails changes nothing. A topic that
+new shadow topic once the old one is removed. When the link settings of a peer are removed and
+its bucket stays configured, the shadow topics whose topics did not tier in the peer stay, because
+the bucket never held them. One of them is removed only once the bucket shows another topic under
+its id. A listing that fails changes nothing. A topic that
 the account can no longer list, but that still exists, keeps its shadow topic, and the node logs
 it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic, and
 so does a switch of the topic between `geo` and `geo_tiered` once the peer publishes the topic's
@@ -518,21 +519,23 @@ The list is read at boot. After a change and a restart:
   left, and a copy manifest that lists a segment whose objects are gone has that segment copied
   again before it is served.
 - A topic that entered the list is copied as the topic of a peer whose `keep_copy` was just
-  turned on: the first pass copies every segment that the peer's newest manifest lists and the
-  topic's retention keeps, oldest first. Until that first pass ends the shadow reads the peer's
-  bucket. From then on it serves each segment once it is copied, and a segment still waiting
-  after 30 seconds is served from the peer's bucket and counted in
-  `geo_peer_copy_exposed_segments_total`. A topic with a long history thus serves part of it
-  from the peer's bucket while the copy catches up.
+  turned on: the passes copy every segment that the peer's newest manifest lists and the
+  topic's retention keeps, oldest first and up to 8 in each pass. The shadow serves a segment from
+  the copy once it is copied. Until the first pass ends it reads the others from the peer's
+  bucket. From then on it does so only for a segment that waited 30 seconds for its copy, and
+  counts it in `geo_peer_copy_exposed_segments_total`. A topic with a long history thus serves
+  part of it from the peer's bucket while the copy catches up.
 
 How the copy works:
 
 - The copy is eager and tied to the manifest poll. When the primary of a shadow partition reads a
   new manifest of the peer, it proposes the manifest to the partition and, at the same moment,
   starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
-  into this cluster's bucket, whether or not a consumer reads it. A pass tries at most 8
-  segments, and the next one starts as soon as it ends while it copied one. A segment whose copy
-  fails does not hold back the later ones: the pass goes on with them, and tries the failed ones
+  into this cluster's bucket, whether or not a consumer reads it. A pass copies up to 8 segments
+  at once and lists each one in the copy manifest once its objects are stored, together with the
+  copies that ended meanwhile, so the shadow partition serves it without waiting for the rest of
+  the pass. The next pass starts as soon as the pass ends while it copied one. A
+  segment whose copy fails does not hold back the others, and the passes try the failed ones
   again after the others, the one that failed longest ago first. Each object is copied inside the
   store where the store allows it, see [Copies inside the store](#copies-inside-the-store), and
   otherwise read from the peer's bucket in ranges of 8 MiB as it is written to this one, so no
@@ -556,14 +559,16 @@ How the copy works:
   write arrives late finds its version taken and changes nothing, so it cannot hide a segment
   that a later primary copied. Older versions are deleted an hour later. A copy stores its first
   version before its first object, so the sweep of removed copies finds every copy.
-- The peer's bucket serves a poll in three cases only. A segment whose copy kept failing for 30
-  seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
+- The peer's bucket serves a poll in three cases only. A segment that the copy still lacks after
+  30 seconds, because its copy keeps failing or waits for others, is served from the peer's bucket
+  anyway, so a broken copy never stops the shadow, and
   `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. A new primary
   reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
-  takes the partition. And while the node does not pass its store identity check, no segment is
-  copied, so the segments the copy lacks are served from the peer's bucket at once, while those
-  it holds are still served from the copy until three minutes after a pass last read the removal
-  marker, and from the peer's bucket after that.
+  takes the partition, and reads there what the copy lacks until that pass ends. And while the
+  node does not pass its store identity check, no segment is copied, so the segments the copy
+  lacks are served from the peer's bucket at once, while those it holds are still served from the
+  copy until three minutes after a pass last read the removal marker, and from the peer's bucket
+  after that.
 - While the peer's bucket does not answer, the segments in the copy keep serving.
 - A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
   bucket on their first pass, which needs nothing of the peer.
@@ -587,9 +592,9 @@ When both clusters keep their data with the same provider, the node asks this cl
 copy each object from the peer's bucket inside itself: S3 `CopyObject` and GCS `objects.rewrite`.
 No byte of the segment passes through the node, and the store reports the CRC32C of the copy,
 which must be the one the peer's manifest lists for the `.log`. A copy whose CRC32C differs is
-deleted at once and counts as a failed copy: the next pass copies it again, and the 30 second
-bound above applies. There is no setting for it: the node tries it whenever it can and falls back
-by itself.
+never listed and counts as a failed copy: the next pass copies the object again in its place, and
+the 30 second bound above applies. There is no setting for it: the node tries it whenever it can
+and falls back by itself.
 
 The store sends the copy with this cluster's credentials, so they must be allowed to read the
 peer's bucket:
@@ -630,13 +635,93 @@ them. A GCS rewrite that takes several calls resumes a retry with the token of i
 call. Each copy request, a retry included, is sent only while the node runs jobs on the peer's
 store: once the peer retires or fails its identity check, the copies inside the store stop.
 
+##### Merged segments
+
+A peer merges its small long-term segments into larger ones, and the `.log` of a merged segment
+holds the `.log` files of its sources back to back. When the copy holds every source, the node
+builds the merged `.log` inside this cluster's store from the copies of the sources, and copies
+only the merged `.index` from the peer's bucket, so the merged bytes do not cross between the
+regions again:
+
+- `gcs`: `objects.compose` joins at most 32 sources into a temporary object under
+  `<prefix>/meta/uploads/`. The node checks the size and the CRC32C that the store reports for
+  it, and a second compose creates the merged `.log` from it. The node then lists and deletes
+  the temporary object.
+- `s3`: a multipart upload whose parts are copies of the sources (`UploadPartCopy`), completed
+  with the CRC32C of the whole object, which S3 checks. S3 takes a part below 5 MiB only as the
+  last one, so a merge of sources below 5 MiB is copied from the peer's bucket instead. So is
+  every merge on an S3-compatible store that reports no CRC32C for a copied part.
+- `fs`: always copied from the peer's bucket.
+
+The node finds the sources by their offsets: two or more segments of the copy that follow each
+other from the first offset of the merged segment to its last. Their sizes and CRC32Cs must add up
+to the size and the CRC32C that the peer's manifest lists for the merged segment, and the built
+bytes are checked again before the key of the merged `.log` gets them. When they differ, the key
+keeps what it held, and the node copies the merged segment from the peer's bucket. The sources
+stay in the copy until the shadow partition committed the manifest that replaces them and the
+merged segment is stored, built or copied. One copy manifest version then lists it in their
+place. When the peer trims the merged segment before that, the sources leave the copy once the
+shadow partition committed the trim. Their objects are deleted an hour later, as any trimmed
+segment's.
+
+A build that the store refuses, a source the copy lacks, or sources that do not add up make the
+node copy the merged segment from the peer's bucket, as any new segment, and count it in
+`geo_peer_compose_fallbacks_total` by reason: `unsupported`, `sources` or `check`. After a store
+answered that it does not implement a build, the node asks it again only 15 minutes later. A build that
+fails for a moment, such as a throttled request, fails its segment for the pass, which tries it
+again later. A build reads only this cluster's bucket, so one that has the merged `.index` goes on
+when the peer retires. `geo_peer_composed_segments_total` and `geo_peer_composed_bytes_total`
+count the merged segments built inside the store, and `geo_peer_copied_bytes_total` counts only
+the bytes read from the peer's bucket.
+
+A build that a crash, or a copy pass that stops early, cuts short can leave its multipart upload
+on `s3`, or its temporary object on `gcs`. The sweep of `[tiered_storage] abandoned_upload_grace`
+removes it, so leave that sweep on with `keep_copy`, also with `part_size = "0"`. On `s3` it
+needs the two multipart rights under "Credentials" in [Prerequisites](#prerequisites).
+
+##### How fast the copy keeps up
+
+The copies run as jobs of a class of their own. A shard has a tier service for this cluster's
+store and one for the store of each peer, and `[tiered_storage.jobs] peer_copies` (8 by default)
+is how many jobs of that class run at once in each of these services, not in the shard as a
+whole:
+
+- In the service of this cluster's store, a job is one copy inside the store, or the build of one
+  merged segment. The part copies of a build also take slots of `jobs.parts_in_flight`, which it
+  shares with the node's own uploads in parts. A build or an upload with no part in flight sends
+  one even when they are all taken.
+- In the service of a peer's store, a job is one object that streams through the node, with all
+  the reads of it.
+
+The setting caps jobs, not requests, and it does not count the small requests of the copies. The
+reads of the copy manifests, the removal markers and the listings, the writes of the copy
+manifests, and the reads of the sizes of a peer's objects each have a few slots of their own, so
+a partition finds what its copy holds, and lists a segment once it is stored, however long the
+copies of other partitions take. A slow write of a copy manifest can send a second request beside
+its first, which counts in the separate `jobs.second_attempts`.
+
+A copy inside the store holds no byte of the node and keeps its slot until the store answers, so
+these jobs never wait behind the node's own segment uploads, and the node's own uploads, merges
+and sweeps never wait behind them. A copy that streams through the node also takes a slot of
+`jobs.uploads` for its put, as an upload does, and keeps it until the peer's bucket gave the whole
+object. While that bucket answers slowly, such copies can hold every upload slot of the shard, and
+the node's own segment uploads wait for them.
+
+A copy inside the store between two regions takes as long as the provider takes to move the
+object, and a peer that merges its long-term segments brings a burst of merged segments every few
+minutes, which a store that cannot build them, see [Merged segments](#merged-segments), copies
+from the peer's bucket. While `geo_peer_copy_behind_segments` stays above zero for long, or
+`geo_peer_copy_exposed_segments_total` grows, raise `peer_copies`.
+
 What it costs:
 
 - The peer's published data is stored twice: in the peer's bucket and in this one. With
   `keep_copy_topics`, only the listed topics are stored twice and cross between the regions for
   the copy, and the topics left out cost what a peer without `keep_copy` costs.
 - Every new segment crosses between the regions once, when the manifest that lists it is read,
-  whether a consumer reads it or not. Polls then read this cluster's bucket. A copy inside the
+  whether a consumer reads it or not. Polls then read this cluster's bucket. A merged segment
+  built inside this cluster's store from the copies of its sources sends only its `.index`
+  across, see [Merged segments](#merged-segments). A copy inside the
   store moves the bytes between the buckets without the node, and the provider bills its transfer
   between regions as it does for a read.
 - A new segment reaches the shadow topic later by the time of its copy: one copy inside the store,
@@ -647,6 +732,10 @@ What it costs:
   manifest version, and later the deletes of the older version and, once trimmed, of its two
   objects. Each new primary lists the copy of its partition and the versions of its manifest
   once.
+- For each merged `.log` built inside the store, in the place of its copy: on `gcs` two composes,
+  a list and a delete, and on `s3` one part copy for each source and the two requests that begin
+  and complete the upload. A `gcs` bucket with soft delete on also bills the temporary object for
+  its retention, 7 days by default, whatever `part_size` is.
 - The copy writes to this cluster's bucket only while the node passes its store identity check,
   as every other write of the cluster does. A node that stops passing it cancels its copy passes
   and its sweep of removed copies at once, and the next pass reads the copy manifest again.
@@ -892,34 +981,34 @@ load has the guarantee of `replicated` only.
 
 ### The `geo_link` mode
 
-A topic in the `geo_link` mode writes like a normal topic with `tiered_storage`: a send commits
-through replication and never waits for an upload, and the cluster uploads each sealed segment
-to its own bucket afterwards. A poll reads committed messages from the local log and from the
-uploaded segments. Retention, `local_retention_age` and `local_retention_size` work as on any
-tiered topic.
+A topic in the `geo_link` mode writes like a normal topic: a send commits through replication
+and never waits for an upload. `tiered_storage` works as on a normal topic. It is off unless the
+create sets it, an update can turn it on, and nothing turns it off again. With it, the cluster
+uploads each sealed segment to its own bucket, a poll reads committed messages from the local log
+and from the uploaded segments, and `local_retention_age` and `local_retention_size` apply.
+Without it, the topic needs no bucket in its own cluster or in any peer.
 
 The other datacenters do not serve a `geo_link` topic from the bucket. Each of them pulls its
 committed messages over a link to this cluster, with the settings of
-[Link to a peer](#link-to-a-peer), into a shadow topic that is a replicated topic of its own and
-tiers into its own bucket. The link adopts the topic as a shadow topic in each peer, pulls its
+[Link to a peer](#link-to-a-peer), into a shadow topic that is a replicated topic of its own. The
+shadow topic tiers into its own cluster's bucket once the topic tiers and every node of that
+cluster has a verified object store. Until then it stays on local disk. The link adopts the topic as a shadow topic in each peer, pulls its
 messages into it at the origin's offsets and timestamps, and removes the shadow topic after a
 delete, see [How the link pulls](#how-the-link-pulls). A peer that also reads this cluster's
 bucket takes the sealed segments that its shadow topic lacks from there, and the link pulls the
 rest, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).
 
-The server fixes three options of a `geo_link` topic and reports them as derived:
-
-- `tiered_storage` is `true`. A create that sets it to `false` is refused.
-- `durability` and `consumer_offset_durability` are `persisted`, as in every geo mode. The link
-  hands over committed messages only, and with `persisted` a committed message is on disk on a
-  quorum of the nodes, so a power loss of the whole cluster cannot take back a message that
-  another datacenter already holds.
+The server fixes `durability` and `consumer_offset_durability` of a `geo_link` topic to
+`persisted`, as in every geo mode, and reports them as derived. The link hands over committed
+messages only, and with `persisted` a committed message is on disk on a quorum of the nodes, so a
+power loss of the whole cluster cannot take back a message that another datacenter already holds.
 
 A cluster needs a `[geo] origin` to take a `geo_link` topic, because the shadow streams of the
 other datacenters carry that name. The six durations of a geo topic are accepted. Only
 `tombstone_grace` has an effect: it is how long the tombstone of the topic's object stays in
-the bucket after a delete. The topic keeps no fresh objects and no positions there, and a
-delete removes its segments as it does for any tiered topic, without waiting for that grace.
+the bucket after a delete. A topic that does not tier has no object there. The topic keeps no
+fresh objects and no positions there, and a delete removes its segments as it does for any tiered
+topic, without waiting for that grace.
 Its consumer positions move over the link instead, see
 [Positions of `geo_link` topics](#positions-of-geo_link-topics).
 
@@ -977,16 +1066,25 @@ The gauge `geo_link_pull_state` shows each partition in one state:
   what the origin wrote at them again. A batch of the origin that starts below the shadow's end
   and reaches past it is skipped, because a partition appends whole batches only, and its
   offsets above the shadow's end count in `geo_link_skipped_offsets_total`.
-- `fenced`: the origin's partition is another incarnation than the one adopted, because the
-  topic was deleted and created again. The link never pulls into that shadow partition again.
-  The listing of the peer detaches the old shadow topic and adopts the new one, as
-  [Link to a peer](#link-to-a-peer) describes.
+- `fenced`: the origin fenced the last read, because its partition is another incarnation than
+  the one the read named. Either the topic was deleted and created again, and the listing of
+  the peer then detaches the old shadow topic and adopts the new one, as
+  [Link to a peer](#link-to-a-peer) describes, or the origin node that served the read does not
+  know the create of the topic yet. The link reads again after the wait above, and the next
+  read that the origin answers ends the state. Each read after a fence asks the other origin
+  nodes for the partition's route before the node that fenced it, and passes over a route of
+  another incarnation while another node may name the shadow's. A read of the old incarnation
+  stays fenced, so the shadow never pulls messages of another history.
 
 An empty shadow partition starts at the first offset that the origin still holds, so a shadow of
 a topic whose retention already removed its first messages starts above zero. When the origin
 removes messages that the shadow did not pull yet, the shadow skips them: it continues at the
-first offset that the origin holds, logs the range, and counts the offsets in
-`geo_link_skipped_offsets_total`. Those offsets never hold a message in the shadow. The first
+first offset that the origin holds. The node that leads the shadow logs the range once the
+origin proves it gone, and counts the offsets in `geo_link_skipped_offsets_total` once the first
+batch there commits, once however often the link reads them again. A view change that loses
+the reply of that commit leaves the offsets uncounted: the batch commits, the node that proposed
+it does not learn it, and the next primary reads on past the skip. Only the log then names the
+range. Those offsets never hold a message in the shadow. The first
 batch after the skip starts a new segment and records, under its checksum, the offset where the
 skip starts. A restart, a state transfer and a rebuild of the segment chain take the skip only
 from a segment that ends just below that offset, so a lost segment or a segment that lost its
@@ -997,7 +1095,8 @@ last messages stops the partition from loading instead of passing as a skip.
 A node that has both a link and the store of a peer, with a `backend` other than `none`, reads
 the sealed segments of the peer's `geo_link` topics from the peer's bucket when a shadow partition
 falls far behind, so that the origin does not serve the whole backlog over the link. A node with a
-link and no store pulls everything over the link.
+link and no store pulls everything over the link, and so does every node for a topic that does not
+tier.
 
 1. A read of the link that stops before the origin's end, with more than
    `link_partition_read_bytes` of messages of the size it brought still ahead, says that the
@@ -1071,10 +1170,12 @@ keeps past the topic's own retention.
 
 While a peer is down:
 
-- The local disk of the origin stays bounded: `local_retention_age` and `local_retention_size`
-  still move the uploaded segments off it, because a `geo_link` topic is tiered.
-- The origin's bucket keeps every segment from the lowest held offset on, past `message_expiry`
-  and past `max_topic_size`, up to the cap.
+- The origin keeps every segment from the lowest held offset on, past `message_expiry` and past
+  `max_topic_size`, up to the cap.
+- With `tiered_storage` those segments are in the origin's bucket, and its local disk stays
+  bounded: `local_retention_age` and `local_retention_size` still move the uploaded segments off.
+- Without `tiered_storage` they are on the local disk of each replica. Size the disks for what a
+  peer can miss within `link_hold_max_age`, or set `link_hold_max_size`.
 
 To release the hold of a peer that is gone for good before the cap does, remove it from the
 origin's peers and restart the origin's nodes, or stop it pulling and delete the consumer group
@@ -1085,8 +1186,8 @@ position. The origin's retention then removes what expired at its next pass.
 ##### Retention of a linked shadow topic
 
 A linked shadow topic keeps the `message_expiry` and `max_topic_size` that the origin's topic had
-when it was adopted, which a geo topic cannot change, and tiers into this cluster's bucket with
-the local retention of this cluster. Expiry counts from the timestamps that the origin gave the
+when it was adopted, which a geo topic cannot change. Where it tiers, it does so into this
+cluster's bucket with the local retention of this cluster. Expiry counts from the timestamps that the origin gave the
 messages, so a shadow removes a message about when the origin does, and a message pulled late
 lives only for what is left of its time. The shadow holds its own copy: it serves what it pulled
 without the origin's bucket or the link, and keeps it after the origin removed it.
@@ -1166,29 +1267,37 @@ both kinds, every read serves them in offset order, and the long-term rewrite ta
 that restarts or a primary that changes during the switch reads the committed mode and goes on
 with it.
 
+After an origin recovery, that wait can be open-ended. The recovery can leave an adopted long-term
+segment under the key the partition's whole tail would take, and the rewrite then stores no segment
+while the only batch above the floor makes that key: it waits for a later batch to end the segment
+past the adopted key, and a partition held behind its whole tail commits none, so its sends go on
+being refused. Switch the topic back to `geo_tiered` to clear it. That mode takes the next send
+whole, without a hold, so the rewrite ends its segment past the adopted key and stores it, and the
+topic can be set to `geo` again.
+
 A switch leaves the durabilities alone: every geo mode is `persisted`, so the topic stays
 `persisted` in both directions. The server refuses a switch into or out of `geo_link`, and any
 change between a geo topic and a normal one.
 
 ### What a create refuses
 
-| Request                                                              | Answer                        |
-| -------------------------------------------------------------------- | ----------------------------- |
-| `topic_type=geo` while a node does not pass the store identity check | `FeatureUnavailable` (5)      |
-| `geo_mode=geo_link` in a cluster that sets no `[geo] origin`         | `InvalidConfiguration` (2)    |
-| A geo topic in a stream that has an encryption key                   | `FeatureUnavailable` (5)      |
-| `geo_mode` on a normal topic                                         | `InvalidOptionValue` (4042)   |
-| A duration of a geo topic on a normal topic                          | `InvalidOptionValue` (4042)   |
-| `partition_resize_policy=grow_only` on a normal topic                | `InvalidOptionValue` (4042)   |
-| `tiered_storage=true` on a geo topic in the `geo` mode               | `InvalidOptionValue` (4042)   |
-| `tiered_storage=false` on a geo topic in the `geo_link` mode         | `InvalidOptionValue` (4042)   |
-| `partition_resize_policy` other than `grow_only` on a geo topic      | `InvalidOptionValue` (4042)   |
-| A `durability` or `consumer_offset_durability` that is not valid     | `InvalidOptionValue` (4042)   |
-| Any topic create in a shadow stream                                  | `ShadowStreamReadOnly` (1021) |
+| Request                                                                              | Answer                        |
+| ------------------------------------------------------------------------------------ | ----------------------------- |
+| `geo_mode` `geo` or `geo_tiered` while a node does not pass the store identity check | `FeatureUnavailable` (5)      |
+| `tiered_storage=true` in the `geo_link` mode while a node does not pass that check   | `FeatureUnavailable` (5)      |
+| `geo_mode=geo_link` in a cluster that sets no `[geo] origin`                         | `InvalidConfiguration` (2)    |
+| A geo topic in a stream that has an encryption key                                   | `FeatureUnavailable` (5)      |
+| `geo_mode` on a normal topic                                                         | `InvalidOptionValue` (4042)   |
+| A duration of a geo topic on a normal topic                                          | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy=grow_only` on a normal topic                                | `InvalidOptionValue` (4042)   |
+| `tiered_storage=true` on a geo topic in the `geo` or `geo_tiered` mode               | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy` other than `grow_only` on a geo topic                      | `InvalidOptionValue` (4042)   |
+| A `durability` or `consumer_offset_durability` that is not valid                     | `InvalidOptionValue` (4042)   |
+| Any topic create in a shadow stream                                                  | `ShadowStreamReadOnly` (1021) |
 
 After the create, the topic refuses changes, all but a change of its durations, of its
 `read_cache_size` and `read_ahead`, of its local retention, of its mode between `geo` and
-`geo_tiered`, and new partitions:
+`geo_tiered`, turning on `tiered_storage` in the `geo_link` mode, and new partitions:
 
 | Request on a geo topic                                                      | Answer                           |
 | --------------------------------------------------------------------------- | -------------------------------- |
@@ -1218,11 +1327,7 @@ set, each node applies its own setting.
 A value is a number of microseconds or a duration like `50 ms`. The meaning of each one is in
 [Tunables](#tunables).
 
-- Set them in the create of the topic, or change them later with an update of the topic. No node
-  needs a restart. A send takes a new upload interval at once, and a stored offset takes a new
-  offset upload interval at once. A rewrite takes a new ceiling at its next pass. A new publish
-  interval applies from the next round of every log, within the node's
-  `positions_publish_interval`. A new resume timeout applies at the next start of a node.
+- Set durations when creating the topic or update them later. Sends and offset stores use new upload intervals immediately. A rewrite takes a new ceiling on its next pass. A publish interval applies from the next full round, within the node's `positions_publish_interval`. Changes to `positions_resume_timeout` affect the startup wait for polls and offset reads at the next node start. A crowded partition waiting for peer views uses the new timeout on its next pass.
 - An update cannot reset a duration to the node's setting. To follow the node again, set the
   node's value.
 - A normal topic refuses them. A shadow topic has none: its cluster applies its own settings,
@@ -1352,7 +1457,9 @@ long-term segment holds yet pass `long_term_backlog_limit`, its sends are slowed
 to 250 ms before the shard takes it. A `geo` partition is never refused for it. A `geo_tiered`
 partition keeps those messages on its local disk until the rewrite publishes them, so past twice
 the limit its sends are answered with 58 until the rewrite catches up, for example once the
-bucket answers again.
+bucket answers again. A send that waits for its delay is checked again when the wait ends: past
+twice the limit it is answered with 58, and so is every later send of its partition that waits
+behind it, so none commits ahead of the one sent again.
 
 A send to a shadow topic returns `ShadowStreamReadOnly` (1021). No SDK retries it, since a
 shadow topic never takes a send.
@@ -1377,11 +1484,9 @@ A shadow topic is read like any other topic, by stream name and topic name or id
 topic id and the partition ids of its origin's topic, and it is built to serve the origin's
 offsets.
 
-A shadow topic serves the messages that its origin published in long-term segments, and reads
-their bytes from the origin's bucket. A message that the origin committed and did not publish yet
-is not in the shadow topic: see [Delays](#delays). Every node of the cluster serves the same
-messages of a shadow partition, also after a restart. A consumer whose stored position is ahead
-of what the shadow partition serves waits until it gets there; its position is never moved back.
+A shadow topic reads long-term segments from the origin's bucket. A message becomes available after the origin publishes it. See [Delays](#delays).
+
+After a restart, a non-linked shadow partition can return `TransientNotAccepted` (58) until it replays the peer manifest that covers its last durable offset. Retry the poll. If your stored position is ahead of the available messages, wait for the shadow partition to catch up. Only [recovery of an origin that lost its disks](#recover-an-origin-that-lost-its-disks) can move the position back when the messages it passed are gone.
 
 The Rust SDK reads the topic and its shadow topics as one consumer. Add `with_shadows()` to the
 builder of a consumer group:
@@ -1443,7 +1548,17 @@ consumer.commit(received.checkpoint()).get();
 consumer.shutdown().get();
 ```
 
-The other SDKs read the topic and each shadow topic with a consumer of their own.
+The other SDKs have it too, with the same sources and discovery interval:
+
+| SDK | Geo consumer | Documentation |
+| --- | --- | --- |
+| Python | `client.geo_consumer_group(...)` | [Python](../../../docs/sdk/python/intro.mdx) |
+| C++ | `client.GeoGroupConsumer(...)` | [C++](../../../docs/sdk/cpp/intro.mdx) |
+| PHP | `$client->geoConsumerGroup(...)` | [PHP](../../../docs/sdk/php/intro.mdx) |
+| Go | `reader.NewIggyGeoConsumer(...)` | [Go](../../../docs/sdk/go/intro.mdx) |
+| C# | `IggyConsumerBuilder.WithShadows()` | [C#](../../../docs/sdk/csharp/high-level-sdk.mdx) |
+| Node.js | `client.geoConsumerGroup(...)` | [Node.js](../../../docs/sdk/node/intro.mdx) |
+| Swift | `client.geoConsumerGroup(...)` | [Swift](../../../docs/sdk/swift/intro.mdx) |
 
 The Flink source of the Java connector reads them as one source with `withShadows()`. It
 finds the shadow topics by the same rules, assigns their partitions as Flink splits, and stores
@@ -1453,6 +1568,35 @@ In Flink SQL, an `iggy` table with `'shadows' = 'true'` reads them the same
 way, and its `origin` metadata column names the origin of each row, NULL for
 the topic in this cluster. See
 [Flink SQL and the Table API](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#flink-sql-and-the-table-api).
+
+#### How fast a shadow topic reads
+
+Without `keep_copy`, a poll of a shadow topic whose bytes are not in the read cache of the shard
+waits for the peer's bucket in another region. What bounds its consumers is then how many bytes
+wait for that bucket at once:
+
+- **Bytes per fetch.** The Rust SDK keeps one fetch in flight for each partition, so a partition
+  reads one fetch per answer of the server. A fetch ends at `count` messages or at `max_bytes`,
+  whichever comes first. The partitions of one fetch share both, and `max_bytes` also counts the
+  framing of the records. The SDK asks for 1000 messages and 1 MiB by default. With messages of
+  13.5 KB, a fetch of one partition then ends at 1 MiB. With a `count` of 100 and a `max_bytes` of
+  2 MiB, which fits all 100 records and their framing, it ends at 1.35 MB. Raise both for a
+  consumer that has to catch up on a few partitions.
+- **Reads at once on a shard.** Each read reserves three times the bytes that its poll can
+  return, and at least 3 MiB, out of `[sharding] deferred_poll_max_inflight_bytes` (64 MiB by
+  default), until the bucket answers. One read reserves at most `deferred_poll_max_read_bytes`
+  (16 MiB by default). All topics of the shard share these bytes, so slow reads of a shadow topic
+  also hold back the topic in this cluster. `deferred_poll_read_waits_total` counts the reads that
+  waited for room, and `deferred_poll_inflight_bytes` stays near the limit while they do. Raise
+  the limit when the counter grows and consumers fall behind. Each shard can then hold that much
+  more memory.
+- **Readahead.** A reader in order finds the next bytes fetched already, up to the topic's
+  `read_ahead`. The fetches of readahead take `[tiered_storage.jobs] speculative_fetches` slots
+  on each shard, counted for each bucket. Raise it when a shard reads many shadow partitions and
+  `remote_read_demand_bytes_total` grows faster than `remote_read_ahead_bytes_total`.
+
+With `keep_copy`, polls read this cluster's bucket instead, see [Keep a copy of a
+peer](#keep-a-copy-of-a-peer).
 
 ### Consumer groups and positions
 
@@ -1472,16 +1616,25 @@ the topic in this cluster. See
 - A poll that commits on read (`auto_commit`, `CommitPolicy::OnRead` in the Rust SDK) is
   committed by the server and answered at once. Its offset reaches the bucket with the next
   store of the node's positions, at most `[geo] positions_publish_interval` (1 s by default)
-  later. A failover can therefore read again what such a group consumed in that time.
+  later, so a failover can read again what such a group consumed in that time. If the
+  partition's position table is full and excludes the group, `auto_commit` still advances the
+  local offset without publishing it to the bucket, so a failover can replay more messages than
+  one publish interval.
 - Each cluster takes the positions that the other clusters store in their buckets when they are
   higher, within `[geo] positions_poll_interval` (1 s by default) of their store. A group that
   moves to another datacenter resumes from where it stopped: see [Failover and
   failback](#failover-and-failback).
 - The node that leads a partition stores its positions, as it uploads its messages. Groups
-  commit at the leader, and the other replicas hold the same positions. A node that stops
-  leading a partition keeps its last positions of it in its object, and the new leader stores
-  the partition at its first round. The other clusters take the highest position across the
-  nodes, so the older ones do not win.
+  commit at the leader, and the other replicas hold the same positions. A node that stops leading
+  a partition but still follows it refreshes that partition in its object when a holder advances
+  to a higher reset or leaves the table, without rewriting the object on normal forward offset
+  advances, and the new leader stores the partition at its first round. A node drops partitions
+  it no longer hosts from its object (and deletes the object once none remain), ignores objects
+  of replicas outside a partition's replica set when checking its own bucket, and deletes objects
+  left behind by departed replicas. The other clusters take the highest position across the
+  nodes, so older ones do not win.
+- A node replaces only the object that it stored last. When a put that it gave up on reaches the
+  bucket late, the bucket refuses it, so an older position never replaces an acknowledged one.
 - A position is a reset counter and an offset. Of two positions the one with the higher reset
   wins, and within one reset the higher offset. A group that stores an offset below the one it
   had, a seek backwards, or deletes its offset, counts one reset up, so the other datacenters
@@ -1490,12 +1643,32 @@ the topic in this cluster. See
   consumers that read here decide its position here, and the other datacenters take it once the
   group stops there.
 - A position ahead of what this cluster serves is kept. The group's polls wait there until the
-  messages arrive, and the position is never moved back.
+  messages arrive, and the position is never moved back. Only the [recovery of an origin that lost
+  its disks](#recover-an-origin-that-lost-its-disks) moves one back, when the messages it passed are
+  gone.
+- A delete of the offset that a group took from another datacenter counts one reset up like any
+  other, so it starts over in every datacenter.
 - A group created in this cluster after a position for its name arrived starts from that
   position. Its first polls are answered with `TransientNotAccepted` (58), which the SDKs retry,
   until the position is bound to it.
 - Deleting a group in one cluster stores a tombstone for its name, which keeps its old position
   from coming back from the other clusters. The other clusters keep their groups of that name.
+- A partition holds the positions of up to 4,096 consumer groups, 4,096 external offsets and 4,096
+  plain consumers, those of the other datacenters included. Once a kind holds more than 4,032
+  entries, cleanup removes only the excess above the 4,032 floor, dropping tombstones and deleted
+  offsets only after both every hosted replica's object in this cluster's own bucket and every
+  non-retired peer confirm them: each peer must explicitly publish the holder (active or in its
+  bounded list of up to 512 recently forgotten holders per kind) at or above the ended position
+  with no node of that peer publishing an older one, and no local replica's bucket object may still
+  hold an older one. Publishing bounded forgotten records lets the other datacenter confirm and
+  drop the same dead entry even when this datacenter forgets it first. An absent holder, an empty
+  listing, or a peer with a short nonempty list that omits the holder still blocks removal. While
+  a crowded partition waits for a peer with no kept view yet, folding unknown holders of crowded
+  kinds pauses for at most `positions_resume_timeout` before folding them anyway (counted by
+  `geo_positions_crowded_wait_timeouts_total`). While a kind is full, an offset store of a new
+  consumer that would wait for the bucket is answered with `TooManyConsumerOffsets` (3024), and
+  the node logs one warning per partition and consumer kind each time that kind becomes full (so
+  two kinds filling together warn twice). The consumers that have a position go on.
 - Membership, generations and partition assignments do not move. Consumers join and rebalance in
   the cluster they connect to.
 - A consumer that reads the topic with its shadow topics joins an ordinary group of its name on
@@ -1514,8 +1687,9 @@ group that moves between datacenters resumes as it does on a `geo` topic. A posi
 stored in a bucket, and a peer that has only a bucket gets none.
 
 - Each node keeps, in memory, the positions of the partitions of each `geo_link` log that it
-  leads, and the last ones it held of those it led before, as its object in a bucket would hold
-  them. It updates them every `[geo] positions_publish_interval`.
+  leads, refreshes partitions it stopped leading but still follows when a holder advances to a
+  higher reset or leaves, and drops partitions it no longer hosts, as its object in a bucket
+  would hold them. It updates them every `[geo] positions_publish_interval`.
 - Every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a
   `geo_link` topic or of a linked shadow topic asks each peer it has a link to for the positions
   of every such log, on every node of the peer, and takes the highest of each holder. So
@@ -1679,23 +1853,21 @@ one, with MirrorMaker 2 or a copy job. Its consumers then read one merged topic.
 | Send                            | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                                                                                                                                               |
 | Committed                       | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                                                                                                                                             |
 | Committed                       | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store.                                                                                                                 |
-| Published                       | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                                                                                                                                   |
-| Published                       | In the copy of a peer that keeps one | Starts with the read of the manifest that lists the segment, up to `[geo] manifest_poll_interval` after its publication, and takes one copy of the segment inside the store, or one read of it from the peer's bucket and one write to this cluster's. With `keep_copy`, the shadow serves the segment only after that, so this is also its delay to readable in another datacenter. |
-| Committed                       | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                                                                                                                                              |
+| Published                       | Readable in another datacenter       | Up to `[geo] manifest_poll_interval` (5 s by default) until the peer lists the manifest. The peer then reads and commits it. If the manifest advances the offset, the replica must record it in its local superblock before it serves the new range.                                                                                                                                 |
+| Published                       | In the copy of a peer that keeps one | With `keep_copy`, the peer starts the copy when it reads the manifest. It copies the segment within the store or reads it from the origin's bucket and writes it to its own. The copy can delay reads further. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                  |
+| Committed                       | Readable in another datacenter       | The wait for publication plus the delay from publication to the remote read.                                                                                                                                                                                                                                                                                                         |
 | Geo topic created               | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                                                                                                                                      |
 | `geo_link` partitions added     | Shadow topic of a peer with a link   | Up to 5 s until the next listing of the link, then the next pass of the peer's planner and one commit in the peer.                                                                                                                                                                                                                                                                   |
 | Read cache updated              | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                                                                                                                                      |
 | Group offset store              | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                                                            |
-| Poll with `auto_commit`         | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                                                    |
-| Position stored                 | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                                                                                                                                   |
+| Poll with `auto_commit`         | Position stored in the bucket        | Up to `[geo] positions_publish_interval` (1 s by default), then a commit and an upload. A full table can leave the offset local. A crowded partition can wait up to `positions_resume_timeout` for missing peer views before publishing a new holder.                                                                                                                                |
+| Position stored                 | Taken by another datacenter          | Up to `[geo] positions_poll_interval` (1 s by default), then one read and one commit. A full destination table can block adoption until a slot opens.                                                                                                                                                                                                                                |
 | Committed on a `geo_link` topic | Readable in another datacenter       | One read over the link, which the origin answers as soon as the message commits while the shadow partition waits on it, then one commit in that cluster. About the round trip between the datacenters plus two commits. Not measured in this version.                                                                                                                                |
-| `geo_link` offset store         | Taken by another datacenter          | Up to `[geo] positions_publish_interval` until the node that leads the partition holds it, then up to the other cluster's `[geo] positions_poll_interval`, one request to each node over the link and one commit in that cluster.                                                                                                                                                    |
-| Geo topic deleted               | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                                                                                                                                   |
-| Shadow topic detached           | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                                                                                                                                               |
+| `geo_link` offset store         | Taken by another datacenter          | Up to `[geo] positions_publish_interval` plus the peer's `[geo] positions_poll_interval`, one request per node and a commit. A full table can block publication or adoption. A crowded partition can wait up to `positions_resume_timeout` for missing peer views.                                                                                                                   |
+| Geo topic deleted               | Shadow topic detached in each peer   | The origin sweeps once a minute. A peer rereads known objects every 30 seconds. To detach, it must start another read of the same tombstone at least one minute after the first read completes.                                                                                                                                                                                      |
+| Shadow topic detached           | Shadow topic removed                 | The peer counts its own `[geo] tombstone_grace` from the tombstone's timestamp. Complete listings that confirm two minutes of absence can remove the shadow sooner.                                                                                                                                                                                                                  |
 
-A geo topic that sets its own duration replaces the node's setting in these rows, see
-[Durations of a geo topic](#durations-of-a-geo-topic). The detach of a shadow topic always uses the
-setting of the cluster that holds the shadow.
+A geo topic can override the origin's grace period. See [Durations of a geo topic](#durations-of-a-geo-topic). If the origin removes the tombstone before the confirmation read, two minutes of confirmed absence can remove the attached shadow directly. A failed listing cannot confirm absence. Linked shadows use the local grace period after the link confirms deletion.
 
 Each partition adjusts its rewrite interval between 1 s and `[geo] long_term_rewrite_max_interval`,
 10 s by default, toward the interval at which a long-term segment comes out 80% of 64 MiB full. A
@@ -1740,6 +1912,7 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 | A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
 | A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                              |
 | A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
+| A live shadow lags past the origin's delete delay                  | A poll returns messages before the gap. A missing first object gives `TransientNotAccepted` (58) and one early listing of that peer stream. If a post-miss listing confirms the committed manifest still names the segment, another miss gives `TieredReadFailed` (96). Missing copies and detached, linked or retired shadows give 96.                   |
 | A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
 | The link to a peer does not answer                                 | The linked shadow topics of that peer keep serving what they pulled and stop growing, and `geo_link_pull_state` shows `waiting_for_link`. The peer keeps every message that they did not pull yet, see [How the link pulls](#how-the-link-pulls). Once the link answers, they pull on from their end.                                                     |
 | A peer that has `geo_link` topics is destroyed with its disks      | Its linked shadow topics keep what they pulled. A cluster rebuilt in its place takes the topics back from its bucket and the tail from the fullest shadow, which then follows it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The link refuses a cluster rebuilt without a recovery.                             |
@@ -1776,7 +1949,9 @@ clusters already have the geo topic `orders/payments`.
    - a group that stores its offsets itself resumes on the message after its last acknowledged
      store, and reads nothing again that it acknowledged;
    - a group that commits on read reads again at most what it consumed in the last
-     `positions_publish_interval` plus `positions_poll_interval` before `dc-a` failed.
+     `positions_publish_interval` plus `positions_poll_interval` before `dc-a` failed, provided
+     neither `dc-a`'s nor `dc-b`'s 4,096-per-kind position table was full and blocked publication
+     or adoption for that group.
 
    `dc-b` takes the positions of `dc-a` only for a group with no members in `dc-b`. A group whose
    consumers start sooner keeps the position `dc-b` took before them, and reads again what came
@@ -1865,8 +2040,11 @@ the operator names the lost cluster: without that, a rebuilt cluster refuses the
 
 For each partition of each geo topic that the lost cluster held:
 
-- **The published messages**, from the long-term segments that the partition's manifest
-  lists, up to its floor F.
+- **The published messages**, from the partition's long-term segments, up to the floor F. Those
+  are the segments that its manifest lists, and the ones that the lost cluster stored after that
+  manifest and that follow it without a gap. The recovery takes such a segment only when the
+  bucket holds its `.log` and its `.index`, its metadata and size match its key, the store keeps a
+  checksum of it, and it is newer than the lost cluster's claim of the bucket.
 - **The proven messages.** Each fresh object of the self-describing format carries proof
   rows, which bind the batches that committed to their offsets and timestamps. The batches
   that proofs name from F on without a gap come back at exactly those offsets and
@@ -1883,8 +2061,9 @@ For each partition of each geo topic that the lost cluster held:
 For a partition of a `geo_tiered` topic the same holds, but only the batches that the topic
 wrote in the `geo` mode have fresh objects and proofs. What it committed in the `geo_tiered`
 mode past the last long-term rewrite lived only on the lost disks, and nothing in the bucket
-says how much of it there was. The recovery takes the long-term segments and any proven batches
-that follow them without a gap, and gives the next message the offset after the cutover.
+says how much of it there was. The recovery takes the long-term segments, also those that no
+manifest lists yet, and any proven batches that follow them without a gap, and gives the next
+message the offset after the cutover.
 
 The recovery flags such a partition with `unuploaded_tail_lost` in its report, and logs a
 warning that names the partition. That is every partition of a topic whose object names
@@ -1898,6 +2077,18 @@ One case can be under-reported. Right after a switch to `geo_tiered`, the leader
 before it has stored the manifest that says so, and the topic object in the bucket names the
 new mode only after the next pass of the metadata leader. A loss of every disk in that window
 can leave a partition with sends past its last rewrite and no flag.
+
+The recovery deletes no long-term segment itself, and the report lists each one above the
+manifest's floor that it did not take, and why. How long one stays depends on where its key sits.
+One that the rebuilt cluster's new segments pass with other bounds is dead at once, since the log
+never lists its key again. One whose key a rewrite of the rebuilt cluster registered, because a
+segment it planned would end there, stays until that registration expires, about an hour after the
+rewrite made it, and is dead from then on.
+In both cases the delete follows about an hour after it is dead, with no merge or trim, and the
+segment can be the only copy of what it holds, so copy what you need before. The recovery never
+writes over them: when its next segment would get the key of one, it ends that segment at another
+batch. A partition whose only batch above the floor makes that key rewrites nothing until the next
+batch commits.
 
 The proven messages come back exactly once. The adopted ones are at least once: one can be
 a send that the lost cluster refused and the producer sent again, and a committed batch can
@@ -1926,21 +2117,45 @@ For each partition of each `geo_link` topic that the lost cluster held:
   it takes the first in `[[geo.peers]]`. A shadow serves the origin's own batches, so the tail
   comes back byte for byte, at the origin's offsets and with its timestamps and producers. A
   peer that answers without a shadow, or with one that ends at the segments' end, holds
-  nothing more. The recovery takes the whole tail, whatever its size: it stores it in the
-  bucket next to the plan in pages of 16 MiB, one partition after the other, so it holds one
-  page in memory at a time, and each replica installs it page by page too. A tail that the
+  nothing more, except after a walk that stopped before a segment the bucket still lists. A
+  peer that also reads the bucket can then still take that segment and the ones after it into
+  its shadow, past the segments' end, until the rebuilt cluster claims the bucket. In that one
+  case the recovery takes a shadow that ends at the segments' end as no answer and waits
+  instead of finishing: it gives up finishing for never diverging from that shadow. It goes
+  on once the shadow passes the segments' end, and waits for good when the peer cannot take
+  that segment either, so set `recover_accept_link_loss = true` then. The recovery takes the
+  whole tail, whatever its size: it stores it in the bucket next to the plan in pages of
+  16 MiB, one partition after the other, so it holds one page in memory at a time, and each
+  replica installs it page by page too. A tail that the
   peer gives only in part stops the recovery, which asks again at the next check.
 - **Until every peer answers**, the recovery waits. A peer that cannot be reached, or whose
   shadow partition cannot serve the read yet, may hold the longest tail, and a partition that
   restarts below what a shadow holds writes other messages at offsets that shadow already
-  took. The same holds for a shadow that starts above the segments' end and goes on past the
-  longest tail. The recovery restores nothing, logs which peers it asked and why each one is
-  not settled, and tries again at the next check, so the topics refuse sends meanwhile. With
-  `recover_accept_link_loss = true` it goes on without those peers: it takes the longest tail
-  of the peers that answered, or none, and every message past it is lost. The report and the
-  log name each peer it went on without. A peer's linked shadow that holds some of the lost
+  took. The same holds for a shadow whose copy breaks, so that it gives no tail, and that goes
+  on past the longest tail: one that starts above the segments' end, one with a hole further
+  on, which the pull finds only as it reaches it, or one with a batch that fails its
+  checksums or that the peer refuses to read for good. The recovery restores nothing, logs
+  which peers it asked and why each one is not settled, and tries again at the next check, so
+  the topics refuse sends meanwhile. A break that
+  a pull found holds for 5 minutes: the checks in that time take the copy as broken without
+  pulling it again, unless the peer's shadow partition is another incarnation or ends at or
+  below the break. The first check after that pulls the copy again, which may be whole by then,
+  as when another replica of the peer serves it. With `recover_accept_link_loss = true` it goes
+  on without those peers: it takes the longest tail of the peers that answered whole, or none,
+  and every message past it is lost. A shadow whose
+  copy breaks gives none of what it holds, not even the part below the break, so the loss
+  runs from the cutover to the end that the shadow holds. The report and the log name each
+  peer it went on without. A peer's linked shadow that holds some of the lost
   messages reports `origin_lost_tail` until the rebuilt partition passes its end, see
   [How the link pulls](#how-the-link-pulls).
+
+Every linked peer must run 0.10.1-edge.16 or later for the recovery to keep the tail. An
+earlier build lets a primary that saw a newer view go on serving reads until it steps down, and
+where its log holds nothing at the start of the recovery's read, it leaves the partition out of
+its reply instead of refusing as not primary. The recovery takes that as a shadow that ends at
+the segments' end, so it can restart the partition there and lose the tail messages that the
+peer's current primary holds, even with `recover_accept_link_loss = false`. Upgrade every peer
+before you recover an origin.
 
 Every replica installs the same segments and tail, so the partition starts from one state on
 each. The segments stay in the bucket and are served from there. The tail is written to the
@@ -1950,19 +2165,43 @@ A restored topic takes its partitions, compression, retention, its own `tombston
 only one of its durations that the object records, and its `read_cache_size` and `read_ahead`
 from its topic object. It keeps its mode, `geo`, `geo_tiered` or `geo_link`, and is `persisted`
 as every geo topic is, although its topic object records no durability. Its segment size is the
-node's.
+node's. A `geo_link` topic that did not tier left nothing in the bucket, so the recovery does not
+restore it. Neither does it restore one that turned `tiered_storage` on shortly before the disks
+were lost, when the bucket did not hold its topic object yet. The peers that pulled such a topic
+keep their shadow topics and warn about each. The link moves no messages and no positions for such
+a shadow topic, and local reads go on. It is removed as after a delete once the rebuilt cluster
+gives its topic id to a new topic of any kind, or once the bucket holds a tombstone of the topic,
+so copy what it holds before you create topics there. When you delete a restored topic on the
+rebuilt cluster before a peer listed it there, that peer keeps its shadow topic the same way.
 
-Nothing else comes back from the bucket: consumer offsets, consumer groups, users and
-permissions, normal topics, and the idempotent producer state of the published messages are
-not in it. The producers of proven and adopted batches are restored, so their retries are
-still recognized. The rebuilt cluster takes the positions of the geo topics' consumer groups
-from its peers, as a returning cluster does: create the groups again with their names, and each
-one starts from the position its peers hold.
+The positions of the consumers of `geo` and `geo_tiered` topics come back with their partitions:
+those that the lost cluster's nodes stored in the bucket. When the merged objects across nodes
+exceed 4,096 holders of one kind on a partition, recovery retains 4,096 by dropping ended entries
+(tombstones and deleted offsets) first and then the lowest live positions, so live consumers above
+them can be dropped if more than 4,096 live holders exist. A consumer can have read further than
+the messages that came back, and the rebuilt cluster gives those offsets to new messages. Let
+`next` be the first offset the rebuilt cluster will assign to new sends (`Q + 1`, where `Q` is
+`cutover_through`, the last offset taken, or `0` when no messages were taken). A native consumer
+or group at or past `next` moves back to `Q` (or unset when `next` is `0`), one reset higher,
+while a Kafka external group (which stores the next offset to read) keeps `next` itself and moves
+anything above `next` back to `next`, one reset higher. The peers that took the old position take
+this one. The consumer reads every message sent since the recovery. In a peer it can read some of
+them twice, those it consumed there before the peer took the move. `positions_moved_back` in the
+report counts only the retained entries moved back. An object of positions that does not decode is
+left out, with a warning. The positions of `geo_link` topics are not in the bucket, so they come
+from the peers alone, and none moves back.
+
+Nothing else comes back from the bucket: consumer groups, users and permissions, normal topics
+with their consumer offsets, and the idempotent producer state of the published messages are not
+in it. The producers of proven and adopted batches are restored, so their retries are still
+recognized. The rebuilt cluster also takes the higher positions that its peers hold, as a returning
+cluster does: create the groups again with their names, and each one starts from its position.
 
 ### Procedure
 
 1. Stop the lost cluster for good, and revoke its credentials to the bucket. Nothing stops a
-   node of it that still runs from writing.
+   node of it that still runs from writing, except that it never replaces a manifest that the
+   rebuilt cluster stored: it logs the `cluster_uid` that owns the bucket and stores nothing.
 2. Read the lost cluster's `cluster_uid`, the second line of `<prefix>/meta/identity`.
 3. Start the rebuilt cluster on empty disks, with the same `[tiered_storage]` section and the
    same `[geo] origin` as the lost one on every node, and on replica 0 also:
@@ -2025,10 +2264,10 @@ Before it claims the bucket, under `<prefix>/meta/recovered/<cluster_uid>/`, whe
 `<cluster_uid>` is the rebuilt cluster's own, so that two clusters that recover the same lost
 one never write the same object:
 
-| Object                                            | Content                                                                                                                                                                                                                                                    |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its manifest and the batches taken above it, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex.  |
-| `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex. |
+| Object                                            | Content                                                                                                                                                                                                                                                               |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<stream>-<topic>-<partition>-<created_revision>` | The plan of one partition: its long-term segments and the batches taken above them, or for a `geo_link` partition the segments taken and the tail. Every replica installs it into its empty partition, so the replicas start from the same state. Its ids are in hex. |
+| `<attempt>.tail-<page>`                           | One page of the tail of a `geo_link` partition, up to 16 MiB of whole batches, which its plan lists. Each attempt of the recovery writes pages under an id of its own, which its plan names, and deletes the pages of a plan it replaces. Both are in hex.            |
 
 Then under `<prefix>/meta/recovery/<cluster_uid>/`, where `<cluster_uid>` is the lost
 cluster's:
@@ -2038,21 +2277,15 @@ cluster's:
 | `record`      | The retirement of the lost cluster: the rebuilt cluster's `cluster_uid` and, per partition, where F, P and Q end. Written once, never changed.       |
 | `report.json` | What each partition took and dropped, for operators.                                                                                                 |
 
-Then it replaces `<prefix>/meta/identity` with the rebuilt cluster's own. A node of the lost
-cluster that comes back finds another cluster there at its next check, within a minute, and
-stops writing. A peer that follows the lost cluster's fresh objects takes its batches only
-below each partition's cutover in the record: from there on the partition's log is the
-rebuilt cluster's. A peer whose shadow streams came from the lost cluster follows the record
-from it to the rebuilt cluster, and reads the bucket as that cluster's. It reads no record of a
-bucket whose identity object names a cluster that its shadow streams came from. When the lost
-cluster is the only one that the peer's metadata records of the origin, those shadow streams
-also follow the rebuilt cluster's topic objects: a tombstone detaches its topic, and a new topic
-of a shadowed stream gets a shadow topic. A stream that has no shadow stream gets none, and the
-peer logs it.
+The rebuilt cluster replaces `<prefix>/meta/identity` with its own identity. A node of the lost cluster that comes back finds the new identity at its next check, within a minute, and stops writes. The rebuilt cluster recovers the lost cluster's fresh batches only up to the cutover of each partition in the record, and peers read only published segments. The rebuilt cluster owns the log from that point.
+
+A peer follows the recovery record from the lost cluster to its successor. It skips this lookup if the bucket identity already matches the cluster that its shadow streams follow. If the lost cluster was the only one in the peer's metadata for this origin, its shadow streams also follow the successor's topic objects. A confirmed tombstone detaches its topic. A new topic of a shadowed stream gets a shadow topic. A stream without a shadow stream gets none, and the peer logs it.
 
 A peer that pulls the `geo_link` topics over the link learns of the rebuilt cluster from the
 link itself. The rebuilt cluster answers the link's identity check with its own `cluster_uid`
-and the clusters it recovered, which its metadata records on each restored topic. A cluster
+and, once the recovery is done, the clusters it recovered and the revision that the recovery ended
+at. A topic above that revision is a new one, also when it has the id and the revision of a topic
+that the recovery could not restore. A cluster
 restored from a copy of the bucket, such as a recovery drill that the link can reach, answers
 the same way, so that answer alone proves nothing. A link that expects one of those clusters
 takes the rebuilt one as its successor only with a proof:
@@ -2080,16 +2313,19 @@ cluster it recovered, not that cluster's predecessors.
 
 The report lists, per partition:
 
-| Field                               | Meaning                                                         |
-| ----------------------------------- | --------------------------------------------------------------- |
-| `floor`                             | F, the last published offset. `null` without one.               |
-| `proven_through`                    | P, the last offset that proofs name without a gap from F.       |
-| `cutover_through`                   | Q, the last offset taken. The next send takes the one after it. |
-| `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                      |
-| `conflict_at`                       | The first offset two different proofs bind, when there is one.  |
-| `dropped`                           | Each batch left out, with its object, its offsets and why.      |
-| `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.       |
-| `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.         |
+| Field                               | Meaning                                                                             |
+| ----------------------------------- | ----------------------------------------------------------------------------------- |
+| `floor`                             | F, the last published offset. `null` without one.                                   |
+| `proven_through`                    | P, the last offset that proofs name without a gap from F.                           |
+| `cutover_through`                   | Q, the last offset taken. The next send takes the one after it.                     |
+| `proven_batches`, `adopted_batches` | Batches taken from proofs and from claims.                                          |
+| `conflict_at`                       | The first offset two different proofs bind, when there is one.                      |
+| `dropped`                           | Each batch left out, with its object, its offsets and why.                          |
+| `segments_taken_back`               | Long-term segments taken that the manifest does not list.                           |
+| `segments_left`                     | Each long-term segment above the manifest's floor that was not.                     |
+| `positions_moved_back`              | Iggy offsets past Q moved back to Q and Kafka offsets past Q + 1 moved to Q + 1.    |
+| `geo_mode`                          | `geo` or `geo_tiered`, as the topic object last named it.                           |
+| `unuploaded_tail_lost`              | The lost disks may have held messages past the cutover.                             |
 
 `linked_partitions` lists, per partition of a `geo_link` topic:
 
@@ -2111,6 +2347,18 @@ proof names it past a gap), `invalid_proof` (its proof does not match the batch)
 `invalid_producer`. `skipped_objects` lists the fresh objects not read, such as
 `not_self_describing` ones.
 
+The reasons a long-term segment is left: `incomplete` (the bucket lacks its `.log` or a whole
+`.index`), `past_gap` (an offset before it is not taken), `overlaps` (it starts at or below the
+last offset of the segments taken), `earlier_cluster` (it is no newer than the lost cluster's claim
+of the bucket), `metadata` (its key or size contradicts its metadata), `no_checksum`, `gone`
+(deleted while the recovery ran), and `log_full` (the partition holds as many segments as it can).
+
+An `earlier_cluster` segment is not proof that a cluster before the lost one wrote it. Restoring or
+copying the store identity object moves the claim forward, as the orphan sweep in
+[Tiered storage](../README.md#tiered-storage) notes, so the lost cluster's own segments can carry
+this reason, including the only copy of committed messages. Check such a segment before you discard
+it.
+
 ## Cost
 
 A geo topic is designed so that cross-datacenter traffic is paid only for what consumers in one
@@ -2122,9 +2370,9 @@ per peer:
   check does not pass, and a recovery record under the peer's root only when the object names a
   cluster that the shadow streams did not come from;
 - each manifest or positions pass that reads an object of the peer reads the identity object
-  before and after it: two more gets at most every `[geo] manifest_poll_interval` per shard for
-  each 16 changed manifests that it reads, and every `[geo] positions_poll_interval` per node
-  while the peer's positions change;
+  before and after it: two more gets per group of up to 16 changed manifests per shard on both
+  regular `[geo] manifest_poll_interval` passes and early refresh passes, and every
+  `[geo] positions_poll_interval` per node while the peer's positions change;
 - the metadata primary lists the peer's topic objects every 5 seconds, reads each new object,
   and reads each known object again every 30 seconds;
 - every `[geo] positions_poll_interval`, shard 0 of each node that leads a partition of a geo or
@@ -2140,10 +2388,7 @@ per peer:
   answer that did not change since the last one is 9 bytes;
 - gets for the segments and indexes that polls of the shadow topics read.
 
-Only the last item grows with what consumers read. The others stand, whether or not anyone reads
-the shadow topics, and none of them grows with the messages the peer writes: a node reads none
-of the peer's fresh objects, and a busy peer partition costs at most one manifest read per
-listing.
+Polls read segments and indexes. When an origin object is missing, a poll can also trigger one early manifest listing for that peer stream before the next interval or backoff expires. Requests that arrive while a pass runs share the next refresh. The node never reads the peer's fresh objects.
 
 In a test where the peer stored about a hundred fresh objects a second for 30 s and no consumer
 read the shadow topic, the node sent the peer's bucket six listings of the manifests and three
@@ -2170,11 +2415,19 @@ Requests to a cluster's own bucket:
 - listings of the replica's fresh objects every minute, and the deletes of fresh and long-term
   objects.
 
-Storage: a message stays in its fresh object until at least 10 minutes after every message of
-that object is published, and in a long-term segment until retention removes it. Each replica
-keeps 320 bytes per batch on its disk. On GCS, a bucket with soft delete on keeps each deleted
-fresh object billable for its retention, 7 days by default, so turn soft delete off on the bucket
-to avoid it.
+A fresh object can outlive the 10-minute local grace period. A move can leave batches or proofs
+on the former writer. The new primary records its first committed offset frontier for the view
+in the manifest's object metadata (`prior_end`). For each moved partition row, a row that holds
+batches waits until the current configuration's manifest covers `prior_end`, while a row that
+holds only proofs waits until the manifest covers each proof's end offset and does not require
+full frontier coverage. Once every moved row passes, the former writer waits another 10 minutes
+for outstanding polls. If it cannot verify coverage, it keeps the object. This also applies
+after a switch to `geo_tiered`.
+
+Retention controls the lifetime of the long-term segment. Each replica keeps 320 bytes per
+batch on disk. On GCS, a bucket with soft delete on keeps each deleted fresh object billable
+for its retention period, seven days by default, so turn soft delete off on the bucket to avoid
+it.
 
 ## Metrics
 
@@ -2183,32 +2436,34 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 ### Buckets and peers
 
-| Metric                                  | Meaning                                                                                                                                                                        |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `object_store_identity_verified`        | 1 while the node passes the store identity check of its own bucket.                                                                                                            |
-| `object_store_unreachable`              | 1 while its own bucket does not answer the check.                                                                                                                              |
-| `geo_peer_identity_verified`            | Per `origin`: 1 while the node reads the peer's bucket, whose identity object names a cluster that the shadow streams came from or a proven successor.                         |
-| `geo_peer_unreachable`                  | Per `origin`: 1 while the peer's bucket does not answer the check.                                                                                                             |
-| `geo_peer_retired`                      | Per `origin`: 1 once this cluster retired the origin. The node then sends its bucket only the reads of polls, and one identity read after a start.                             |
-| `geo_shadow_topics_stale`               | Per `origin`: stale shadow topics, counted on the metadata primary. A shadow topic adopted over a link is stale while the last listing of the link failed.                     |
-| `geo_link_state`                        | Per `origin` and `state`: 1 for the state of the link, 0 for the others. `not_configured`, `connecting`, `connected`, `unreachable`, `refused` or `wrong_cluster`.             |
-| `geo_link_identity_mismatches_total`    | Per `origin`: checks of the link that reached a cluster with another `[geo] origin` or another `cluster_uid`.                                                                  |
-| `geo_shadow_topics_unlinked`            | Per `origin`: shadow topics of `geo_link` topics adopted from the bucket of a peer that has no link, counted on the metadata primary.                                          |
-| `geo_peer_manifest_requests_total`      | Per `origin` and `request`, `list` or `get`: requests for the peer's manifests.                                                                                                |
-| `geo_peer_manifest_failures_total`      | The same requests that failed, and the manifest reads of a pass that found another claim on the bucket.                                                                        |
-| `geo_peer_manifests_refused_total`      | Per `origin`: manifests that this cluster refused.                                                                                                                             |
-| `geo_peer_manifest_commands_total`      | Per `origin`: commands that committed a manifest to a shadow partition.                                                                                                        |
-| `geo_peer_manifest_listed_seconds`      | Per `origin`: Unix time of the last listing that succeeded, on shard 0.                                                                                                        |
-| `geo_shadow_partitions_behind`          | Per `origin`: shadow partitions whose committed manifest is behind the listed one.                                                                                             |
-| `geo_shadow_manifest_lag_seconds`       | Per `origin`: the longest time one of them has been behind.                                                                                                                    |
-| `geo_peer_position_requests_total`      | Per `origin` and `request`, `list` or `get` in the bucket, or `link` for one node over the link: requests for the peer's consumer group positions.                             |
-| `geo_peer_position_failures_total`      | The same requests that failed.                                                                                                                                                 |
-| `geo_peer_positions_adopted_total`      | Per `origin`: positions of the peer that the partitions here proposed to take.                                                                                                 |
-| `geo_positions_stored_total`            | Objects of consumer group positions that the node stored in its bucket.                                                                                                        |
-| `geo_positions_store_failures_total`    | The ones the bucket refused.                                                                                                                                                   |
-| `geo_positions_commits_confirmed_total` | Offset stores of consumer groups on geo and shadow topics answered once the bucket held their positions.                                                                       |
-| `geo_positions_commits_uncertain_total` | The ones answered with `TransientNotCommitted` (57) instead: their positions were not stored within 10 s, or their partition stopped being led here. The SDKs send them again. |
-| `geo_positions_resume_waiting`          | 1 while group polls on the shard wait for the peers' positions after the node started.                                                                                         |
+| Metric                                      | Meaning                                                                                                                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `object_store_identity_verified`            | 1 while the node passes the store identity check of its own bucket.                                                                                                            |
+| `object_store_unreachable`                  | 1 while its own bucket does not answer the check.                                                                                                                              |
+| `geo_peer_identity_verified`                | Per `origin`: 1 while the node reads the peer's bucket, whose identity object names a cluster that the shadow streams came from or a proven successor.                         |
+| `geo_peer_unreachable`                      | Per `origin`: 1 while the peer's bucket does not answer the check.                                                                                                             |
+| `geo_peer_retired`                          | Per `origin`: 1 once this cluster retired the origin. The node then sends its bucket only the reads of polls, and one identity read after a start.                             |
+| `geo_shadow_topics_stale`                   | Per `origin`: stale shadow topics, counted on the metadata primary. A shadow topic adopted over a link is stale while the last listing of the link failed.                     |
+| `geo_link_state`                            | Per `origin` and `state`: 1 for the state of the link, 0 for the others. `not_configured`, `connecting`, `connected`, `unreachable`, `refused` or `wrong_cluster`.             |
+| `geo_link_identity_mismatches_total`        | Per `origin`: checks of the link that reached a cluster with another `[geo] origin` or another `cluster_uid`.                                                                  |
+| `geo_shadow_topics_unlinked`                | Per `origin`: shadow topics of `geo_link` topics adopted from the bucket of a peer that has no link, counted on the metadata primary.                                          |
+| `geo_peer_manifest_requests_total`          | Per `origin` and `request`, `list` or `get`: requests for the peer's manifests.                                                                                                |
+| `geo_peer_manifest_failures_total`          | The same requests that failed, and the manifest reads of a pass that found another claim on the bucket.                                                                        |
+| `geo_peer_manifests_refused_total`          | Per `origin`: manifests that this cluster refused.                                                                                                                             |
+| `geo_peer_manifest_commands_total`          | Per `origin`: commands that committed a manifest to a shadow partition.                                                                                                        |
+| `geo_peer_manifest_listed_seconds`          | Per `origin`: Unix time of the last listing that succeeded, on shard 0.                                                                                                        |
+| `geo_shadow_partitions_behind`              | Per `origin`: shadow partitions whose committed manifest is behind the listed one.                                                                                             |
+| `geo_shadow_manifest_lag_seconds`           | Per `origin`: the longest time one of them has been behind.                                                                                                                    |
+| `geo_peer_position_requests_total`          | Per `origin` and `request`, `list` or `get` in the bucket, or `link` for one node over the link: requests for the peer's consumer group positions.                             |
+| `geo_peer_position_failures_total`          | The same requests that failed.                                                                                                                                                 |
+| `geo_peer_positions_adopted_total`          | Per `origin`: positions of the peer that the partitions here proposed to take.                                                                                                 |
+| `geo_positions_stored_total`                | Objects of consumer group positions that the node stored in its bucket.                                                                                                        |
+| `geo_positions_store_failures_total`        | The ones the bucket refused.                                                                                                                                                   |
+| `geo_positions_commits_confirmed_total`     | Explicit offset stores that received a successful reply, normally after upload or without an upload if the group disappeared or the shadow detached.                           |
+| `geo_positions_commits_uncertain_total`     | Held offset stores answered with `TransientNotCommitted` (57) after timing out or losing leadership.                                                                           |
+| `geo_positions_commits_refused_total`       | Stores refused with `TooManyConsumerOffsets` (3024) for lack of room in the geo table, including reservation failures before a reply is held.                                  |
+| `geo_positions_crowded_wait_timeouts_total` | Times a crowded partition reached `positions_resume_timeout` and proceeded with unknown holders despite missing peer views.                                                    |
+| `geo_positions_resume_waiting`              | 1 while group polls on the shard wait for the peers' positions after the node started.                                                                                         |
 
 ### Write path
 
@@ -2234,17 +2489,18 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 
 The first shard of each node sweeps the fresh objects that this replica wrote.
 
-| Metric                            | Kind    | Meaning                                                                                      |
-| --------------------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                    |
-| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                 |
-| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                      |
-| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                               |
-| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                        |
-| `fresh_objects_proving`           | gauge   | Objects past their 10 minutes kept for proof rows of batches not in long-term segments yet.  |
-| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low. |
-| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                          |
-| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.         |
+| Metric                            | Kind    | Meaning                                                                                         |
+| --------------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `fresh_objects`                   | gauge   | Fresh objects of this replica that the last sweep listed.                                       |
+| `fresh_object_bytes`              | gauge   | Their bytes.                                                                                    |
+| `fresh_object_oldest_age_seconds` | gauge   | Age of the oldest one. It grows when publication stops.                                         |
+| `fresh_objects_unnamed`           | gauge   | Objects that no record names, which wait out their 10 minutes.                                  |
+| `fresh_objects_due`               | gauge   | Objects past their 10 minutes that the last sweep left in the bucket.                           |
+| `fresh_objects_proving`           | gauge   | Objects kept for proofs, remote coverage, grace after a move or a failed read.                  |
+| `fresh_objects_unreadable`        | gauge   | Objects kept across sweeps because their index could not be read while remote partitions exist. |
+| `fresh_listings_truncated`        | gauge   | Listings of the last sweep that stopped at their share of keys. `fresh_objects` is then low.    |
+| `fresh_objects_deleted`           | counter | Fresh objects this replica deleted.                                                             |
+| `fresh_sweeps_held`               | gauge   | 1 while the last sweep deleted nothing because a shard could not tell what it reads.            |
 
 A sweep deletes nothing while a placing partition of this node is rebuilt or waits for a state
 transfer, since the rebuilt copy still reads those objects. `fresh_sweeps_held` is then 1, and
@@ -2280,9 +2536,12 @@ These cover the shadow partitions whose primary is on the shard, of the peers wi
 | Metric                                     | Kind    | Meaning                                                                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `geo_peer_copied_segments_total`           | counter | Per `origin`: segments copied into this cluster's bucket.                                                                                                                                                                                                                                                                                                                  |
-| `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects.                                                                                                                                                                                                                                                                                                                  |
+| `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects that came from the peer's bucket. A `.log` built inside this cluster's bucket does not count, see [Merged segments](#merged-segments).                                                                                                                                                                            |
+| `geo_peer_composed_segments_total`         | counter | Per `origin`: merged segments whose `.log` the store built from the copies of their sources, see [Merged segments](#merged-segments).                                                                                                                                                                                                                                      |
+| `geo_peer_composed_bytes_total`            | counter | Per `origin`: bytes of those `.log` objects.                                                                                                                                                                                                                                                                                                                               |
+| `geo_peer_compose_fallbacks_total`         | counter | Per `origin` and `reason`: merged segments whose `.log` came from the peer's bucket although the copy held sources of it. `reason` is `sources` (the copy lacks a source), `check` (the sources or the built object differ in size or CRC32C) or `unsupported` (the store cannot build it, `fs` included, or refused to).                                                  |
 | `geo_peer_copy_failures_total`             | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                                                                                                                                                                                                                                                                                                       |
-| `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                    |
+| `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments not copied within 30 s, served from the peer's bucket. While the node does not pass its store identity check, each segment that the copy lacks counts at once.                                                                                                                                                                                      |
 | `geo_peer_copy_deleted_objects_total`      | counter | Per `origin`: objects of the copy deleted after they left it.                                                                                                                                                                                                                                                                                                              |
 | `geo_peer_server_side_copies_total`        | counter | Per `origin`: objects that the store copied inside itself, see [Copies inside the store](#copies-inside-the-store).                                                                                                                                                                                                                                                        |
 | `geo_peer_server_side_copied_bytes_total`  | counter | Per `origin`: bytes of those objects.                                                                                                                                                                                                                                                                                                                                      |
@@ -2307,7 +2566,7 @@ Each shard exports these for the linked shadow partitions it pulls, with the lab
 | `geo_link_skipped_offsets_total` | counter | Offsets that the shadow partition skipped, because the origin removed them before the link pulled them.                                                                     |
 | `geo_link_pull_state`            | gauge   | 1 for the state of the pull, 0 for the others: `pulling`, `catching_up`, `waiting_for_link`, `origin_lost_tail` or `fenced`. See [How the link pulls](#how-the-link-pulls). |
 
-A partition's series go when this node stops leading its log, except a `fenced` state, which stays.
+A partition's series go when this node stops leading its log.
 
 ### Link holds
 
@@ -2339,8 +2598,8 @@ Alert on these first:
 - `geo_shadow_topics_unlinked` above 0: a peer has `geo_link` topics and no link to pull them.
 - `geo_link_pull_state` other than `pulling` or `catching_up`, or
   `geo_link_time_lag_milliseconds` that keeps growing: a linked shadow topic falls behind its
-  origin, and the origin holds more of its bucket for it. `origin_lost_tail` and `fenced` need an
-  operator.
+  origin, and the origin holds more of its bucket for it. `origin_lost_tail` needs an operator,
+  and so does a `fenced` state that lasts.
 - `geo_link_skipped_offsets_total` that grows: a linked shadow topic lost messages that its
   origin removed before the link pulled them.
 - `geo_link_hold_bytes` that keeps growing on the origin: a peer does not pull, and the origin's
@@ -2365,10 +2624,11 @@ Alert on these first:
 | `[tiered_storage] fresh_pending_bytes`           | `32 MiB`    | The most bytes of messages one shard holds for sends to geo topics that have not reached their partitions: in the open window, in fresh objects that upload or wait for a slot, and in stored objects whose partition has no room yet. A send past it is answered with 58 and sent again by the client. A send larger than it still gets in while nothing waits on the shard. At least `4 MiB`, one fresh object.                         |
 | `[tiered_storage] fresh_partition_pending_bytes` | `8 MiB`     | The most of `fresh_pending_bytes` that the waiting sends of one partition hold. A send past it is answered with 58 the same way. A send larger than it still gets in while nothing of its partition waits. At least `4 MiB`, and at most `fresh_pending_bytes`.                                                                                                                                                                           |
 | `[tiered_storage.jobs] fresh_uploads`            | `16`        | Uploads of fresh objects that run at once on one shard. They have slots of their own and never wait behind segment uploads. A shard keeps to `fresh_upload_interval` only while the slots cover the time of a put: 16 slots cover puts of up to 160 ms at the default 10 ms. What the uploads hold counts in `fresh_pending_bytes`, so more slots take no more memory.                                                                    |
-| `[geo] positions_publish_interval`               | `1 s`       | How often a node stores the consumer group positions of the partitions it leads in its bucket, when they changed. A group that commits on read and fails over reads again at most this long, plus the poll interval of the other datacenter. A geo topic can set its own.                                                                                                                                                                 |
+| `[tiered_storage.jobs] peer_copies`              | `8`         | Jobs of `keep_copy` copies that run at once in each tier service of a shard: in the service of this cluster's store, the copies and merged segment builds inside it, and in the service of a peer's store, the objects that stream through the node. It caps jobs, not requests, and the small reads and the manifest writes have slots of their own. Raise it while `geo_peer_copy_behind_segments` stays above zero. At least 1.        |
+| `[geo] positions_publish_interval`               | `1 s`       | How often a node stores the consumer group positions of led partitions in its bucket when changed. A group that commits on read and fails over replays at most this plus the peer's poll interval unless a full source or destination 4,096-entry table blocked publication or adoption. A geo topic can set its own.                                                                                                                     |
 | `[geo] consumer_offset_upload_interval`          | `50 ms`     | The shortest time between two puts of a log's positions for the offsets that groups store themselves, whose answers wait for the put. A store that finds no put running and the interval passed is stored at once. A longer interval makes fewer puts under steady stores, and answers them later. `disabled` answers them at the local commit and leaves them to `positions_publish_interval`. Up to `1 s`. A geo topic can set its own. |
 | `[geo] positions_poll_interval`                  | `1 s`       | How often a node lists the positions that each peer stores, and asks each linked peer for the positions of `geo_link` topics, and takes those that win. A shorter interval reads the peer's bucket or link more often. The node reads at most once a pass of its partition reconciler, `[sharding] reconcile_periodic_interval`.                                                                                                          |
-| `[geo] positions_resume_timeout`                 | `10 s`      | How long, after a node starts, the group polls of geo and shadow topics wait for the positions of every peer that did not retire. A peer that does not answer delays them this long. A geo topic can set its own.                                                                                                                                                                                                                         |
+| `[geo] positions_resume_timeout`                 | `10 s`      | Bounds the startup wait for peer positions on polls and offset reads. It also bounds how long a crowded partition waits for missing peer views before accepting unknown holders. A geo topic can override it. Updates apply at the next start for the startup wait and the next pass for the crowded wait.                                                                                                                                |
 | `[geo] manifest_poll_interval`                   | `5 s`       | How often shard 0 of each node lists the manifests of each peer stream for which the node leads a shadow partition. A shorter interval brings published messages to shadow topics sooner, and lists the peer's bucket more often. It is also how often, at most, a linked shadow partition that is behind reads the manifest of its origin's partition, see [Catch up from the origin's bucket](#catch-up-from-the-origins-bucket).       |
 | `[geo] long_term_rewrite_max_interval`           | `10 s`      | The longest wait between two rewrites of a geo partition into long-term segments, which a partition with little load waits. Its shadow topics are about this plus `manifest_poll_interval` behind. A lower value publishes sooner, and leaves more and smaller segments on quiet partitions: more merges and manifest stores, still at most one a second. At least `1 s`, which rewrites every second. A geo topic can set its own.       |
 | `[geo] link_read_wait`                           | `5 s`       | How long the origin holds a read of the link that finds no new message. A read returns as soon as a message is there, so this does not delay messages. A longer wait sends fewer reads to an idle origin. The origin shortens it to its `[sharding] deferred_poll_max_wait`. At most `10 min`.                                                                                                                                            |
@@ -2381,8 +2641,8 @@ Alert on these first:
 | `[geo] link_hold_max_size`                       | `unlimited` | On the origin: how many bytes more than its share of `max_topic_size` each partition of a `geo_link` topic keeps for the peers. No effect on a topic without a `max_topic_size`.                                                                                                                                                                                                                                                          |
 | `[geo] recover_cluster_uid`                      | empty       | On replica 0: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                         |
 | `[geo] recover_unproven`                         | `true`      | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
-| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered, and loses what the others hold past it.                                                                                                                       |
-| `[geo] tombstone_grace`                          | `24 h`      | How long a deleted geo topic keeps its tombstone and its objects in this cluster's bucket, and how long this cluster keeps a detached shadow topic. Make it longer than any peer outage. A geo topic can set its own.                                                                                                                                                                                                                     |
+| `[geo] recover_accept_link_loss`                 | `false`     | Whether that recovery goes on with a `geo_link` partition while a linked peer gives no answer, or holds offsets the recovery cannot take, as a shadow whose copy breaks. `false` waits for every peer and keeps the topics unwritable meanwhile. `true` takes the longest tail of the peers that answered whole, and loses what the others hold past it.                                                                                  |
+| `[geo] tombstone_grace`                          | `24 h`      | How long this cluster keeps a deleted topic's objects and tombstone. A topic can override this value at the origin. A peer uses its own grace for detached shadows and can remove a store-backed shadow sooner after two minutes of confirmed absence.                                                                                                                                                                                    |
 | `[[geo.peers]] keep_copy`                        | `false`     | Whether this cluster keeps a copy of the segments that this peer publishes in its own bucket, and serves the peer's shadow topics from it while the peer's region is down. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                                                                                           |
 | `[[geo.peers]] keep_copy_topics`                 | empty       | The topics of this peer that the copy holds, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the peer gives them. Empty copies every topic. The others are read from the peer's bucket as without `keep_copy`. Needs `keep_copy`. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                           |
 
@@ -2399,11 +2659,11 @@ producers on 64 partitions, 17 % of sends were refused once at the defaults.
 
 The other `[tiered_storage]` keys apply to geo topics as they do to tiered topics: the timeouts
 and retries of store calls, and the job caps of `[tiered_storage.jobs]`. Each shard runs one tier
-service per peer with the same caps, so a slow peer takes no slot from the cluster's own bucket.
+service per peer with the same caps, so the reads of a slow peer take no slot of the cluster's own
+bucket. A copy of `keep_copy` that streams through the node takes one of `jobs.uploads` too, see
+[How fast the copy keeps up](#how-fast-the-copy-keeps-up).
 
-These values are fixed in this version: 4 MiB per fresh object before it closes early, 3 attempts
-and 10 seconds per fresh object, 64 MiB per long-term segment, 10 minutes before an unnamed fresh
-object is deleted, and 1 hour before an unlisted long-term object is deleted.
+This version closes fresh objects early at 4 MiB and allows three attempts and 10 seconds per fresh object. Regular rewrites cap long-term segments at 64 MiB, while merges near the segment count limit can reach 1 GiB. The grace period for unnamed fresh objects is 10 minutes. A move can extend that period until the new primary confirms coverage and another 10 minutes pass. An unlisted long-term object stays for one hour.
 
 ## Limits of this version
 
@@ -2446,12 +2706,16 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   topic, so one stalled consumer holds the local copy. The partition's stats count only what is
   on local disk.
 - **A `geo_tiered` topic loses its unrewritten tail with its origin.** A recovery of an origin
-  that lost every disk restores what the long-term segments and the proofs hold, and reports the
-  rest as lost without counting it.
+  that lost every disk restores what the long-term segments in the bucket, listed in a manifest or
+  not, and the proofs hold, and reports the rest as lost without counting it.
+- **A `geo_link` topic without `tiered_storage` is not recovered.** A cluster that lost every disk
+  gets it back only by hand, from the shadow topic of a peer. The same holds for a topic whose
+  object the bucket did not hold yet.
 - **A `geo_link` recovery waits for every linked peer.** A
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) that holds a `geo_link` topic
   restores nothing until every peer answers over the link, or `recover_accept_link_loss` is set. It
   does not compare the shadow's incarnation with the bucket's.
+- **Upgrade all geo peer clusters to revision 28 in one maintenance window.** Revision 27 rejects a whole `IGGYPOS3` object or link page containing forgotten kinds 3 and 4. It publishes no forgotten records, which can block cleanup on revision 28 and cause 3024 for new holders. For rollback, restore every data directory and object-store root together. Revision 27 rejects version 3 snapshots, `IGGYRPL2`, `IGGYPOS3` and marked offset prepares. It treats versioned notes and adoptions as no-ops.
 - **Peers on older builds stop following this build's manifests.** This build writes manifests
   that 0.10.1-edge.2 and earlier builds cannot decode, so their shadows of this cluster's topics
   take no new segment until they are upgraded. Upgrade the clusters that hold shadows first, see
@@ -2472,22 +2736,14 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   shadow holds keeps them, and pulls again only above its own end.
 - **Pulls start with the link settings of the node.** Settings added to a peer take effect when
   the node restarts with them.
-- **Offset stores of `geo_link` topics do not wait for the peers.** They are answered at the
-  commit, so a datacenter that fails right after one can leave the other datacenters up to
-  `positions_publish_interval` plus their `positions_poll_interval` behind it.
+- **Offset stores of `geo_link` topics do not wait for peers.** After a local commit, a peer can lag by `positions_publish_interval` plus its `positions_poll_interval`. A full table can block publication or adoption for longer. Missing peer views can also delay a new holder on a crowded partition by up to `positions_resume_timeout`.
 - **A whole cluster that restarts serves no positions of `geo_link` topics until its first
   round.** Its nodes keep them in memory only and read them again from their partitions, at
   most `positions_publish_interval` after the start.
 - **Each cluster's geo topic is created there.** Adoption creates only shadow topics. Nothing
   checks that the geo topics of the same name in two clusters have the same partition count or
   options.
-- **A recreated topic waits for its old shadow.** When a geo topic is deleted and created again
-  with the same name, a peer adopts the new one only after it removes the old shadow topic, which
-  takes `tombstone_grace`.
-- **A `geo_link` topic with about 970,000 partitions or more is not adopted.** A peer reads a
-  topic's partitions in one `GetTopic` reply, and such a topic does not fit the reply limit. The
-  peer skips that topic, keeps a shadow it already has of it, and adopts the other topics of the
-  origin as usual.
+- **A recreated topic waits for its old shadow.** A peer can adopt the new topic of the same name once the old shadow expires or the store confirms its absence for two minutes.
 - **A cluster with geo topics needs an origin.** Without `[geo] origin`, a geo topic takes no
   messages.
 - **Up to 16 peers.** A cluster reads at most 16 peers.
@@ -2503,8 +2759,5 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   remove long-term segments. Only retention and a delete of the topic do.
 - **65,536 long-term segments per partition.** Merges keep the count down. A full log takes no new
   segment until merges or retention free room.
-- **Only the Rust and Java SDKs read a topic with its shadow topics as one consumer.** In the
-  other SDKs a consumer reads the topic and each shadow topic separately. Stream reads mark a
-  shadow stream with `shadow_origin`.
 - **No origin name for the topic in this cluster.** A client cannot read the origin of the
-  cluster it is connected to, so the Rust and Java consumers label those messages as local only.
+  cluster it is connected to, so a geo consumer labels those messages as local only.

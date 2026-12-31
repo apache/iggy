@@ -1748,7 +1748,8 @@ TEST_F(LowLevelE2E_Message, StoreConsumerPositionStoresTheOffsetOfTheCheckpoint)
     EXPECT_EQ(checkpoint->offset(), 4u);
     ASSERT_NO_THROW(client->store_consumer_position(make_numeric_identifier(stream.id), make_numeric_identifier(0),
                                                     "consumer", make_numeric_identifier(1), *checkpoint, error_info));
-    const auto stored = client->get_consumer_offset(make_numeric_identifier(stream.id), make_numeric_identifier(0), 0,
-                                                    "consumer", make_numeric_identifier(1), error_info);
+    const auto stored =
+        require_found(client->get_consumer_offset(make_numeric_identifier(stream.id), make_numeric_identifier(0), 0,
+                                                  "consumer", make_numeric_identifier(1), error_info));
     EXPECT_EQ(stored.stored_offset, 4u);
 }

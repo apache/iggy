@@ -46,7 +46,9 @@ use iggy_binary_protocol::GenericHeader;
 use message_bus::BusMessage;
 use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::wss::{bind, run};
-use message_bus::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
+use message_bus::transports::tls::{
+    client_config_builder, install_default_crypto_provider, self_signed_for_loopback,
+};
 use message_bus::transports::wss::WssTransportConn;
 use message_bus::transports::{ActorContext, TransportConn};
 use message_bus::{FusedShutdown, IggyMessageBus, MessageBusConfig, Shutdown, framing};
@@ -89,7 +91,8 @@ async fn wss_client_listener_accepts_and_round_trips() {
         roots.add(cert).expect("trust self-signed cert");
     }
     let client_cfg: Arc<rustls::ClientConfig> = Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(Arc::new(roots))
             .with_no_client_auth(),
     );
@@ -220,7 +223,8 @@ async fn stalled_rejected_and_interrupted_websocket_upgrades_release_delegated_c
         roots.add(cert.clone()).unwrap();
     }
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        client_config_builder()
+            .expect("client config builder")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));

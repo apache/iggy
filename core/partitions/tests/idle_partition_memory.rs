@@ -19,9 +19,7 @@
 //! allocations, because an RSS slope under mimalloc is too noisy to catch a
 //! regression of a few KB per partition.
 //!
-//! Every partition here uses in-memory storage. The server builds its
-//! partitions on file storage (`build_partition_fresh`), and these tests do
-//! not count the heap of that storage.
+//! File handles are excluded so the budget counts only the partition and its queues.
 
 #![expect(
     clippy::future_not_send,
@@ -56,15 +54,11 @@ const WRITTEN_PARTITIONS: usize = 16;
 const REPLICAS: u8 = 3;
 /// `[partition] prepare_queue_depth` as shipped.
 const PREPARE_QUEUE_DEPTH: usize = 32;
-/// Measured at 10676 B: the 6128 B `IggyPartition` box, its slot and index
-/// entry in the shard, and the heap. 208 B of it is the membership and
-/// recovery state of `VsrConsensus`: 112 B of fields and a 96 B incarnation
-/// registry for three voters, and 32 B is what the next manifest put is
-/// conditional on and the view that deposed the primary. The 44 B of headroom
-/// catches the 3 KB view-change table held inline, or all 1.2 KB of the boxed
-/// session state. Const asserts next to `IggyPartition` and `VsrConsensus` pin
-/// each boxed field to the size of one pointer.
-const IDLE_PARTITION_BYTES_MAX: usize = 10 * 1024 + 480;
+/// Measured at 9900 B including the 6128 B `IggyPartition` box, its slot,
+/// index entry and heap allocations. The 980 B of headroom catches reserving
+/// the 1024 B loopback queue before the first self-ack, inlining the 3 KB
+/// view-change table or inlining the 1.2 KB session state.
+const IDLE_PARTITION_BYTES_MAX: usize = 10 * 1024 + 640;
 /// A partition in its own `Box` takes a whole mimalloc size class: 6,144 B is
 /// one, and one byte more falls into the 7,168 B class.
 const BOXED_PARTITION_BYTES_MAX: usize = 6 * 1024;
@@ -96,7 +90,9 @@ fn given_never_written_partitions_on_a_shard_when_counting_heap_should_stay_with
             .with_repair_rings(Rc::new(RepairRingBudget::new(usize::MAX)));
         for index in 0..PARTITIONS {
             let namespace = IggyNamespace::new(1, 1, index);
-            partitions.insert(namespace, never_written_partition(namespace, &bus));
+            partitions
+                .try_insert(namespace, never_written_partition(namespace, &bus))
+                .unwrap();
         }
         partitions
     });
@@ -168,17 +164,23 @@ fn never_written_partition(
         LocalPipeline::with_capacities(PREPARE_QUEUE_DEPTH, 2 * PREPARE_QUEUE_DEPTH),
     );
     consensus.init();
-    IggyPartition::with_in_memory_storage(
-        Arc::new(PartitionStats::default()),
-        consensus,
-        IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
-    )
+    let mut partition = IggyPartition::new(Arc::new(PartitionStats::default()), consensus);
+    partition.log.add_persisted_segment(
+        partitions::Segment::new(0, IggyByteSize::from(DEFAULT_SEGMENT_SIZE)),
+        server_common::SegmentStorage::default(),
+        None,
+        None,
+    );
+    partition.set_offset_space_used(false);
+    partition.stats.increment_segments_count(1);
+    partition
 }
 
 fn config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(DEFAULT_SEGMENT_SIZE),
         preallocate_segments: false,

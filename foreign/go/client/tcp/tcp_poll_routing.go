@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -29,6 +28,7 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/apache/iggy/foreign/go/internal/command"
+	"github.com/apache/iggy/foreign/go/internal/vsr"
 )
 
 const (
@@ -40,30 +40,41 @@ const (
 )
 
 type pollRoute struct {
-	context iggcon.PartitionContext
-	primary uint8
-	view    uint32
-	fence   uint64
-	age     uint64
-	key     laneKey
+	configurationEpoch uint64
+	context            iggcon.PartitionContext
+	partitionsCount    uint32
+	topicCount         *cachedPartitionCount
+	primary            uint8
+	view               uint32
+	fence              uint64
+	age                uint64
+	key                laneKey
 	// generation is the generation of the hint that the route was accepted
 	// under. The route is stale once the hint moves past it.
 	generation uint64
 	// cleared is the count of route clears when the route was accepted. Any
 	// later clear makes the route stale.
 	cleared uint64
+	// confirmed is when the route was accepted or when its primary last
+	// answered a request of its partition, which a client with a rack
+	// records.
+	confirmed time.Time
 }
 type routeHint struct {
-	fence         uint64
-	floor         uint32
-	view          uint32
-	primary       uint8
-	preferred     uint8
-	hasPreferred  bool
-	lastFailed    uint8
-	hasFailed     bool
-	metadataFirst bool
-	generation    uint64
+	refusal            uint64
+	metadataOp         uint64
+	configurationEpoch uint64
+	floorEpoch         uint64
+	fence              uint64
+	floor              uint64
+	view               uint32
+	primary            uint8
+	preferred          uint8
+	hasPreferred       bool
+	lastFailed         uint8
+	hasFailed          bool
+	metadataFirst      bool
+	generation         uint64
 }
 type routeAge struct {
 	key string
@@ -79,12 +90,16 @@ type pollRouter struct {
 	idle    map[laneKey]struct{}
 	// ages holds the route keys oldest first, from agesHead. A replaced or
 	// dropped route leaves its entry until an eviction or a compaction skips it.
-	ages              []routeAge
-	agesHead          int
-	clock             uint64
-	cleared           uint64
-	lastLookupFailure uint8
-	hasLookupFailure  bool
+	ages               []routeAge
+	agesHead           int
+	clock              uint64
+	cleared            uint64
+	lastLookupFailure  uint8
+	hasLookupFailure   bool
+	peerCheckedFence   uint64
+	peerCheckedMark    uint64
+	peerCheckedReplica uint8
+	hasPeerChecked     bool
 }
 
 // clearRoutes marks every cached route stale. A stale route still gives its
@@ -94,6 +109,31 @@ func (p *pollRouter) clearRoutes() {
 	p.cleared++
 	p.mu.Unlock()
 }
+
+// staleNamedRoutes marks cached routes stale whose stream (OptionsScopeStream)
+// or topic (OptionsScopeTopic) uses a string identifier, leaving numeric routes
+// and unrelated topics cached.
+func (p *pollRouter) staleNamedRoutes(scope iggcon.OptionsScope) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key, route := range p.routes {
+		if len(key) < fieldPrefixSize {
+			continue
+		}
+		switch scope {
+		case iggcon.OptionsScopeStream:
+			if key[0] == byte(iggcon.StringId) {
+				p.staleLocked(route)
+			}
+		case iggcon.OptionsScopeTopic:
+			streamEnd := fieldPrefixSize + int(key[1])
+			if streamEnd < len(key) && key[streamEnd] == byte(iggcon.StringId) {
+				p.staleLocked(route)
+			}
+		}
+	}
+}
+
 func (p *pollRouter) reset() {
 	p.mu.Lock()
 	clear(p.routes)
@@ -102,13 +142,78 @@ func (p *pollRouter) reset() {
 	clear(p.idle)
 	p.ages, p.agesHead = nil, 0
 	p.hasLookupFailure = false
+	p.hasPeerChecked = false
 	p.mu.Unlock()
 }
-func (p *pollRouter) dropRoute(key string) {
+
+// cachedPrimaries fills primaries with the primary of the cached route of
+// each of partitions of topic, also of a stale one, under one lock and with
+// one query. It reports false when a partition has no cached route. A read
+// in the rack of the client takes them only as hints, because the call
+// itself routes by its own lookup.
+func (p *pollRouter) cachedPrimaries(topic []byte, partitions []uint32, primaries []uint8) bool {
+	query := routeQuery(topic, 0)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for index, partition := range partitions {
+		binary.LittleEndian.PutUint32(query[len(query)-partitionIdSize:], partition)
+		route, cached := p.routes[string(query)]
+		if !cached {
+			return false
+		}
+		primaries[index] = route.primary
+	}
+	return true
+}
+
+// confirmedPrimary is the primary of the cached route of query for a balanced
+// send, while that route is usable for the session of fence at the metadata
+// watermark and its primary was confirmed within racksTTL. An invalidated or
+// unconfirmed route counts as unknown, so that a send goes there again and
+// learns whether the partition moved into the rack.
+func (p *pollRouter) confirmedPrimary(query []byte, fence, watermark uint64, now time.Time) (uint8, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	route, cached := p.routes[string(query)]
+	return route.primary, cached && p.usableLocked(route, p.hints[route.key], fence, watermark) &&
+		now.Sub(route.confirmed) <= racksTTL
+}
+
+// usableLocked reports whether route, whose partition history has hint, still
+// routes a call of the session of fence: no clear, invalidation, eviction of
+// its topic count or newer view replaced it, and it saw the metadata
+// watermark of the session, the last change of its topic count and the
+// metadata of its hint.
+func (p *pollRouter) usableLocked(route pollRoute, hint routeHint, fence, watermark uint64) bool {
+	if route.fence == fence && route.topicCount != nil {
+		watermark = max(watermark, route.topicCount.countOp)
+	}
+	if hint.fence == fence {
+		watermark = max(watermark, hint.metadataOp)
+	}
+	return (route.topicCount == nil || !route.topicCount.evicted) &&
+		route.cleared == p.cleared && route.generation == hint.generation &&
+		route.fence == fence && route.context.MetadataOp >= watermark &&
+		route.configurationEpoch == hint.configurationEpoch && route.view == hint.view &&
+		route.primary == hint.primary && hint.atFloor(route)
+}
+
+// confirm records that the primary of route answered a request of its
+// partition, unless another route replaced it meanwhile.
+func (p *pollRouter) confirm(query []byte, route pollRoute, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cached, found := p.routes[string(query)]; found && cached.age == route.age {
+		cached.confirmed = now
+		p.routes[string(query)] = cached
+	}
+}
+
+func (p *pollRouter) staleRoute(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if route, cached := p.routes[key]; cached {
-		p.deleteRouteLocked(key, route)
+		p.staleLocked(route)
 	}
 }
 
@@ -190,11 +295,16 @@ func (p *pollRouter) invalidate(route pollRoute, refused bool) {
 	}
 	hint.lastFailed, hint.hasFailed = route.primary, true
 	if refused {
-		floor := route.view
-		if floor < math.MaxUint32 {
-			floor++
+		if route.configurationEpoch > 0 {
+			p.clock++
+			hint.refusal = p.clock
 		}
-		hint.floor = max(hint.floor, floor)
+		floor := uint64(route.view) + 1
+		if route.configurationEpoch > hint.floorEpoch {
+			hint.floorEpoch, hint.floor = route.configurationEpoch, floor
+		} else if route.configurationEpoch == hint.floorEpoch {
+			hint.floor = max(hint.floor, floor)
+		}
 		hint.preferred = route.primary
 		hint.hasPreferred = true
 	}
@@ -245,7 +355,7 @@ func (p *pollRouter) relookupLocked(route pollRoute) {
 // returns its hint, unless route belongs to another session.
 func (p *pollRouter) staleLocked(route pollRoute) (routeHint, bool) {
 	hint, known := p.hints[route.key]
-	if !known || hint.fence != route.fence {
+	if !known || hint.fence != route.fence || hint.configurationEpoch != route.configurationEpoch || hint.view != route.view || hint.primary != route.primary {
 		return routeHint{}, false
 	}
 	hint.generation++
@@ -255,8 +365,7 @@ func (p *pollRouter) staleLocked(route pollRoute) (routeHint, bool) {
 
 // consumerRoute returns the route of the partition that query names, cached or
 // looked up. An ended caller epoch prevents the partition request from being
-// stamped under a later sign-in. The epoch checks between lookup steps do not
-// fence the auxiliary roster reads themselves.
+// stamped under a later sign-in.
 func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ pollRoute, err error) {
 	if len(query) < partitionIdSize {
 		return pollRoute{}, ierror.ErrInvalidCommand
@@ -267,10 +376,8 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			err = ended
 		}
 	}()
-	c.mtx.Lock()
-	fence := c.sessionFence
+	fence := c.sessionFenceAtomic.Load()
 	bound := c.session.Bound()
-	c.mtx.Unlock()
 	if err := epoch.err(); err != nil {
 		return pollRoute{}, err
 	}
@@ -278,20 +385,26 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 		return pollRoute{}, ierror.ErrUnauthenticated
 	}
 	if !c.links.hasRoster.Load() {
-		if err := c.refreshRoster(ctx, c.links.any()); err != nil {
+		if err := c.refreshRosterWalk(ctx, nil, nil, nil, nil); err != nil {
 			return pollRoute{}, err
 		}
 	}
 	watermark := c.metadataWatermark.Load()
 	c.polls.mu.Lock()
 	cached, found := c.polls.routes[string(query)]
-	if found && cached.fence == fence {
-		watermark = max(watermark, cached.context.MetadataOp)
-	}
 	hint := c.polls.hints[cached.key]
-	if found && cached.cleared == c.polls.cleared && cached.generation == hint.generation && cached.fence == fence && cached.context.MetadataOp >= watermark && cached.view >= hint.floor && cached.view == hint.view && cached.primary == hint.primary {
+	if found && c.polls.usableLocked(cached, hint, fence, watermark) {
 		c.polls.mu.Unlock()
 		return cached, nil
+	}
+	if found && cached.fence == fence {
+		watermark = max(watermark, cached.context.MetadataOp)
+		if cached.topicCount != nil {
+			watermark = max(watermark, cached.topicCount.countOp)
+		}
+	}
+	if found && hint.fence == fence {
+		watermark = max(watermark, hint.metadataOp)
 	}
 	var preferred, after *uint8
 	if c.polls.hasLookupFailure {
@@ -315,8 +428,21 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			}
 		}
 	}
+	lookupSequence := c.polls.clock
 	c.polls.mu.Unlock()
-	for _, link := range c.links.lookupCandidates(preferred, after) {
+	streamEnd := fieldPrefixSize + int(query[1])
+	topicEnd := len(query) - partitionIdSize
+	if streamEnd <= topicEnd {
+		watermark = max(watermark, c.topics.metadataFloor(topicKey{
+			stream: string(query[:streamEnd]), topic: string(query[streamEnd:topicEnd]),
+		}))
+	}
+	candidates := c.links.lookupCandidates(preferred, after)
+	redirected := false
+	var timedOutPrimary *tcpLink
+	for len(candidates) > 0 {
+		link := candidates[0]
+		candidates = candidates[1:]
 		if ctx.Err() != nil {
 			return pollRoute{}, ierror.ErrTransientNotAccepted
 		}
@@ -336,26 +462,105 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			}
 			return pollRoute{}, err
 		}
-		body, err := c.readOnLink(attempt, link, command.GetPartitionRouteCode, query, &iggcon.PartitionContext{MetadataOp: watermark})
+		code := command.GetPartitionRouteCode
+		if link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+			code = command.GetPartitionEpochRouteCode
+		}
+		queryLink := func(attemptCtx context.Context) ([]byte, error) {
+			b, readErr := c.readOnLink(attemptCtx, link, code, query, &iggcon.PartitionContext{MetadataOp: watermark})
+			if errors.Is(readErr, ierror.ErrEpochRoutesRequired) && code == command.GetPartitionRouteCode {
+				link.mu.Lock()
+				if link.boundFence == fence && link.protocol&vsr.RoutesByEpoch == 0 {
+					link.boundFence = 0
+					link.boundFenceAtomic.Store(0)
+				}
+				link.mu.Unlock()
+				readErr = c.bindLink(attemptCtx, link)
+				if readErr == nil && link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+					code = command.GetPartitionEpochRouteCode
+					b, readErr = c.readOnLink(attemptCtx, link, code, query, &iggcon.PartitionContext{MetadataOp: watermark})
+				} else if readErr == nil {
+					readErr = ierror.ErrEpochRoutesRequired
+				}
+			}
+			return b, readErr
+		}
+		believedPrimary := false
+		if replica, known := c.links.replicaID(link); known {
+			if believed, named := c.links.metadataPrimary(); named && believed == replica {
+				believedPrimary = true
+			}
+		}
+		body, err := queryLink(attempt)
+		timedOut := err != nil && ctx.Err() == nil && errors.Is(attempt.Err(), context.DeadlineExceeded)
 		cancel()
+		if err != nil && isNamespaceMiss(err) {
+			if !c.isMetadataPrimaryDirectSkip(ctx, link, timedOutPrimary) {
+				c.recordLookupFailure(fence, cached, found, link)
+				continue
+			}
+			if !believedPrimary {
+				// Re-ask a replica that was not yet believed primary before its
+				// initial miss, covering promotion between the miss and roster read.
+				recheckCtx, cancelRecheck := context.WithTimeout(ctx, partitionLookupTimeout)
+				body, err = queryLink(recheckCtx)
+				timedOut = err != nil && ctx.Err() == nil && errors.Is(recheckCtx.Err(), context.DeadlineExceeded)
+				cancelRecheck()
+			}
+			if err != nil && isNamespaceMiss(err) {
+				if !redirected {
+					leader, other, peerErr := c.peerLeaderOnce(ctx, fence, link)
+					if peerErr != nil {
+						c.recordLookupFailure(fence, cached, found, link)
+						continue
+					}
+					if other {
+						c.recordLookupFailure(fence, cached, found, link)
+						target := c.links.replica(leader)
+						if target == nil {
+							return pollRoute{}, ierror.ErrTransientNotAccepted
+						}
+						candidates = []*tcpLink{target}
+						redirected = true
+						continue
+					}
+				}
+				return pollRoute{}, err
+			}
+		}
 		if err != nil {
 			// A deny with StaleClient closed only this link, and its bind decides.
 			if isSessionError(err) && !errors.Is(err, ierror.ErrStaleClient) {
 				c.recoverSession(fence)
 				return pollRoute{}, err
 			}
-			if retryBeforeAdmission(err) {
+			if retryBeforeAdmission(err) || errors.Is(err, ierror.ErrStaleClient) {
 				c.recordLookupFailure(fence, cached, found, link)
-				continue
-			}
-			if isNamespaceMiss(err) && !c.isMetadataPrimary(ctx, link) {
-				c.recordLookupFailure(fence, cached, found, link)
+				if timedOut && linkReady(link) {
+					c.links.advanceRosterCursor(link)
+					// The server can hold route reads during partition builds,
+					// but never holds roster reads; probe on the same link
+					// before dropping the metadata primary.
+					probeCtx, cancelProbe := context.WithTimeout(ctx, min(partitionLookupTimeout/4, 500*time.Millisecond))
+					rosterErr := c.refreshRoster(probeCtx, link)
+					cancelProbe()
+					if rosterErr != nil && ctx.Err() == nil && linkReady(link) {
+						c.links.invalidateMetadataPrimary(link)
+					} else if believedPrimary {
+						timedOutPrimary = link
+					}
+				}
 				continue
 			}
 			return pollRoute{}, err
 		}
 		var decoded iggcon.PartitionRoute
-		if err := decoded.UnmarshalBinary(body); err != nil {
+		if code == command.GetPartitionEpochRouteCode {
+			err = decoded.UnmarshalEpochBinary(body)
+		} else {
+			err = decoded.UnmarshalBinary(body)
+		}
+		if err != nil {
 			return pollRoute{}, err
 		}
 		if decoded.PartitionsCount == 0 || decoded.MetadataOp < watermark {
@@ -363,7 +568,11 @@ func (c *IggyTcpClient) consumerRoute(ctx context.Context, query []byte) (_ poll
 			continue
 		}
 		// Only an accepted route stores its key, so a cached lookup copies nothing.
-		route, err := c.acceptRoute(fence, string(query), query, decoded)
+		var confirmation uint64
+		if code == command.GetPartitionEpochRouteCode && c.links.replica(decoded.PrimaryReplica) == link && link.protocolAt(fence)&vsr.RoutesByEpoch != 0 {
+			confirmation = lookupSequence
+		}
+		route, err := c.acceptLookup(fence, string(query), query, decoded, confirmation)
 		if err == nil {
 			return route, nil
 		}
@@ -390,25 +599,89 @@ func needsRelookup(err error) bool {
 	return errors.Is(err, ierror.ErrHistoryUnavailable) || errors.Is(err, ierror.ErrConsumerGroupPartitionNotOwned) || isNamespaceMiss(err)
 }
 
-// isMetadataPrimary reports whether link reaches the metadata primary. Only its
-// namespace miss is final, because a backup can lag a namespace that another
-// client just created. The belief can predate a view change, so a roster read
-// on link must still name the replica of link. No lookup reaches a believed
-// metadata primary without a ready link, so then the roster on link is read
-// to update the belief.
-func (c *IggyTcpClient) isMetadataPrimary(ctx context.Context, link *tcpLink) bool {
+// isMetadataPrimaryDirect reports whether link reaches the metadata primary,
+// deciding strictly on the roster that link itself returns rather than shared
+// state that a concurrent roster read could overwrite.
+func (c *IggyTcpClient) isMetadataPrimaryDirect(ctx context.Context, link *tcpLink) bool {
+	return c.isMetadataPrimaryDirectSkip(ctx, link, nil)
+}
+
+func (c *IggyTcpClient) isMetadataPrimaryDirectSkip(ctx context.Context, link, skipBelieved *tcpLink) bool {
 	replica, known := c.links.replicaID(link)
 	if !known {
 		return false
 	}
-	if believed, named := c.links.metadataPrimary(); named && believed != replica && c.links.replica(believed) != nil {
+	if believed, named := c.links.metadataPrimary(); named && believed != replica {
+		if believedLink := c.links.replica(believed); believedLink != nil && believedLink != skipBelieved {
+			return false
+		}
+	}
+	attempt, cancel := context.WithTimeout(ctx, partitionLookupTimeout)
+	defer cancel()
+	metadata, err := c.refreshRosterMetadata(attempt, link)
+	if err != nil {
 		return false
 	}
-	if c.refreshRoster(ctx, link) != nil {
-		return false
+	leader, named := rosterLeader(metadata)
+	return named && leader == replica
+}
+
+// peerLeaderOnce checks peers for a different healthy leader at most once per
+// metadata watermark while the same session and leader confirm no other leader.
+func (c *IggyTcpClient) peerLeaderOnce(ctx context.Context, fence uint64, link *tcpLink) (uint8, bool, error) {
+	replica, known := c.links.replicaID(link)
+	if !known {
+		return 0, false, nil
 	}
-	believed, named := c.links.metadataPrimary()
-	return named && believed == replica
+	mark := c.metadataWatermark.Load()
+	c.polls.mu.Lock()
+	alreadyChecked := c.polls.hasPeerChecked &&
+		c.polls.peerCheckedFence == fence &&
+		c.polls.peerCheckedMark == mark &&
+		c.polls.peerCheckedReplica == replica
+	c.polls.mu.Unlock()
+	if alreadyChecked {
+		return 0, false, nil
+	}
+	leader, other, err := c.peerLeader(ctx, link)
+	if err == nil && !other {
+		c.polls.mu.Lock()
+		c.polls.hasPeerChecked = true
+		c.polls.peerCheckedFence = fence
+		c.polls.peerCheckedMark = mark
+		c.polls.peerCheckedReplica = replica
+		c.polls.mu.Unlock()
+	}
+	return leader, other, err
+}
+
+func (c *IggyTcpClient) peerLeader(ctx context.Context, link *tcpLink) (uint8, bool, error) {
+	replica, known := c.links.replicaID(link)
+	if !known {
+		return 0, false, nil
+	}
+	answered := false
+	hadErr := false
+	for _, peer := range c.links.rosterCandidates(nil) {
+		if peer == link {
+			continue
+		}
+		attempt, cancel := context.WithTimeout(ctx, partitionLookupTimeout)
+		metadata, err := c.refreshRosterMetadata(attempt, peer)
+		cancel()
+		if err != nil {
+			hadErr = true
+			continue
+		}
+		answered = true
+		if leader, named := rosterLeader(metadata); named && leader != replica {
+			return leader, true, nil
+		}
+	}
+	if !answered && hadErr {
+		return 0, false, ierror.ErrTransientNotAccepted
+	}
+	return 0, false, nil
 }
 
 func (c *IggyTcpClient) recordLookupFailure(fence uint64, cached pollRoute, found bool, link *tcpLink) {
@@ -433,8 +706,17 @@ func (c *IggyTcpClient) recordLookupFailure(fence uint64, cached pollRoute, foun
 	}
 }
 
-func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute) (pollRoute, error) {
-	route := pollRoute{context: decoded.Context(), primary: decoded.PrimaryReplica, view: decoded.View, fence: fence, key: laneKey{incarnation: decoded.Incarnation, partition: binary.LittleEndian.Uint32(query[len(query)-partitionIdSize:])}}
+func (hint routeHint) atFloor(route pollRoute) bool {
+	return route.configurationEpoch > hint.floorEpoch ||
+		route.configurationEpoch == hint.floorEpoch && uint64(route.view) >= hint.floor
+}
+
+func (c *IggyTcpClient) acceptLookup(fence uint64, key string, query []byte, decoded iggcon.PartitionRoute, confirmation uint64) (pollRoute, error) {
+	route := pollRoute{
+		configurationEpoch: decoded.ConfigurationEpoch, context: decoded.Context(),
+		primary: decoded.PrimaryReplica, view: decoded.View, fence: fence,
+		key: laneKey{incarnation: decoded.Incarnation, partition: binary.LittleEndian.Uint32(query[len(query)-partitionIdSize:])},
+	}
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	if c.sessionFence != fence || decoded.MetadataOp < c.metadataWatermark.Load() {
@@ -448,11 +730,32 @@ func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, deco
 		c.polls.aliases = make(map[laneKey]int)
 		c.polls.idle = make(map[laneKey]struct{})
 	}
+	streamEnd := fieldPrefixSize + int(query[1])
 	hint, known := c.polls.hints[route.key]
-	if route.view < hint.floor || known && (route.view < hint.view || route.view == hint.view && route.primary != hint.primary) {
+	if previous, exists := c.polls.routes[key]; exists && previous.fence == fence {
+		named := query[0] == byte(iggcon.StringId) || query[streamEnd] == byte(iggcon.StringId)
+		if decoded.MetadataOp < previous.context.MetadataOp ||
+			route.key.incarnation < previous.key.incarnation && (!named || decoded.MetadataOp == previous.context.MetadataOp) {
+			return pollRoute{}, ierror.ErrTransientNotAccepted
+		}
+	}
+	if hint.refusal != 0 && confirmation >= hint.refusal && hint.fence == fence &&
+		route.configurationEpoch == hint.configurationEpoch && route.view == hint.view && route.primary == hint.primary &&
+		hint.floorEpoch == route.configurationEpoch && hint.floor == uint64(route.view)+1 {
+		hint.floor = uint64(route.view)
+	}
+	if !hint.atFloor(route) || known && (decoded.MetadataOp < hint.metadataOp || route.configurationEpoch < hint.configurationEpoch ||
+		route.configurationEpoch == hint.configurationEpoch && (route.view < hint.view || route.view == hint.view && route.primary != hint.primary)) {
 		return pollRoute{}, ierror.ErrTransientNotAccepted
 	}
-	if len(c.polls.routes) >= maxPollRoutes {
+	topicEnd := len(query) - partitionIdSize
+	route.topicCount, route.partitionsCount = c.topics.setPartitionsCount(
+		topicKey{stream: string(query[:streamEnd]), topic: string(query[streamEnd:topicEnd])},
+		decoded.PartitionsCount, decoded.MetadataOp)
+	if route.topicCount == nil {
+		return pollRoute{}, ierror.ErrTransientNotAccepted
+	}
+	if _, exists := c.polls.routes[key]; !exists && len(c.polls.routes) >= maxPollRoutes {
 		c.polls.evictOldestLocked()
 	}
 	// Hints outlive eviction of an alias and remain bounded by the same group limit.
@@ -462,14 +765,16 @@ func (c *IggyTcpClient) acceptRoute(fence uint64, key string, query []byte, deco
 			return pollRoute{}, ierror.ErrTransientNotAccepted
 		}
 	}
-	c.polls.hints[route.key] = routeHint{fence: route.fence, floor: hint.floor, view: route.view, primary: route.primary, generation: hint.generation}
+	c.polls.hints[route.key] = routeHint{
+		fence: route.fence, metadataOp: decoded.MetadataOp,
+		configurationEpoch: route.configurationEpoch, view: route.view, primary: route.primary,
+		floorEpoch: hint.floorEpoch, floor: hint.floor, generation: hint.generation,
+	}
 	c.polls.clock++
 	route.age = c.polls.clock
 	route.generation = hint.generation
 	route.cleared = c.polls.cleared
+	route.confirmed = time.Now()
 	c.polls.storeLocked(key, route)
-	streamEnd := fieldPrefixSize + int(query[1])
-	topicEnd := len(query) - partitionIdSize
-	c.topics.setPartitionsCount(topicKey{stream: string(query[:streamEnd]), topic: string(query[streamEnd:topicEnd])}, decoded.PartitionsCount)
 	return route, nil
 }

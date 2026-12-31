@@ -15,14 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 
 use gloo_timers::future::TimeoutFuture;
 
 use crate::Route;
 use crate::api::{self, ApiClient};
-use crate::components::{Logo, OpenModals, RefreshTick, use_session, use_settings};
+use crate::components::{
+    CurrentUser, Logo, MetricsPath, MetricsState, OpenModals, RefreshTick, sign_out, use_session,
+    use_settings,
+};
 
 use super::topic::UnconfirmedPartitions;
 
@@ -31,11 +33,13 @@ const WAIT_POLL_MS: u32 = 50;
 /// Shell for every signed-in page. Without a session it redirects to sign-in.
 #[component]
 pub fn DashboardLayout() -> Element {
-    let mut session = use_session();
+    let session = use_session();
     let navigator = navigator();
     let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
     let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
+    let _: MetricsState = use_context_provider(MetricsState::new);
     let settings = use_settings();
+    let MetricsPath(metrics_path) = use_context();
     let RefreshTick(mut refresh) = use_context();
     // A memo, so a theme change does not restart the countdown below.
     let interval = use_memo(move || settings.read().refresh_interval);
@@ -82,30 +86,21 @@ pub fn DashboardLayout() -> Element {
         }
     });
 
+    // Reloads on every refresh tick, so a permission change, such as a
+    // `manage_servers` grant, shows without reloading the page.
     let user = use_resource(move || async move {
+        let _tick = refresh();
         let user_id = session.read().as_ref()?.user_id;
-        let client = ApiClient::new(session.read().as_ref());
+        let client = ApiClient::tracked(session.read().as_ref());
         client.user(user_id).await.ok()
     });
-
-    let sign_out = move |_| {
-        let client = ApiClient::new(session.peek().as_ref());
-        let signed_out = session.write().take();
-        if let Some(signed_out) = signed_out {
-            signed_out.forget();
-        }
-        // Logout does not revoke the bearer, so the token stays valid on the
-        // server until `expiry` whether or not this call succeeds. The layout
-        // unmounts once the session is gone, so the task must outlive it.
-        let _: Task = spawn_forever(async move {
-            let _: Option<()> = client.logout().await.ok();
-        });
-    };
+    let current_user = use_context_provider(|| CurrentUser(user));
 
     if session.read().is_none() {
         return rsx! {};
     }
 
+    let can_read_changes = current_user.can_read_metadata_changes() == Some(true);
     let username = user
         .read()
         .as_ref()
@@ -120,8 +115,14 @@ pub fn DashboardLayout() -> Element {
                 Logo { class: "sidebar-logo" }
                 nav {
                     Link { class: "nav-link", active_class: "active", to: Route::Overview {}, "Overview" }
+                    if metrics_path.read().is_some() {
+                        Link { class: "nav-link", active_class: "active", to: Route::Metrics {}, "Metrics" }
+                    }
                     Link { class: "nav-link", active_class: "active", to: Route::Streams {}, "Streams" }
                     Link { class: "nav-link", active_class: "active", to: Route::Users {}, "Users" }
+                    if can_read_changes {
+                        Link { class: "nav-link", active_class: "active", to: Route::Changes {}, "Metadata changes" }
+                    }
                     Link { class: "nav-link", active_class: "active", to: Route::WebUiSettings {}, "Settings" }
                 }
                 div { class: "sidebar-footer",
@@ -132,7 +133,7 @@ pub fn DashboardLayout() -> Element {
                         "Refresh"
                     }
                     span { class: "muted", "{username}" }
-                    button { class: "secondary", onclick: sign_out, "Sign out" }
+                    button { class: "secondary", onclick: move |_| sign_out(session), "Sign out" }
                 }
             }
             main { class: "content", Outlet::<Route> {} }

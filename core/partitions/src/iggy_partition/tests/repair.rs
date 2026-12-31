@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use std::collections::BTreeMap;
 
 use crate::RepairConclusion;
 
@@ -102,6 +103,55 @@ async fn given_paused_repair_when_valid_frames_arrive_should_refresh_activity_wi
 }
 
 #[compio::test]
+async fn given_silent_repair_retries_when_a_repaired_frame_arrives_should_restart_the_backoff() {
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(1, 0, 1))
+        .await;
+    for shift in 1..=crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX + 2 {
+        partition.note_silent_repair_retry();
+        assert_eq!(
+            partition.repair_retry_backoff_shift(),
+            shift.min(crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX)
+        );
+    }
+
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(2, 1, 2))
+        .await;
+
+    assert_eq!(partition.repair_retry_backoff_shift(), 0);
+}
+
+#[test]
+fn given_a_peer_that_never_served_when_retries_go_unanswered_should_keep_the_base_pace() {
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+
+    partition.note_silent_repair_retry();
+    partition.note_silent_repair_retry();
+
+    assert_eq!(partition.repair_retry_backoff_shift(), 0);
+}
+
+#[compio::test]
+async fn given_silent_repair_retries_when_a_new_session_opens_should_restart_the_backoff() {
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(1, 0, 1))
+        .await;
+    partition.note_silent_repair_retry();
+    partition.note_silent_repair_retry();
+
+    partition.set_repair(Some(armed_session(3, 0)));
+    partition.note_silent_repair_retry();
+
+    assert_eq!(partition.repair_retry_backoff_shift(), 0);
+}
+
+#[compio::test]
 async fn given_local_ops_below_repair_floor_when_completing_should_apply_them_and_cancel_transfer()
 {
     let mut partition = test_partition();
@@ -112,7 +162,9 @@ async fn given_local_ops_below_repair_floor_when_completing_should_apply_them_an
     partition.set_repair(Some(armed_session(3, 2)));
     partition.transfer_rearm = Some(crate::state_transfer::PendingTransferRearm {
         peer: 0,
-        after_ticks: 1,
+        retry_at: 2,
+        priority: false,
+        slot_deferred: false,
     });
     assert_eq!(partition.recovered_durable_offset, None);
 
@@ -166,6 +218,32 @@ async fn given_unproven_history_when_repair_floor_connects_should_require_state_
     assert_eq!(backup.consensus().commit_min(), 0);
     assert!(backup.consensus().view_log_unproven());
     assert!(backup.repair().is_none());
+}
+
+#[compio::test]
+async fn given_an_unreadable_receipt_directory_when_restoring_genesis_should_preserve_receipts_for_retry()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = partition_at_view(1, 1);
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    let prepares = directory.path().join("prepares-0");
+    let saved = directory.path().join("saved");
+    std::fs::create_dir(&prepares).unwrap();
+    publish_empty_retry_checkpoint(&partition, 0).await;
+    std::fs::rename(&prepares, &saved).unwrap();
+    std::fs::write(&prepares, b"obstructed").unwrap();
+    assert_eq!(
+        partition
+            .restore_retry_checkpoint(0)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+    std::fs::remove_file(&prepares).unwrap();
+    std::fs::rename(saved, &prepares).unwrap();
+    partition.restore_retry_checkpoint(0).await.unwrap();
+    assert!(partition.retry_checkpoint_path(0).unwrap().is_file());
 }
 
 #[compio::test]
@@ -262,16 +340,13 @@ async fn checkpoint_only_recovery_restores_the_prepare_chain_anchor() {
     assert_eq!(partition.consensus().last_prepare_checksum(), 1234);
 }
 
-/// A restored counter above the chain must move the chain, not just the
-/// counter. Left as one segment named at 0, the next mint lands INSIDE it --
-/// a shape production's boot never produces, so the harness would model
-/// something the server cannot reach and could not expose the chain refusal
-/// the boot after would hit.
-#[test]
-fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_at_the_mint() {
-    let mut partition = solo_recording_partition();
+#[compio::test]
+async fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_at_the_mint() {
+    let config = repair_config();
+    let (directory, mut partition) = disk_poll_partition(&config).await;
     let recovered = recorded_state(0, 65_537);
-    partition.set_superblock(Rc::new(RecordingSuperblock::default()), Some(&recovered));
+    let store = PingPongSuperblock::open(directory.path()).await.unwrap();
+    partition.set_superblock(Rc::new(store), Some(&recovered));
     partition.restore_offset_frontier(Some(&recovered));
     assert_eq!(partition.mint_frontier(), 65_537);
     assert_eq!(
@@ -280,7 +355,10 @@ fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_a
         "the premise: one empty segment named at 0, as the rebuild leaves it"
     );
 
-    partition.reanchor_in_memory_to_mint_frontier(IggyByteSize::from(1024 * 1024));
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let starts: Vec<u64> = partition
         .log
@@ -296,24 +374,32 @@ fn given_a_restored_counter_above_an_empty_chain_when_reanchoring_should_plant_a
     );
 }
 
-/// A SIZED tail is the only copy of its messages, so it is sealed and the
-/// plant goes past it, leaving the gap the chain guard admits by anchor.
-#[test]
-fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_plant_past_it() {
-    let mut partition = solo_recording_partition();
-    {
-        let tail = partition.log.active_segment_mut();
-        tail.size = IggyByteSize::from(4_096);
-        tail.end_offset = 9;
+async fn disk_partition_with_ten_messages(
+    config: &PartitionsConfig,
+) -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+    let (directory, mut partition) = disk_poll_partition(config).await;
+    for op in 1..=10 {
+        journal_send_batch(&mut partition, op).await;
     }
-    partition.note_committed_seeded();
-    partition.offset.store(9, Ordering::Release);
-    partition.dirty_offset.store(9, Ordering::Relaxed);
+    commit_log(&mut partition).await;
+    assert!(partition.flush_committed_messages(config).await.unwrap());
+    assert_eq!(partition.mint_frontier(), 10);
+    (directory, partition)
+}
+
+#[compio::test]
+async fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_plant_past_it()
+ {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(disk_partition_with_ten_messages(&config)).await;
     let recovered = recorded_state(10, 65_547);
     partition.restore_offset_frontier(Some(&recovered));
     assert_eq!(partition.mint_frontier(), 65_547);
 
-    partition.reanchor_in_memory_to_mint_frontier(IggyByteSize::from(1024 * 1024));
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let segments = partition.log.segments();
     assert_eq!(segments.len(), 2, "the sized tail is kept, not retired");
@@ -326,32 +412,19 @@ fn given_a_restored_counter_above_a_sized_tail_when_reanchoring_should_seal_and_
     );
 }
 
-/// A tail already named AT the append point takes the appends as it stands.
-/// Planting beside it would leave two segments claiming the same start
-/// offset, which no chain guard admits.
-#[test]
-fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_alone() {
-    let segment_size = IggyByteSize::from(1024 * 1024);
-    let mut partition = solo_recording_partition();
-    {
-        let tail = partition.log.active_segment_mut();
-        tail.size = IggyByteSize::from(4_096);
-        tail.end_offset = 9;
-    }
-    // The shape a clean boot leaves: the flushed tail, then an empty segment
-    // already named for the append point.
-    partition.log.add_persisted_segment(
-        crate::Segment::new(10, segment_size),
-        server_common::SegmentStorage::default(),
-        None,
-        None,
-    );
-    partition.note_committed_seeded();
-    partition.offset.store(9, Ordering::Release);
-    partition.dirty_offset.store(9, Ordering::Relaxed);
-    assert_eq!(partition.mint_frontier(), 10);
+#[compio::test]
+async fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_alone() {
+    let config = repair_config();
+    let (_directory, mut partition) = Box::pin(disk_partition_with_ten_messages(&config)).await;
+    partition
+        .install_empty_segment(&config, partition.mint_frontier())
+        .await
+        .unwrap();
 
-    partition.reanchor_in_memory_to_mint_frontier(segment_size);
+    partition
+        .reanchor_to_offset_frontier(&config)
+        .await
+        .unwrap();
 
     let starts: Vec<u64> = partition
         .log
@@ -369,6 +442,91 @@ fn given_a_chain_already_anchored_at_the_mint_when_reanchoring_should_leave_it_a
         !partition.log.segments()[0].sealed,
         "and nothing was sealed, since no plant needed a gap"
     );
+}
+
+fn adopt_start_view(partition: &IggyPartition<RecordingBus>, view: u32, suffix: &[PrepareHeader]) {
+    let size = size_of::<StartViewHeader>() + size_of_val(suffix);
+    let mut start_view = Message::<StartViewHeader>::new(size);
+    start_view.as_mut_slice()[size_of::<StartViewHeader>()..]
+        .copy_from_slice(bytemuck::cast_slice(suffix));
+    let start_view = start_view.transmute_header(|_, header: &mut StartViewHeader| {
+        header.command = Command::StartView;
+        header.cluster = TEST_CLUSTER;
+        header.group = partition.namespace().inner();
+        header.view = view;
+        header.replica = partition.consensus().primary_index(view);
+        header.op = suffix[0].op;
+        header.commit = header.op - 1;
+        header.size = u32::try_from(size).unwrap();
+    });
+    partition
+        .consensus()
+        .try_handle_start_view(
+            PlaneKind::Partitions,
+            start_view.header(),
+            start_view.body(),
+            |_| None,
+        )
+        .expect("valid StartView evidence");
+}
+
+#[compio::test]
+async fn given_a_clean_backup_when_ticking_after_start_view_should_certify_only_after_proof() {
+    const BACKUP: u8 = 1;
+    const ADOPTED: u32 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let (config, mut partition) = replica_with_prepare_history(directory.path(), BACKUP).await;
+    let store = PingPongSuperblock::open(&config.get_partition_path(1, 1, 0))
+        .await
+        .unwrap();
+    partition.set_superblock(Rc::new(store), None);
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let first = stamped_segment_prepare(1, 0, 0, b"first", 1);
+    let second = stamped_segment_prepare(2, first.header().checksum, 1, b"second", 2);
+    let third = stamped_segment_prepare(3, second.header().checksum, 2, b"third", 3);
+    let suffix = [*third.header(), *second.header()];
+    adopt_start_view(&partition, ADOPTED, &suffix);
+    partition.fence_view_window(first.header().op, Some(*second.header()));
+    assert!(partition.consensus().is_normal());
+    assert!(partition.consensus().view_log_unproven());
+    assert_eq!(persistence.head(), partition.consensus().commit_min());
+    assert!(partition.consensus().needs_superblock_persist());
+    partition.drive_persistence().await;
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(persistence.certified_log_view(), Some(0));
+    assert!(partition.persist_superblock_if_needed().await);
+
+    for prepare in [first, second, third] {
+        partition
+            .append_repaired_send_messages(prepare)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        consensus::view_log_proof(
+            partition.consensus().commit_min(),
+            &suffix,
+            suffix[0].op,
+            |op| partition.log.journal().inner.header_by_op(op)
+        ),
+        consensus::ViewLogProof::Proven
+    );
+    partition.consensus().settle_view_log_proof();
+    assert_eq!(
+        partition.prove_view_window().await,
+        Some(ViewWindowVerdict::Proven)
+    );
+    partition.drive_persistence().await;
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(persistence.head(), suffix[0].op);
+    assert_eq!(persistence.certified_log_view(), Some(ADOPTED));
+    assert!(partition.persist_superblock_if_needed().await);
 }
 
 #[compio::test]
@@ -416,24 +574,7 @@ async fn given_durable_adopted_partition_headers_when_reopening_should_keep_body
         headers.push(header);
     }
     headers.reverse();
-    let start_view = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
-        iggy_binary_protocol::StartViewHeader,
-    >())
-    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
-        header.command = Command::StartView;
-        header.cluster = TEST_CLUSTER;
-        header.group = partition.namespace().inner();
-        header.view = ADOPTED;
-        header.replica = 2;
-        header.op = HEAD;
-        header.commit = HEAD - 1;
-        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
-    });
-    partition.consensus().handle_start_view(
-        consensus::PlaneKind::Partitions,
-        start_view.header(),
-        bytemuck::cast_slice(&headers),
-    );
+    adopt_start_view(&partition, ADOPTED, &headers);
     assert!(partition.consensus().view_log_unproven());
     assert!(
         partition.persist_superblock_if_needed().await,
@@ -522,24 +663,7 @@ async fn given_an_install_below_the_adopted_head_when_reopening_should_resume_th
         headers.push(header);
     }
     headers.reverse();
-    let start_view = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
-        iggy_binary_protocol::StartViewHeader,
-    >())
-    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
-        header.command = Command::StartView;
-        header.cluster = TEST_CLUSTER;
-        header.group = partition.namespace().inner();
-        header.view = ADOPTED;
-        header.replica = 2;
-        header.op = HEAD;
-        header.commit = HEAD - 1;
-        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
-    });
-    partition.consensus().handle_start_view(
-        consensus::PlaneKind::Partitions,
-        start_view.header(),
-        bytemuck::cast_slice(&headers),
-    );
+    adopt_start_view(&partition, ADOPTED, &headers);
     assert!(partition.persist_superblock_if_needed().await);
 
     let body = held.as_slice()[size_of::<PrepareHeader>()..].to_vec();
@@ -634,24 +758,7 @@ async fn given_an_install_above_the_adopted_head_when_reopening_should_keep_the_
         ..*checkpoint.header()
     };
     announced.checksum = announced.identity_checksum();
-    let start_view = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
-        iggy_binary_protocol::StartViewHeader,
-    >())
-    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
-        header.command = Command::StartView;
-        header.cluster = TEST_CLUSTER;
-        header.group = partition.namespace().inner();
-        header.view = ADOPTED;
-        header.replica = 2;
-        header.op = HEAD;
-        header.commit = HEAD - 1;
-        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
-    });
-    partition.consensus().handle_start_view(
-        consensus::PlaneKind::Partitions,
-        start_view.header(),
-        bytemuck::bytes_of(&announced),
-    );
+    adopt_start_view(&partition, ADOPTED, &[announced]);
     assert!(partition.consensus().view_log_unproven());
     assert!(partition.persist_superblock_if_needed().await);
 
@@ -863,4 +970,234 @@ async fn given_a_crash_after_a_divergent_run_truncation_when_reopening_should_ke
             "deferred {deferred}: the old certificate cannot vouch for the prefix"
         );
     }
+}
+
+#[compio::test]
+async fn given_received_prepares_when_one_arrives_again_should_tell_held_from_new() {
+    let mut partition = test_partition();
+    journal_send_batch(&mut partition, 1).await;
+    commit_log(&mut partition).await;
+    journal_send_batch(&mut partition, 2).await;
+    let held = partition.log.journal().inner.header_by_op(2).unwrap();
+
+    let committed = PrepareHeader {
+        op: 1,
+        checksum: held.checksum ^ 1,
+        ..held
+    };
+    assert!(partition.holds_prepare(&committed), "a committed op");
+    assert!(partition.holds_prepare(&held), "the journaled prepare");
+    let other = PrepareHeader {
+        checksum: held.checksum ^ 1,
+        ..held
+    };
+    assert!(
+        !partition.holds_prepare(&other),
+        "another prepare at a journaled op"
+    );
+    let ahead = PrepareHeader { op: 3, ..held };
+    assert!(!partition.holds_prepare(&ahead), "an op not received yet");
+}
+
+#[compio::test]
+async fn given_an_op_journaled_past_a_missing_one_should_not_count_as_arriving_in_order() {
+    let partition = test_partition();
+    let first = journal_sealed(&partition, 1, 0, 1).await;
+    assert!(partition.receives_prepares_in_order());
+
+    journal_sealed(&partition, 3, first.checksum, 3).await;
+
+    assert!(!partition.receives_prepares_in_order());
+}
+
+/// An op that the gap check drops past a missing one shows that the stream
+/// skipped it, until the replica applies past the dropped op.
+#[compio::test]
+async fn given_a_prepare_dropped_past_a_missing_op_should_not_count_as_arriving_in_order_until_applied()
+ {
+    const BACKUP: u8 = 1;
+    const LAST: u64 = 3;
+    const COMMIT_ROUNDS_MAX: usize = 8;
+    let directory = tempfile::tempdir().unwrap();
+    let (config, mut partition) = replica_with_prepare_history(directory.path(), BACKUP).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let mut parent = 0;
+    let prepares: Vec<_> = (1..=LAST)
+        .map(|op| {
+            let prepare = checksummed_segment_prepare(op, parent, op - 1, b"in order");
+            parent = prepare.header().checksum;
+            prepare
+        })
+        .collect();
+    partition.on_replicate(prepares[0].clone()).await;
+    assert!(partition.receives_prepares_in_order());
+
+    partition.on_replicate(prepares[2].clone()).await;
+    assert!(
+        !partition.receives_prepares_in_order(),
+        "op 3 arrived past the missing op 2"
+    );
+
+    partition.on_replicate(prepares[1].clone()).await;
+    partition.on_replicate(prepares[2].clone()).await;
+    partition.consensus().advance_commit_max(LAST);
+    for _ in 0..COMMIT_ROUNDS_MAX {
+        partition.commit_journal(&config).await;
+        persistence
+            .drain_with_timeout(compio::runtime::time::sleep)
+            .await
+            .unwrap();
+        partition.drive_persistence().await;
+        if partition.consensus().commit_min() == LAST {
+            break;
+        }
+    }
+    assert_eq!(partition.consensus().commit_min(), LAST);
+    assert!(partition.receives_prepares_in_order());
+}
+
+/// A replica starved of CPU takes an answer out of its inbox long after the
+/// peer sent it, so the stall retry waits twice as long as the last request
+/// waited before it asks for the same window again.
+#[compio::test]
+async fn given_a_request_answered_late_should_wait_twice_as_long_before_asking_again() {
+    const RETRY_TICKS: u32 = 10;
+    const ANSWER_TICKS: u32 = 7;
+    let mut partition = test_partition();
+    partition.set_repair(Some(armed_session(3, 0)));
+    assert_eq!(partition.note_requested_ops(1, 3), None);
+    assert_eq!(partition.repair_answer_wait_ticks(RETRY_TICKS), 0);
+    for _ in 0..ANSWER_TICKS {
+        partition.age_repair_request();
+    }
+    partition.note_repair_request();
+
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(1, 0, 1))
+        .await;
+
+    assert_eq!(
+        partition.repair_answer_wait_ticks(RETRY_TICKS),
+        2 * ANSWER_TICKS,
+        "the wait counts from the oldest request, not from the one sent again"
+    );
+    partition.note_repair_request();
+    for _ in 0..RETRY_TICKS * 100 {
+        partition.age_repair_request();
+    }
+    partition
+        .apply_repaired_prepare(repaired_send_prepare(2, 1, 2))
+        .await;
+    assert_eq!(
+        partition.repair_answer_wait_ticks(RETRY_TICKS),
+        RETRY_TICKS << crate::types::REPAIR_RETRY_BACKOFF_SHIFT_MAX
+    );
+}
+
+/// A frame that answers an earlier request says nothing about how long the
+/// latest one waits.
+#[compio::test]
+async fn given_a_frame_outside_the_latest_request_when_it_arrives_late_should_not_count_as_its_answer()
+ {
+    const RETRY_TICKS: u32 = 1_000;
+    const WAITED_TICKS: u32 = 50;
+    const COMMITTED: u64 = 1;
+    const TO_OP: u64 = 6;
+    let mut chain = BTreeMap::new();
+    let mut parent = 0;
+    for op in 1..=5 {
+        let prepare = sealed_prepare(op, parent, op);
+        parent = prepare.header().checksum;
+        chain.insert(op, prepare);
+    }
+    for (case, late_op) in [
+        ("committed", COMMITTED),
+        ("held below the request", 2),
+        ("held past the request", 4),
+        ("missing past the request", 5),
+    ] {
+        let mut partition = test_partition();
+        for op in [1, 2, 4] {
+            let journal = &partition.log.journal().inner;
+            journal
+                .append(chain[&op].clone().into_frozen())
+                .await
+                .unwrap();
+        }
+        partition
+            .consensus()
+            .restore_commit_state(COMMITTED, COMMITTED);
+        partition.set_repair(Some(armed_session(TO_OP, 0)));
+        assert_eq!(partition.note_requested_ops(3, 3), None);
+
+        partition
+            .apply_repaired_prepare(chain[&late_op].clone())
+            .await;
+        for _ in 0..WAITED_TICKS {
+            partition.age_repair_request();
+        }
+        partition.apply_repaired_prepare(chain[&3].clone()).await;
+
+        assert_eq!(
+            partition.repair_answer_wait_ticks(RETRY_TICKS),
+            2 * WAITED_TICKS,
+            "{case}"
+        );
+    }
+}
+
+/// A donor serves a window from its bottom up, so a request ends below the
+/// first op held past its start.
+#[compio::test]
+async fn given_held_ops_past_a_hole_when_asking_for_repair_should_end_the_request_below_them() {
+    let partition = test_partition();
+    let first = journal_sealed(&partition, 1, 0, 1).await;
+    let fourth = journal_sealed(&partition, 4, first.checksum, 4).await;
+    journal_sealed(&partition, 5, fourth.checksum, 5).await;
+
+    assert_eq!(partition.repair_request_to_op(2, 8), 3);
+    assert_eq!(
+        partition.repair_request_to_op(6, 8),
+        8,
+        "nothing is held past op 6"
+    );
+    assert_eq!(
+        partition.repair_request_to_op(4, 8),
+        8,
+        "a request that starts at a held op"
+    );
+}
+
+/// A blank head of a parked view log takes the header of a repaired frame
+/// that the replica holds, so the request keeps the held ops.
+#[compio::test]
+async fn given_a_parked_view_log_with_a_blank_head_when_asking_for_repair_should_keep_the_held_ops()
+{
+    const HEAD: u64 = 3;
+    let (partition, _) = recording_partition_at(1, 3);
+    partition
+        .log
+        .journal()
+        .inner
+        .append(sealed_prepare(2, 0, 2).into_frozen())
+        .await
+        .expect("journal append");
+    let start = Message::<iggy_binary_protocol::StartViewHeader>::new(size_of::<
+        iggy_binary_protocol::StartViewHeader,
+    >())
+    .transmute_header(|_, header: &mut iggy_binary_protocol::StartViewHeader| {
+        header.command = Command::StartView;
+        header.cluster = TEST_CLUSTER;
+        header.group = partition.namespace().inner();
+        header.op = HEAD;
+        header.size = u32::try_from(size_of::<iggy_binary_protocol::StartViewHeader>()).unwrap();
+    });
+    partition.consensus().handle_start_view(
+        PlaneKind::Partitions,
+        start.header(),
+        bytemuck::bytes_of(&consensus::dvc_blank(HEAD)),
+    );
+    assert!(partition.consensus().view_log_is_pending());
+
+    assert_eq!(partition.repair_request_to_op(1, HEAD), HEAD);
 }

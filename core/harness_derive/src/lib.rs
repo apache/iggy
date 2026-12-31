@@ -68,6 +68,7 @@ use codegen::generate_tests;
 /// - `test_client_transport = [Tcp, Http, Quic, WebSocket]` - Generate variants for each transport
 /// - `server(key = value)` - Static server config
 /// - `server(key = [v1, v2])` - Generate variants for each config value
+/// - `serial` - Mark the tests `serial_test::serial` in place of `parallel`
 ///
 /// # Special Parameters
 ///

@@ -330,7 +330,11 @@ pub(super) fn whole_and_placed_in(
     object_id: u128,
     count: u64,
 ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {
-    let whole = segment_records(count);
+    placed_in(object_id, segment_records(count))
+}
+
+/// [`whole_and_placed_in`] for the batches `whole`.
+fn placed_in(object_id: u128, whole: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bytes::Bytes) {
     let mut object = iggy_object_store::FreshObject::new();
     let placed = whole
         .iter()
@@ -814,6 +818,7 @@ pub(super) fn regain_primacy(partition: &mut IggyPartition<IggyMessageBus>) {
     while !partition.consensus.is_primary() {
         let view = partition.consensus.view() + 1;
         partition.consensus.set_view(view);
+        partition.consensus.mark_superblock_durable(view, 0);
     }
 }
 

@@ -23,15 +23,16 @@
 //! has only the reads, so no call that it forwards can write.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
-    DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody,
-    PutOptions, PutOutcome,
+    DeleteOutcome, IndexedLogCheck, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
+    PutBody, PutOptions, PutOutcome, VerificationProgress,
 };
 
 /// An [`ObjectStore`] that passes reads to its provider and refuses every
@@ -84,6 +85,38 @@ impl ObjectStore for ReadOnlyStore {
         self.reader.head(key).await
     }
 
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        self.reader.head_verified(key, size).await
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log: &str,
+        index: &str,
+        size: u64,
+        check: &dyn IndexedLogCheck,
+        progress: &VerificationProgress,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        self.reader
+            .head_verified_indexed(log, index, size, check, progress)
+            .await
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.reader.verification_read_budget(size)
+    }
+
+    fn delete_if_match(
+        &self,
+        key: &str,
+        _etag: &str,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        std::future::ready(Err(ObjectStoreError::ReadOnly {
+            operation: "DELETE",
+            key: key.to_owned(),
+        }))
+    }
+
     fn delete(
         &self,
         keys: &[String],
@@ -110,6 +143,20 @@ impl ObjectStore for ReadOnlyStore {
             key: to.to_owned(),
         }))
     }
+
+    fn compose(
+        &self,
+        _sources: &[ComposeSource],
+        to: &str,
+        _len: u64,
+        _crc32c: u32,
+        _admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> impl Future<Output = Result<(), ObjectStoreError>> {
+        std::future::ready(Err(ObjectStoreError::ReadOnly {
+            operation: "COMPOSE",
+            key: to.to_owned(),
+        }))
+    }
 }
 
 /// The reads of a provider: all that a [`ReadOnlyStore`] keeps of it.
@@ -122,6 +169,23 @@ trait ObjectReader {
 
     fn head<'a>(&'a self, key: &'a str)
     -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>>;
+
+    fn head_verified<'a>(
+        &'a self,
+        key: &'a str,
+        size: u64,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>>;
+
+    fn head_verified_indexed<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        size: u64,
+        check: &'a dyn IndexedLogCheck,
+        progress: &'a VerificationProgress,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>>;
+
+    fn verification_read_budget(&self, size: u64) -> Duration;
 
     fn list<'a>(
         &'a self,
@@ -146,6 +210,31 @@ impl<S: ObjectStore> ObjectReader for Reads<S> {
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
         self.0.head(key).boxed_local()
+    }
+
+    fn head_verified<'a>(
+        &'a self,
+        key: &'a str,
+        size: u64,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        self.0.head_verified(key, size).boxed_local()
+    }
+
+    fn head_verified_indexed<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        size: u64,
+        check: &'a dyn IndexedLogCheck,
+        progress: &'a VerificationProgress,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        self.0
+            .head_verified_indexed(log, index, size, check, progress)
+            .boxed_local()
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.0.verification_read_budget(size)
     }
 
     fn list<'a>(

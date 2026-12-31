@@ -19,6 +19,7 @@ use crate::{
     Checkpoint, IggyMessage, IggyMessageHeader, PollingKind, PollingStrategy, ReaderStamp,
     error::IggyError,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::batch::{
@@ -27,6 +28,7 @@ use iggy_binary_protocol::batch::{
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::responses::messages::PollMessagesResponseHeader;
 use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
 use std::ops::Range;
 use tracing::error;
 
@@ -63,7 +65,119 @@ pub struct PolledMessages {
     records: Option<Bytes>,
 }
 
+const JSON_CHUNK_TARGET: usize = 64 * 1024;
+
+fn write_base64(chunk: &mut Vec<u8>, bytes: &[u8], offset: &mut usize) -> io::Result<bool> {
+    // A non-final cut must end on a Base64 triple to avoid interior padding.
+    let room = (JSON_CHUNK_TARGET.saturating_sub(chunk.len()) / 4).max(1) * 3;
+    let end = (*offset + room).min(bytes.len());
+    let input = &bytes[*offset..end];
+    let start = chunk.len();
+    chunk.resize(start + input.len().div_ceil(3) * 4, 0);
+    let written = STANDARD
+        .encode_slice(input, &mut chunk[start..])
+        .map_err(io::Error::other)?;
+    debug_assert_eq!(written, chunk.len() - start);
+    *offset = if end == bytes.len() { 0 } else { end };
+    Ok(end == bytes.len())
+}
+
 impl PolledMessages {
+    /// Validate the complete reply before HTTP sends its status. Retain only
+    /// the binary records and the message being encoded during a slow download.
+    #[doc(hidden)]
+    pub fn json_chunks_from_bytes(
+        bytes: Bytes,
+    ) -> Result<impl Iterator<Item = io::Result<Vec<u8>>>, IggyError> {
+        let (header, bytes) = split_reply(bytes)?;
+        decode_records(&bytes, header.messages_count, None).map_err(|error| error.error)?;
+        let mut records = Records::new(bytes);
+        let mut current = records.next_message()?;
+        let mut first = true;
+        let mut offset = 0;
+        let mut pending_headers = None;
+        let mut done = false;
+        Ok(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let mut encode = || -> io::Result<Vec<u8>> {
+                let mut chunk = Vec::new();
+                if first {
+                    chunk.extend_from_slice(br#"{"context":"#);
+                    serde_json::to_writer(&mut chunk, &header.context)?;
+                    write!(
+                        &mut chunk,
+                        r#","partition_id":{},"current_offset":{},"count":{},"messages":["#,
+                        header.partition_id, header.current_offset, header.messages_count
+                    )?;
+                }
+                while let Some(message) = &current {
+                    let headers = if let Some(headers) = pending_headers.take() {
+                        headers
+                    } else {
+                        if offset == 0 {
+                            if !first {
+                                chunk.push(b',');
+                            }
+                            first = false;
+                            chunk.extend_from_slice(br#"{"header":"#);
+                            serde_json::to_writer(&mut chunk, &message.header)?;
+                            chunk.extend_from_slice(br#","payload":""#);
+                        }
+                        if !write_base64(&mut chunk, &message.payload, &mut offset)? {
+                            return Ok(chunk);
+                        }
+                        chunk.extend_from_slice(br#"","user_headers":"#);
+                        match message.json_headers() {
+                            Ok(entries) => {
+                                chunk.push(b'[');
+                                Ok(entries.enumerate())
+                            }
+                            Err(raw) => {
+                                chunk.push(b'"');
+                                Err(raw.clone())
+                            }
+                        }
+                    };
+                    match headers {
+                        Ok(mut entries) => {
+                            for (index, entry) in entries.by_ref() {
+                                if index != 0 {
+                                    chunk.push(b',');
+                                }
+                                serde_json::to_writer(&mut chunk, &entry)?;
+                                if chunk.len() >= JSON_CHUNK_TARGET {
+                                    pending_headers = Some(Ok(entries));
+                                    return Ok(chunk);
+                                }
+                            }
+                            chunk.push(b']');
+                        }
+                        Err(raw) => {
+                            if !write_base64(&mut chunk, &raw, &mut offset)? {
+                                pending_headers = Some(Err(raw));
+                                return Ok(chunk);
+                            }
+                            chunk.push(b'"');
+                        }
+                    }
+                    chunk.push(b'}');
+                    current = records.next_message().map_err(io::Error::other)?;
+                    if chunk.len() >= JSON_CHUNK_TARGET && current.is_some() {
+                        return Ok(chunk);
+                    }
+                }
+                chunk.extend_from_slice(b"]}");
+                done = true;
+                Ok(chunk)
+            };
+            let result = encode();
+            done |= result.is_err();
+            Some(result)
+        }))
+    }
+
     /// A batch without messages, of partition 0 at offset 0.
     #[must_use]
     pub fn empty() -> Self {
@@ -207,20 +321,14 @@ impl PolledMessages {
 
     /// [`Self::from_bytes`], keeping the records of a reply that does not decode.
     #[doc(hidden)]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "a public signature of a published crate"
-    )]
     pub fn decode(bytes: Bytes, strategy: &PollingStrategy) -> Result<Self, DecodeError> {
-        let (header, consumed) = PollMessagesResponseHeader::decode(&bytes)
-            .map_err(|_| DecodeError::without_record(IggyError::InvalidNumberEncoding))?;
+        let (header, records) = split_reply(bytes).map_err(DecodeError::without_record)?;
         let PollMessagesResponseHeader {
             partition_id,
             current_offset,
             messages_count: count,
             context,
         } = header;
-        let records = bytes.slice(consumed..);
         let messages = messages_from_batches(&records, count)?;
 
         Ok(Self {
@@ -288,11 +396,17 @@ impl DecodeError {
 #[doc(hidden)]
 #[must_use]
 pub fn record_at(records: &Bytes, index: usize) -> Option<UndecodedRecord> {
-    let record = Records::new(records).nth(index)?.ok()?;
+    let record = Records::new(records.clone()).nth(index)?.ok()?;
     Some(UndecodedRecord {
         offset: Some(record.header.offset),
         bytes: records.slice(record.frame),
     })
+}
+
+fn split_reply(mut bytes: Bytes) -> Result<(PollMessagesResponseHeader, Bytes), IggyError> {
+    let (header, consumed) =
+        PollMessagesResponseHeader::decode(&bytes).map_err(|_| IggyError::InvalidNumberEncoding)?;
+    Ok((header, bytes.split_off(consumed)))
 }
 
 /// Walk the served batch records, resolving each frame's deltas to absolute
@@ -302,6 +416,16 @@ pub(super) fn messages_from_batches(
     buffer: &Bytes,
     count: u32,
 ) -> Result<Vec<IggyMessage>, DecodeError> {
+    let mut messages = Vec::new();
+    decode_records(buffer, count, Some(&mut messages))?;
+    Ok(messages)
+}
+
+fn decode_records(
+    buffer: &Bytes,
+    count: u32,
+    mut messages: Option<&mut Vec<IggyMessage>>,
+) -> Result<(), DecodeError> {
     let whole = |error| DecodeError {
         error,
         record: Some(Box::new(UndecodedRecord {
@@ -312,10 +436,13 @@ pub(super) fn messages_from_batches(
     if count as usize > buffer.len() / BATCH_MESSAGE_HEADER_SIZE {
         return Err(whole(IggyError::InvalidMessagesCount));
     }
-    let mut messages = Vec::with_capacity(count as usize);
-    for record in Records::new(buffer) {
+    if let Some(messages) = &mut messages {
+        messages.reserve_exact(count as usize);
+    }
+    let mut seen = 0;
+    for record in Records::new(buffer.clone()) {
         let record = record?;
-        if messages.len() == count as usize {
+        if seen == count {
             return Err(DecodeError {
                 error: IggyError::InvalidMessagesCount,
                 record: Some(Box::new(UndecodedRecord {
@@ -324,17 +451,15 @@ pub(super) fn messages_from_batches(
                 })),
             });
         }
-        let user_headers = record.user_headers.map(|range| buffer.slice(range));
-        messages.push(IggyMessage {
-            header: record.header,
-            payload: buffer.slice(record.payload),
-            user_headers,
-        });
+        if let Some(messages) = &mut messages {
+            messages.push(record.into_message(buffer));
+        }
+        seen += 1;
     }
-    if messages.len() != count as usize {
+    if seen != count {
         return Err(whole(IggyError::InvalidMessagesCount));
     }
-    Ok(messages)
+    Ok(())
 }
 
 /// One record of a reply: its resolved header and where its parts lie in the buffer.
@@ -345,24 +470,41 @@ struct Record {
     user_headers: Option<Range<usize>>,
 }
 
+impl Record {
+    fn into_message(self, buffer: &Bytes) -> IggyMessage {
+        IggyMessage {
+            header: self.header,
+            payload: buffer.slice(self.payload),
+            user_headers: self.user_headers.map(|range| buffer.slice(range)),
+        }
+    }
+}
+
 /// The records of a reply, batch by batch. Ends at the first record that does not decode,
 /// with the bytes from there on.
-struct Records<'a> {
-    buffer: &'a Bytes,
+struct Records {
+    buffer: Bytes,
     position: usize,
     /// The batch being walked and where it ends.
     batch: Option<(BatchHeader, usize)>,
     cursor: usize,
 }
 
-impl<'a> Records<'a> {
-    const fn new(buffer: &'a Bytes) -> Self {
+impl Records {
+    const fn new(buffer: Bytes) -> Self {
         Self {
             buffer,
             position: 0,
             batch: None,
             cursor: 0,
         }
+    }
+
+    fn next_message(&mut self) -> Result<Option<IggyMessage>, IggyError> {
+        self.next()
+            .transpose()
+            .map(|record| record.map(|record| record.into_message(&self.buffer)))
+            .map_err(|error| error.error)
     }
 
     fn malformed(&mut self, from: usize, offset: Option<u64>) -> DecodeError {
@@ -417,7 +559,7 @@ impl<'a> Records<'a> {
     }
 }
 
-impl Iterator for Records<'_> {
+impl Iterator for Records {
     type Item = Result<Record, DecodeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -489,14 +631,30 @@ mod tests {
         )
     }
 
-    fn empty_reply(start: &PollingStrategy) -> PolledMessages {
-        let header = PollMessagesResponseHeader {
+    #[test]
+    fn streamed_poll_json_matches_serde_for_empty_replies() {
+        assert_eq!(
+            PolledMessages::json_chunks_from_bytes(empty_reply_bytes())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap(),
+            EMPTY_BATCH_JSON.as_bytes()
+        );
+    }
+
+    fn empty_reply_bytes() -> Bytes {
+        PollMessagesResponseHeader {
             partition_id: PARTITION,
             current_offset: CURRENT_OFFSET,
             messages_count: 0,
             context: CONTEXT,
-        };
-        PolledMessages::from_bytes(header.to_bytes(), start).unwrap()
+        }
+        .to_bytes()
+    }
+
+    fn empty_reply(start: &PollingStrategy) -> PolledMessages {
+        PolledMessages::from_bytes(empty_reply_bytes(), start).unwrap()
     }
 
     fn continuation(kind: PollingKind, value: u64) -> PollingStrategy {
@@ -642,7 +800,11 @@ mod tests {
         }
         .to_bytes();
         assert!(matches!(
-            PolledMessages::from_bytes(prefix, &PollingStrategy::next()),
+            PolledMessages::from_bytes(prefix.clone(), &PollingStrategy::next()),
+            Err(IggyError::InvalidMessagesCount)
+        ));
+        assert!(matches!(
+            PolledMessages::json_chunks_from_bytes(prefix),
             Err(IggyError::InvalidMessagesCount)
         ));
     }

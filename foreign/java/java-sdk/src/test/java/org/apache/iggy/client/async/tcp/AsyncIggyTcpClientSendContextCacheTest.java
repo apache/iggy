@@ -27,15 +27,19 @@ import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageId;
 import org.apache.iggy.message.Partitioning;
 import org.apache.iggy.message.SendMessagesResponse;
+import org.apache.iggy.serde.BytesDeserializer;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -209,7 +213,7 @@ class AsyncIggyTcpClientSendContextCacheTest {
                             OPERATION_NON_REPLICATED,
                             Unpooled.buffer()
                                     .writeLongLE(1)
-                                    .writeLongLE(0)
+                                    .writeLongLE(request.metadataOp())
                                     .writeIntLE(0)
                                     .writeIntLE(lookup == 2 ? 2 : 4)
                                     .writeByte(0));
@@ -246,6 +250,39 @@ class AsyncIggyTcpClientSendContextCacheTest {
     }
 
     @Test
+    void shouldKeepTheWholeBatchWhenAnExplicitPartitionChangesHistory() throws Exception {
+        assertSendContexts(new AtomicBoolean(), (client, fake) -> {
+            send(client, 1, 0).get(5, TimeUnit.SECONDS);
+            fake.incarnations.put(1L, 2L);
+            byte[] payload = new byte[1000];
+            Arrays.fill(payload, (byte) 42);
+            var message = Message.of(MessageId.serverGenerated(), payload, Map.of());
+            var messages = new ArrayList<>(Collections.nCopies(1000, message));
+            var partition = Partitioning.partitionId(0L);
+            var sent = client.messages().sendMessages(STREAM, TopicId.of(1L), partition, messages);
+            messages.clear();
+            Arrays.fill(payload, (byte) 0);
+            Arrays.fill(partition.value(), (byte) 1);
+            sent.get(5, TimeUnit.SECONDS);
+
+            assertThat(fake.sends).extracting(Request::incarnation).containsExactly(1L, 1L, 2L);
+            var body = Unpooled.wrappedBuffer(fake.sends.get(2).body());
+            try {
+                assertThat(fake.sends.get(2).body()).isEqualTo(fake.sends.get(1).body());
+                int metadataLength = body.readIntLE();
+                assertThat(body.getIntLE(metadataLength - Integer.BYTES)).isZero();
+                body.readerIndex(metadataLength);
+                assertThat(body.readIntLE()).isEqualTo(1000);
+                var decoded = BytesDeserializer.readMessages(body, 1000);
+                assertThat(decoded.get(0).payload()).containsOnly((byte) 42);
+                assertThat(decoded.get(999).payload()).containsOnly((byte) 42);
+            } finally {
+                body.release();
+            }
+        });
+    }
+
+    @Test
     void shouldFreezeMessagesAndKeyBeforeRefreshingAMissingPartition() throws Exception {
         for (Partitioning partitioning : List.of(Partitioning.balanced(), Partitioning.messagesKey("frozen-key"))) {
             try (ServerSocket socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
@@ -265,7 +302,7 @@ class AsyncIggyTcpClientSendContextCacheTest {
                                 OPERATION_NON_REPLICATED,
                                 Unpooled.buffer()
                                         .writeLongLE(1)
-                                        .writeLongLE(0)
+                                        .writeLongLE(request.metadataOp())
                                         .writeIntLE(0)
                                         .writeIntLE(4)
                                         .writeByte(0));

@@ -16,6 +16,12 @@
 // under the License.
 
 use super::*;
+use crate::partition_repair_driver_tests::{
+    cluster_with_disk_io, send_messages_to, step_until_committed, wait_for_install_on,
+};
+use crate::stale_prepare_commit_tests::polled;
+use crate::workload::oracle::partition_view_is_settled;
+use shard::PARTITION_TRANSFERS_INFLIGHT_MAX;
 
 /// Drive a full dispatch-shell round-trip for `seed`: seed a partition
 /// plus its metadata, log a client in against root, produce one message,
@@ -271,7 +277,7 @@ fn given_different_dedup_limits_when_primary_fails_should_not_append_a_replay() 
 #[test]
 fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_late_member_and_preserve_acknowledged_writes()
  {
-    const PROGRESS_STEPS: usize = 2_000;
+    const PROGRESS_STEPS: u32 = 2_000;
     const PAYLOAD: &[u8] = b"acknowledged-after-every-member-built-the-group";
     for created_view in [1, 2] {
         let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
@@ -281,6 +287,9 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_lat
         sim.seed_stream_topic_partition(namespace);
         for replica in &sim.replicas[..2] {
             materialise_partition(replica, namespace, sim.consumer_offsets_max);
+        }
+        sim.run_pumps();
+        for replica in &sim.replicas[..2] {
             assert!(
                 replica.partition_superblocks.borrow()[&namespace]
                     .1
@@ -295,6 +304,11 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_lat
         for replica in 0..2 {
             sim.replica_restart(replica);
         }
+        let states = |sim: &Simulator| {
+            (0..sim.replicas.len())
+                .map(|replica| sim.partition_consensus_state(replica, namespace))
+                .collect::<Vec<_>>()
+        };
         // Replica 2 answers no probe for a group it has not built.
         for _ in 0..PROGRESS_STEPS {
             sim.step();
@@ -305,29 +319,29 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_lat
                 }),
                 "created view {created_view}: a restarted member started a view without \
                  replica 2: {:?}",
-                (0..3)
-                    .map(|replica| sim.partition_consensus_state(replica, namespace))
-                    .collect::<Vec<_>>()
+                states(&sim)
             );
         }
         // As the reconciler builds it once replica 2 applies the partition.
         materialise_partition(&sim.replicas[2], namespace, sim.consumer_offsets_max);
-        let primary = (0..PROGRESS_STEPS)
-            .find_map(|_| {
-                sim.step();
-                (0..3).find(|replica| {
-                    sim.partition_consensus_state(usize::from(*replica), namespace)
-                        .is_some_and(|state| state.status == Status::Normal && state.is_primary)
-                })
-            })
-            .expect("every member built the group and no view started");
+        assert!(
+            step_until_true(&mut sim, PROGRESS_STEPS, |sim| {
+                partition_view_is_settled(sim, namespace)
+                    && (0..sim.replicas.len())
+                        .all(|replica| sim.offsets(replica, namespace).is_some())
+            }),
+            "no settled view after the late member joined at {created_view}: {:?}",
+            states(&sim)
+        );
+        let primary = sim
+            .primary_index(namespace)
+            .expect("the settled group has a primary");
         // Discovery names the most advanced metadata, and the restarted
         // primary refuses a send until it applied that metadata too.
         let applied =
             |replica: &SimReplica| replica.shards[0].plane.metadata().applied_frontier().get();
         assert!(
-            (0..PROGRESS_STEPS).any(|_| {
-                sim.step();
+            step_until_true(&mut sim, PROGRESS_STEPS, |sim| {
                 let primary_applied = applied(&sim.replicas[usize::from(primary)]);
                 sim.replicas
                     .iter()
@@ -345,8 +359,7 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_lat
             .expect("acknowledged partition offsets");
 
         assert!(
-            (0..PROGRESS_STEPS).any(|_| {
-                sim.step();
+            step_until_true(&mut sim, PROGRESS_STEPS, |sim| {
                 (0..3).all(|replica| {
                     sim.partition_consensus_state(replica, namespace)
                         .is_some_and(|state| {
@@ -356,22 +369,92 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_lat
                 })
             }),
             "every member must keep the acknowledged prefix: states={:?}, offsets={:?}",
-            (0..3)
-                .map(|replica| sim.partition_consensus_state(replica, namespace))
-                .collect::<Vec<_>>(),
+            states(&sim),
             (0..3)
                 .map(|replica| sim.offsets(replica, namespace))
                 .collect::<Vec<_>>()
         );
-        for replica in 0..3 {
-            let prepare = retained_prepare(&sim, replica, namespace, committed_op);
-            assert!(
-                prepare
-                    .body()
-                    .windows(PAYLOAD.len())
-                    .any(|bytes| bytes == PAYLOAD),
-                "replica {replica} lost the acknowledged payload at op {committed_op}"
-            );
+        assert_acknowledged_send(&mut sim, namespace, committed_op, PAYLOAD);
+    }
+}
+
+fn assert_acknowledged_send(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    op: u64,
+    payload: &[u8],
+) {
+    let expected = [(0, str::from_utf8(payload).unwrap().to_owned())];
+    for replica in 0..sim.replica_count {
+        let partition = partition_copy(sim, replica, namespace);
+        assert_eq!(
+            partition.disk_io(),
+            sim.file_backed.partition.disk_io,
+            "replica {replica}"
+        );
+        assert!(partition.consensus().commit_min() >= op);
+        assert_eq!(
+            polled(sim, replica, namespace),
+            expected,
+            "replica {replica} lost the acknowledged payload at op {op}"
+        );
+    }
+}
+
+fn start_partition(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    durability: iggy_common::Durability,
+) -> u8 {
+    sim.set_partition_durability(namespace, durability);
+    sim.init_partition(namespace);
+    let primary = (0..SETUP_TOTAL_STEPS)
+        .find_map(|_| {
+            sim.step();
+            (0..sim.replica_count).find(|replica| {
+                sim.partition_consensus_state(usize::from(*replica), namespace)
+                    .is_some_and(|state| state.status == Status::Normal && state.is_primary)
+            })
+        })
+        .expect("the fresh partition elects a primary");
+    if !durability.is_persisted() {
+        // Replicated creation skips the hierarchy barrier. Model a durable
+        // empty directory tree before sending any bytes under test.
+        for replica in &sim.replicas {
+            replica.partition_storage.writeback();
+        }
+    }
+    primary
+}
+
+fn restart_after_send(
+    sim: &mut Simulator,
+    namespace: IggyNamespace,
+    op: u64,
+    crashed: &[u8],
+    lost: &[u8],
+) {
+    let full_restart = crashed.len() == usize::from(sim.replica_count);
+    if full_restart {
+        wait_for_checkpoints(sim, namespace, op);
+    }
+    for &replica in crashed {
+        sim.replica_crash(replica);
+    }
+    for &replica in crashed {
+        if lost.contains(&replica) {
+            sim.replica_restart_losing_partitions(replica, &[namespace]);
+            let partition = partition_copy(sim, replica, namespace);
+            assert!(partition.requires_state_transfer());
+            assert!(!partition.consensus().recovery_election_allowed());
+        } else {
+            sim.replica_restart(replica);
+            if full_restart {
+                assert_eq!(
+                    partition_copy(sim, replica, namespace).simulated_checkpoint_op(),
+                    op
+                );
+            }
         }
     }
 }
@@ -404,44 +487,45 @@ fn restart_keeps_acknowledged_send_losing(
     crashed: &[u8],
     lost: &[u8],
 ) {
+    for disk_io in DISK_MODES {
+        restart_with_disk_io(durability, crashed, lost, disk_io);
+    }
+}
+
+fn restart_with_disk_io(
+    durability: iggy_common::Durability,
+    crashed: &[u8],
+    lost: &[u8],
+    disk_io: DiskIo,
+) {
     const PROGRESS_STEPS: usize = 4_000;
     const PAYLOAD: &[u8] = b"acknowledged-before-the-crash";
-    let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
+    let (mut sim, client) =
+        cluster_with_disk_io(packet::PacketSimulatorOptions::default().seed, disk_io);
     sim.register_client_with_primary(&client);
     let namespace = IggyNamespace::new(1, 1, 0);
-    sim.set_partition_durability(namespace, durability);
-    sim.seed_stream_topic_partition(namespace);
-    for replica in &sim.replicas {
-        materialise_partition(replica, namespace, sim.consumer_offsets_max);
-    }
-    let primary = (0..PROGRESS_STEPS)
-        .find_map(|_| {
-            sim.step();
-            (0..3).find(|replica| {
-                sim.partition_consensus_state(usize::from(*replica), namespace)
-                    .is_some_and(|state| state.status == Status::Normal && state.is_primary)
-            })
-        })
-        .expect("the fresh partition elects a primary");
-    sim.discover_partition_contexts(&client);
-    let request = client.send_messages(namespace, &[Bytes::from_static(PAYLOAD)]);
-    let committed = submit_and_wait_for_reply(&mut sim, client.client_id(), primary, request);
-    assert_eq!(committed.header().status, 0);
-    let committed_op = committed.header().commit;
+    let primary = start_partition(&mut sim, namespace, durability);
+    let send = |sim: &mut Simulator, leader: u8, payload: &'static [u8]| {
+        sim.discover_partition_contexts(&client);
+        let request = client.send_messages(namespace, &[Bytes::from_static(payload)]);
+        let reply = submit_and_wait_for_reply(sim, client.client_id(), leader, request);
+        assert_eq!(reply.header().status, 0);
+        if durability.is_persisted() {
+            let storage = &sim.replicas[usize::from(leader)].partition_storage;
+            assert_eq!(
+                storage.wrote_directly(),
+                disk_io == DiskIo::Direct,
+                "replica {leader}"
+            );
+        }
+        reply.header().commit
+    };
+    let committed_op = send(&mut sim, primary, PAYLOAD);
     let expected = sim
         .offsets(usize::from(primary), namespace)
         .expect("acknowledged partition offsets");
 
-    for replica in crashed {
-        sim.replica_crash(*replica);
-    }
-    for replica in crashed {
-        if lost.contains(replica) {
-            sim.replica_restart_losing_partitions(*replica, &[namespace]);
-        } else {
-            sim.replica_restart(*replica);
-        }
-    }
+    restart_after_send(&mut sim, namespace, committed_op, crashed, lost);
 
     let mut gauge_saw_halt = false;
     let settled = |sim: &Simulator| {
@@ -476,16 +560,15 @@ fn restart_keeps_acknowledged_send_losing(
             .map(|replica| sim.offsets(replica, namespace))
             .collect::<Vec<_>>()
     );
-    for replica in 0..3 {
-        let prepare = retained_prepare(&sim, replica, namespace, committed_op);
+    for &replica in lost {
+        let installed = wait_for_install_on(&mut sim, namespace, replica);
+        assert_eq!(installed.applied_op, Some(committed_op));
         assert!(
-            prepare
-                .body()
-                .windows(PAYLOAD.len())
-                .any(|bytes| bytes == PAYLOAD),
-            "replica {replica} lost the acknowledged payload at op {committed_op}"
+            !lost.contains(&installed.donor),
+            "the survivor must supply the recovered log"
         );
     }
+    assert_acknowledged_send(&mut sim, namespace, committed_op, PAYLOAD);
     assert_eq!(
         gauge_saw_halt,
         durability == iggy_common::Durability::Replicated,
@@ -503,10 +586,7 @@ fn restart_keeps_acknowledged_send_losing(
                 .is_some_and(|state| state.is_primary)
         })
         .expect("a settled group has a primary");
-    sim.discover_partition_contexts(&client);
-    let request = client.send_messages(namespace, &[Bytes::from_static(b"after-restart")]);
-    let reply = submit_and_wait_for_reply(&mut sim, client.client_id(), primary, request);
-    assert_eq!(reply.header().status, 0);
+    assert!(send(&mut sim, primary, b"after-restart") > committed_op);
 }
 
 /// The double crash of #4476: the primary and one backup restart while the
@@ -566,58 +646,40 @@ fn given_every_replica_restarts_with_two_partition_logs_lost_should_settle_and_a
 /// Every replica crashes and the replicas in `awaiting` come back with the
 /// partition awaiting a state transfer. The shard lets only their empty votes
 /// out, broadcast like any `DoViewChange`, and the others must still start a
-/// view on the acknowledged send. Catching the awaiting replicas up takes a
-/// partition state transfer, which in-memory storage does not model, so this
-/// stops at the view.
-fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8]) {
-    const PROGRESS_STEPS: usize = 4_000;
-    let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
+/// view on the acknowledged send while transfer requests cannot reach them.
+fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8], disk_io: DiskIo) {
+    const PROGRESS_STEPS: u32 = 4_000;
+    let (mut sim, client) =
+        cluster_with_disk_io(packet::PacketSimulatorOptions::default().seed, disk_io);
     sim.register_client_with_primary(&client);
     let namespace = IggyNamespace::new(1, 1, 0);
-    sim.set_partition_durability(namespace, iggy_common::Durability::Replicated);
-    sim.seed_stream_topic_partition(namespace);
-    for replica in &sim.replicas {
-        materialise_partition(replica, namespace, sim.consumer_offsets_max);
-    }
-    let primary = (0..PROGRESS_STEPS)
-        .find_map(|_| {
-            sim.step();
-            (0..3).find(|replica| {
-                sim.partition_consensus_state(usize::from(*replica), namespace)
-                    .is_some_and(|state| state.status == Status::Normal && state.is_primary)
-            })
-        })
-        .expect("the fresh partition elects a primary");
+    let primary = start_partition(&mut sim, namespace, iggy_common::Durability::Replicated);
     sim.discover_partition_contexts(&client);
     let request = client.send_messages(namespace, &[Bytes::from_static(b"acknowledged")]);
     let committed = submit_and_wait_for_reply(&mut sim, client.client_id(), primary, request);
     assert_eq!(committed.header().status, 0);
     let committed_op = committed.header().commit;
-    let old_view = sim
-        .partition_consensus_state(usize::from(primary), namespace)
-        .expect("primary hosts the partition")
-        .view;
-
-    for replica in 0..3 {
-        sim.replica_crash(replica);
-    }
-    for replica in 0..3 {
-        if awaiting.contains(&replica) {
-            sim.replica_restart_losing_partitions(replica, &[namespace]);
-        } else {
-            sim.replica_restart(replica);
-        }
-    }
-    for replica in awaiting {
-        let partitions = sim.replicas[usize::from(*replica)]
+    let old_view = partition_copy(&sim, primary, namespace).consensus().view();
+    Rc::make_mut(&mut sim.file_backed).transfer_slots = Some(1);
+    restart_after_send(&mut sim, namespace, committed_op, &[0, 1, 2], awaiting);
+    // Keep one receiver's only slot occupied while its peer installs.
+    let mut held = awaiting.get(1).map(|&replica| {
+        let partitions = sim.replicas[usize::from(replica)]
             .partition_shard(namespace)
             .plane
             .partitions();
-        let partition = partitions
-            .get_mut_by_ns(&namespace)
-            .expect("a restarted replica rebuilds the partition");
-        partition.force_requires_state_transfer_for_test();
-        assert!(partition.requires_state_transfer());
+        let slot = partitions
+            .try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX)
+            .unwrap();
+        assert!(partitions.transfer_slots_full(PARTITION_TRANSFERS_INFLIGHT_MAX));
+        (replica, slot)
+    });
+    for &replica in awaiting {
+        for peer in (0..sim.replica_count).filter(|&peer| peer != replica) {
+            sim.network
+                .link_filter_mut(ProcessId::Replica(replica), ProcessId::Replica(peer))
+                .remove(Command::RequestStateTransfer);
+        }
     }
 
     let electing: Vec<u8> = (0..3)
@@ -640,10 +702,7 @@ fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8]) {
         })
     };
     assert!(
-        (0..PROGRESS_STEPS).any(|_| {
-            sim.step();
-            started(&sim)
-        }),
+        step_until_true(&mut sim, PROGRESS_STEPS, started),
         "replicas {awaiting:?} await a state transfer and replicas {electing:?} never \
          started a view holding op {committed_op}: states={:?}",
         (0..3)
@@ -663,27 +722,47 @@ fn full_restart_awaiting_transfer_starts_a_view(awaiting: &[u8]) {
         after_start <= 16,
         "{after_start} DoViewChanges delivered after the view started"
     );
-    for replica in awaiting {
+    for &replica in awaiting {
         let state = sim
-            .partition_consensus_state(usize::from(*replica), namespace)
+            .partition_consensus_state(usize::from(replica), namespace)
             .expect("the awaiting replica hosts the partition");
         assert!(
             !state.is_primary || state.status != Status::Normal,
             "replica {replica} led a view while awaiting a state transfer"
         );
+        assert!(partition_copy(&sim, replica, namespace).requires_state_transfer());
+        for peer in (0..sim.replica_count).filter(|&peer| peer != replica) {
+            sim.network
+                .link_filter_mut(ProcessId::Replica(replica), ProcessId::Replica(peer))
+                .insert(Command::RequestStateTransfer);
+        }
     }
+    for &replica in awaiting {
+        let installed = wait_for_install_on(&mut sim, namespace, replica);
+        assert_eq!(installed.applied_op, Some(committed_op));
+        assert!(!partition_copy(&sim, replica, namespace).requires_state_transfer());
+        if let Some((waiting, slot)) = held.take() {
+            assert!(partition_copy(&sim, waiting, namespace).requires_state_transfer());
+            drop(slot);
+        }
+    }
+    assert_acknowledged_send(&mut sim, namespace, committed_op, b"acknowledged");
 }
 
 #[test]
 fn given_full_restart_when_one_replica_awaits_a_state_transfer_should_start_a_view_on_its_empty_vote()
  {
-    full_restart_awaiting_transfer_starts_a_view(&[2]);
+    for disk_io in DISK_MODES {
+        full_restart_awaiting_transfer_starts_a_view(&[2], disk_io);
+    }
 }
 
 #[test]
 fn given_full_restart_when_two_replicas_await_a_state_transfer_should_start_a_view_on_their_empty_votes()
  {
-    full_restart_awaiting_transfer_starts_a_view(&[1, 2]);
+    for disk_io in DISK_MODES {
+        full_restart_awaiting_transfer_starts_a_view(&[1, 2], disk_io);
+    }
 }
 
 /// A backup restarts with its partition files lost while it cannot reach its
@@ -702,20 +781,19 @@ fn given_a_backup_awaiting_a_state_transfer_when_its_probes_go_unanswered_should
     let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
     sim.register_client_with_primary(&client);
     let namespace = IggyNamespace::new(1, 1, 0);
-    sim.seed_stream_topic_partition(namespace);
-    for replica in &sim.replicas {
-        materialise_partition(replica, namespace, sim.consumer_offsets_max);
-    }
-    let primary = (0..PROGRESS_STEPS)
-        .find_map(|_| {
-            sim.step();
-            (0..3u8).find(|replica| {
-                sim.partition_consensus_state(usize::from(*replica), namespace)
-                    .is_some_and(|state| state.status == Status::Normal && state.is_primary)
-            })
-        })
-        .expect("the fresh partition elects a primary");
+    let primary = start_partition(&mut sim, namespace, iggy_common::Durability::Persisted);
     let awaiting = (primary + 1) % 3;
+    sim.discover_partition_contexts(&client);
+    let reply = send_messages_to(&mut sim, &client, primary, namespace, b"before-isolation");
+    assert_eq!(reply.header().status, 0);
+    let op = reply.header().op;
+    assert!(step_until_committed(
+        &mut sim,
+        awaiting,
+        namespace,
+        op,
+        SETUP_TOTAL_STEPS
+    ));
     let set_links = |sim: &mut Simulator, enabled: bool| {
         for peer in (0..3u8).filter(|peer| *peer != awaiting) {
             sim.network.set_link_filter(
@@ -733,18 +811,8 @@ fn given_a_backup_awaiting_a_state_transfer_when_its_probes_go_unanswered_should
 
     sim.replica_crash(awaiting);
     set_links(&mut sim, false);
-    sim.replica_restart(awaiting);
-    {
-        let partitions = sim.replicas[usize::from(awaiting)]
-            .partition_shard(namespace)
-            .plane
-            .partitions();
-        let partition = partitions
-            .get_mut_by_ns(&namespace)
-            .expect("a restarted replica rebuilds the partition");
-        partition.force_requires_state_transfer_for_test();
-        assert!(partition.requires_state_transfer());
-    }
+    sim.replica_restart_losing_partitions(awaiting, &[namespace]);
+    assert!(partition_copy(&sim, awaiting, namespace).requires_state_transfer());
     for _ in 0..ISOLATION_STEPS {
         sim.step();
     }
@@ -752,6 +820,7 @@ fn given_a_backup_awaiting_a_state_transfer_when_its_probes_go_unanswered_should
         .partition_consensus_state(usize::from(awaiting), namespace)
         .expect("the awaiting replica hosts the partition")
         .view;
+    assert!(partition_copy(&sim, awaiting, namespace).requires_state_transfer());
     set_links(&mut sim, true);
 
     let settled = |sim: &Simulator| {
@@ -772,6 +841,14 @@ fn given_a_backup_awaiting_a_state_transfer_when_its_probes_go_unanswered_should
             .map(|replica| sim.partition_consensus_state(replica, namespace))
             .collect::<Vec<_>>()
     );
+    let installed = wait_for_install_on(&mut sim, namespace, awaiting);
+    assert_eq!(installed.donor, primary);
+    assert_eq!(installed.applied_op, Some(op));
+    assert!(settled(&sim));
+    assert_eq!(
+        polled(&mut sim, awaiting, namespace),
+        [(0, "before-isolation".to_owned())]
+    );
 }
 
 fn successful_send_reply_count(replies: &[Message<ReplyHeader>]) -> usize {
@@ -782,6 +859,20 @@ fn successful_send_reply_count(replies: &[Message<ReplyHeader>]) -> usize {
                 && reply.header().status == 0
         })
         .count()
+}
+
+/// Stop after the copy publishes, before its pump drains the staged frames.
+fn stage_redispatch(sim: &mut Simulator, replica: usize, namespace: IggyNamespace) {
+    assert!(materialise_partition(
+        &sim.replicas[replica],
+        namespace,
+        sim.consumer_offsets_max
+    ));
+    assert!(matches!(
+        sim.run_until_fault_or_idle(),
+        RunOutcome::Quiescent { .. }
+    ));
+    assert!(sim.publish_built_partitions());
 }
 
 /// Leave one backup without the partition while the primary commits two
@@ -854,7 +945,7 @@ fn parked_prepare_redispatch_trace(seed: u64) -> (usize, Vec<PartitionOffsets>, 
     let later_prepare = retained_prepare(&sim, 0, namespace, 3);
     sim.network.process_enable(ProcessId::Replica(1));
 
-    materialise_partition(&sim.replicas[1], namespace, sim.consumer_offsets_max);
+    stage_redispatch(&mut sim, 1, namespace);
     assert_eq!(lagging_shard.parked_frame_count(namespace), 0);
     assert_eq!(
         lagging_shard.redispatched_frame_count(),
@@ -936,7 +1027,7 @@ fn redispatched_solo_request_commits_without_another_inbox_frame() {
     // Skips dispatch, so it carries the watermark dispatch would stamp.
     let request = server_common::MessageBag::try_from(stamp_metadata_watermark(
         &shard,
-        &request.into_generic(),
+        request.into_generic(),
     ))
     .expect("valid send request");
     futures::executor::block_on(shard.on_message(request));
@@ -946,7 +1037,7 @@ fn redispatched_solo_request_commits_without_another_inbox_frame() {
         "the request must park before materialisation"
     );
 
-    sim.init_partition(namespace);
+    stage_redispatch(&mut sim, 0, namespace);
     assert_eq!(
         shard.redispatched_frame_count(),
         1,

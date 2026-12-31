@@ -24,7 +24,7 @@
 pub mod lease;
 pub mod liveness;
 
-use crate::namespace::resolve_offset_group_id;
+use crate::namespace::resolve_offset_write_group_id;
 use crate::shell::{ShellBus, ShellShard};
 use crate::wire::{request_body, rewrite_request_body};
 use consensus::MetadataHandle;
@@ -104,7 +104,9 @@ pub fn maybe_rewrite_consumer_group_request(
 /// The group is that of the topic of `namespace`, which the caller resolved
 /// before its waits. The owner of that partition keys the offset by the id,
 /// and a rename during a wait can give the name of the topic to another one,
-/// whose group of the same name has another id.
+/// whose group of the same name has another id. A delete of the group can
+/// begin during a wait too, and an HTTP request resolved its namespace before
+/// it took its metadata watermark, so the write is refused here as well.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "the `matches!` at the top returns every `Operation` other than the two offset ops, so the catch-all arm never runs"
@@ -146,7 +148,7 @@ where
             ) {
                 return Ok(request);
             }
-            let group_id = resolve_offset_group_id(
+            let group_id = resolve_offset_write_group_id(
                 shard.plane.metadata().mux_stm.streams(),
                 &numeric(namespace.stream_id()),
                 &numeric(namespace.topic_id()),
@@ -331,6 +333,7 @@ mod tests {
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -380,6 +383,7 @@ mod tests {
             PartitionsConfig {
                 messages_required_to_save: 1,
                 size_of_messages_required_to_save: IggyByteSize::from(1024_u64),
+                disk_io: server_common::disk_io::DiskIo::Buffered,
                 validate_checksum: true,
                 segment_size: IggyByteSize::from(1_048_576_u64),
                 preallocate_segments: false,

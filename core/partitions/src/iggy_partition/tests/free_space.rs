@@ -16,12 +16,13 @@
 // under the License.
 
 use super::*;
-use crate::{DiskSample, FreeSpaceReserve};
+use crate::{DiskSample, FreeSpaceReserve, RepairRingBudget};
 use futures::FutureExt;
 use iggy_binary_protocol::{
     PrepareHeader, RoutedRequestHeader, requests::partitions::TransitionPartitionHistoryRequest,
 };
 use iggy_common::IggyError;
+use server_common::disk_io::{BLOCK_SIZE, DiskIo};
 use server_common::{DiskUsage, Message};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,7 +88,7 @@ async fn given_a_short_data_disk_when_the_primary_gets_messages_should_refuse_th
     assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
     assert_eq!(
         refusal.await.unwrap().header().status,
-        IggyError::TransientNotAccepted.as_code()
+        IggyError::FreeSpaceReserveReached.as_code()
     );
     assert_eq!(reserve.refused_requests(), 1);
 
@@ -122,7 +123,7 @@ async fn given_a_short_data_disk_when_it_loses_its_size_should_accept_messages()
         .unwrap();
     assert_eq!(
         refusal.header().status,
-        IggyError::TransientNotAccepted.as_code()
+        IggyError::FreeSpaceReserveReached.as_code()
     );
 
     reserve.observe(DiskSample { total: 0, free: 0 }, 0);
@@ -279,7 +280,7 @@ async fn given_a_send_waiting_in_one_wal_when_another_partition_gets_messages_sh
     assert_eq!(other.consensus.sequencer().current_sequence(), 0);
     assert_eq!(
         refusal.await.unwrap().header().status,
-        IggyError::TransientNotAccepted.as_code()
+        IggyError::FreeSpaceReserveReached.as_code()
     );
     assert_eq!(reserve.refused_requests(), 1);
     assert_eq!(
@@ -295,6 +296,46 @@ async fn given_a_send_waiting_in_one_wal_when_another_partition_gets_messages_sh
     assert_eq!(reserve.pending_bytes(), 0);
     other.on_request(send_request(&other), None).await;
     assert_eq!(other.consensus.sequencer().current_sequence(), 1);
+}
+
+#[compio::test]
+async fn refused_queued_send_leaves_repair_room_for_another_partition() {
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.set_disk_io(DiskIo::Direct);
+    let budget = Rc::new(RepairRingBudget::new(4 * BLOCK_SIZE));
+    let journal = &partition.log.journal().inner;
+    journal
+        .attach_ring_budget(Rc::clone(&budget), partition.namespace())
+        .unwrap();
+    journal
+        .append(checksummed_segment_prepare(1, 0, 0, b"old").into_frozen())
+        .await
+        .unwrap();
+    let reserve = short_reserve();
+    partition.set_free_space_reserve(Some(Arc::clone(&reserve)));
+    let queued = checksumless_send_request(partition.namespace(), 128);
+    assert!(queued.as_slice().len() > BLOCK_SIZE);
+    assert!(
+        partition
+            .consensus
+            .push_queued_request(consensus::RequestEntry::with_sender(queued, None))
+            .is_ok()
+    );
+    partition.drain_request_queue_into_prepares(1).await;
+    assert_eq!(partition.consensus.request_queue_len(), 0);
+    assert_eq!(reserve.refused_requests(), 1);
+    let (mut other, _) =
+        recording_partition_in(IggyNamespace::new(1, 1, 1), 0, 3, LocalPipeline::new());
+    other.set_disk_io(DiskIo::Direct);
+    let journal = &other.log.journal().inner;
+    journal
+        .attach_ring_budget(budget, other.namespace())
+        .unwrap();
+    let payload = vec![1; BLOCK_SIZE];
+    journal
+        .append(checksummed_segment_prepare(1, 0, 0, &payload).into_frozen())
+        .await
+        .unwrap();
 }
 
 /// A send can wait in the request queue while the disk falls short. It is
@@ -323,7 +364,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
     assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
     assert_eq!(
         refusal.await.unwrap().header().status,
-        IggyError::TransientNotAccepted.as_code()
+        IggyError::FreeSpaceReserveReached.as_code()
     );
     assert_eq!(reserve.refused_requests(), 1);
 

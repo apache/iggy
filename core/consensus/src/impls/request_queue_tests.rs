@@ -26,6 +26,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 fn make_request(client: u128, request_num: u64) -> Message<RoutedRequestHeader> {
+    request_for(client, request_num, Operation::SendMessages)
+}
+
+fn request_for(
+    client: u128,
+    request_num: u64,
+    operation: Operation,
+) -> Message<RoutedRequestHeader> {
     let header_size = std::mem::size_of::<RoutedRequestHeader>();
     let mut msg = Message::<RoutedRequestHeader>::new(header_size);
     let header = bytemuck::checked::try_from_bytes_mut::<RoutedRequestHeader>(
@@ -37,10 +45,49 @@ fn make_request(client: u128, request_num: u64) -> Message<RoutedRequestHeader> 
         client,
         session: 1,
         request: request_num,
-        operation: Operation::SendMessages,
+        operation,
         ..RoutedRequestHeader::default()
     };
     msg
+}
+
+#[test]
+fn given_queued_commands_when_the_queue_changes_should_count_only_pending_commands() {
+    let mut pipeline = LocalPipeline::with_capacities(1, 3);
+    let command =
+        |client| RequestEntry::new(request_for(client, 1, Operation::StateMachineCommand));
+    pipeline
+        .push_request(RequestEntry::new(make_request(1, 1)))
+        .unwrap();
+    assert!(!pipeline.has_queued_commands());
+    pipeline.push_request(command(2)).unwrap();
+    pipeline.push_request(command(3)).unwrap();
+    assert!(pipeline.push_request(command(4)).is_err());
+    assert_eq!(pipeline.queued_command_count(), 2);
+    assert!(pipeline.has_queued_commands());
+    pipeline.retain_requests(|request| request.message.header().client != 2);
+    assert_eq!(pipeline.queued_command_count(), 1);
+    assert!(pipeline.has_queued_commands());
+    assert!(pipeline.pop_request().is_some());
+    assert!(pipeline.has_queued_commands());
+    assert!(pipeline.pop_request().is_some());
+    assert!(!pipeline.has_queued_commands());
+    pipeline.push_request(command(5)).unwrap();
+    pipeline.clear_request_queue();
+    assert!(!pipeline.has_queued_commands());
+    pipeline
+        .push_request(RequestEntry::new(make_request(6, 1)))
+        .unwrap();
+    *pipeline
+        .last_request_mut(|_| true)
+        .expect("one parked request") = command(7);
+    assert_eq!(pipeline.queued_commands.get(), Some(1));
+    assert!(pipeline.has_queued_commands());
+    *pipeline.last_request_mut(|_| true).expect("one command") =
+        RequestEntry::new(make_request(8, 1));
+    assert_eq!(pipeline.queued_commands.get(), Some(0));
+    pipeline.clear();
+    assert!(!pipeline.has_queued_commands());
 }
 
 #[test]
@@ -458,11 +505,13 @@ fn given_two_queued_requests_of_one_client_when_updating_should_reach_the_newest
             .push_request(RequestEntry::new(make_request(client, request)))
             .expect("room in the request queue");
     }
-    let newest = pipeline
+    let mut newest = pipeline
         .last_request_mut(|entry| entry.message.header().client == 1)
         .expect("client 1 queued requests");
     assert_eq!(newest.message.header().request, 2);
     newest.received_at = STAMP;
+    drop(newest);
+    assert_eq!(pipeline.queued_commands.get(), Some(0));
 
     let stamps: Vec<u64> = pipeline
         .pending_requests()

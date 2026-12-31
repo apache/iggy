@@ -26,7 +26,6 @@ use crate::{
     Consensus, GroupConfiguration, GroupRole, LearnerSet, Pipeline, PlaneKind, PrepareLogEvent,
     ReplicaLogContext, ReplicaSet, SimEventKind, ViewChangeReason, emit_sim_event,
 };
-
 use iggy_binary_protocol::{
     Command, ConsensusHeader, DoViewChangeHeader, PrepareHeader, ReplyHeader,
 };
@@ -56,11 +55,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// The primary index this replica names to clients and peers: that of the
-    /// current view, or `None` while this replica is that primary but ceded the
-    /// role at boot.
+    /// current view, or `None` while this replica is primary-by-index but is
+    /// not acting (ceded at boot, not in `Normal`, or behind a newer view).
     #[must_use]
     pub fn advertised_primary_node(&self) -> Option<u8> {
-        if self.has_ceded_primaryship() && self.is_primary() {
+        if self.is_primary() && (!self.is_acting_primary() || self.has_observed_newer_view()) {
             None
         } else {
             Some(self.primary_node(self.view()))
@@ -77,7 +76,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// The primary of a Normal view, unless it ceded at boot
     /// (`init_as_backup`): then it is a backup by role however the view math
     /// reads, so it neither retransmits prepares nor announces commits.
-    pub(crate) fn is_acting_primary(&self) -> bool {
+    #[must_use]
+    pub fn is_acting_primary(&self) -> bool {
         self.is_primary() && self.status.get() == Status::Normal && !self.ceded_primaryship.get()
     }
 
@@ -100,6 +100,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if (metadata && !self.pipeline_is_empty())
             || view != expected_view
             || !self.is_acting_primary()
+            // Defence in depth: the vote guards keep a primary out of every
+            // view below its vote view (`joins_view_change_vote`,
+            // `handle_do_view_change`).
+            || self.acks_fenced()
             || self.is_transferring()
             || self.view_log_unproven()
             || self.observed_newer_view.get() > view
@@ -145,10 +149,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // op's retransmit fires too rarely to recover a lost backup ack,
             // stalling commit. `start` (not `reset`) forces the timer ticking
             // at the base interval - `reset` leaves a timer stopped earlier
-            // stopped, so it would never fire. When nothing is pending the
-            // timer self-stops via the empty-pipeline branch in
-            // `handle_prepare_timeout`.
-            if self.sequencer.current_sequence() > commit {
+            // stopped, so it would never fire. Only the pipeline of an acting
+            // primary holds a prepare to resend, so a backup, or a primary with
+            // nothing pending, leaves the timer stopped.
+            if self.sequencer.current_sequence() > commit
+                && self.is_acting_primary()
+                && !self.pipeline.borrow().is_empty()
+            {
                 self.timeouts.borrow_mut().start(TimeoutKind::Prepare);
             }
         }
@@ -202,17 +209,104 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         })
     }
 
+    /// Nodes eligible for a maintenance stop. A backup must have answered
+    /// a heartbeat in this view within its current quorum window.
+    #[must_use]
+    pub fn confirmed_in_sync_nodes(&self, lag_max: Duration) -> Option<u32> {
+        self.in_sync_member_mask(lag_max).map(|mask| {
+            let now = self.now_ticks();
+            let window = self
+                .heartbeat_schedule
+                .get()
+                .quorum_window_ticks(self.group_idle.get());
+            let announcements = self.commit_announcements.borrow();
+            (0..self.replica_count.get())
+                .filter(|member| mask & (1 << member) != 0)
+                .filter(|&member| {
+                    if member == self.replica.get() {
+                        !self.acks_fenced()
+                    } else {
+                        announcements.replicas[usize::from(member)].recently_serving(now, window)
+                    }
+                })
+                .filter_map(|member| self.members.get().node(member))
+                .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+                .fold(0, |nodes, bit| nodes | bit)
+        })
+    }
+
+    /// Nodes confirmed in sync within `lag_max` that this primary knows to
+    /// hold `op` in its current view: a backup that acknowledged `op` or a
+    /// later op here, or any confirmed member when the view started with `op`
+    /// in its log. `None` unless this replica is the acting primary.
+    #[must_use]
+    pub fn confirmed_nodes_holding(&self, op: u64, lag_max: Duration) -> Option<u32> {
+        let confirmed = self.confirmed_in_sync_nodes(lag_max)?;
+        if op <= self.view_start_head.get() {
+            return Some(confirmed);
+        }
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        let holding = (0..self.replica_count.get())
+            .filter(|&member| {
+                member == self.replica.get()
+                    || announcements
+                        .replicas
+                        .get(usize::from(member))
+                        .is_some_and(|progress| progress.acked >= op)
+            })
+            .filter_map(|member| members.node(member))
+            .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
+            .fold(0, |nodes, bit| nodes | bit);
+        Some(confirmed & holding)
+    }
+
+    /// Earliest tick when a reported backup can lose its heartbeat confirmation
+    /// without another frame arriving. The primary has no reply deadline.
+    #[must_use]
+    pub fn confirmed_node_deadline(&self, reported: u32) -> Option<u64> {
+        let window = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_ticks(self.group_idle.get());
+        let members = self.members.get();
+        let announcements = self.commit_announcements.borrow();
+        (0..self.replica_count.get())
+            .filter(|&member| member != self.replica.get())
+            .filter(|&member| {
+                members
+                    .node(member)
+                    .and_then(|node| 1_u32.checked_shl(u32::from(node)))
+                    .is_some_and(|bit| reported & bit != 0)
+            })
+            .filter_map(|member| {
+                announcements.replicas[usize::from(member)]
+                    .service_reply
+                    .and_then(|(sent, serving)| serving.then_some(sent))
+            })
+            .min()
+            .map(|tick| tick.saturating_add(window))
+    }
+
     /// Whether [`Self::in_sync_members`] can lose a member with no frame and
     /// no request: an acting primary has a member that trails its commit
     /// point for less than `lag_max`.
     #[must_use]
     pub fn member_lag_pending(&self, lag_max: Duration) -> bool {
-        self.is_acting_primary()
-            && self.commit_announcements.borrow().lag_pending(
-                self.replica.get(),
-                self.message_bus.monotonic_micros(),
-                u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
-            )
+        self.member_lag_deadline(lag_max).is_some()
+    }
+
+    /// Monotonic microseconds of the next change to the in-sync mask without a frame.
+    #[must_use]
+    pub fn member_lag_deadline(&self, lag_max: Duration) -> Option<u64> {
+        if !self.is_acting_primary() {
+            return None;
+        }
+        self.commit_announcements.borrow().lag_deadline(
+            self.replica.get(),
+            self.message_bus.monotonic_micros(),
+            u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
+        )
     }
 
     /// The in-sync members as a mask of member indices.
@@ -561,7 +655,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// `adopt_start_view_suffix` returns `StartViewHeader.op` verbatim when the
     /// suffix fails to decode, `validate` does not require `op >= 1`, and
     /// `head == 0` passes the committed-prefix guard of `handle_start_view` only
-    /// while `commit_max` is 0.
+    /// while `commit_max` is 0. Then nothing is committed, so the read gate
+    /// holds no window, and the barrier disarms. Armed, it would keep the
+    /// replica from admitting any request once it leads.
     pub(super) fn redecide_recovery_barrier(&self, head: u64) {
         if let Some(recovered) = self.storage_recovery_head.get()
             && head < recovered
@@ -570,7 +666,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.storage_recovery_head.set(Some(head));
         }
         let barrier = self.recovery_barrier.get();
-        if barrier == 0 || head == 0 {
+        if barrier == 0 {
+            return;
+        }
+        if head == 0 {
+            if self.commit_max() == 0 {
+                self.recovery_barrier.set(0);
+            }
             return;
         }
         self.recovery_barrier.set(barrier.min(head));
@@ -850,6 +952,61 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.sequencer.set_sequence(header.op.saturating_sub(1));
         self.set_last_prepare_checksum(header.parent);
         // The pop may have emptied the pipeline; the timeout is owned by its edges.
+        self.sync_prepare_timeout();
+        PrepareRollback::Unwound
+    }
+
+    /// Unwind the pipelined suffix from `header.op` through the current
+    /// sequencer head when a primary prepare stops before its WAL append
+    /// (for example because the superblock does not hold the view state yet).
+    ///
+    /// Safe only when the caller holds the journal gate and no op at or above
+    /// `header.op` has reached the WAL. Every check runs before any mutation;
+    /// only [`PrepareRollback::Unwound`] mutates state.
+    pub fn rollback_pipelined_from(&self, header: &PrepareHeader) -> PrepareRollback {
+        if !self.is_primary() {
+            return PrepareRollback::NotPreAdvanced;
+        }
+        if header.view != self.view.get() || !self.is_normal() {
+            return PrepareRollback::Superseded {
+                view: self.view.get(),
+            };
+        }
+        let sequence = self.sequencer.current_sequence();
+        if sequence < header.op {
+            return PrepareRollback::Overtaken { sequence };
+        }
+        let mut pipeline = self.pipeline.borrow_mut();
+        if sequence
+            .checked_add(1)
+            .is_some_and(|next| pipeline.entry_by_op(next).is_some())
+        {
+            return PrepareRollback::TailMismatch;
+        }
+        let mut expected_parent = header.parent;
+        for op in header.op..=sequence {
+            let Some(entry) = pipeline.entry_by_op(op) else {
+                return PrepareRollback::TailMismatch;
+            };
+            let entry_header = entry.header;
+            if entry_header.view != header.view || entry_header.parent != expected_parent {
+                return PrepareRollback::TailMismatch;
+            }
+            if op == header.op && entry_header.checksum != header.checksum {
+                return PrepareRollback::TailMismatch;
+            }
+            expected_parent = entry_header.checksum;
+        }
+        let mut checksum = expected_parent;
+        for op in (header.op..=sequence).rev() {
+            let Some(removed) = pipeline.remove_tail(op, checksum) else {
+                return PrepareRollback::TailMismatch;
+            };
+            checksum = removed.header.parent;
+        }
+        drop(pipeline);
+        self.sequencer.set_sequence(header.op.saturating_sub(1));
+        self.set_last_prepare_checksum(header.parent);
         self.sync_prepare_timeout();
         PrepareRollback::Unwound
     }

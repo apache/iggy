@@ -175,6 +175,7 @@ Commands:
   promote-voters    Make bound learners voters of the metadata group
   remove-voter      Take one node out of the voters of the metadata group
   activate-release  Activate a release behavior level
+  migration         Export this cluster to another cluster
   help              Print this message or the help of the given subcommand(s)
 
 Options:

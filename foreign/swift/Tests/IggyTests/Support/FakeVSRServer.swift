@@ -150,11 +150,11 @@ final class FakeVSRServer: @unchecked Sendable {
     static let sessionEndingEvictions: [VSRFrame.EvictionReason] = [.noSession, .sessionTooLow, .sessionReleaseMismatch, .userInactive, .sessionError]
 
     /// The body of a successful register reply.
-    static func registerBody(userID: UInt32 = 0, session: UInt64 = 1, serverVersion: String = "fake") -> [UInt8] {
+    static func registerBody(userID: UInt32 = 0, session: UInt64 = 1, serverVersion: String = "fake", protocolVersion: ProtocolVersion = .minimum) -> [UInt8] {
         var writer = ByteWriter()
         writer.write(userID)
         writer.write(session)
-        writer.write(ProtocolVersion.current.packed)
+        writer.write(protocolVersion.packed)
         try! writer.writeName(serverVersion)
         return writer.bytes
     }
@@ -198,9 +198,12 @@ final class FakeVSRServer: @unchecked Sendable {
     }
 
     /// The reply to `GetPartitionRoute`.
-    static func partitionRouteBody(_ context: PartitionContext, partitionsCount: UInt32 = 3, primaryReplica: UInt8 = 0, view: UInt32 = 1) -> [UInt8] {
+    static func partitionRouteBody(
+        _ context: PartitionContext, partitionsCount: UInt32 = 3, primaryReplica: UInt8 = 0, view: UInt32 = 1, epoch: UInt64? = nil
+    ) -> [UInt8] {
         var writer = ByteWriter()
         writer.write(context.incarnation)
+        if let epoch { writer.write(epoch) }
         writer.write(context.metadataOp)
         writer.write(view)
         writer.write(partitionsCount)
@@ -332,11 +335,14 @@ final class FakeVSRServer: @unchecked Sendable {
         return writer.bytes
     }
 
-    /// A topic with three partitions, 0 to 2, under `contexts`.
+    /// A topic with `contexts.count` partitions, 0 to `contexts.count - 1`, under `contexts`.
     static func topicBody(contexts: [PartitionContext]) -> [UInt8] {
-        precondition(contexts.count == 3, "the golden topic header names three partitions")
+        var header = GoldenFixture.shared.bytes("response.topic_header")
+        header.withUnsafeMutableBytes { buffer in
+            buffer.storeBytes(of: UInt32(contexts.count).littleEndian, toByteOffset: 12, as: UInt32.self)
+        }
         var writer = ByteWriter()
-        writer.write(GoldenFixture.shared.bytes("response.topic_header"))
+        writer.write(header)
         for (id, context) in contexts.enumerated() {
             writer.write(UInt32(id))
             writer.write(UInt64(0))

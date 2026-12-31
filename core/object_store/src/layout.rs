@@ -1582,6 +1582,16 @@ mod tests {
             layout.fresh_key(1),
             layout.identity_key(),
             layout.upload_part_key(1, 1),
+            // An S3 upload that a compose left is listed under this key.
+            layout
+                .peer_copy_root("dc-a")
+                .unwrap()
+                .long_term_key(&LongTermKey {
+                    prefix: PREFIX,
+                    start_offset: 0,
+                    end_offset: 9,
+                    object: SegmentObject::Log,
+                }),
         ] {
             assert!(layout.owns_key(&owned), "{owned}");
         }

@@ -38,7 +38,7 @@ See [Maven Central](https://central.sonatype.com/artifact/org.apache.iggy/iggy) 
 
 ### Snapshot Versions
 
-This checkout builds `0.10.3-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
+This checkout builds `0.10.5-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
 
 **Gradle:**
 
@@ -51,7 +51,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'org.apache.iggy:iggy:0.10.3-SNAPSHOT'
+    implementation 'org.apache.iggy:iggy:0.10.5-SNAPSHOT'
 }
 ```
 
@@ -72,18 +72,16 @@ dependencies {
     <dependency>
         <groupId>org.apache.iggy</groupId>
         <artifactId>iggy</artifactId>
-        <version>0.10.3-SNAPSHOT</version>
+        <version>0.10.5-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```
 
 ### Source checkout
 
-The source checkout uses client protocol 0.12.4. Build it with a matching server.
-`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use
-`CommandCode.System.BIND_SESSION` (code 15), which requires the registered
-session's private bind secret. Auxiliary poll connections reuse that session
-instead of logging in independently.
+The source checkout uses client protocol 0.12.5. Build it with a matching server. The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+`CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use `CommandCode.System.BIND_SESSION` (code 15), which requires the registered session's private bind secret. Auxiliary poll connections reuse that session instead of logging in independently.
 
 Transport loss retains the logical identity and reconnect uses `BindSession`.
 A definitive stale or unauthenticated bind reply permits a fresh Register, and
@@ -99,13 +97,9 @@ one binds the session again. A live session keeps its retained operations and
 its group membership. An ended session gets a refused bind, and the client signs
 in again with the remembered sign-in or stays signed out.
 
-`RetryPolicy` limits one burst of redials after a connection loss, not the life
-of the client. A heartbeat that fails starts a new burst with a fresh budget. If
-the client lost its session and every sign-in of a burst lost its link, the
-burst ends with the client signed out. A heartbeat that the server answers then
-signs in again with a fresh budget. A logout, a rejected sign-in and `close()`
-end the automatic sign-in. With `RetryPolicy.noRetry()`, the client stays signed
-out until the caller signs in.
+`RetryPolicy` limits one burst of redials after a connection loss. A failed heartbeat starts a new burst with a fresh budget. If the client loses its session and every sign-in attempt loses its connection, the burst ends with the client signed out. A successful heartbeat then starts a new sign-in attempt.
+
+A logout or a rejected sign-in ends automatic sign-in. Both `disconnect()` and `close()` also stop the current redial burst. With `RetryPolicy.noRetry()`, the client stays signed out until the caller signs in.
 
 An explicit sign-in ends the automatic sign-in as soon as it starts. It does not
 wait for an automatic Register whose reply is late, and that reply cannot
@@ -114,13 +108,14 @@ automatic sign-in. If it fails, the client does not sign in again as the
 previous user. While the explicit sign-in runs, a call that finds no signed-in
 connection ends with 40 (`UNAUTHENTICATED`) at once.
 
-After a logout, a refused automatic sign-in or a failed explicit sign-in, a call that needs a session fails with 40 (`UNAUTHENTICATED`) until the caller signs in again. Before the first sign-in, such a call fails with `IggyNotConnectedException`.
+After a logout, a refused automatic sign-in or a failed explicit sign-in, a call that needs a session fails with 40 (`UNAUTHENTICATED`) until the caller signs in again. A partition reader keeps retrying on 40 and resumes reading by itself after the next login. Before the first sign-in, such a call fails with `IggyNotConnectedException`.
 
-A committed password change or rename of the signed-in user updates the
-credentials of the automatic sign-in. It also updates the builder credentials
-that `login()` uses when they name that user. This holds for typed calls,
-`sendBinaryRequest` and `resolveOperation`. A rejected change leaves the
-credentials unchanged.
+After a password login, a committed password change or rename updates the credentials for automatic sign-in. It also updates the credentials that `login()` takes from the builder if they name the same user. A token login keeps its token for automatic sign-in.
+
+During a token session, the client updates the builder credentials when the target name matches or a previous password login identified the target user ID.
+For a password change by an unknown ID, the client checks the name with `getUser` in the background without delaying the reply.
+If it cannot confirm the name, or if the change only renames an unknown ID, the builder credentials stay unchanged.
+These rules apply to typed calls, `sendBinaryRequest` and `resolveOperation`. A rejected change leaves the credentials unchanged.
 
 `sendBinaryRequestToReplica(code, payload, replicaId)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns.
 
@@ -500,7 +495,7 @@ PolledMessages polled = client.messages()
     .get();
 ```
 
-`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
+`CommitPolicy.manual()` (the default) stores nothing, and the application stores a `Checkpoint` with `storeConsumerPosition` and deletes the offset of its partition with `deleteConsumerPosition`. `CommitPolicy.onRead()` makes the server store the offset of the last message it returns as part of the read, in one round trip. While the primary stays up a message is delivered at most once. A failover before the store replicates can deliver the last batch again.
 
 A poll of one partition refuses `CommitPolicy.auto(...)` with `INVALID_CONFIGURATION` (2), because it has nothing to count. A reader and a consumer accept it.
 
@@ -536,9 +531,9 @@ A request without a context takes the whole context of the route, and so does a 
 The server can refuse a store or delete because another member owns the partition. If the partition is still assigned, the reader then reads it once, without a store and without a wait. That read uses only the context of its reply, so a message that does not decode cannot fail it. If that read serves the incarnation of the write, the write goes once more with the owner and op of that read. Otherwise, and for a partition that left the assignment, the refusal stands.
 The reader retries a transient refusal of that read after the retry interval. If such a read goes over the poll quota of the server, the server refuses the whole request, and the reader retries that refusal too.
 
-A seek write and an automatic store run in the background, so `closeAsync()` ends the retry of their read, and their refusal stands. A `commit()` retries until its caller cancels the future or `closeAsync()` starts. Then the refusal stands: the commit fails with it and sends no further store.
+A seek write and an automatic store run in the background, so `closeAsync()` ends the retry of their read, and their refusal stands. A `commit()` retries until its caller cancels the future, its 10 s owner-read budget expires, or `closeAsync()` starts. Then the refusal stands: the commit fails with it and sends no further store.
 The writes of `closeAsync()` itself retry until a cancel of the future of the first `closeAsync()`. They retry for at most 10 s after the close started. Then the refusal stands, and each write of the close that was not sent yet still goes once, bounded by the request timeout.
-The close sends its stores one at a time. So during an outage, a close can take about one request timeout for each partition with a pending store. A read in flight at that point can still get an answer, but that answer leads to no write.
+Under `Auto`, the close sends pending stores concurrently (up to 16 in flight), each bounded by the request timeout of the client. Under `OnRead`, rollback writes still run one partition at a time. A read in flight at that point can still get an answer, but that answer leads to no write.
 The leave and the stop of the reader still run. A later `closeAsync()` waits for the end of the close, and a cancel of it does not end the close. The blocking reader turns an interrupt into such a cancel, and so does `close()` of the async reader. A cancel of `IggyConsumer.shutdown()` cancels its close.
 
 ```java
@@ -556,7 +551,7 @@ reader.closeAsync().get();
 `next()` returns the next batch of one partition, never empty, in offset order within one generation of the partition: from its first read, from each `seek`, and from each new assignment. A cancelled `next()` leaves its batch in the reader. Once the reader is closed, `next()` fails at once.
 A fetch takes only an offset or `Next`. So the reader first polls a timestamp or `Last` position without a store, for one message or for the count of the reader, and then reads from the first message of that poll. Without a message, it polls again after the retry interval. The default wait of a reader is 5 s. The futures of a reader complete on its own thread, so a callback must not block.
 
-- `Manual`: `commit(checkpoint)` stores the offset of a delivered checkpoint, forward only within a generation. A store whose outcome stays unknown fails the commit, and the reader releases it in the client, so a retry can store.
+- `Manual`: `commit(checkpoint)` stores the offset of a delivered checkpoint, forward only within a generation. A commit at or below the highest offset stored successfully in that generation completes with success without sending a store, and concurrent commits on one partition serialize and merge so a lower commit cannot move the stored offset below a store that succeeded. A store whose outcome stays unknown fails the commit, and the reader releases it in the client, so a retry can store.
 - `OnRead`: the server stores each read, and the reader reads only for a waiting `next()`. After a read whose reply was lost, the reader abandons it and reads that partition again after its retry interval. That read starts after what the lost read stored, so the reader reads those messages again without a store and delivers them first.
   If the partition no longer holds a part of that range, for example after retention, `next()` fails once with `FETCH_PROGRESS_UNCERTAIN` (14010). Its `ReadException` names that part in `lost()`, its first and last offset, and the reader reads on after it. A partition that leaves before the reader read such a range again reports it the same way.
   A partition that stops before the reader read such a range again also reports it the same way. The reader then hands over the batch after the range, and then reports the error that stopped the partition. `HISTORY_UNAVAILABLE` (87) for the read of such a range stops the partition too, because that read names the history of the range. The report of a lost range itself needs no `seek`.
@@ -580,7 +575,9 @@ A fetch takes only an offset or `Next`. So the reader first polls a timestamp or
 
   If the partition has not read yet, the seek first looks up the stored offset, so the next read still starts after it. It writes first and moves the partition only once its writes succeed, and the partition starts no read meanwhile. A failed write fails the seek and leaves the position and the queued batches of the partition as they were.
   A seek that waits when `closeAsync()` starts still runs, unless its caller cancelled it: its writes then go before the rewind, and a refused write fails the seek, or the close. `commit` and `mark` are refused.
-- `Auto(AutoCommit)`: the reader counts each batch as `CommitAfter` says (`PROCESSING` at the next `next()` or the close, `DELIVERY` when `next()` returns it, `MARKED` on `mark(checkpoint)`), and stores the latest counted position at its `interval`, on its `every` event, before a rebalance takes a partition away, and on close. A message that counts after its partition left the assignment is stored at once, and the server takes that store until it hands the partition over.
+- `Auto(AutoCommit)`: the reader counts each batch as `CommitAfter` says (`PROCESSING` at the next `next()` or the close, `DELIVERY` when `next()` returns it, `MARKED` on `mark(checkpoint)`), and stores the latest counted position at its `interval`, on its `every` event, before a rebalance takes a partition away, and on close.
+  Manual `commit(checkpoint)` calls and automatic stores on one partition share one forward-only record of the highest offset stored successfully within a generation and serialize one at a time, so neither moves the offset below a store that succeeded and a lower commit completes with success without sending a store.
+  A message that counts after its partition left the assignment is stored at once, and the server takes that store until it hands the partition over.
   A refused store of such a partition goes again, and the close fails while it is still not stored.
   A store whose outcome stays unknown is released in the client, so the next store of the partition goes through. `AutoCommit.defaults()` stores every 10,000 messages or 5 s after processing.
 
@@ -592,7 +589,10 @@ The exception carries the bytes the server served for it: `record()` is the mess
 
 `offset()` is the offset of the message when its frame decoded and a later check failed, empty for malformed framing.
 
-A refusal that a retry does not change is retried with a doubling wait and stops its partition after six in a row.
+A lasting refusal usually doubles the wait between attempts and stops its partition after six in a row.
+
+While the client is signed out, the reader retries `UNAUTHENTICATED` (40) at the configured retry interval. It reports an error after six consecutive refusals and keeps at most one unread sign-in error per partition and generation. Reading resumes after the next login without a `seek`.
+
 The server can refuse a read because another member owns the partition (`CONSUMER_GROUP_PARTITION_NOT_OWNED`, 5009). This is no leave, because a new session and a move away and back look the same.
 The partition keeps its position and what the close needs, and asks for its assignment. From then on, it names owner generation 0 instead of each owner that it saw up to that refusal. After the n-th such refusal in a row, it reads again after the retry interval times 2^(n-1), at most 32 times the retry interval. Only a leave that the assignment shows drops that state. The sixth such refusal in a row is reported once without a stop, and the count starts again.
 After a lost membership, as after a lost session, the count also starts again, and the partition reads at once.
@@ -604,6 +604,8 @@ The blocking client builds a blocking reader with `org.apache.iggy.client.blocki
 An `IggyConsumer` hands over one message at a time from a reader. Under `Auto` with `PROCESSING`, a message counts when the next one is asked for, or after its handler succeeds in `consume`. A handler that fails leaves its message uncounted and ends `consume` with its error. During a `seek`, the consumer holds the messages of its partition back. A seek that moves drops them, and a failed one hands them over.
 
 When a partition leaves the assignment or the membership is lost, the consumer drops its held messages under `Manual` and `Auto`, and still hands them over under `OnRead`. After a lost membership the reader reads again from the stored offset once a sync grants the partition.
+
+If cancellation, a timeout or external completion ends `next()` before the consumer claims the result, the next call can still receive the message or read error. The consumer cancels an idle read. Once the consumer claims a result, `cancel()` returns `false` and a late timeout leaves that result intact. `orTimeout()` returns the same future.
 
 ```java
 IggyConsumer consumer = IggyConsumer.build(client.reader(streamId, topicId, Consumer.group(groupId))
@@ -663,13 +665,18 @@ A call that spells the stream or topic differently and carries no context does n
 
 The HTTP client accepts a plain consumer only, because the server refuses a consumer group over HTTP. An interrupt of the calling thread ends a poll that stores nothing, also while it waits for the reply headers.
 
-The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87).
+The HTTP client sends a poll or an offset store whose context is all zero without a context. It sends any other context as it is, so the server refuses a context with incarnation 0 with `HISTORY_UNAVAILABLE` (87). An HTTP delete carries no context, so `deleteConsumerPosition` over HTTP deletes the offset of the partition that the server holds.
 
 ## Exception Handling
 
 The SDK's custom exception types inherit from `IggyException`. When you join a failed future, the cause can come back inside a `CompletionException`. The HTTP client's `close()` method declares `IOException`. Handle these two boundaries as well as the specific SDK errors.
 
-The HTTP client treats 503 `relay_refused` through Apache HttpClient's ordinary 429/503 retry strategy. That behavior does not provide retained-operation recovery over HTTP. A `pollMessages` with auto-commit is the `POST` above, which the client never sends again after the request may have reached the server, and whose unknown outcome fails with `FETCH_PROGRESS_UNCERTAIN` (14010).
+The HTTP client treats 503 `relay_refused` through Apache HttpClient's ordinary 429/503 retry strategy.
+A 507 with error `FREE_SPACE_RESERVE_REACHED` (4109) is a send that the partition primary refused for its free-space reserve, so the partition committed nothing of it.
+The client sends it again after a pause that doubles from 50 ms up to 1 s, until a resend would start past the request timeout, 30 s when none is set or it is zero.
+A topic in the `geo` mode stores the batch in the object store before the reserve check, so an origin recovery with `[geo] recover_unproven` can take back the refused batch and its resend.
+A 507 without that error is not the server's, because a proxy can answer 507 after the server stored the send, so the client does not resend it and throws `TRANSIENT_NOT_COMMITTED` (57).
+That behavior does not provide retained-operation recovery over HTTP. A `pollMessages` with auto-commit is the `POST` above, which the client never sends again after the request may have reached the server, and whose unknown outcome fails with `FETCH_PROGRESS_UNCERTAIN` (14010).
 
 On a multi-node cluster, an HTTP call often reaches a node that is not the
 partition primary. For message sends, polls and consumer offset calls, that

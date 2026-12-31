@@ -81,7 +81,7 @@ use message_bus::IggyMessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 #[cfg(doc)]
 use metadata::stm::stream::StreamsInner;
-use partitions::{DiskIndexFiles, IndexFiles, ReadCache};
+use partitions::{DiskIndexFiles, IndexFiles};
 use shard::metrics::ShardMetrics;
 use shard::peers::{PeerIdentity, PeerRead, PeerStatus, PeerStore, PeerStores, SharedPeerStatus};
 use shard::{Receiver, Sender, channel};
@@ -206,17 +206,10 @@ pub fn start(
     if !config.has_store_peers() {
         return None;
     }
-    let settings = crate::tiered_storage::read_cache_settings(tiered);
-    let partitions = shard.plane.partitions();
-    // A node with a store of its own made the cache already. One without
-    // makes it only when it keeps what the peers' polls fetch.
-    if partitions.read_cache().is_none() && settings.cache_bytes > 0 {
-        partitions.set_read_cache(ReadCache::new(settings));
-    }
     serve_peers(
         tiered,
         shard,
-        &(Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>),
+        &(Rc::new(DiskIndexFiles::default()) as Rc<dyn IndexFiles>),
         peers(config, statuses, auth),
     );
     if shard.id != 0 {
@@ -270,6 +263,11 @@ pub fn serve_peers<B, MJ, S, SB>(
     B: ShellBus + Unpin,
     SB: SuperblockStore,
 {
+    let partitions = shard.plane.partitions();
+    // Peer index rebuilds share the shard's demand limit even when polls cache no blocks.
+    if partitions.read_cache().is_none() {
+        partitions.set_read_cache(crate::tiered_storage::read_cache(tiered));
+    }
     let service = service_config(tiered);
     let stores = peers
         .into_iter()
@@ -1364,18 +1362,24 @@ mod tests {
             fs_peer("dc-b", dc_b.path()),
             fs_peer("dc-c", dc_c.path()),
         ]);
-        let tiered = TieredStorageConfig::default();
+        let tiered = TieredStorageConfig {
+            read_cache_size: 0_u64.into(),
+            ..TieredStorageConfig::default()
+        };
         let statuses = statuses(&config);
         let bus = SpyBus::default();
         let shard = test_shard(&bus, 0, 1, 1);
         assert!(shard.peer_stores().is_empty());
+        assert!(shard.plane.partitions().read_cache().is_none());
 
         serve_peers(
             &tiered,
             &shard,
-            &(Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>),
+            &(Rc::new(DiskIndexFiles::default()) as Rc<dyn IndexFiles>),
             peers(&config, &statuses, &PeerAuth::default()),
         );
+        let cache = shard.plane.partitions().read_cache().unwrap();
+        assert!(!cache.keeps_fetched());
         let peers = shard.peer_stores();
         assert_eq!(peers.len(), 2);
         assert!(

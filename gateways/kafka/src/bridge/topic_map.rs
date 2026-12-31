@@ -17,6 +17,7 @@
 
 //! How a Kafka topic name maps to an Iggy stream and topic, the shadows of geo topics included.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -492,10 +493,11 @@ impl TopicMapping {
         if self.is_consumer_offsets(kafka_topic) {
             return (self.meta_stream.as_str(), CONSUMER_OFFSETS_IGGY_TOPIC);
         }
-        self.topics.get(kafka_topic).map_or_else(
-            || (self.default_stream.as_str(), kafka_topic),
-            |over| (over.stream.as_str(), over.topic.as_str()),
-        )
+        self.topics
+            .get(kafka_topic)
+            .map_or((self.default_stream.as_str(), kafka_topic), |over| {
+                (over.stream.as_str(), over.topic.as_str())
+            })
     }
 
     /// The Kafka name that lists Iggy topic `topic` of stream `stream`, by the rules of
@@ -604,6 +606,26 @@ impl TopicMapping {
         let kafka_topic = self.kafka_topic_of(shadow_base_stream(stream, origin)?, topic)?;
         let name = format!("{origin}.{kafka_topic}");
         is_valid_kafka_topic_name(&name).then_some(name)
+    }
+
+    /// The Kafka name that lists Iggy topic `topic` of stream `stream` while Iggy holds `shadows`:
+    /// as [`Self::shadow_kafka_topic`] in a shadow stream, else as [`Self::kafka_topic_of`]. `None`
+    /// also for a topic whose name a shadow takes.
+    #[must_use]
+    pub fn listed_kafka_topic<'a>(
+        &'a self,
+        stream: &str,
+        topic: &'a str,
+        shadows: &Shadows,
+    ) -> Option<Cow<'a, str>> {
+        if let Some(origin) = shadows.origin(stream) {
+            return self
+                .shadow_kafka_topic(stream, origin, topic)
+                .map(Cow::Owned);
+        }
+        let kafka_topic = self.kafka_topic_of(stream, topic)?;
+        let shadowed = self.resolve_name(kafka_topic, shadows).origin.is_some();
+        (!shadowed).then_some(Cow::Borrowed(kafka_topic))
     }
 
     /// Parses a `TopicMapping` from a TOML document.

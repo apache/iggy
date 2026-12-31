@@ -33,6 +33,7 @@ use std::mem;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 
@@ -52,23 +53,54 @@ pub enum TierJobClass {
     FreshUpload,
     /// Readahead and chunk hydration that no poll waits for yet.
     SpeculativeFetch,
-    /// Object deletes, on their own quota so that deletion keeps pace with
-    /// uploads.
+    /// Object deletes and eviction checks, on their own quota so cleanup
+    /// keeps pace with uploads.
     Delete,
     /// Verify passes, manifests and the orphan sweep, which run when the shard
     /// is idle.
     Housekeeping,
+    /// The copies of a geo peer's segments into this cluster's store. A copy
+    /// inside the store holds no byte of the node, so it has slots of its own
+    /// and never waits behind an [`Self::Upload`].
+    PeerCopy,
+    /// The small reads of those copies: of their manifests, which decide what
+    /// a shadow partition may serve, and of the sizes of the peer's objects.
+    /// They never wait behind a
+    /// [`Self::PeerCopy`], a [`Self::PeerCopyVersion`] or a
+    /// [`Self::PeerCopyListing`].
+    PeerCopyControl,
+    /// The small writes of those copies: the versions of their manifests,
+    /// which let a shadow partition serve what a [`Self::PeerCopy`] stored,
+    /// and their removal markers.
+    PeerCopyVersion,
+    /// The pages of the listings of those copies.
+    PeerCopyListing,
+    /// The reads of the removal markers of those copies. A partition stops
+    /// reading its copy when its marker could not be read for a while, so no
+    /// other request of another partition may hold that read back.
+    PeerCopyMarker,
+    /// Filesystem log and index scans for snapshot, eviction and handover checks.
+    SegmentVerification,
+    /// Metadata-only HEAD pairs that fence a previously verified segment.
+    SegmentVersion,
 }
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 13] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
         Self::SpeculativeFetch,
         Self::Delete,
         Self::Housekeeping,
+        Self::PeerCopy,
+        Self::PeerCopyControl,
+        Self::PeerCopyVersion,
+        Self::PeerCopyListing,
+        Self::PeerCopyMarker,
+        Self::SegmentVerification,
+        Self::SegmentVersion,
     ];
 }
 
@@ -293,6 +325,16 @@ pub trait TierExecutor {
     /// The store that jobs get. The tier service can wrap its provider here,
     /// for example to watch the progress of an upload.
     type Store: ObjectStore + 'static;
+
+    /// Extra time that the job's provider needs to verify an object's body.
+    fn verification_read_budget(&self, _size: u64) -> Duration {
+        Duration::ZERO
+    }
+
+    /// The configured number of jobs that can run in this class.
+    fn job_capacity(&self, _class: TierJobClass) -> usize {
+        usize::MAX
+    }
 
     /// Submits `job` under the class and scope of `request`.
     ///

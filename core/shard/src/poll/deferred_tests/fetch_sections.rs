@@ -16,11 +16,12 @@
 // under the License.
 
 use super::*;
+use server_common::disk_io::DiskIo;
 
 #[compio::test]
 async fn deferred_completion_capacity_is_distinct_from_a_closed_lane() {
     let owner = owner(&["first"]).await;
-    let lane = PollCompletionLane::new(1, &owner.metrics);
+    let lane = PollCompletionLane::new(1, &owner.metrics, DiskIo::Buffered);
     let reserve = || {
         owner
             .deferred_polls
@@ -28,15 +29,15 @@ async fn deferred_completion_capacity_is_distinct_from_a_closed_lane() {
             .unwrap()
     };
     let active = lane
-        .try_reserve_deferred(namespace(), 1, reserve())
+        .try_reserve_deferred(namespace(), 1, Some(reserve()))
         .unwrap();
     assert!(matches!(
-        lane.try_reserve_deferred(namespace(), 2, reserve()),
+        lane.try_reserve_deferred(namespace(), 2, Some(reserve())),
         Err(IggyError::DeferredPollCapacityExceeded)
     ));
     lane.close();
     assert!(matches!(
-        lane.try_reserve_deferred(namespace(), 3, reserve()),
+        lane.try_reserve_deferred(namespace(), 3, Some(reserve())),
         Err(IggyError::TransientNotAccepted)
     ));
     drop(active);

@@ -88,6 +88,29 @@ pub fn validate_server_address(addr: &str) -> Result<(), IggyError> {
     Ok(())
 }
 
+/// The endpoints of a server address that names several nodes of a cluster, separated by
+/// commas, in their order. A single `host:port` is its only endpoint.
+pub fn server_endpoints(addresses: &str) -> impl Iterator<Item = &str> {
+    addresses
+        .split(',')
+        .map(str::trim)
+        .filter(|endpoint| !endpoint.is_empty())
+}
+
+/// Validates every endpoint of `addresses` with [`validate_server_address`]. An address with no
+/// endpoint is validated as itself, so it fails as an empty address does.
+///
+/// # Errors
+///
+/// [`IggyError::InvalidIpAddress`] for the first rejected endpoint.
+pub fn validate_server_addresses(addresses: &str) -> Result<(), IggyError> {
+    let mut endpoints = server_endpoints(addresses).peekable();
+    if endpoints.peek().is_none() {
+        return validate_server_address(addresses);
+    }
+    endpoints.try_for_each(validate_server_address)
+}
+
 fn is_valid_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 || host.contains(':') {
         return false;
@@ -335,6 +358,17 @@ mod tests {
         assert!(validate_server_address("-invalid:8090").is_err());
         assert!(validate_server_address("invalid-:8090").is_err());
         assert!(validate_server_address("example_invalid:8090").is_ok());
+    }
+
+    #[test]
+    fn given_several_nodes_when_validating_the_address_should_check_each_one() {
+        assert!(validate_server_addresses("10.0.0.1:8090, node-2:8090,[::1]:8090").is_ok());
+        assert!(validate_server_addresses("10.0.0.1:8090,node-2").is_err());
+        assert!(validate_server_addresses(",").is_err());
+        assert_eq!(
+            server_endpoints("a:1, b:2,,c:3").collect::<Vec<_>>(),
+            ["a:1", "b:2", "c:3"]
+        );
     }
 
     #[test]

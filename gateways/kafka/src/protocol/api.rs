@@ -49,6 +49,7 @@ use crate::protocol::bounds_guard::{
 };
 use crate::protocol::handlers::api_versions::Advertisement;
 use crate::protocol::handlers::init_producer_id::ProducerIdAllocator;
+use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::handlers::{
     alter_configs, api_versions, create_partitions, create_topics, decode_guarded, delete_groups,
     delete_topics, describe_cluster, describe_configs, describe_groups, describe_log_dirs,
@@ -153,6 +154,10 @@ pub const DEFAULT_NODE_ID: u16 = 1;
 /// take, since `IGGY_KAFKA_NODE_ID` is a `u16`.
 pub const FIRST_STAND_IN_REPLICA: i32 = 1 << 16;
 
+/// The controller that Metadata and `DescribeCluster` name while none is known, as in Kafka. A
+/// Kafka admin client then asks again.
+pub const NO_CONTROLLER_ID: i32 = -1;
+
 /// The gateways that one listener lists in Metadata. A gateway alone lists itself, as node 1.
 #[derive(Debug, Clone)]
 pub struct Brokers {
@@ -239,16 +244,17 @@ impl Brokers {
             .collect()
     }
 
-    /// `node_id` when this listener lists it, else this gateway, so an answer never names a
-    /// broker it does not list.
+    /// The controller of `placement`, or `None` while none is known, or when this listener does
+    /// not list it: an answer never names a broker that it does not list. This gateway, when it
+    /// lists no other.
     #[must_use]
-    pub fn listed_or_own(&self, node_id: u16) -> i32 {
-        let node_id = i32::from(node_id);
-        if self.peers.iter().any(|(node, _)| *node == node_id) {
-            node_id
-        } else {
-            self.node_id
+    pub fn controller(&self, placement: &Placement) -> Option<i32> {
+        if self.peers.is_empty() {
+            return Some(self.node_id);
         }
+        placement.controller().map(i32::from).filter(|controller| {
+            *controller == self.node_id || self.peers.iter().any(|(node, _)| node == controller)
+        })
     }
 
     /// The endpoint this listener lists for `node_id`, with `own` as this gateway's.
@@ -323,6 +329,11 @@ pub struct GatewayState {
     pub bridge: Option<Arc<IggyBridge>>,
     /// The largest request frame that a connection accepts, in bytes. Sizes the Produce memory cap.
     pub max_frame_size: usize,
+    /// Topics one `CreateTopics`, `CreatePartitions`, `DeleteTopics`, `DescribeConfigs`,
+    /// `AlterConfigs` or `IncrementalAlterConfigs` request can name. A repeated name counts once,
+    /// except in `DeleteTopics`, and `DescribeConfigs` also counts each broker resource. A larger
+    /// request answers `POLICY_VIOLATION` (44) for every resource and changes nothing.
+    pub max_topics_per_admin_request: usize,
     /// Shared across every connection this gateway serves: a producer id has to be unique for
     /// the process, not for the connection that asked for it.
     pub producer_ids: ProducerIdAllocator,
@@ -348,6 +359,8 @@ pub struct GatewayState {
     pub(crate) poll_records: Arc<Mutex<fetch::PollRecords>>,
     /// Topic probes that every Fetch shares.
     pub(crate) probe_board: ProbeBoard,
+    /// The batches that Iggy refused lately because it did not know their producer.
+    pub(crate) refused_batches: produce::RefusedBatches,
     /// Held by `CreatePartitions` from reading a topic's partition count until its write is
     /// settled, and by `CreateTopics` and `DeleteTopics` around their writes. Iggy adds a number
     /// of partitions, Kafka asks for a count to reach, and two requests that read the same count
@@ -427,6 +440,7 @@ impl GatewayState {
         Self {
             bridge,
             max_frame_size,
+            max_topics_per_admin_request: DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST,
             producer_ids: ProducerIdAllocator::new(instance_id),
             produce_memory: Arc::new(Semaphore::new(produce_memory_capacity(max_frame_size))),
             produce_large: Arc::new(Semaphore::new(PRODUCE_LARGE)),
@@ -435,6 +449,7 @@ impl GatewayState {
             unproven_empty: Mutex::default(),
             poll_records: Arc::default(),
             probe_board: ProbeBoard::default(),
+            refused_batches: produce::RefusedBatches::default(),
             partition_growth: Arc::default(),
             cluster_id: ClusterId::random(),
             node_id: i32::from(DEFAULT_NODE_ID),
@@ -528,6 +543,15 @@ impl GatewayState {
     #[must_use]
     pub fn with_node_id(mut self, node_id: u16) -> Self {
         self.node_id = i32::from(node_id);
+        self
+    }
+
+    /// Lets one admin request name up to `max_topics` topics, in place of the default 100.
+    /// `GatewayConfig::check_limits` keeps the value of a gateway from 1 to
+    /// `MAX_REQUEST_ELEMENTS`.
+    #[must_use]
+    pub const fn with_max_topics_per_admin_request(mut self, max_topics: usize) -> Self {
+        self.max_topics_per_admin_request = max_topics;
         self
     }
 
@@ -1051,6 +1075,40 @@ mod tests {
                 guarded.min_version,
                 guarded.max_version
             );
+        }
+    }
+
+    #[test]
+    fn given_the_owners_of_the_log_when_naming_the_controller_should_name_only_a_listed_one() {
+        let endpoint = BrokerAdvertise {
+            host: "gateway-1.example".to_string(),
+            port: 9092,
+        };
+        let listing = Brokers {
+            node_id: 2,
+            peers: vec![(1, endpoint)],
+        };
+        let owned_by = |owner| Placement::with_owners(2, owner, vec![owner]);
+        assert_eq!(listing.controller(&owned_by(Some(1))), Some(1));
+        assert_eq!(listing.controller(&owned_by(Some(2))), Some(2));
+        assert_eq!(listing.controller(&owned_by(None)), None);
+        assert_eq!(
+            listing.controller(&owned_by(Some(3))),
+            None,
+            "the list lacks it"
+        );
+        assert_eq!(
+            listing.controller(&Placement::alone(2)),
+            Some(2),
+            "without the coordinator log"
+        );
+
+        let alone = Brokers {
+            node_id: 2,
+            peers: Vec::new(),
+        };
+        for owner in [None, Some(1), Some(2)] {
+            assert_eq!(alone.controller(&owned_by(owner)), Some(2), "{owner:?}");
         }
     }
 

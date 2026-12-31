@@ -33,11 +33,21 @@ use tracing::error;
 /// # What to do with it
 ///
 /// [`messages`](Self::messages) is the unconfirmed tail of the send. No further automatic retry will
-/// be attempted. Depending on [`cause`](Self::cause), the retry budget may be exhausted, the failure
-/// may be deliberately non-retriable, or encryption or partitioning may have failed before a request
+/// be attempted. A worker sends a refused write again and replays a write with an unknown outcome
+/// until the producer shuts down, so a refusal or an unknown outcome normally reaches the callback
+/// only from a write that failed after shutdown started. Two cases end an unknown outcome earlier
+/// with [`IggyError::OperationUncertain`]: the server refuses the replay for good, or the session
+/// that holds the request is lost. Depending on [`cause`](Self::cause), the retry
+/// budget may be exhausted, the failure may be deliberately non-retriable, or encryption or partitioning may have failed before a request
 /// was sent. The tail is not proof that nothing committed. A request can commit before its response
-/// is lost, and an HTTP confirmation decoding failure specifically occurs after a successful status.
-/// Resending `messages` is therefore an at-least-once operation and can create duplicates.
+/// is lost, and [`uncertain`](Self::uncertain) gives how many messages at the start of `messages`
+/// have an unknown commit outcome. When [`uncertain`](Self::uncertain) is `0`, no message in
+/// `messages` has an unknown commit outcome (for example, a batch that never left the client,
+/// including behind an [`IggyError::LaneBlocked`] blocker carrying the blocking operation id, or
+/// a request the server definitively refused without committing it). Resending messages covered by
+/// [`uncertain`](Self::uncertain) is therefore an at-least-once operation and can create
+/// duplicates. Over HTTP, an unreadable or invalid confirmation body after HTTP 201 still means
+/// the server committed the batch, so the send succeeds without offsets and skips this callback.
 /// Encryption mutates messages before the write, so this tail contains encrypted messages when the
 /// producer uses an encryptor. Passing them back through the same producer would encrypt them again.
 ///
@@ -59,6 +69,7 @@ use tracing::error;
 /// [`Client::resolve_operation`]: iggy_common::Client::resolve_operation
 /// [`Shard`]: crate::clients::producer_sharding::Shard
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ErrorCtx {
     /// Error that ended the send. No further automatic retry will be attempted.
     pub cause: Box<IggyError>,
@@ -82,8 +93,38 @@ pub struct ErrorCtx {
     pub partitioning: Option<Arc<Partitioning>>,
     /// Unconfirmed tail of the send, see [`ErrorCtx`] for what resending it means.
     pub messages: Arc<Vec<IggyMessage>>,
+    /// How many messages at the start of [`Self::messages`] have an unknown commit outcome: those
+    /// carried by an [`IggyError::OperationUncertain`] or [`IggyError::TransientNotCommitted`]
+    /// cause, or by an [`IggyError::LaneBlocked`] cause when another operation blocked an
+    /// idempotent retry after an earlier attempt lost its reply. Zero when no message in
+    /// [`Self::messages`] has an unknown commit outcome, including batches failed behind a
+    /// [`IggyError::LaneBlocked`] blocker or definitively refused by the server.
+    pub uncertain: usize,
     /// Confirmations returned for chunks before the failure.
     pub committed: Arc<Vec<SendMessagesConfirmationResponse>>,
+}
+
+impl ErrorCtx {
+    /// Creates a callback context for a failed send. Replace struct literals with this constructor and set the public fields that differ from the defaults. The default has no partitioning override, uncertain messages or earlier confirmations.
+    #[must_use]
+    pub fn new(
+        cause: IggyError,
+        stream: Identifier,
+        topic: Identifier,
+        messages: Vec<IggyMessage>,
+    ) -> Self {
+        Self {
+            cause: Box::new(cause),
+            stream_name: stream.as_cow_str().into_owned(),
+            stream: Arc::new(stream),
+            topic_name: topic.as_cow_str().into_owned(),
+            topic: Arc::new(topic),
+            partitioning: None,
+            messages: Arc::new(messages),
+            uncertain: 0,
+            committed: Arc::default(),
+        }
+    }
 }
 
 /// Handles a background write failure after the queueing caller has returned.
@@ -197,6 +238,7 @@ impl ErrorCallback for LogErrorCallback {
                 topic_name = ctx.topic_name,
                 partitioning = %partitioning,
                 num_messages = ctx.messages.len(),
+                uncertain_messages = ctx.uncertain,
                 committed_confirmations = ctx.committed.len(),
                 "Failed to send messages in background task",
             );

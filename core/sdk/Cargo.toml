@@ -17,7 +17,7 @@
 
 [package]
 name = "iggy"
-version = "0.12.1-edge.5"
+version = "0.12.1-edge.12"
 description = "Iggy is the persistent message streaming platform written in Rust, supporting QUIC, TCP and HTTP transport protocols, capable of processing millions of messages per second."
 edition = "2024"
 rust-version.workspace = true
@@ -29,7 +29,12 @@ documentation = "https://iggy.apache.org/docs"
 repository = "https://github.com/apache/iggy"
 readme = "README.md"
 
+[package.metadata.docs.rs]
+features = ["ipc"]
+
 [features]
+# Shared memory link to a server on the same host. Linux only.
+ipc = ["dep:iggy_ipc"]
 reader-diagnostics = ["iggy_common/reader-diagnostics"]
 
 [dependencies]
@@ -48,11 +53,10 @@ iggy_common = { workspace = true }
 percent-encoding = { workspace = true }
 quinn = { workspace = true }
 rand = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
 reqwest-middleware = { workspace = true }
 reqwest-retry = { workspace = true }
 reqwest-tracing = { workspace = true }
-ring = { workspace = true }
 rustls = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -65,10 +69,21 @@ trait-variant = { workspace = true }
 webpki-roots = { workspace = true }
 whichever = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+iggy_ipc = { workspace = true, optional = true }
+
 [dev-dependencies]
 mockall = { workspace = true }
 rcgen = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true }
+
+[[bench]]
+name = "background_producer"
+harness = false
 
 [lints]
 workspace = true

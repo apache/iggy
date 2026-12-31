@@ -24,7 +24,6 @@ import com.fasterxml.jackson.annotation.JsonValue;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 
 import java.math.BigInteger;
-import java.util.HexFormat;
 
 /**
  * The id of a cluster: the id of its metadata change log, which every node holds with the same value and which
@@ -36,13 +35,8 @@ import java.util.HexFormat;
  */
 public record ClusterUid(BigInteger value) {
 
-    private static final int BITS = 128;
-    private static final int TEXT_LENGTH = 32;
-
     public ClusterUid {
-        if (value == null || value.signum() < 0 || value.bitLength() > BITS) {
-            throw new IggyInvalidArgumentException("A cluster uid must be an unsigned 128-bit value");
-        }
+        ClusterHex.validate(value, "A cluster uid");
     }
 
     /**
@@ -52,17 +46,13 @@ public record ClusterUid(BigInteger value) {
      */
     @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
     public static ClusterUid parse(String text) {
-        if (text == null || text.length() != TEXT_LENGTH || !text.chars().allMatch(HexFormat::isHexDigit)) {
-            throw new IggyInvalidArgumentException("A cluster uid is 32 hex characters");
-        }
-        return new ClusterUid(new BigInteger(text, 16));
+        return new ClusterUid(ClusterHex.parse(text, "A cluster uid"));
     }
 
     /** The 32 lowercase hex characters of the id. */
     @JsonValue
     @Override
     public String toString() {
-        String hex = value.toString(16);
-        return "0".repeat(TEXT_LENGTH - hex.length()) + hex;
+        return ClusterHex.format(value);
     }
 }

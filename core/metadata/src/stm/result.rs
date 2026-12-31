@@ -28,6 +28,7 @@
 //! so no variant may encode a carrier assumption (no index, no framing).
 
 use crate::change_log::AppliedChange;
+use crate::stm::migration::{MigrationClass, migration_class};
 use bytes::Bytes;
 use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::consensus::{
@@ -372,6 +373,7 @@ result_enum!(LeaveConsumerGroupResult {
 // Cluster membership. `InvalidCommand` is an action that cannot apply, and
 // `LifecycleBusy` a move of a partition that a pending delete holds.
 result_enum!(ManageClusterResult {
+    Unauthorized = 41,
     InvalidCommand = 3,
     RevisionChanged = 15000,
     RequestMismatch = 15001,
@@ -398,11 +400,18 @@ result_enum!(ManageClusterResult {
     MetadataGroupTooSmall = 15042,
     MetadataPrimaryNotInTarget = 15043,
     NodeHoldsCopies = 15045,
+    CutCommitted = 15048,
+    MetadataVoterRemoved = 15049,
     StoreClaimHeld = 15051,
     StoreObjectsHeld = 15052,
     ActivationLevelMismatch = 15054,
     ActivationCancellationClosed = 15055,
     StoreAuthorityUnknown = 15056,
+    Migrated = 15057,
+    MigrationUnsupportedProfile = 15061,
+    ImportNotEmpty = 15062,
+    MigrationReceiptMismatch = 15063,
+    ImportSignatureInvalid = 15064,
 });
 // `Unauthorized` is a bind proposed by anything but the server.
 result_enum!(BindClusterNodeResult {
@@ -434,6 +443,8 @@ const LIFECYCLE_BUSY_CODE: u32 = 88;
 /// `IggyError::InvalidCommand`, committed by the lifecycle apply paths.
 const INVALID_COMMAND_CODE: u32 = 3;
 const CLUSTER_OPERATION_ACTIVE_CODE: u32 = 15002;
+const CLUSTER_MIGRATED_CODE: u32 = 15057;
+const CLUSTER_IMPORT_CLOSED_CODE: u32 = 15058;
 
 /// True if the state machine can commit `code` for this op.
 ///
@@ -458,6 +469,10 @@ pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
     if code == UNAUTHORIZED_CODE
         || (code == LIFECYCLE_BUSY_CODE && lifecycle_gated(operation))
         || (code == CLUSTER_OPERATION_ACTIVE_CODE && super::activation::freezes_catalog(operation))
+        || (matches!(
+            code,
+            CLUSTER_OPERATION_ACTIVE_CODE | CLUSTER_MIGRATED_CODE | CLUSTER_IMPORT_CLOSED_CODE
+        ) && !matches!(migration_class(operation), MigrationClass::Control))
         || (code == INVALID_COMMAND_CODE && begins_lifecycle(operation))
     {
         return true;
@@ -652,6 +667,30 @@ mod tests {
     }
 
     #[test]
+    fn given_migration_refusals_when_replaying_should_accept_the_gated_result_codes() {
+        for error in [
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterImportClosed,
+        ] {
+            for operation in [
+                Operation::CreateStream,
+                Operation::JoinConsumerGroup,
+                Operation::BindClusterNode,
+            ] {
+                assert!(
+                    result_code_recognized(operation, error.as_code()),
+                    "{operation:?} {error}"
+                );
+            }
+            assert!(!result_code_recognized(
+                Operation::ReportClusterTransition,
+                error.as_code()
+            ));
+        }
+    }
+
+    #[test]
     fn given_an_op_with_a_result_enum_when_the_code_is_undeclared_should_not_be_recognized() {
         const UNDECLARED_CODE: u32 = u32::MAX;
         for operation in [
@@ -790,6 +829,7 @@ mod tests {
         let manage = [
             ManageClusterResult::InvalidCommand,
             ManageClusterResult::RevisionChanged,
+            ManageClusterResult::Unauthorized,
             ManageClusterResult::RequestMismatch,
             ManageClusterResult::OperationActive,
             ManageClusterResult::OperationNotFound,
@@ -814,16 +854,24 @@ mod tests {
             ManageClusterResult::MetadataGroupTooSmall,
             ManageClusterResult::MetadataPrimaryNotInTarget,
             ManageClusterResult::NodeHoldsCopies,
+            ManageClusterResult::CutCommitted,
+            ManageClusterResult::MetadataVoterRemoved,
             ManageClusterResult::StoreClaimHeld,
             ManageClusterResult::StoreObjectsHeld,
             ManageClusterResult::ActivationLevelMismatch,
             ManageClusterResult::ActivationCancellationClosed,
             ManageClusterResult::StoreAuthorityUnknown,
+            ManageClusterResult::Migrated,
+            ManageClusterResult::MigrationUnsupportedProfile,
+            ManageClusterResult::ImportNotEmpty,
+            ManageClusterResult::MigrationReceiptMismatch,
+            ManageClusterResult::ImportSignatureInvalid,
         ]
         .map(u32::from);
         let manage_errors = [
             IggyError::InvalidCommand,
             IggyError::ClusterRevisionChanged,
+            IggyError::Unauthorized,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
             IggyError::ClusterOperationNotFound,
@@ -848,13 +896,31 @@ mod tests {
             IggyError::ClusterMetadataGroupTooSmall,
             IggyError::ClusterMetadataPrimaryNotInTarget,
             IggyError::ClusterNodeHoldsCopies,
+            IggyError::ClusterCutCommitted,
+            IggyError::ClusterMetadataVoterRemoved,
             IggyError::ClusterStoreClaimHeld,
             IggyError::ClusterStoreObjectsHeld,
             IggyError::ClusterActivationLevelMismatch,
             IggyError::ClusterActivationCancellationClosed,
             IggyError::ClusterStoreAuthorityUnknown,
+            IggyError::ClusterMigrated,
+            IggyError::ClusterMigrationUnsupportedProfile,
+            IggyError::ClusterImportNotEmpty,
+            IggyError::ClusterMigrationReceiptMismatch,
+            IggyError::ClusterImportSignatureInvalid,
         ];
         assert_eq!(manage, manage_errors.map(|error| error.as_code()));
+        for code in manage {
+            assert!(result_code_recognized(Operation::ManageCluster, code));
+            assert!(result_code_recognized(
+                Operation::ManageClusterResolved,
+                code
+            ));
+        }
+    }
+
+    #[test]
+    fn given_bind_cluster_node_results_then_match_iggy_error_codes() {
         let bind = [
             BindClusterNodeResult::Unauthorized,
             BindClusterNodeResult::OperationNotFound,
@@ -867,13 +933,6 @@ mod tests {
             IggyError::ClusterAdmissionRefused,
         ];
         assert_eq!(bind, bind_errors.map(|error| error.as_code()));
-        for code in manage {
-            assert!(result_code_recognized(Operation::ManageCluster, code));
-            assert!(result_code_recognized(
-                Operation::ManageClusterResolved,
-                code
-            ));
-        }
         for code in bind {
             assert!(result_code_recognized(Operation::BindClusterNode, code));
         }

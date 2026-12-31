@@ -17,6 +17,7 @@
 
 //! Stream and topic provisioning.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -25,12 +26,13 @@ use iggy::prelude::{
     StreamCreateOptions, StreamDetails, Topic, TopicClient, TopicCreateOptions, TopicDetails,
     TopicType,
 };
+use iggy_common::MAX_PARTITIONS_COUNT;
 use kafka_protocol::protocol::StrBytes;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
 
 use super::shadows::list_shadows;
-use super::{IggyBridge, REQUEST_TIMEOUT, metadata_write_on, with_request_timeout};
+use super::{IggyBridge, REQUEST_TIMEOUT, TopicTarget, metadata_write_on, with_request_timeout};
 use crate::bridge::error::BridgeError;
 use crate::bridge::topic_map::{
     CONSUMER_OFFSETS_TOPIC, IggyNames, SHADOW_STREAM_PREFIX, ShadowCandidate, Shadows,
@@ -45,11 +47,11 @@ use crate::bridge::topic_settings::{
 pub const DEFAULT_TOPIC_PARTITIONS: u32 = 1;
 
 /// Iggy's own server-side cap on the partitions one create or one add names
-/// (`IggyError::TooManyPartitions`).
+/// (`IggyError::TooManyPartitions`). No gateway variable raises it.
 ///
-/// Not exported by `iggy::prelude`. Checked before a create so a count Iggy can never create is
-/// refused the same way on every path, including `CreateTopics`' `validate_only`.
-pub const MAX_TOPIC_PARTITIONS: u32 = 1000;
+/// Checked before a create so a count Iggy can never create is refused the same way on every
+/// path, including `CreateTopics`' `validate_only`.
+pub const MAX_TOPIC_PARTITIONS: u32 = MAX_PARTITIONS_COUNT;
 
 /// How long one auto topic creation may take: a connect, `create_topic`, and for a missing stream
 /// `create_stream` and `create_topic` again, each bounded by [`REQUEST_TIMEOUT`] on its own.
@@ -898,6 +900,18 @@ impl IggyBridge {
         Ok(mapping.resolve_name(kafka_topic, &shadows))
     }
 
+    /// The Kafka name that lists `topic`, by the shadows that the bridge last saw. `None` when no
+    /// Kafka name does.
+    pub(super) fn kafka_topic_of(&self, topic: &TopicTarget) -> Option<String> {
+        let stream = topic.stream_id.get_cow_str_value().ok()?;
+        let name = topic.topic_id.get_cow_str_value().ok()?;
+        let shadows = self.shadows.get().unwrap_or_default();
+        self.config
+            .topic_mapping
+            .listed_kafka_topic(&stream, &name, &shadows)
+            .map(Cow::into_owned)
+    }
+
     /// The Iggy names of `kafka_topic` by what Iggy holds now, read on `client`. A write resolves
     /// with this, so it never acts on shadows that the bridge saw a while ago. Costs a call only
     /// for a name that can name a shadow.
@@ -1327,6 +1341,15 @@ mod tests {
             "a listing that the bridge user may not see all of erases nothing"
         );
         assert!(bridge.is_shadow("dc-a.orders"));
+        for name in ["orders", "dc-a.orders"] {
+            let target = bridge.topic_target(name).expect("a topic");
+            assert_eq!(bridge.kafka_topic_of(&target).as_deref(), Some(name));
+        }
+        assert_eq!(
+            bridge.kafka_topic_of(&target("kafka", "dc-a.orders")),
+            None,
+            "the shadow takes the name"
+        );
         assert_eq!(
             bridge
                 .topic_target("dc-a.invoices")

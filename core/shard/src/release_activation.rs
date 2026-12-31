@@ -411,7 +411,10 @@ where
         frame.header().operation == Operation::ReportClusterTransition
             && matches!(
                 ReportClusterTransitionRequest::decode_from(frame.body()),
-                Ok(ReportClusterTransitionRequest::ActivationCrossed { .. })
+                Ok(ReportClusterTransitionRequest::ActivationCrossed { .. }
+                    | ReportClusterTransitionRequest::MigrationProducerState { .. }
+                    | ReportClusterTransitionRequest::MigrationSealed { .. }
+                    | ReportClusterTransitionRequest::MigrationUnsealed { .. })
             )
             && origin.link.is_none_or(|link| {
                 self.bus.authenticated_metadata_link(origin.link_node) != Some(link)

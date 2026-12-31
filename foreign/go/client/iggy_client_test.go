@@ -19,6 +19,7 @@ package client
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -27,7 +28,24 @@ import (
 
 	"github.com/apache/iggy/foreign/go/client/tcp"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 )
+
+func TestClusterClientUsesWrappedTransport(t *testing.T) {
+	var wrapper iggcon.ClusterClient = &IggyClient{Client: struct{ iggcon.Client }{}}
+	_, err := wrapper.GetClusterMembersPage(t.Context(), iggcon.PageQuery{})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("members without cluster support: %v", err)
+	}
+	_, err = wrapper.GetClusterOperation(t.Context(), iggcon.ClusterOperationSelector{}, iggcon.PageQuery{})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("operation without cluster support: %v", err)
+	}
+	_, err = wrapper.ActivateRelease(t.Context(), iggcon.ActivateRelease{})
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("mutation without cluster support: %v", err)
+	}
+}
 
 func TestWithLogger_Nil(t *testing.T) {
 	cli, err := NewIggyClient(WithLogger(nil))
@@ -88,6 +106,19 @@ func TestNewIggyClient_HeartbeatInterval(t *testing.T) {
 				t.Errorf("expected heartbeat interval %v, got %v", test.want, got)
 			}
 		})
+	}
+}
+
+// An empty rack set in code is refused as soon as the client is created,
+// while a client without the option has no rack.
+func TestNewIggyClient_RefusesAnEmptyClientRack(t *testing.T) {
+	if _, err := NewIggyClient(WithTcp(tcp.WithClientRack(""))); !errors.Is(err, ierror.ErrInvalidConfiguration) {
+		t.Fatalf("NewIggyClient with an empty rack: %v, want ErrInvalidConfiguration", err)
+	}
+	for _, options := range [][]Option{nil, {WithTcp(tcp.WithClientRack("zone-a"))}} {
+		if _, err := NewIggyClient(options...); err != nil {
+			t.Fatalf("NewIggyClient: %v", err)
+		}
 	}
 }
 

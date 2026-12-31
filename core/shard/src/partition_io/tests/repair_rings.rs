@@ -40,7 +40,9 @@ async fn given_scheduled_transfer_when_repair_catches_up_should_cancel_only_caug
         );
         partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
             peer: 0,
-            after_ticks: u32::from(repair_finished),
+            retry_at: u64::from(repair_finished) + 1,
+            priority: false,
+            slot_deferred: false,
         });
         partition.set_repair(repair_finished.then_some(partitions::RepairSession {
             nonce: 1,
@@ -118,6 +120,7 @@ async fn given_paused_walk_with_resident_next_op_when_stall_rounds_pass_should_k
     primary.set_view(REPAIR_VIEW);
     primary.set_log_view(REPAIR_VIEW);
     primary.init();
+    primary.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         primary,
@@ -180,6 +183,7 @@ async fn given_held_suffix_head_above_commit_point_when_peer_stays_silent_should
     primary.set_view(REPAIR_VIEW);
     primary.set_log_view(REPAIR_VIEW);
     primary.init();
+    primary.mark_superblock_durable(REPAIR_VIEW, REPAIR_VIEW);
     let mut origin: IggyPartition<_, HeldSuperblock> = IggyPartition::with_in_memory_storage(
         Arc::new(PartitionStats::default()),
         primary,
@@ -416,7 +420,9 @@ async fn given_ring_that_cannot_convert_when_ring_is_spent_should_never_arm_a_tr
         if replica != REPAIR_PRIMARY {
             partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
+                slot_deferred: false,
             });
         }
         owner.plane.partitions().insert(namespace, partition);
@@ -498,6 +504,7 @@ async fn given_a_prefix_read_that_does_not_land_by_its_bound_when_it_lands_shoul
             }),
         ],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: None,
@@ -630,6 +637,7 @@ async fn given_a_landed_prefix_read_when_its_turn_resumes_the_pull_should_keep_t
             buf: Vec::new(),
         })],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: None,
@@ -863,6 +871,7 @@ async fn given_a_running_reuse_scan_when_the_pull_progresses_should_request_noth
         log_staging: PathBuf::new(),
         index_staging: PathBuf::new(),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -898,7 +907,9 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
         ("a scheduled re-arm", LAGGING_COMMIT_MAX, |partition| {
             partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
                 peer: REPAIR_PRIMARY,
-                after_ticks: REARM_BACKOFF_TICKS,
+                retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+                priority: false,
+                slot_deferred: false,
             });
         }),
         ("a transfer stage", LAGGING_COMMIT_MAX, |partition| {
@@ -911,6 +922,7 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
                 commit_op: 0,
                 artifacts: Vec::new(),
                 target_accepted: false,
+                hash_seals: false,
                 idle_ticks: 0,
                 spill: None,
                 scan: None,
@@ -1265,7 +1277,9 @@ async fn given_scheduled_re_arm_when_stall_rounds_run_every_tick_should_arm_tran
     let mut backup = repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
     backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
         peer: REPAIR_PRIMARY,
-        after_ticks: REARM_BACKOFF_TICKS,
+        retry_at: u64::from(REARM_BACKOFF_TICKS) + 1,
+        priority: false,
+        slot_deferred: false,
     });
     owner.plane.partitions().insert(namespace, backup);
 
@@ -1300,20 +1314,13 @@ struct ScanningReceiver {
 
 impl ScanningReceiver {
     fn chunk(&self, artifact: u32, payload: &[u8]) -> Message<StateChunkHeader> {
-        let size = size_of::<StateChunkHeader>() + payload.len();
-        let mut chunk = Message::<StateChunkHeader>::new(size);
-        chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(payload);
-        chunk.transmute_header(|_, header: &mut StateChunkHeader| {
-            header.command = Command::StateChunk;
-            header.size = u32::try_from(size).unwrap();
-            header.cluster = 1;
-            header.group = self.namespace.inner();
-            header.replica = REPAIR_PRIMARY;
-            header.partition_incarnation = SCANNING_INCARNATION;
-            header.nonce = SCANNING_NONCE;
-            header.artifact = artifact;
-            header.seal();
-        })
+        whole_artifact_chunk(
+            self.namespace,
+            SCANNING_NONCE,
+            SCANNING_INCARNATION,
+            artifact,
+            payload,
+        )
     }
 }
 
@@ -1387,6 +1394,7 @@ fn scanning_receiver() -> ScanningReceiver {
             }),
         ],
         target_accepted: true,
+        hash_seals: false,
         idle_ticks: 0,
         spill: None,
         scan: Some(LocalWork::default()),
@@ -1424,4 +1432,211 @@ async fn settle_transfer_spill(owner: &IoTestShard, namespace: IggyNamespace) {
             .await;
     }
     panic!("the queued spill did not settle");
+}
+
+/// A descriptor that carries a segment chain makes the receiver hash every
+/// segment it stages, so that the install can compare each one with the seal
+/// its chain records. A chainless descriptor stages the same segment bare.
+#[compio::test]
+async fn given_an_accepted_descriptor_when_its_segment_spills_should_hash_it_only_with_a_chain() {
+    const OFFSETS: &[u8] = b"offsets";
+    for (with_chain, case) in [(true, "a chained offer"), (false, "a chainless offer")] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let sent = capture_sent_frames(&bus);
+        connect_replica_on(&bus, REPAIR_PRIMARY, 1);
+        let (owner, _sender) = test_owner(&bus, None);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let segment = send_request(namespace, 1).body().to_vec();
+        let partitions = owner.plane.partitions();
+        partitions.remove(&namespace).unwrap();
+        let mut receiver =
+            repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+        receiver.set_repair(None);
+        receiver.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+        receiver.consensus().begin_state_transfer_await();
+        partitions.insert(namespace, receiver);
+        let receiver = partitions.get_mut_by_ns(&namespace).unwrap();
+        owner.arm_partition_transfer(receiver, REPAIR_PRIMARY).await;
+        let (nonce, incarnation) = {
+            let receiver = partitions.get_by_ns(&namespace).unwrap();
+            (
+                receiver.transfer().unwrap().nonce,
+                receiver.created_revision(),
+            )
+        };
+        let (chain, seal_hashes) = if with_chain {
+            let (chain, hashes) = chain_sealing(namespace, incarnation, &segment).await;
+            (Some(chain), Some(hashes))
+        } else {
+            (None, None)
+        };
+        let mut entries = vec![StateArtifact::for_bytes(
+            artifact_kind::SEGMENT_LOG,
+            0,
+            &segment,
+        )];
+        entries.extend(chain.map(|chain| {
+            StateArtifact::for_bytes(artifact_kind::SEGMENT_CHAIN, 0, &chain.encode())
+        }));
+        entries.push(StateArtifact::for_bytes(
+            artifact_kind::CONSUMER_OFFSETS,
+            0,
+            OFFSETS,
+        ));
+        owner
+            .on_message(MessageBag::StateTransferTarget(offered_descriptor(
+                namespace,
+                nonce,
+                incarnation,
+                &entries,
+            )))
+            .await;
+        let request = compio::time::timeout(REPLY_DEADLINE, async {
+            loop {
+                if let Some(frame) = sent
+                    .borrow()
+                    .iter()
+                    .find(|frame| frame.header().command == Command::RequestStateChunk)
+                {
+                    break frame
+                        .clone()
+                        .try_into_typed::<RequestStateChunkHeader>()
+                        .unwrap();
+                }
+                compio::runtime::time::sleep(Duration::from_millis(1)).await;
+                owner
+                    .on_partition_transfer_progress(namespace.inner())
+                    .await;
+            }
+        })
+        .await
+        .expect("the receiver must request the missing segment");
+        let header = request.header();
+        assert_eq!(
+            (header.group, header.partition_incarnation, header.nonce),
+            (namespace.inner(), incarnation, nonce)
+        );
+        assert_eq!(
+            (header.artifact, header.offset, header.len),
+            (0, 0, u32::try_from(segment.len()).unwrap())
+        );
+        owner
+            .on_message(MessageBag::StateChunk(whole_artifact_chunk(
+                namespace,
+                nonce,
+                incarnation,
+                header.artifact,
+                &segment,
+            )))
+            .await;
+        settle_transfer_spill(&owner, namespace).await;
+        let session = partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .unwrap();
+        let TransferArtifact::Staged(staged) = &session.artifacts[0] else {
+            panic!("{case}: the requested segment was not staged");
+        };
+        assert_eq!(
+            staged.hashes, seal_hashes,
+            "{case}: the staged segment must carry the hashes of its seal, and none without a chain"
+        );
+    }
+}
+
+/// The offer of `REPAIR_PRIMARY` in [`REPAIR_VIEW`] to the session `nonce` of
+/// the partition `incarnation`: the manifest `entries`, with nothing committed.
+fn offered_descriptor(
+    namespace: IggyNamespace,
+    nonce: u128,
+    incarnation: u64,
+    entries: &[StateArtifact],
+) -> Message<StateTransferTargetHeader> {
+    let manifest = consensus::encode_state_manifest(entries);
+    let size = size_of::<StateTransferTargetHeader>() + manifest.len();
+    let mut descriptor = Message::<StateTransferTargetHeader>::new(size);
+    descriptor.as_mut_slice()[size_of::<StateTransferTargetHeader>()..].copy_from_slice(&manifest);
+    descriptor.transmute_header(|_, header: &mut StateTransferTargetHeader| {
+        header.command = Command::StateTransferTarget;
+        header.size = u32::try_from(size).unwrap();
+        header.cluster = 1;
+        header.replica = REPAIR_PRIMARY;
+        header.view = REPAIR_VIEW;
+        header.group = namespace.inner();
+        header.partition_incarnation = incarnation;
+        header.nonce = nonce;
+        header.commit_max = 0;
+        header.commit_op = 0;
+        header.available = 1;
+        header.seal();
+    })
+}
+
+/// The chunk of `REPAIR_PRIMARY` that carries the whole `payload` of the
+/// artifact `artifact` of an offer, for the session `nonce` of the partition
+/// `incarnation`.
+fn whole_artifact_chunk(
+    namespace: IggyNamespace,
+    nonce: u128,
+    incarnation: u64,
+    artifact: u32,
+    payload: &[u8],
+) -> Message<StateChunkHeader> {
+    let size = size_of::<StateChunkHeader>() + payload.len();
+    let mut chunk = Message::<StateChunkHeader>::new(size);
+    chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(payload);
+    chunk.transmute_header(|_, header: &mut StateChunkHeader| {
+        header.command = Command::StateChunk;
+        header.size = u32::try_from(size).unwrap();
+        header.cluster = 1;
+        header.replica = REPAIR_PRIMARY;
+        header.group = namespace.inner();
+        header.partition_incarnation = incarnation;
+        header.nonce = nonce;
+        header.artifact = artifact;
+        header.seal();
+    })
+}
+
+/// The chain of the serving replica: one sealed record for the segment of
+/// `segment` bytes, sealed with the hashes of those bytes. Returned with the
+/// hashes the record holds.
+async fn chain_sealing(
+    namespace: IggyNamespace,
+    incarnation: u64,
+    segment: &[u8],
+) -> (
+    partitions::segment_chain::Chain,
+    partitions::segment_chain::SegmentHashes,
+) {
+    use partitions::segment_chain::{
+        Chain, ChainRecord, HEADER_SIZE, HashSource, RECORD_SIZE, SegmentRecord, hash_segment_file,
+        object_prefix,
+    };
+    use server_common::disk_io::DiskIo;
+    let directory = tempfile::tempdir().unwrap();
+    let log_path = directory.path().join("sealed.log");
+    std::fs::write(&log_path, segment).unwrap();
+    let size = u64::try_from(segment.len()).unwrap();
+    let hashes = hash_segment_file(log_path.to_str().unwrap(), size, DiskIo::Buffered)
+        .await
+        .unwrap();
+    let sealed = Segment {
+        size: IggyByteSize::from(size),
+        ..Segment::default()
+    };
+    let chain = Chain {
+        prefix: object_prefix(namespace, incarnation),
+        records: vec![ChainRecord::Sealed(SegmentRecord::new(
+            &sealed,
+            incarnation,
+            hashes,
+            HashSource::CommitPath,
+        ))],
+        valid_len: u64::try_from(HEADER_SIZE + RECORD_SIZE).unwrap(),
+        torn_tail: false,
+    };
+    (chain, hashes)
 }

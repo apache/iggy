@@ -1,0 +1,135 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An SDK lists users, deletes one, changes the permissions and the password of one, and a user
+  changes its own password.
+initial_data:
+  - name: create_user
+    arguments:
+      username: user-crud-reader
+      password: reader-password
+      permissions: {global: {read_streams: true}}
+    expect_result: {id: {$$capture: reader_id}}
+
+tests:
+  - description: Read a deleted user.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_user
+        arguments: {username: user-crud-delete, password: user-crud-password}
+        expect_result: {id: {$$capture: user_id}}
+      - object: client0
+        name: delete_user
+        arguments: {user_id: {$$ref: user_id}}
+      - object: client0
+        name: get_user
+        arguments: {user_id: {$$ref: user_id}}
+        expect_result: null
+
+  - description: The list of users names each user with its status.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_users
+        expect_result:
+          $$unordered:
+            - {username: {$$ref: root_username}, status: active}
+            - {id: {$$ref: reader_id}, username: user-crud-reader, status: active, created_at: {$$type: integer}}
+
+  - description: A user reads back the permissions that an update gave it.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: update_permissions
+        arguments:
+          user_id: {$$ref: reader_id}
+          permissions: {global: {read_topics: true, poll_messages: true}}
+      - object: client0
+        name: get_user
+        arguments: {user_id: {$$ref: reader_id}}
+        expect_result:
+          permissions:
+            global: {read_streams: false, read_topics: true, poll_messages: true, manage_users: false}
+
+  - description: An update without permissions leaves the user with none.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: update_permissions
+        arguments: {user_id: {$$ref: reader_id}}
+      - object: client0
+        name: get_user
+        arguments: {user_id: {$$ref: reader_id}}
+        expect_result: {permissions: null}
+
+  # A list keeps only what the user may read, so the read of one stream shows the change.
+  - description: A read fails once the permission for it is gone.
+    create_entities:
+      - client: {id: reader, login: {username: user-crud-reader, password: reader-password}}
+    operations:
+      - object: admin
+        name: create_stream
+        arguments: {name: user-crud-visible}
+        expect_result: {id: {$$capture: stream_id}}
+      - object: reader
+        name: get_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+        expect_result: {name: user-crud-visible}
+      - object: admin
+        name: update_permissions
+        arguments: {user_id: {$$ref: reader_id}}
+      - object: reader
+        name: get_stream
+        arguments: {stream_id: {$$ref: stream_id}}
+        expect_error: {name: unauthorized}
+
+  - description: A user signs in with its new password, and the old one fails.
+    create_entities:
+      - client: {id: client0}
+      - client: {id: client1, login: none}
+    operations:
+      - object: client0
+        name: change_password
+        arguments: {user_id: {$$ref: reader_id}, current_password: reader-password, new_password: reader-renewed}
+      - object: client1
+        name: login_user
+        arguments: {username: user-crud-reader, password: reader-password}
+        expect_error: {name: invalid_credentials}
+      - object: client1
+        name: login_user
+        arguments: {username: user-crud-reader, password: reader-renewed}
+        expect_result: {user_id: {$$ref: reader_id}}
+
+  - description: A user without the permission to manage users changes its own password.
+    create_entities:
+      - client: {id: reader, login: {username: user-crud-reader, password: reader-password}}
+      - client: {id: client1, login: none}
+    operations:
+      - object: reader
+        name: change_password
+        arguments: {user_id: {$$ref: reader_id}, current_password: reader-password, new_password: reader-renewed}
+      - object: client1
+        name: login_user
+        arguments: {username: user-crud-reader, password: reader-renewed}
+        expect_result: {user_id: {$$ref: reader_id}}

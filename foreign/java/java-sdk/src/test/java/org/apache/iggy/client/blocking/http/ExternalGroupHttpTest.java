@@ -23,6 +23,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyOperationNotSupportedException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
@@ -32,6 +33,8 @@ import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -40,6 +43,7 @@ import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
@@ -57,6 +61,7 @@ class ExternalGroupHttpTest {
 
     private final List<String> queries = new CopyOnWriteArrayList<>();
     private final List<String> bodies = new CopyOnWriteArrayList<>();
+    private final List<String> requests = new CopyOnWriteArrayList<>();
     private HttpServer server;
     private IggyHttpClient client;
 
@@ -140,10 +145,85 @@ class ExternalGroupHttpTest {
         assertThat(queries).isEmpty();
     }
 
+    @Test
+    void shouldDeleteAnOffsetAtThePathOfItsConsumer() {
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(2L), EXTERNAL);
+
+        assertThat(requests.get(0)).isEqualTo("DELETE /streams/orders/topics/payments/consumer-offsets/flink-job");
+        assertThat(queries.get(0))
+                .contains("consumer_kind=external_group")
+                .contains("partition_id=2")
+                .doesNotContain("consumer_id");
+    }
+
+    @Test
+    void shouldLeaveThePartitionOutOfADeleteThatNamesNone() {
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.empty(), Consumer.of(7L));
+
+        assertThat(queries.get(0)).contains("consumer_kind=consumer").doesNotContain("partition_id");
+    }
+
+    @Test
+    void shouldEscapeTheConsumerNameInTheDeletePath() {
+        var named = Consumer.externalGroup(ConsumerId.of("flink job/1"));
+
+        client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(2L), named);
+
+        assertThat(requests.get(0)).endsWith("/consumer-offsets/flink%20job%2F1");
+    }
+
+    @Test
+    void shouldEscapeTheStreamAndTopicNamesInTheDeletePath() {
+        client.consumerOffsets()
+                .deleteConsumerOffset(StreamId.of("a%62"), TopicId.of("pay/ments"), Optional.of(2L), EXTERNAL);
+
+        assertThat(requests.get(0)).isEqualTo("DELETE /streams/a%2562/topics/pay%2Fments/consumer-offsets/flink-job");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1", "007", "+1", "4294967295"})
+    void shouldRefuseAStreamNameThatReadsAsANumber(String name) {
+        assertThatThrownBy(() -> client.consumerOffsets()
+                        .deleteConsumerOffset(StreamId.of(name), TOPIC, Optional.of(2L), EXTERNAL))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThat(requests).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1", "007", "+1", "4294967295"})
+    void shouldRefuseATopicNameThatReadsAsANumber(String name) {
+        assertThatThrownBy(() -> client.consumerOffsets()
+                        .deleteConsumerOffset(STREAM, TopicId.of(name), Optional.of(2L), EXTERNAL))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThat(requests).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1", "007", "+1", "4294967295"})
+    void shouldRefuseAConsumerNameThatReadsAsANumber(String name) {
+        var named = Consumer.externalGroup(ConsumerId.of(name));
+
+        assertThatThrownBy(() -> client.consumerOffsets().deleteConsumerOffset(STREAM, TOPIC, Optional.of(2L), named))
+                .isInstanceOf(IggyInvalidArgumentException.class);
+        assertThat(requests).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"4294967296", "-1", "1.0", "\u0661"})
+    void shouldSendAStreamNameThatDoesNotReadAsANumber(String name) {
+        client.consumerOffsets().deleteConsumerOffset(StreamId.of(name), TOPIC, Optional.of(2L), EXTERNAL);
+
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0))
+                .startsWith("DELETE /streams/" + URLEncoder.encode(name, StandardCharsets.UTF_8) + "/topics/");
+    }
+
     private void handle(HttpExchange exchange) throws IOException {
         try {
             queries.add(String.valueOf(exchange.getRequestURI().getRawQuery()));
             bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            requests.add(
+                    exchange.getRequestMethod() + " " + exchange.getRequestURI().getRawPath());
             if ("GET".equals(exchange.getRequestMethod())) {
                 byte[] reply = "{\"partition_id\":2,\"current_offset\":9,\"stored_offset\":4}"
                         .getBytes(StandardCharsets.UTF_8);

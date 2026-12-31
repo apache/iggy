@@ -15,8 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# The last two tests restate the Background that the Gherkin features share: a sign-in as root
-# and a ping.
+# The last two tests restate the Background that the Gherkin features shared: a sign-in as
+# root and a ping.
 schema_version: "1.0"
 description: >-
   Every SDK ends a call with the same error code when it has no session or no

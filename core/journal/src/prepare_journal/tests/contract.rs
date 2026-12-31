@@ -164,9 +164,13 @@ async fn given_a_renamed_temporary_when_defused_should_free_the_gate() {
     let directory = tempdir().unwrap();
     let gate = Arc::new(Mutex::new(()));
     let target = directory.path().join("journal.wal");
-    let (file, guard) = TmpFileGuard::create(&directory.path().join("journal.wal.tmp"), &gate)
-        .await
-        .unwrap();
+    let (file, guard) = TmpFileGuard::create(
+        &DiskStorage::default(),
+        &directory.path().join("journal.wal.tmp"),
+        &gate,
+    )
+    .await
+    .unwrap();
     drop(file);
     std::fs::rename(guard.path(), &target).unwrap();
 
@@ -319,11 +323,9 @@ async fn given_a_refill_below_the_head_when_appending_should_keep_the_head() {
     assert_eq!(Journal::last_op(&journal), Some(3));
 }
 
-/// Drain refuses only a pair that its rewrite would newly place side by
-/// side without a chain. Survivors with no chain to break, or that the file
-/// already stores side by side, stay.
+/// A drain keeps every survivor, whether it chains to the one below it or not.
 #[compio::test]
-async fn given_survivors_the_rewrite_cannot_newly_break_when_draining_should_keep_them() {
+async fn given_survivors_with_and_without_a_chain_when_draining_should_keep_them() {
     const BODY: usize = 64;
     let cases = [
         // Unsealed entries carry no chain, and op 2 leaves a gap between the survivors.
@@ -375,4 +377,445 @@ async fn given_a_drain_when_it_ends_above_or_below_the_snapshot_op_should_only_r
     journal.set_snapshot_op(4);
     journal.drain(3..=3).await.unwrap();
     assert_eq!(journal.snapshot_op(), 4);
+}
+
+/// What a view repair leaves in the file before its reconcile: op 2 of the
+/// older view, then the repaired ops, which do not chain to it. The scan
+/// accepts that order, and any rewrite must end in one that it accepts too.
+#[compio::test]
+async fn given_an_older_entry_below_repaired_ones_when_rewriting_should_keep_a_wal_that_boots() {
+    const BODY: usize = 64;
+    let op_1 = make_identity_sealed_prepare(1, BODY, 0);
+    let older_2 = make_identity_sealed_prepare(2, BODY, op_1.header().checksum);
+    let repaired_2 = make_identity_sealed_prepare(2, 2 * BODY, op_1.header().checksum);
+    let op_3 = make_identity_sealed_prepare(3, BODY, repaired_2.header().checksum);
+    let op_4 = make_identity_sealed_prepare(4, BODY, op_3.header().checksum);
+    let op_5 = make_identity_sealed_prepare(5, BODY, op_4.header().checksum);
+    let op_6 = make_identity_sealed_prepare(6, BODY, op_5.header().checksum);
+    // The last removal of each case leaves op 3 first behind op 2, then last.
+    for (earlier_removal, kept) in [
+        (None, vec![&op_1, &older_2, &op_3, &op_4]),
+        (Some(4..=4), vec![&op_1, &older_2, &op_3]),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        for entry in [&op_1, &older_2, &op_5, &op_4, &op_3] {
+            journal.append(entry.deep_copy()).await.unwrap();
+        }
+
+        if let Some(ops) = earlier_removal {
+            journal.remove_range(ops).await.unwrap();
+        }
+        journal.truncate_from(5).await.unwrap();
+
+        let entries: Vec<_> = kept.iter().map(|entry| entry.deep_copy()).collect();
+        assert_live_entries(&journal, &entries).await;
+        drop(journal);
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        assert_live_entries(&journal, &entries).await;
+    }
+
+    // A checkpoint trims the prefix of such a WAL, and appends go on after it.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    for entry in [&op_1, &older_2, &op_5, &op_4, &op_3] {
+        journal.append(entry.deep_copy()).await.unwrap();
+    }
+    assert_eq!(journal.drain(0..=1).await.unwrap(), 1);
+    journal.append(op_6.deep_copy()).await.unwrap();
+    drop(journal);
+    let journal = PrepareJournal::open(&path, 1).await.unwrap();
+    let entries = [&older_2, &op_3, &op_4, &op_5, &op_6].map(Message::deep_copy);
+    assert_live_entries(&journal, &entries).await;
+}
+
+/// Takes read permission off a directory. Creates and renames inside it still
+/// work, but a read-only open of the directory, as the rewrite does for its
+/// fsync, fails with `EACCES`. Drop restores the mode, also after a failed
+/// assertion, so the temp dir can be removed.
+pub(super) struct UnreadableDir<'a> {
+    path: &'a Path,
+    mode: u32,
+}
+
+impl<'a> UnreadableDir<'a> {
+    /// `None` when the directory stays readable, as it does for root.
+    pub(super) fn new(path: &'a Path) -> Option<Self> {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, Permissions::from_mode(0o300)).unwrap();
+        let guard = Self { path, mode };
+        std::fs::read_dir(path).is_err().then_some(guard)
+    }
+}
+
+impl Drop for UnreadableDir<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.path, Permissions::from_mode(self.mode));
+    }
+}
+
+#[compio::test]
+async fn truncate_from_poisons_when_the_rename_cannot_be_made_durable() {
+    const STAGE: &str = RewriteStages::TRUNCATE_FROM.sync_parent;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    for op in 1..=4 {
+        journal.append(make_prepare(op, 64)).await.unwrap();
+    }
+    let Some(unreadable) = UnreadableDir::new(dir.path()) else {
+        return;
+    };
+
+    let error = journal
+        .truncate_from(3)
+        .await
+        .expect_err("an unreadable WAL directory must fail the truncation");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(journal.poison_reason(), Some(STAGE));
+    let error = journal
+        .append(make_prepare(5, 64))
+        .await
+        .expect_err("a poisoned journal must refuse appends");
+    assert!(
+        error.to_string().contains(STAGE),
+        "unexpected error: {error}"
+    );
+
+    drop(unreadable);
+    drop(journal);
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    assert_eq!(
+        journal.last_op(),
+        Some(2),
+        "the failure came after the rename, so the WAL on disk is the truncated one"
+    );
+}
+
+#[compio::test]
+async fn drain_poisons_when_the_rename_cannot_be_made_durable() {
+    const STAGE: &str = RewriteStages::DRAIN.sync_parent;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    for op in 1..=4 {
+        journal.append(make_prepare(op, 64)).await.unwrap();
+    }
+    let Some(unreadable) = UnreadableDir::new(dir.path()) else {
+        return;
+    };
+
+    let error = journal
+        .drain(1..=2)
+        .await
+        .expect_err("an unreadable WAL directory must fail the drain");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(journal.poison_reason(), Some(STAGE));
+    assert_eq!(
+        journal.snapshot_op(),
+        0,
+        "the snapshot floor must not move past a drain that failed"
+    );
+    let error = journal
+        .append(make_prepare(5, 64))
+        .await
+        .expect_err("a poisoned journal must refuse appends");
+    assert!(
+        error.to_string().contains(STAGE),
+        "unexpected error: {error}"
+    );
+
+    drop(unreadable);
+    drop(journal);
+    let journal = PrepareJournal::open(&path, 2).await.unwrap();
+    assert!(
+        journal.header(1).is_none(),
+        "the failure came after the rename, so the WAL on disk is the drained one"
+    );
+    assert_eq!(journal.last_op(), Some(4));
+}
+
+#[compio::test]
+async fn concurrent_drains_are_refused_not_raced() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    for op in 1..=8 {
+        journal.append(make_prepare(op, 64)).await.unwrap();
+    }
+
+    let results: [_; 2] = futures::join!(journal.drain(1..=4), journal.drain(1..=4)).into();
+    let (winners, losers): (Vec<_>, Vec<_>) =
+        results.into_iter().partition(std::result::Result::is_ok);
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one concurrent drain may perform the WAL rewrite: {winners:?} / {losers:?}"
+    );
+    assert_eq!(winners[0].as_ref().unwrap(), &4, "winner drains ops 1..=4");
+    assert_eq!(
+        losers[0].as_ref().unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy,
+        "loser must be refused before rewriting the WAL: {losers:?}"
+    );
+
+    assert!(journal.poisoned.get().is_none(), "refusal must not poison");
+    for op in 5..=8 {
+        assert!(journal.header(op).is_some(), "live op {op} lost");
+    }
+    journal.append(make_prepare(9, 32)).await.unwrap();
+    let h = *journal.header(9).unwrap();
+    let entry = journal.entry_at(&h).await.unwrap().unwrap();
+    assert_eq!(entry.header().op, 9);
+}
+
+#[compio::test]
+async fn entry_read_during_a_drain_returns_the_live_entry() {
+    const FIRST_DRAIN_TO: u64 = 2;
+    const SECOND_DRAIN_TO: u64 = 4;
+    const LAST_OP: u64 = 8;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    let mut appended = Vec::new();
+    for op in 1..=LAST_OP {
+        let prepare = make_prepare(op, 64);
+        appended.push(prepare.deep_copy());
+        journal.append(prepare).await.unwrap();
+    }
+    let live_after = |drained_to: u64| &appended[drained_to as usize..];
+
+    let mut drain = Box::pin(journal.drain(1..=FIRST_DRAIN_TO));
+    let mut reads_mid_drain = 0;
+    let removed = loop {
+        if let std::task::Poll::Ready(removed) = futures::poll!(&mut drain) {
+            break removed.unwrap();
+        }
+        assert_live_entries(&journal, live_after(FIRST_DRAIN_TO)).await;
+        reads_mid_drain += 1;
+    };
+    assert_eq!(removed, FIRST_DRAIN_TO as usize);
+    assert!(reads_mid_drain > 0, "the drain never suspended");
+    assert_live_entries(&journal, live_after(FIRST_DRAIN_TO)).await;
+
+    let probe = &appended[LAST_OP as usize - 1];
+    let mut in_flight = Box::pin(journal.entry(probe.header()));
+    assert!(futures::poll!(&mut in_flight).is_pending());
+    assert_eq!(
+        journal.drain(1..=SECOND_DRAIN_TO).await.unwrap(),
+        (SECOND_DRAIN_TO - FIRST_DRAIN_TO) as usize
+    );
+    let read = in_flight
+        .await
+        .expect("a read in flight across the reopen must find its entry");
+    assert_eq!(
+        read.as_slice(),
+        probe.as_slice(),
+        "the read crossed the reopen"
+    );
+    assert_live_entries(&journal, live_after(SECOND_DRAIN_TO)).await;
+}
+
+#[cfg(debug_assertions)]
+#[compio::test]
+#[should_panic(expected = "append while a drain or remove_range rewrites the WAL")]
+async fn given_a_parked_drain_when_appending_should_trip_the_rewrite_guard() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    for op in 1..=4 {
+        journal.append(make_prepare(op, 64)).await.unwrap();
+    }
+    let mut drain = Box::pin(journal.drain(1..=2));
+    assert!(
+        futures::poll!(&mut drain).is_pending(),
+        "the drain never suspended"
+    );
+
+    let _ = journal.append(make_prepare(5, 64)).await;
+}
+
+#[compio::test]
+async fn given_a_slot_at_the_offset_of_another_entry_when_reading_should_refuse_it() {
+    const BODY: usize = 64;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    let first = make_identity_sealed_prepare(1, BODY, 0);
+    let second = make_identity_sealed_prepare(2, BODY, first.header().checksum);
+    let probe = *first.header();
+    journal.append(first).await.unwrap();
+    journal.append(second).await.unwrap();
+    {
+        let mut offsets = journal.offsets.borrow_mut();
+        offsets[slot_for_op(1, journal.slot_count)] = offsets[slot_for_op(2, journal.slot_count)];
+    }
+
+    assert!(
+        journal.entry(&probe).await.is_none(),
+        "op 1 read the entry of op 2"
+    );
+    let error = journal
+        .entry_at(&probe)
+        .await
+        .map(|entry| entry.map(|entry| entry.header().op))
+        .expect_err("op 1 read the entry of another op");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+/// A disk bit-flip after startup can alter payload bytes (such as a stream
+/// name) or header fields without changing the saved checksum fields. Both
+/// `entry()` and `entry_at()` must reject it.
+#[compio::test]
+async fn given_post_startup_bit_flip_when_reading_should_reject_corrupted_entry() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const BODY: usize = 64;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    let first = make_identity_sealed_prepare(1, BODY, 0);
+    let second = make_identity_sealed_prepare(2, BODY, first.header().checksum);
+    let first_header = *first.header();
+    let second_header = *second.header();
+    let second_offset = u64::from(first_header.size);
+    journal.append(first).await.unwrap();
+    journal.append(second).await.unwrap();
+
+    // Flip a byte inside op 1's body without touching the saved checksum fields.
+    let mut wal = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    wal.seek(SeekFrom::Start(HEADER_SIZE as u64)).unwrap();
+    wal.write_all(&[0xFF]).unwrap();
+    // Flip a non-checksum header byte (view) in op 2 without changing checksum.
+    let view_offset = second_offset + std::mem::offset_of!(PrepareHeader, view) as u64;
+    wal.seek(SeekFrom::Start(view_offset)).unwrap();
+    wal.write_all(&[0x55]).unwrap();
+    wal.sync_all().unwrap();
+
+    assert!(journal.entry(&first_header).await.is_none());
+    assert_eq!(
+        journal.entry_at(&first_header).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(journal.entry(&second_header).await.is_none());
+    assert_eq!(
+        journal.entry_at(&second_header).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+/// Rewriting the WAL must verify every retained entry against the index before
+/// rename so a second damaged entry is never copied into the replacement WAL.
+#[compio::test]
+async fn given_a_second_damaged_entry_when_rewriting_wal_should_refuse_before_rename() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const BODY: usize = 64;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    let first = make_identity_sealed_prepare(1, BODY, 0);
+    let second = make_identity_sealed_prepare(2, BODY, first.header().checksum);
+    let third = make_identity_sealed_prepare(3, BODY, second.header().checksum);
+    let third_copy = third.deep_copy();
+    let second_offset = u64::from(first.header().size);
+    journal.append(first).await.unwrap();
+    journal.append(second).await.unwrap();
+    journal.append(third).await.unwrap();
+
+    // Corrupt op 2's header on disk while leaving its checksum field intact.
+    let mut wal = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let view_offset = second_offset + std::mem::offset_of!(PrepareHeader, view) as u64;
+    wal.seek(SeekFrom::Start(view_offset)).unwrap();
+    wal.write_all(&[0xAA]).unwrap();
+    wal.sync_all().unwrap();
+
+    let err = journal
+        .remove_range(1..=1)
+        .await
+        .expect_err("rewrite must refuse to copy damaged op 2");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        journal.poison_reason(),
+        None,
+        "refusal before rename must leave the journal unpoisoned"
+    );
+
+    // Omitting both ops in one rewrite succeeds and boots cleanly.
+    assert_eq!(journal.remove_ops(&[1, 2]).await.unwrap(), 2);
+    drop(journal);
+    let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+    assert_live_entries(&reopened, &[third_copy]).await;
+}
+
+/// After an index resize, a checkpointed entry can appear after a live entry in
+/// the same slot (for example after `order_for_scan` writes a higher-op run
+/// first). Boot must keep the live entry instead of failing with slot collision.
+#[compio::test]
+async fn given_a_checkpointed_entry_after_a_live_entry_in_same_slot_when_reopening_resized_should_keep_live_entry()
+ {
+    const BODY: usize = 64;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let op_1 = make_identity_sealed_prepare(1, BODY, 0);
+    let older_2 = make_identity_sealed_prepare(2, BODY, op_1.header().checksum);
+    let repaired_2 = make_identity_sealed_prepare(2, 2 * BODY, op_1.header().checksum);
+    let op_3 = make_identity_sealed_prepare(3, BODY, repaired_2.header().checksum);
+    let op_4 = make_identity_sealed_prepare(4, BODY, op_3.header().checksum);
+    let op_5 = make_identity_sealed_prepare(5, BODY, op_4.header().checksum);
+    let op_4_copy = op_4.deep_copy();
+
+    let journal = PrepareJournal::open_with_slots(&path, 0, 8).await.unwrap();
+    for entry in [&op_1, &older_2, &op_5, &op_4, &op_3] {
+        journal.append(entry.deep_copy()).await.unwrap();
+    }
+    // Rewrite places run [3, 4] BEFORE run [1, 2] so op 4 precedes op 2 on disk.
+    journal.truncate_from(5).await.unwrap();
+    drop(journal);
+
+    // Reopen with snapshot_op = 2 and slot_count = 2: op 4 (live) and op 2
+    // (checkpointed) share slot 0, and op 4 is scanned first.
+    let reopened = PrepareJournal::open_with_slots(&path, 2, 2).await.unwrap();
+    assert_eq!(reopened.header(4).map(|h| h.op), Some(4));
+    assert_eq!(reopened.header(3).map(|h| h.op), Some(3));
+    assert_live_entries(&reopened, &[op_4_copy]).await;
+}
+
+/// `remove_ops` sorts and deduplicates its target list before rewriting, rejects
+/// op 0, and treats an empty list as a no-op.
+#[compio::test]
+async fn given_unsorted_and_duplicate_ops_when_removing_ops_should_remove_matching_entries() {
+    const BODY: usize = 64;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("journal.wal");
+    let journal = PrepareJournal::open(&path, 0).await.unwrap();
+    let mut entries = Vec::new();
+    let mut parent = 0;
+    for op in 1..=5 {
+        let entry = make_identity_sealed_prepare(op, BODY, parent);
+        parent = entry.header().checksum;
+        entries.push(entry.deep_copy());
+        journal.append(entry).await.unwrap();
+    }
+
+    assert_eq!(journal.remove_ops(&[]).await.unwrap(), 0);
+    assert_eq!(
+        journal.remove_ops(&[3, 0, 1]).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(journal.remove_ops(&[4, 2, 4, 99]).await.unwrap(), 2);
+    drop(journal);
+
+    let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+    assert_live_entries(
+        &reopened,
+        &[
+            entries[0].deep_copy(),
+            entries[2].deep_copy(),
+            entries[4].deep_copy(),
+        ],
+    )
+    .await;
 }

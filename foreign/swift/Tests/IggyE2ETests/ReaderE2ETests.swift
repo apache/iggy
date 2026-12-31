@@ -161,7 +161,7 @@ struct ReaderE2ETests {
             let scratch = try await session.scratchTopic(partitions: 1)
             let large = try IggyMessage(payload: Array(repeating: UInt8(7), count: 4096))
             try await client.sendBatch(
-                streamID: scratch.stream, topicID: scratch.topic, partitioning: .partition(0), messages: [large, try IggyMessage("small")])
+                streamID: scratch.stream, topicID: scratch.topic, partitioning: .partition(0), messages: [large, IggyMessage("small")])
             let options = PollOptions(count: 10, maxBytes: 1024)
             let polled = try await client.pollMessages(streamID: scratch.stream, topicID: scratch.topic, partitionID: 0, strategy: .first, options: options)
             #expect(polled.messages.map(\.payload.count) == [4096])

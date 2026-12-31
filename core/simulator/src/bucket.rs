@@ -34,7 +34,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
@@ -111,6 +111,25 @@ struct Shared {
     cut: RefCell<BTreeSet<ClusterId>>,
     stall: RefCell<Stall>,
     accesses: RefCell<Vec<Access>>,
+    /// The key whose reads fail.
+    unreadable: RefCell<Option<String>>,
+    /// The key whose next put the bucket holds.
+    hold: RefCell<Option<String>>,
+    held: RefCell<Option<HeldPut>>,
+}
+
+/// A put that reached the bucket and did not commit yet. It outlives its
+/// caller, as a request that left a node does.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only tests hold a put and release it")
+)]
+#[derive(Debug)]
+struct HeldPut {
+    key: String,
+    bytes: Bytes,
+    options: PutOptions,
+    at: SystemTime,
 }
 
 /// The calls that wait for the bucket to heal.
@@ -144,6 +163,9 @@ impl SimBucket {
                 cut: RefCell::default(),
                 stall: RefCell::default(),
                 accesses: RefCell::default(),
+                unreadable: RefCell::default(),
+                hold: RefCell::default(),
+                held: RefCell::default(),
             }),
         }
     }
@@ -217,6 +239,66 @@ impl SimBucket {
         if claimed.is_ok() {
             shared.changes.borrow_mut().push(key);
         }
+    }
+
+    /// Put `bytes` under `key` at `at`, past every fault and outside the
+    /// access log.
+    #[cfg(test)]
+    pub(crate) fn place(&self, key: &str, bytes: Bytes, at: SystemTime) {
+        let options = PutOptions::default();
+        let crc32c = checked_crc32c(key, &bytes, &options)
+            .expect("a put without a checksum has none to mismatch");
+        let shared = &self.shared;
+        let _: PutOutcome = shared
+            .objects
+            .borrow_mut()
+            .insert(key, bytes, crc32c, &options, at)
+            .expect("an overwrite is never refused");
+        shared.changes.borrow_mut().push(key.to_owned());
+    }
+
+    /// Remove `key` past every fault and outside the access log.
+    #[cfg(test)]
+    pub(crate) fn remove(&self, key: &str) {
+        let _: DeleteOutcome = self.shared.objects.borrow_mut().delete(&[key.to_owned()]);
+    }
+
+    /// Fail every read of `key` from now on, or of none.
+    #[cfg(test)]
+    pub(crate) fn set_unreadable(&self, key: Option<String>) {
+        *self.shared.unreadable.borrow_mut() = key;
+    }
+
+    /// Hold the next put of `key`, which gets no answer, until
+    /// [`Self::release_held_put`].
+    #[cfg(test)]
+    pub(crate) fn hold_next_put(&self, key: String) {
+        *self.shared.hold.borrow_mut() = Some(key);
+    }
+
+    /// Whether the bucket holds a put.
+    #[cfg(test)]
+    pub(crate) fn holds_put(&self) -> bool {
+        self.shared.held.borrow().is_some()
+    }
+
+    /// Decide the put that the bucket holds now, and return whether it
+    /// committed.
+    #[cfg(test)]
+    pub(crate) fn release_held_put(&self) -> bool {
+        let held = self.shared.held.take().expect("the bucket holds a put");
+        let crc32c = checked_crc32c(&held.key, &held.bytes, &held.options)
+            .expect("the body matches its checksum");
+        let committed = self
+            .shared
+            .objects
+            .borrow_mut()
+            .insert(&held.key, held.bytes, crc32c, &held.options, held.at)
+            .is_ok();
+        if committed {
+            self.shared.changes.borrow_mut().push(held.key);
+        }
+        committed
     }
 
     /// Every key, in byte order.
@@ -358,6 +440,16 @@ impl ObjectStore for BucketHandle {
             .await?;
         let crc32c = checked_crc32c(key, &bytes, options)?;
         let shared = &self.bucket.shared;
+        if shared.hold.borrow().as_deref() == Some(key) {
+            *shared.hold.borrow_mut() = None;
+            *shared.held.borrow_mut() = Some(HeldPut {
+                key: key.to_owned(),
+                bytes,
+                options: options.clone(),
+                at: self.commit_time(),
+            });
+            return pending().await;
+        }
         let committed =
             shared
                 .objects
@@ -384,6 +476,9 @@ impl ObjectStore for BucketHandle {
             range: range.clone(),
         })
         .await?;
+        if self.bucket.shared.unreadable.borrow().as_deref() == Some(key) {
+            return Err(unavailable());
+        }
         self.bucket.shared.objects.borrow().get_range(key, &range)
     }
 
@@ -394,6 +489,24 @@ impl ObjectStore for BucketHandle {
         })
         .await?;
         self.bucket.shared.objects.borrow().head(key)
+    }
+
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        let draws = self
+            .arrive(StoreCall::Delete {
+                keys: vec![key.to_owned()],
+            })
+            .await?;
+        let shared = &self.bucket.shared;
+        let result = shared.objects.borrow_mut().delete_if_match(key, etag);
+        if result.is_ok() {
+            shared.changes.borrow_mut().push(key.to_owned());
+        }
+        if draws.loses_answer {
+            return Err(unavailable());
+        }
+        result
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -429,6 +542,7 @@ fn unavailable() -> ObjectStoreError {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::time::Duration;
 
@@ -449,7 +563,7 @@ mod tests {
     use metadata::stm::placement_operation::PlacementPhase;
     use partitions::{
         ExecutorManifestPublisher, ExecutorTopicObjects, ManifestBase, ManifestPublisher,
-        TopicObjects,
+        PositionsPut, TopicObjects,
     };
 
     const OWNER: ClusterId = ClusterId(0);
@@ -562,6 +676,61 @@ mod tests {
     }
 
     #[test]
+    fn given_a_lost_publication_reply_when_retiring_should_fence_the_delayed_retry() {
+        let mut executor = DetExecutor::new(0x5EED_0964);
+        let bucket = SimBucket::new(OWNER, 0x5EED_0964, BucketFaults::default());
+        let writer = bucket.handle(OWNER, executor.timer());
+        let key = "partition/manifest";
+        let initial = block_on(writer.put(key, body(b"capturing"), &PutOptions::default()))
+            .expect("an initial publication")
+            .etag
+            .expect("publication version");
+        let latency = Duration::from_secs(2);
+        bucket.set_faults(BucketFaults {
+            latency_min: latency,
+            latency_max: latency,
+            ..BucketFaults::default()
+        });
+        let replace = PutOptions {
+            mode: PutMode::IfMatch(initial),
+            ..PutOptions::default()
+        };
+        let delayed = spawned(&mut executor, async move {
+            writer.put(key, body(b"stale"), &replace).await
+        });
+        settle(&mut executor);
+        assert!(delayed.borrow().is_none());
+        bucket.set_faults(BucketFaults {
+            lost_answer_probability: 1.0,
+            ..BucketFaults::default()
+        });
+        let successor = owner_handle(&bucket);
+        let lost = block_on(successor.put(key, body(b"sealed"), &PutOptions::default()))
+            .expect_err("lost publication reply");
+        assert_eq!(lost.class(), ErrorClass::Transient);
+        assert_eq!(bucket.object(key), Some(Bytes::from_static(b"sealed")));
+        bucket.set_faults(BucketFaults::default());
+        let sealed = block_on(successor.head(key))
+            .expect("read the committed publication")
+            .etag;
+        let retire = PutOptions {
+            mode: PutMode::IfMatch(sealed),
+            ..PutOptions::default()
+        };
+        assert!(
+            block_on(successor.put(key, body(b"retired"), &retire))
+                .expect("commit retirement")
+                .etag
+                .is_some()
+        );
+        executor.advance_time(latency);
+        settle(&mut executor);
+        assert!(matches!(&*delayed.borrow(), Some(Err(_))));
+        assert_eq!(bucket.object(key), Some(Bytes::from_static(b"retired")));
+        assert_eq!(bucket.changes_since(0), [key, key, key]);
+    }
+
+    #[test]
     fn given_a_former_primary_with_an_accepted_manifest_when_its_put_lands_late_should_keep_the_successors_manifest()
      {
         let mut executor = DetExecutor::new(4);
@@ -593,13 +762,10 @@ mod tests {
         );
         let store_position = |replica, offset| {
             let position = position(replica, offset);
-            block_on(positions.put_positions(
-                position.key.clone(),
-                position.encode().expect("positions"),
-                scope.token(),
-            ))
-            .expect("job")
-            .expect("store position");
+            let put = PositionsPut::new(position.clone(), None).expect("positions");
+            block_on(positions.put_positions(put, scope.token()))
+                .expect("job")
+                .expect("store position");
             position
         };
         let old_position = store_position(0, 7);
@@ -704,7 +870,7 @@ mod tests {
             .claim
             .expect("transferred claim")
             .node;
-        sim.replica_crash(0);
+        wait(sim, |sim| sim.is_crashed(0));
         successor
     }
 
@@ -750,6 +916,7 @@ mod tests {
                 .into(),
             )]
             .into(),
+            forgotten: BTreeMap::new(),
         }
     }
 

@@ -23,7 +23,6 @@ import (
 	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 )
@@ -117,12 +116,9 @@ func itShouldSuccessfullyCreateConsumer(streamId uint32, topicId uint32, groupId
 	itShouldNotReturnError(err)
 }
 
-func itShouldSuccessfullyDeletedConsumer(streamId uint32, topicId uint32, groupId uint32, client iggcon.Client) {
-	streamIdentifier, _ := iggcon.NewIdentifier(streamId)
-	topicIdentifier, _ := iggcon.NewIdentifier(topicId)
-	groupIdentifier, _ := iggcon.NewIdentifier(groupId)
+func itShouldNotFindConsumer(streamIdentifier, topicIdentifier, groupIdentifier iggcon.Identifier, client iggcon.Client) {
 	consumer, err := client.GetConsumerGroup(context.Background(), streamIdentifier, topicIdentifier, groupIdentifier)
-	itShouldReturnSpecificError(err, ierror.ErrConsumerGroupIdNotFound)
+	itShouldNotReturnError(err)
 	ginkgo.It("should not return consumer", func() {
 		gomega.Expect(consumer).To(gomega.BeNil())
 	})

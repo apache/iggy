@@ -17,7 +17,7 @@
 
 # Tests launch these artifacts at run time, an edge Cargo cannot record:
 # `integration` spawns binaries through `cargo_bin_path`, and the Kafka
-# gateway suites spawn `iggy-server`.
+# gateway and upgrade suites spawn `iggy-server`.
 [plan.work.runtime-artifacts]
 scope = "cargo"
 cargo_prerequisites = [
@@ -31,6 +31,11 @@ cargo_prerequisites = [
     ] },
     { source_work = "cargo.test", when = [
         { package = "iggy-gateway-kafka" },
+    ], require = [
+        { package = "server", target = { name = "iggy-server", kind = "bin" } },
+    ] },
+    { source_work = "cargo.test", when = [
+        { package = "upgrade" },
     ], require = [
         { package = "server", target = { name = "iggy-server", kind = "bin" } },
     ] },

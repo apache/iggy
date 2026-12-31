@@ -27,37 +27,45 @@ use std::path::{Path, PathBuf};
 
 use futures::TryStreamExt;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
-use iggy_binary_protocol::{Command, ConsensusHeader, Operation, PrepareHeader};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, Operation, PrepareHeader, prepare_body_checksum,
+};
 use server_common::{
     DISK_USAGE, Message,
     fatal::NoteDescriptorExhaustion,
     iobuf::{Frozen, Owned},
-    send_messages::{BatchRef, decode_prepare_slice},
 };
 use twox_hash::XxHash3_64;
 
-use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
+use crate::durable_storage::{
+    DIRECT_BYTES_PER_TURN, DiskStorage, DurableFile, DurableStorage, OpenMode, read_direct_tail,
+    yield_direct_io,
+};
 use crate::write_back::WalWriteBack;
 
+mod direct;
+pub use direct::{APPEND_EXTENT_BYTES_MAX, DirectIoStats};
 mod segments;
-pub use segments::{SegmentBodies, SegmentPosition};
-use segments::{SegmentFile, SegmentState};
+pub use segments::{SegmentBodies, SegmentCheckpointExtent, SegmentPosition};
+use segments::{SegmentFile, SegmentReader, SegmentState};
 
 /// Bytes every WAL record and frontier slot is padded to.
-pub const PARTITION_WAL_BLOCK_SIZE: usize = 4096;
+pub const PARTITION_WAL_BLOCK_SIZE: usize = server_common::disk_io::BLOCK_SIZE;
 /// Default admission capacity of a partition WAL, in bytes.
 pub const PARTITION_WAL_BYTES_MAX: u64 = 256 * 1024 * 1024;
 /// Smallest admission capacity, in bytes: two records of the largest prepare.
 pub const PARTITION_WAL_CAPACITY_MIN: u64 = 2 * (64 * 1024 * 1024 + 4096);
 /// Largest admission capacity, in bytes.
 pub const PARTITION_WAL_CAPACITY_MAX: u64 = 4 * 1024 * 1024 * 1024;
+// Bound the work between I/O completions. A larger inline record goes alone.
+const REWRITE_EXTENT_BYTES: usize = 256 * 1024;
 const RECORD_PREFIX: usize = 32;
 /// The published frontier. Rewritten IN PLACE, so anything that freezes a
 /// partition's files must copy this one rather than retain it by hard link.
 pub const FRONTIER_FILE_NAME: &str = "frontier";
 /// Scratch name the complete slot file is built under before it is renamed over
-/// the frontier. Only [`PartitionPrepareJournal::install_frontier`] uses it, so
-/// it appears once per open and never on an acknowledgment path.
+/// the frontier. Only [`PartitionPrepareJournal::install_frontier`] uses it,
+/// never on the ordinary append acknowledgment path.
 const FRONTIER_TEMPORARY_NAME: &str = "frontier.tmp";
 /// Fixed slots the frontier alternates between, so a publication overwrites the
 /// older copy in place instead of creating and renaming a temporary file.
@@ -79,8 +87,10 @@ const _: () = assert!(SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES <= PARTIT
 /// state, so every layout of one shape stays byte-identical. Zero in every
 /// frontier whose segments do not hold either shape.
 const SEGMENT_SHAPE_OFFSET: usize = SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES;
-const _: () =
-    assert!(SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES <= PARTITION_WAL_BLOCK_SIZE);
+/// The generation planted at a reservation, plus one to represent generation
+/// zero. A zero field (including in older slots) leaves the checkpoint unmarked.
+const RESERVED_SEGMENT_OFFSET: usize = SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES;
+const _: () = assert!(RESERVED_SEGMENT_OFFSET + size_of::<u64>() <= PARTITION_WAL_BLOCK_SIZE);
 /// Largest prepare frame a record holds, header included, in bytes.
 pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
@@ -94,6 +104,10 @@ pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// publication stale. Rejecting the magic makes such a build refuse the open
 /// instead of dropping acknowledged records.
 const STATE_MAGIC: &[u8; 8] = b"IGGYWAL4";
+/// Slots carrying an uncheckpointed seal commit must be rejected by older
+/// writers: they could otherwise reopen the WAL and truncate that commit.
+const SEAL_COMMIT_STATE_MAGIC: &[u8; 8] = b"IGGYWAL5";
+const SEAL_COMMIT_OP_OFFSET: usize = 104;
 /// Segment references live in a flag inside the block, not in the magic, so a
 /// later format bump costs one constant rather than doubling the set.
 const SEGMENT_REFERENCES_FLAG: usize = 100;
@@ -225,6 +239,9 @@ struct JournalState {
     length: u64,
     checkpoint: u64,
     checkpoint_checksum: u128,
+    /// A commit needed by an irreversible seal and not yet covered by the
+    /// checkpoint. Zero when the checkpoint alone protects the prefix.
+    seal_commit_op: u64,
     head: u64,
     head_checksum: u128,
     anchor_known: bool,
@@ -242,6 +259,7 @@ type AppendRecord = (u64, StoredPrepare, usize);
 struct StoredPrepare {
     position: u64,
     length: usize,
+    operation: Operation,
     checksum: u128,
     reference: Option<SegmentReference>,
     next_offset: Option<u64>,
@@ -252,9 +270,9 @@ struct StoredPrepare {
     /// The prepare's batch is marked to continue the log above a gap, so its
     /// body may open a segment above the end of the one before it. A record
     /// rewritten with a reference no longer holds the batch that says so.
-    after_gap: bool,
+    gap_start: Option<u64>,
     /// The prepare's batch is placed, and so is every batch of the segment
-    /// its body lives in. Kept for the same reason as `after_gap`.
+    /// its body lives in. Kept for the same reason as `gap_start`.
     placed: bool,
 }
 
@@ -265,10 +283,15 @@ impl PartitionPrepareJournal {
     /// # Errors
     /// Returns an error if the frontier cannot be read.
     pub async fn has_published_frontier(directory: &Path) -> io::Result<bool> {
-        let (frontier, slots) =
-            Self::open_frontier(&DiskStorage, &directory.join(FRONTIER_FILE_NAME)).await?;
-        let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
-        Ok(state.is_some())
+        Ok(Self::published_head(directory).await?.is_some())
+    }
+
+    /// The published WAL head before recovery, or `None` if no frontier verifies.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read.
+    pub async fn published_head(directory: &Path) -> io::Result<Option<u64>> {
+        Self::published_head_with_storage(&DiskStorage::default(), directory).await
     }
 
     /// The segment tail in whichever slot of `frontier`, the bytes of a
@@ -283,6 +306,17 @@ impl PartitionPrepareJournal {
             .map(|segments| segments.tail.position)
     }
 
+    /// The segment checkpoint in whichever slot of `frontier`, the bytes of a
+    /// [`FRONTIER_FILE_NAME`] file, recovery would select. `None` when no slot
+    /// verifies or the WAL does not own segment bodies.
+    #[must_use]
+    pub fn published_segment_checkpoint(frontier: &[u8]) -> Option<SegmentPosition> {
+        let (state, _, _) = newest_frontier_slot(frontier);
+        state?
+            .segment_storage
+            .map(|segments| segments.checkpoint.position)
+    }
+
     /// The data file under `directory` that the same slot names, and the
     /// length it publishes. The bytes of that file past the length are the
     /// unpublished tail. `None` when no slot verifies.
@@ -295,11 +329,25 @@ impl PartitionPrepareJournal {
     /// # Errors
     /// Returns an error on I/O failure or invalid durable history.
     pub async fn open(directory: &Path, group: u64, incarnation: u64) -> io::Result<Self> {
-        Self::open_with_storage(directory, group, incarnation, DiskStorage).await
+        Self::open_with_storage(directory, group, incarnation, DiskStorage::default()).await
     }
 }
 
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
+    /// Read the published head before recovery can create an empty frontier.
+    ///
+    /// # Errors
+    /// Returns an error if the frontier cannot be read.
+    pub async fn published_head_with_storage(
+        storage: &S,
+        directory: &Path,
+    ) -> io::Result<Option<u64>> {
+        let (frontier, slots) =
+            Self::open_frontier(storage, &directory.join(FRONTIER_FILE_NAME)).await?;
+        let (state, _, _) = Self::read_frontier(frontier.as_ref(), slots).await?;
+        Ok(state.map(|state| state.head))
+    }
+
     /// Open and verify the durably published partition history.
     /// The caller must first durably materialize the parent directory.
     ///
@@ -333,6 +381,34 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         storage: S,
         options: WalOpenOptions,
     ) -> io::Result<Self> {
+        Self::open_with_segment_guard(
+            directory,
+            group,
+            incarnation,
+            storage,
+            options,
+            0,
+            &|_, _| false,
+        )
+        .await
+    }
+
+    /// Open the WAL with the caller's durable committed offset and seal
+    /// predicate. When the WAL trails an install, even its own public tail
+    /// name can point at a newer segment that must not be replaced.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], or if protected public segment files
+    /// cannot be inspected or would lose bytes.
+    pub async fn open_with_segment_guard(
+        directory: &Path,
+        group: u64,
+        incarnation: u64,
+        storage: S,
+        options: WalOpenOptions,
+        committed_frontier: u64,
+        protect_seal: &dyn Fn(SegmentPosition, SegmentCheckpointExtent) -> bool,
+    ) -> io::Result<Self> {
         options.validate()?;
         let parent = Self::materialized_parent(&storage, directory).await?;
         let state_path = directory.join(FRONTIER_FILE_NAME);
@@ -365,7 +441,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             OpenMode::ReadWrite
         };
         let file = storage
-            .open(&data_path(directory, state.generation), mode)
+            .open_data(&data_path(directory, state.generation), mode)
             .await?;
         let file_length = file.length().await?;
         if file_length < state.length {
@@ -375,7 +451,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // moment its rename lands, and one naming a generation that does not
         // exist is unrecoverable history rather than a fresh journal.
         let (frontier, frontier_sequence) = match published {
-            Some(frontier) if slots == FRONTIER_SLOTS => (frontier, sequence),
+            Some(frontier) if slots != 0 => (frontier, sequence),
             _ => {
                 let sequence =
                     Self::install_frontier(&storage, directory, &state_path, state, sequence)
@@ -411,35 +487,60 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             retained_bytes: 0,
             sparse: options.sparse,
         };
+        journal
+            .recover_opened_frontier(
+                state,
+                slots,
+                verified,
+                file_length,
+                committed_frontier,
+                protect_seal,
+            )
+            .await?;
+        Ok(journal)
+    }
+
+    async fn recover_opened_frontier(
+        &mut self,
+        published_state: JournalState,
+        slots: usize,
+        verified: usize,
+        file_length: u64,
+        committed_frontier: u64,
+        protect_seal: &dyn Fn(SegmentPosition, SegmentCheckpointExtent) -> bool,
+    ) -> io::Result<()> {
         // A slot that did not verify may have been the newest, so the frontier
         // this open read can name less than a publication already covered.
         let lost_publication = verified < slots;
-        journal
-            .recover_entries(lost_publication, file_length)
+        self.recover_entries(lost_publication, file_length).await?;
+        let sweep = self
+            .preflight_segment_sweep(committed_frontier, protect_seal)
             .await?;
-        let recovered = journal.state;
+        let recovered = self.state;
         // The barriers of a lost publication covered every record it adopted.
         // No barrier covered a record kept past a frontier every slot agrees
         // on, so it stays unpublished until `sync_kept_tail`.
-        let kept_tail = !lost_publication && recovered != state;
-        journal.durable_head = if kept_tail { state } else { recovered }.head;
-        let intact = existing.is_some() && slots == FRONTIER_SLOTS && verified == slots;
-        journal.truncate_to_recovered(intact, file_length).await?;
-        // Also when recovery changed nothing: leaving the slot damaged keeps
-        // every later open on the refusing walk, where a tail the crash cut
-        // short reads as damage and refuses the open. Publication targets the
-        // slot that is not the newest, which is the damaged one.
-        if lost_publication {
-            journal.publish(recovered).await?;
-        }
-        journal.remove_obsolete_history().await?;
-        journal.recover_segment_files().await?;
+        let kept_tail = !lost_publication && recovered != published_state;
+        let durable = if kept_tail {
+            published_state
+        } else {
+            recovered
+        };
+        self.durable_head = durable.head;
+        let intact = self.recovered_frontier && slots == FRONTIER_SLOTS && verified == slots;
+        self.truncate_to_recovered(intact, file_length).await?;
+        let state_path = self.directory.join(FRONTIER_FILE_NAME);
+        self.repair_frontier(&state_path, durable, lost_publication, slots == 1)
+            .await?;
+        let kept_from = kept_tail.then_some(published_state.length);
+        self.recover_segment_files(sweep, kept_from).await?;
         if kept_tail {
-            journal.unlink_name_kept_tail_passed(state).await?;
-            journal.sync_kept_tail(state.length).await?;
+            self.unlink_name_kept_tail_passed(published_state).await?;
+            self.sync_kept_tail(published_state.length).await?;
         }
-        journal.migrate_segment_prepares().await?;
-        Ok(journal)
+        self.migrate_segment_prepares().await?;
+        self.reserve_recovered_tail().await;
+        Ok(())
     }
 
     /// The parent directory of `directory`, which must already exist.
@@ -467,7 +568,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Ok(());
         }
         self.file.truncate(self.state.length).await?;
-        self.file.sync().await?;
+        if !self.file.is_direct() {
+            self.file.sync().await?;
+        }
         self.storage.sync_directory(&self.directory).await
     }
 
@@ -475,6 +578,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     #[must_use]
     pub const fn recovered_frontier(&self) -> bool {
         self.recovered_frontier
+    }
+
+    /// The open WAL's I/O mode, which can differ from configuration during recovery.
+    #[must_use]
+    pub fn is_direct(&self) -> bool {
+        self.file.is_direct()
     }
 
     /// Accept gaps from now on, once the partition's other log holds an op.
@@ -526,8 +635,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
 
     /// Install a complete slot file, atomically, and return its newest sequence.
     ///
-    /// Runs once per open: for a journal that has no frontier yet, and for one
-    /// whose frontier predates the second slot. Both slots carry `state`, so the
+    /// Used when a journal first installs its slots, or when recovery cannot
+    /// reconstruct a mutation by scanning the WAL. Both slots carry `state`, so the
     /// first in-place publication always has an intact partner to fall back on,
     /// and a visible frontier never holds a slot no publication completed. That
     /// is what lets [`Self::open_frontier`] trust the file it finds: a torn
@@ -672,6 +781,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.retained_bytes.saturating_sub(kept)
     }
 
+    /// The backing size of each prepare that recovery would read, including
+    /// the checkpoint. Inline prepares keep the padded record allocation,
+    /// while a segment reference gets a fresh buffer for the full frame.
+    pub fn replay_buffers(&self, from_op: u64) -> impl Iterator<Item = (Operation, usize)> + '_ {
+        self.entries.range(from_op..).map(|(_, entry)| {
+            let bytes = entry.reference.map_or(entry.length, |reference| {
+                usize::try_from(reference.length)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(size_of::<PrepareHeader>())
+            });
+            (entry.operation, bytes)
+        })
+    }
+
     /// Physical write lengths an append occupies in the current storage mode.
     ///
     /// The first return value is the padded number of bytes written to the WAL.
@@ -720,9 +843,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Returns an error on I/O failure, invalid history, or a poisoned journal.
     pub async fn prepares(&self) -> io::Result<Vec<Message<PrepareHeader>>> {
         let mut prepares = Vec::with_capacity(self.entries.len());
+        let mut reader = None;
         for entry in self.entries.values() {
-            let (_, length, prepare, _) =
-                self.read_record(entry.position, self.state.length).await?;
+            let (_, length, prepare, _) = self
+                .read_record(entry.position, self.state.length, &mut reader)
+                .await?;
             if length != entry.length {
                 return Err(invalid("partition WAL index length mismatch"));
             }
@@ -737,9 +862,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Returns an error on I/O failure, invalid history, or a poisoned journal.
     pub async fn truncate_from(&mut self, from_op: u64) -> io::Result<()> {
         self.ensure_healthy()?;
-        if from_op <= self.state.checkpoint {
-            return Err(invalid("cannot truncate checkpointed partition operations"));
-        }
+        self.validate_truncation(from_op)?;
         if from_op > self.state.head {
             return Ok(());
         }
@@ -756,13 +879,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Returns an error on I/O failure, invalid history, or a poisoned journal.
     pub async fn discard_unacknowledged_tail(&mut self, from_op: u64) -> io::Result<()> {
         self.ensure_healthy()?;
-        if from_op <= self.state.checkpoint {
-            return Err(invalid("cannot truncate checkpointed partition operations"));
-        }
+        self.validate_truncation(from_op)?;
         if from_op > self.state.head {
             return Ok(());
         }
         self.drop_tail(from_op).await
+    }
+
+    fn validate_truncation(&self, from_op: u64) -> io::Result<()> {
+        if from_op <= self.state.checkpoint {
+            return Err(invalid("cannot truncate checkpointed partition operations"));
+        }
+        if from_op <= self.state.seal_commit_op {
+            return Err(invalid(
+                "cannot truncate operations committed for a segment seal",
+            ));
+        }
+        Ok(())
     }
 
     async fn drop_tail(&mut self, from_op: u64) -> io::Result<()> {
@@ -775,8 +908,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map_or(self.state.length, |(_, entry)| entry.position);
         self.file.read_ahead(0..kept);
         let dropped_segments = self
-            .written_segment_references(from_op)
-            .map(|(_, reference)| reference.start_offset)
+            .entries
+            .range(from_op..)
+            .filter_map(|(_, entry)| {
+                entry
+                    .reference
+                    .map(|reference| reference.start_offset)
+                    .or(entry.next_offset)
+            })
             .collect();
         self.rewrite(
             self.state.checkpoint,
@@ -817,11 +956,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         futures::stream::iter(files.iter().map(Ok::<_, io::Error>))
             .try_for_each_concurrent(16, |path| async {
                 // Read-only, but part of the sync barrier, so it counts like a write open.
-                let file = self
-                    .storage
-                    .open(path, OpenMode::Read)
-                    .await
-                    .note_descriptor_exhaustion(|| format!("opening {}", path.display()))?;
+                let file = if path.extension().is_some_and(|ext| ext == "log") {
+                    self.storage.open_data(path, OpenMode::Read).await
+                } else {
+                    self.storage.open(path, OpenMode::Read).await
+                }
+                .note_descriptor_exhaustion(|| format!("opening {}", path.display()))?;
                 if synced_files.contains(path) {
                     Ok(())
                 } else {
@@ -924,8 +1064,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let header = self.validate_checkpoint_prepare(&prepare)?;
         self.state.anchor_known = true;
         self.state.certified_log_view = None;
-        self.rewrite(header.op, header.checksum, Some(0), Some((prepare, None)))
-            .await
+        self.rewrite(
+            header.op,
+            header.checksum,
+            Some(0),
+            Some((prepare, header.operation, None)),
+        )
+        .await
     }
 
     fn validate_checkpoint_prepare(&self, prepare: &Frozen<4096>) -> io::Result<PrepareHeader> {
@@ -942,9 +1087,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             || header.size as usize != prepare.len()
             || (header.checksum_body != 0
                 && header.checksum_body
-                    != u128::from(XxHash3_64::oneshot(
-                        &prepare.as_slice()[size_of::<PrepareHeader>()..],
-                    )))
+                    != prepare_body_checksum(
+                        header.operation,
+                        header.client,
+                        prepare.as_slice(),
+                        header.size,
+                    ))
         {
             return Err(invalid("invalid checkpoint prepare identity or checksum"));
         }
@@ -966,16 +1114,76 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Ok(());
         }
         self.poisoned = true;
-        let (bodies, records) =
-            futures::future::join(self.segment_barrier(), self.file.sync()).await;
-        bodies?;
-        records?;
-        self.segment_files_dirty = false;
-        self.segment_links_dirty = false;
+        self.sync_unpublished_records().await?;
         self.publish(self.state).await?;
         self.durable_head = self.state.head;
         self.retain_active_segment_file();
         self.poisoned = false;
+        Ok(())
+    }
+
+    async fn sync_unpublished_records(&mut self) -> io::Result<()> {
+        if self.durable_head != self.state.head {
+            let (bodies, records) =
+                futures::future::join(self.segment_barrier(), self.file.sync()).await;
+            bodies?;
+            records?;
+            self.segment_files_dirty = false;
+            self.segment_links_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// The uncheckpointed op that replay must keep committed for a segment seal.
+    pub const fn seal_commit_op(&self) -> u64 {
+        self.state.seal_commit_op
+    }
+
+    /// Before an irreversible seal, remember a quorum-committed prefix that
+    /// replay still needs. The caller must have made any intervening commands
+    /// durable in the other WAL. Prepare headers cannot reconstruct a commit
+    /// learned from a heartbeat, so both fallback slots must carry it.
+    ///
+    /// # Errors
+    /// Returns an error if the op is missing or publication fails.
+    pub async fn protect_seal_commit(&mut self, through_op: u64) -> io::Result<()> {
+        self.ensure_healthy()?;
+        if through_op <= self.state.checkpoint.max(self.state.seal_commit_op) {
+            return Ok(());
+        }
+        if self.state.segment_storage.is_none() || !self.entries.contains_key(&through_op) {
+            return Err(invalid("segment seal commit is absent from the data WAL"));
+        }
+        self.poisoned = true;
+        self.replace_frontier(JournalState {
+            seal_commit_op: through_op,
+            ..self.state
+        })
+        .await?;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    async fn replace_frontier(&mut self, state: JournalState) -> io::Result<()> {
+        self.sync_unpublished_records().await?;
+        self.install_replacement_frontier(state).await?;
+        self.state = state;
+        self.durable_head = state.head;
+        self.retain_active_segment_file();
+        Ok(())
+    }
+
+    async fn install_replacement_frontier(&mut self, state: JournalState) -> io::Result<()> {
+        let path = self.directory.join(FRONTIER_FILE_NAME);
+        self.frontier_sequence = Self::install_frontier(
+            &self.storage,
+            &self.directory,
+            &path,
+            state,
+            self.frontier_sequence,
+        )
+        .await?;
+        self.frontier = self.storage.open(&path, OpenMode::ReadWrite).await?;
         Ok(())
     }
 
@@ -1051,7 +1259,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             self.unlink_passed_tail_name(segments.tail.position.next_offset, reopened)
                 .await?;
         }
-        self.write_segment_bodies(prepares, &records).await?;
+        self.write_segment_bodies(prepares, &records, state.segment_storage)
+            .await?;
         self.retain_segment_inodes(&records).await?;
         let _charge = DISK_USAGE.charge(extent.as_slice().len() as u64);
         self.file.write_aligned(self.state.length, extent).await?;
@@ -1134,12 +1343,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 StoredPrepare {
                     position: state.length,
                     length,
+                    operation: header.operation,
                     checksum: header.checksum,
                     reference,
                     next_offset,
                     segment_first_timestamp: state.tail_first_timestamp(reference),
                     retained_bytes: body_bytes,
-                    after_gap: segments::starts_after_gap(prepare.as_slice()),
+                    gap_start: segments::prepare_gap_start(prepare.as_slice()),
                     placed: segments::is_placed(prepare.as_slice()),
                 },
                 index,
@@ -1241,9 +1451,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let mut previous = state.checkpoint;
         let mut checksum = state.checkpoint_checksum;
         let mut previous_segment = None;
+        let mut reader = None;
         while position < state.length {
-            let (header, length, prepare, reference) =
-                self.read_record(position, state.length).await?;
+            let (header, length, prepare, reference) = self
+                .read_record(position, state.length, &mut reader)
+                .await?;
             let checkpoint_prepare = position == 0 && state.checkpoint_prepare;
             let (next_offset, segment_first_timestamp) =
                 if let Some(segments) = &mut state.segment_storage {
@@ -1298,21 +1510,24 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 } else {
                     (None, 0)
                 };
-            let after_gap = segments::starts_after_gap(prepare.as_slice());
+            let gap_start = segments::prepare_gap_start(prepare.as_slice());
             let placed = segments::is_placed(prepare.as_slice());
             self.recovered_prepares.push(prepare);
             self.verify_recovered_link(&header, checkpoint_prepare, &state, previous, checksum)?;
+            let retained_bytes = record_length(header.size as usize)? as u64;
+            self.retained_bytes += retained_bytes;
             let _: Option<StoredPrepare> = self.entries.insert(
                 header.op,
                 StoredPrepare {
                     position,
                     length,
+                    operation: header.operation,
                     checksum: header.checksum,
                     reference,
                     next_offset,
                     segment_first_timestamp,
-                    retained_bytes: record_length(header.size as usize)? as u64,
-                    after_gap,
+                    retained_bytes,
+                    gap_start,
                     placed,
                 },
             );
@@ -1320,16 +1535,25 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             checksum = header.checksum;
             position += length as u64;
         }
-        if position != state.length || previous != state.head || checksum != state.head_checksum {
+        self.verify_published_prefix(state, position, previous, checksum)?;
+        self.recover_unpublished_tail(lost_publication, file_length, &mut reader)
+            .await
+    }
+
+    fn verify_published_prefix(
+        &self,
+        state: JournalState,
+        length: u64,
+        head: u64,
+        checksum: u128,
+    ) -> io::Result<()> {
+        if length != state.length || head != state.head || checksum != state.head_checksum {
             return Err(invalid("partition WAL frontier disagrees with its data"));
         }
-        self.retained_bytes = self
-            .entries
-            .values()
-            .map(|entry| entry.retained_bytes)
-            .sum();
-        self.recover_unpublished_tail(previous, checksum, lost_publication, file_length)
-            .await
+        if state.seal_commit_op != 0 && !self.entries.contains_key(&state.seal_commit_op) {
+            return Err(invalid("segment seal commit is absent from the data WAL"));
+        }
+        Ok(())
     }
 
     /// Check that a record read back on open continues the chain. The
@@ -1389,25 +1613,29 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// one moment before the crash, certified as it was then.
     async fn recover_unpublished_tail(
         &mut self,
-        mut previous: u64,
-        mut checksum: u128,
         lost_publication: bool,
         file_length: u64,
+        reader: &mut Option<SegmentReader<S::File>>,
     ) -> io::Result<()> {
+        let mut previous = self.state.head;
+        let mut checksum = self.state.head_checksum;
         // Bounded by the protocol, never by `capacity`: that budget is
         // configurable and only gates admission, so a lowered one must still
         // reopen the history it already accepted.
         if lost_publication && file_length > PARTITION_WAL_CAPACITY_MAX {
             return Err(invalid("partition WAL recovered tail exceeds its bounds"));
         }
-        let limit = file_length.min(PARTITION_WAL_CAPACITY_MAX);
+        let mut limit = file_length.min(PARTITION_WAL_CAPACITY_MAX);
+        if !lost_publication && self.file.is_direct() {
+            limit -= limit % PARTITION_WAL_BLOCK_SIZE as u64;
+        }
         let mut position = self.state.length;
         let discarded = loop {
             if position >= limit {
-                break None;
+                break (position < file_length).then(|| "partial or excess WAL record".to_owned());
             }
             let (prepare, entry, mut state) = match self
-                .verify_tail_record(position, limit, previous, checksum)
+                .verify_tail_record(position, limit, previous, checksum, reader)
                 .await
             {
                 Ok(record) => record,
@@ -1448,7 +1676,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 group = self.state.group,
                 incarnation = self.state.incarnation,
                 head = self.state.head,
-                discarded_bytes = limit - position,
+                discarded_bytes = file_length - position,
                 reason,
                 "discarding unpublished partition WAL records"
             );
@@ -1465,8 +1693,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         limit: u64,
         previous: u64,
         checksum: u128,
+        reader: &mut Option<SegmentReader<S::File>>,
     ) -> io::Result<(Message<PrepareHeader>, StoredPrepare, JournalState)> {
-        let (header, length, prepare, reference) = self.read_record(position, limit).await?;
+        let (header, length, prepare, reference) =
+            self.read_record(position, limit, reader).await?;
         let next_op = previous
             .checked_add(1)
             .ok_or_else(|| invalid("WAL op overflow"))?;
@@ -1497,21 +1727,57 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let entry = StoredPrepare {
             position,
             length,
+            operation: header.operation,
             checksum: header.checksum,
             reference,
             next_offset,
             segment_first_timestamp: state.tail_first_timestamp(reference),
             retained_bytes,
-            after_gap: segments::starts_after_gap(prepare.as_slice()),
+            gap_start: segments::prepare_gap_start(prepare.as_slice()),
             placed: segments::is_placed(prepare.as_slice()),
         };
         Ok((prepare, entry, state))
     }
 
-    /// Drop every file the recovered history does not retain.
-    async fn remove_obsolete_history(&mut self) -> io::Result<()> {
+    async fn repair_frontier(
+        &mut self,
+        path: &Path,
+        verified: JournalState,
+        lost_publication: bool,
+        legacy_slot: bool,
+    ) -> io::Result<()> {
         self.discover_obsolete().await?;
-        self.cleanup_obsolete().await;
+        if legacy_slot || !self.obsolete.is_empty() {
+            // A process restart can see a clean, unwritten frontier after
+            // failed writeback. Replace both slots before unlinking the
+            // generation still named on disk.
+            self.frontier_sequence = Self::install_frontier(
+                &self.storage,
+                &self.directory,
+                path,
+                verified,
+                self.frontier_sequence,
+            )
+            .await?;
+            self.frontier = self.storage.open(path, OpenMode::ReadWrite).await?;
+            self.cleanup_obsolete().await;
+        } else {
+            if verified.seal_commit_op != 0
+                || (verified.head > verified.checkpoint
+                    && verified.segment_storage.is_some_and(|segments| {
+                        let position = segments.checkpoint.position;
+                        position.start_offset != 0 && position.length == 0
+                    }))
+            {
+                // A process restart may see a slot-file rename before it is
+                // durable. Secure the file before trusting the pin or commit.
+                self.storage.sync_directory(&self.directory).await?;
+            }
+            if lost_publication {
+                // Repair the damaged slot so a later short tail can be discarded.
+                self.publish(verified).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1581,7 +1847,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Any other history without its frontier may contain acknowledged data.
             if entry.name != "prepares-0.wal"
                 || storage
-                    .open(&directory.join(&entry.name), OpenMode::Read)
+                    .open_data(&directory.join(&entry.name), OpenMode::Read)
                     .await?
                     .length()
                     .await?
@@ -1609,6 +1875,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         &self,
         position: u64,
         limit: u64,
+        reader: &mut Option<SegmentReader<S::File>>,
     ) -> io::Result<(
         PrepareHeader,
         usize,
@@ -1624,15 +1891,29 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 &payload[..size_of::<PrepareHeader>()],
             )
             .map_err(|_| invalid("invalid referenced prepare header"))?;
-            let mut prepare = Owned::zeroed(header.size as usize);
-            prepare.as_mut_slice()[..size_of::<PrepareHeader>()]
-                .copy_from_slice(&payload[..size_of::<PrepareHeader>()]);
-            buffer = self
-                .storage
-                .open(&reference.path(&self.directory), OpenMode::Read)
-                .await?
-                .read_aligned_tail(reference.position, prepare, size_of::<PrepareHeader>())
-                .await?;
+            let key = (reference.generation, reference.start_offset);
+            let segment = match reader {
+                Some(current) if current.key == key => current,
+                _ => {
+                    let file = self
+                        .storage
+                        .open_data(&reference.path(&self.directory), OpenMode::Read)
+                        .await?;
+                    reader.insert(SegmentReader::new(key, file))
+                }
+            };
+            buffer = segment.read_body(reference.position, header).await?;
+        } else if self.file.is_direct() && frame_length > DIRECT_BYTES_PER_TURN {
+            for start in (0..frame_length).step_by(DIRECT_BYTES_PER_TURN) {
+                if start != 0 {
+                    yield_direct_io().await;
+                }
+                let end = (start + DIRECT_BYTES_PER_TURN).min(frame_length);
+                buffer
+                    .as_mut_slice()
+                    .copy_within(RECORD_PREFIX + start..RECORD_PREFIX + end, start);
+            }
+            buffer.truncate(frame_length);
         } else {
             buffer
                 .as_mut_slice()
@@ -1652,20 +1933,22 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             && ((header.checksum != 0 && header.identity_checksum() != header.checksum)
                 || (header.checksum_body != 0
                     && header.checksum_body
-                        != u128::from(XxHash3_64::oneshot(
-                            &message.as_slice()[size_of::<PrepareHeader>()..],
-                        ))))
+                        != direct::body_checksum(
+                            &header,
+                            message.as_slice(),
+                            self.file.is_direct(),
+                        )
+                        .await))
         {
             return Err(invalid("referenced segment prepare checksum mismatch"));
         }
-        if reference.is_some() && header.checksum_body == 0 {
-            // Partition prepares delegate body integrity to the canonical
-            // batch, or to the placed batch that stands in for it.
+        if reference.is_some() && header.operation == Operation::SendMessages {
+            // The prepare binds the stored message checksums. Verify their
+            // payloads and the stamped fields before replay can trust them.
             if segments::is_placed(message.as_slice()) {
                 let _: BatchHeader = segments::decode_batch(message.as_slice())?;
             } else {
-                let _: BatchRef<'_> = decode_prepare_slice(message.as_slice())
-                    .map_err(|_| invalid("referenced segment message checksum mismatch"))?;
+                direct::verify_messages(message.as_slice(), self.file.is_direct()).await?;
             }
         }
         Ok((header, length, message, reference))
@@ -1680,15 +1963,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .file
             .read_aligned(position, PARTITION_WAL_BLOCK_SIZE)
             .await?;
-        let frame_length = u32::from_le_bytes(
-            prefix.as_slice()[..4]
-                .try_into()
-                .map_err(|_| invalid("invalid WAL prefix"))?,
-        ) as usize;
-        // The length comes from the file, so one out of range is damage to
-        // the record, not the invalid input `record_length` reports.
-        let length = record_length(frame_length)
-            .map_err(|_| invalid("partition WAL record length is out of range"))?;
+        if prefix.as_slice().len() != PARTITION_WAL_BLOCK_SIZE {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let (frame_length, length) = record_lengths(prefix.as_slice())?;
         if position
             .checked_add(length as u64)
             .is_none_or(|end| end > limit)
@@ -1697,6 +1975,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         let mut buffer = if length == PARTITION_WAL_BLOCK_SIZE {
             prefix
+        } else if self.file.is_direct() {
+            let mut bytes = Owned::with_capacity(length);
+            bytes.extend_from_slice(prefix.as_slice());
+            read_direct_tail(
+                &self.file,
+                position + PARTITION_WAL_BLOCK_SIZE as u64,
+                bytes,
+                length,
+            )
+            .await?
         } else {
             let mut bytes = Owned::zeroed(length);
             bytes.as_mut_slice()[..PARTITION_WAL_BLOCK_SIZE].copy_from_slice(prefix.as_slice());
@@ -1708,14 +1996,31 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 )
                 .await?
         };
-        let bytes = buffer.as_mut_slice();
+        let reference = self
+            .verify_record(position, buffer.as_mut_slice(), frame_length)
+            .await?;
+        Ok((buffer, frame_length, reference))
+    }
+
+    async fn verify_record(
+        &self,
+        position: u64,
+        bytes: &mut [u8],
+        frame_length: usize,
+    ) -> io::Result<Option<SegmentReference>> {
         let stored_hash = u64::from_le_bytes(
             bytes[16..24]
                 .try_into()
                 .map_err(|_| invalid("invalid WAL checksum"))?,
         );
         bytes[16..24].fill(0);
-        if XxHash3_64::oneshot(&bytes[..RECORD_PREFIX + frame_length]) != stored_hash {
+        if direct::checksum(
+            &bytes[..RECORD_PREFIX + frame_length],
+            self.file.is_direct(),
+        )
+        .await
+            != stored_hash
+        {
             return Err(invalid("partition WAL record checksum mismatch"));
         }
         let generation = u64::from_le_bytes(
@@ -1731,7 +2036,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .try_into()
                 .map_err(|_| invalid("invalid WAL record kind"))?,
         );
-        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !self.state.segment_references) {
+        if kind != INLINE_RECORD && kind != SEGMENT_RECORD {
             return Err(invalid("unknown partition WAL record kind"));
         }
         let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -1747,6 +2052,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("partition WAL prepare identity mismatch"));
         }
         let reference = if kind == SEGMENT_RECORD {
+            // The surviving frontier can predate the first reference in the tail.
+            if position < self.state.length && !self.state.segment_references {
+                return Err(invalid(
+                    "partition WAL frontier forbids segment references in the published prefix",
+                ));
+            }
             if frame_length != REFERENCED_PREPARE_BYTES {
                 return Err(invalid("invalid segment reference record size"));
             }
@@ -1758,7 +2069,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         } else {
             None
         };
-        Ok((buffer, frame_length, reference))
+        Ok(reference)
     }
 
     /// Publish the frontier by overwriting the older of two fixed slots.
@@ -1803,7 +2114,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         checkpoint: u64,
         checksum: u128,
         truncate: Option<u64>,
-        checkpoint_prepare: Option<(Frozen<4096>, Option<SegmentReference>)>,
+        checkpoint_prepare: Option<(Frozen<4096>, Operation, Option<SegmentReference>)>,
     ) -> io::Result<()> {
         // A failed publication can leave a newer frontier visible on disk.
         // Poison until reopen instead of overwriting that possibly durable state.
@@ -1824,9 +2135,17 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // A failed boot unlink may still name the generation this rewrite
         // adopts. It must no longer be eligible for deferred reclamation.
         self.obsolete.retain(|queued| queued != &path);
-        let mut file = self.storage.open(&path, OpenMode::Create).await?;
+        let mut file = self.storage.open_data(&path, OpenMode::Create).await?;
         let mut entries = BTreeMap::new();
-        let mut state = self.rewritten_state(generation, checkpoint, checksum)?;
+        let mut state = self
+            .rewritten_state(generation, checkpoint, checksum)
+            .await?;
+        // An install replaces the materialized chain as well as its WAL.
+        // The seal proof only protects the old chain, including when the
+        // replacement is an older cut allowed by storage recovery.
+        if truncate == Some(0) || state.seal_commit_op <= checkpoint {
+            state.seal_commit_op = 0;
+        }
         if let Some(checkpoint_prepare) = checkpoint_prepare {
             Self::write_checkpoint_record(
                 &mut file,
@@ -1848,57 +2167,51 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map(|(&op, &entry)| (op, entry))
             .take_while(|&(op, _)| truncate.is_none_or(|from| op < from))
             .collect();
-        for (op, entry) in previous_entries {
-            let (record, payload_length, mut reference) = self
-                .read_encoded_record(entry.position, self.state.length)
-                .await?;
-            let mut next_offset = entry.next_offset;
-            let payload = &record.as_slice()[RECORD_PREFIX..RECORD_PREFIX + payload_length];
-            let converted = if op > checkpoint
-                && let Some(segments) = &mut state.segment_storage
+        let mut remaining = previous_entries.as_slice();
+        while let Some((_, first)) = remaining.first() {
+            let mut size = first.length;
+            let mut count = 1;
+            for (_, entry) in &remaining[1..] {
+                if size + entry.length > REWRITE_EXTENT_BYTES
+                    || entry.position != first.position + size as u64
+                {
+                    break;
+                }
+                size += entry.length;
+                count += 1;
+            }
+            let (extent, rest) = remaining.split_at(count);
+            if first
+                .position
+                .checked_add(size as u64)
+                .is_none_or(|end| end > self.state.length)
             {
-                self.migrate_rewritten_body(
-                    segments,
-                    payload,
-                    &entry,
-                    &mut next_offset,
-                    &mut reference,
-                )
-                .await?
-            } else {
-                false
-            };
-            let encoded = Self::encode_rewritten_record(payload, reference, converted, generation)?;
-            let length = encoded.as_slice().len();
-            let _charge = DISK_USAGE.charge(length as u64);
-            file.write_aligned(state.length, encoded).await?;
-            let _: Option<StoredPrepare> = entries.insert(
-                op,
-                StoredPrepare {
-                    position: state.length,
-                    length,
-                    checksum: entry.checksum,
-                    reference,
-                    next_offset,
-                    segment_first_timestamp: if converted {
-                        state.tail_first_timestamp(reference)
-                    } else {
-                        entry.segment_first_timestamp
-                    },
-                    retained_bytes: entry.retained_bytes,
-                    after_gap: entry.after_gap,
-                    placed: entry.placed,
-                },
-            );
-            state.length += length as u64;
-            state.checkpoint_prepare |= op == checkpoint;
-            state.head = op;
-            state.head_checksum = entry.checksum;
+                return Err(invalid("partition WAL record crosses durable frontier"));
+            }
+            let mut source = self.file.read_aligned(first.position, size).await?;
+            if source.as_slice().len() != size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let start = state.length;
+            let encoded = self
+                .rewrite_extent(source.as_mut_slice(), extent, &mut state, &mut entries)
+                .await?;
+            drop(source);
+            let _charge = DISK_USAGE.charge(state.length - start);
+            file.write_aligned(start, encoded).await?;
+            remaining = rest;
         }
-        self.sync_segment_files().await?;
-        file.sync().await?;
+        let (bodies, records) = futures::future::join(self.sync_segment_files(), file.sync()).await;
+        bodies?;
+        records?;
         self.storage.sync_directory(&self.directory).await?;
-        self.publish(state).await?;
+        if self.state.seal_commit_op != 0 && state.seal_commit_op == 0 {
+            // An older executable treats an intact v5 slot as damage. Do
+            // not expose a mixed pair that would make it scan a torn tail.
+            self.install_replacement_frontier(state).await?;
+        } else {
+            self.publish(state).await?;
+        }
         let obsolete = self.adopt_rewrite(file, state, entries);
         self.poisoned = false;
         self.obsolete.push_back(obsolete);
@@ -1907,8 +2220,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
 
     /// State of the empty generation a rewrite starts, with its checkpoint at
     /// `checkpoint` and the segment cursor rewound to that checkpoint.
-    fn rewritten_state(
-        &self,
+    async fn rewritten_state(
+        &mut self,
         generation: u64,
         checkpoint: u64,
         checksum: u128,
@@ -1928,6 +2241,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 segments.checkpoint = self
                     .segment_boundary(checkpoint)
                     .ok_or_else(|| invalid("missing segment checkpoint boundary"))?;
+                if segments.checkpoint.generation == segments.next_generation {
+                    segments.next_generation = segments
+                        .next_generation
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("segment generation exhausted"))?;
+                    self.retain_empty_roll_checkpoint(segments.checkpoint)
+                        .await?;
+                }
             }
             // Rebuild the retained suffix from the checkpoint cursor. Using
             // the pre-truncate tail here and replaying the same rolls again
@@ -1946,7 +2267,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         generation: u64,
         checkpoint: u64,
         checksum: u128,
-        (prepare, reference): (Frozen<4096>, Option<SegmentReference>),
+        (prepare, operation, reference): (Frozen<4096>, Operation, Option<SegmentReference>),
     ) -> io::Result<()> {
         let padded_length =
             record_length(reference.map_or(prepare.len(), |_| REFERENCED_PREPARE_BYTES))?;
@@ -1965,6 +2286,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             StoredPrepare {
                 position: 0,
                 length,
+                operation,
                 checksum,
                 reference,
                 next_offset: None,
@@ -1974,7 +2296,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     .and_then(|(segments, reference)| segments.cursor_first_timestamp(reference))
                     .unwrap_or(0),
                 retained_bytes: record_length(prepare.len())? as u64,
-                after_gap: segments::starts_after_gap(prepare.as_slice()),
+                gap_start: segments::prepare_gap_start(prepare.as_slice()),
                 placed: segments::is_placed(prepare.as_slice()),
             },
         );
@@ -2000,9 +2322,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         )
         .map_err(|_| invalid("invalid prepare during segment migration"))?;
         if header.operation == Operation::RollSegment {
-            let roll_next_offset = next_offset
-                .or(Some(segments.tail.position.next_offset))
-                .ok_or_else(|| invalid("roll operation has no segment boundary"))?;
+            let roll_next_offset = next_offset.unwrap_or(segments.tail.position.next_offset);
             segments.reserve_roll_at(roll_next_offset)?;
             if reference.is_some() {
                 return Err(invalid("roll operation has a segment body"));
@@ -2019,7 +2339,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         existing,
                         next_offset,
                         entry.segment_first_timestamp,
-                        entry.after_gap,
+                        entry.gap_start.is_some(),
                         entry.placed,
                     )?;
                 }
@@ -2039,34 +2359,66 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(converted)
     }
 
-    /// Encode a kept record for the generation a rewrite builds: a converted
-    /// record as a segment reference, any other with its payload as it was.
-    fn encode_rewritten_record(
-        payload: &[u8],
-        reference: Option<SegmentReference>,
-        converted: bool,
-        generation: u64,
+    async fn rewrite_extent(
+        &mut self,
+        mut source: &mut [u8],
+        records: &[(u64, StoredPrepare)],
+        state: &mut JournalState,
+        entries: &mut BTreeMap<u64, StoredPrepare>,
     ) -> io::Result<Owned<4096>> {
-        let encoded_length = if converted {
-            REFERENCED_PREPARE_BYTES
-        } else {
-            payload.len()
-        };
-        let mut encoded = Owned::zeroed(record_length(encoded_length)?);
-        if converted {
-            encode_record_into(payload, reference, generation, encoded.as_mut_slice())?;
-        } else {
-            encode_payload_into(
+        let mut encoded = Owned::with_capacity(0);
+        let mut written = 0;
+        for &(op, mut entry) in records {
+            let (record, rest) = source.split_at_mut(entry.length);
+            source = rest;
+            let (frame_length, length) = record_lengths(record)?;
+            if length != entry.length {
+                return Err(invalid(
+                    "partition WAL record length changed during rewrite",
+                ));
+            }
+            let mut reference = self
+                .verify_record(entry.position, record, frame_length)
+                .await?;
+            let payload = &record[RECORD_PREFIX..RECORD_PREFIX + frame_length];
+            let mut next_offset = entry.next_offset;
+            if op > state.checkpoint
+                && let Some(segments) = &mut state.segment_storage
+                && self
+                    .migrate_rewritten_body(
+                        segments,
+                        payload,
+                        &entry,
+                        &mut next_offset,
+                        &mut reference,
+                    )
+                    .await?
+            {
+                entry.length = record_length(REFERENCED_PREPARE_BYTES)?;
+                entry.segment_first_timestamp = state.tail_first_timestamp(reference);
+            }
+            if written == 0 {
+                // An oversized extent holds just one inline record. Migration
+                // can shrink it to a single block before we allocate the output.
+                encoded = Owned::zeroed(entry.length + source.len());
+            }
+            encode_record_into(
                 payload,
-                if reference.is_some() {
-                    SEGMENT_RECORD
-                } else {
-                    INLINE_RECORD
-                },
-                generation,
-                encoded.as_mut_slice(),
+                reference,
+                state.generation,
+                &mut encoded.as_mut_slice()[written..written + entry.length],
             )?;
+            entry.position = state.length;
+            entry.reference = reference;
+            entry.next_offset = next_offset;
+            let _: Option<StoredPrepare> = entries.insert(op, entry);
+            written += entry.length;
+            state.length += entry.length as u64;
+            state.checkpoint_prepare |= op == state.checkpoint;
+            state.head = op;
+            state.head_checksum = entry.checksum;
         }
+        encoded.truncate(written);
         Ok(encoded)
     }
 
@@ -2142,7 +2494,12 @@ impl JournalState {
         let bytes = buffer.as_mut_slice();
         bytes[FRONTIER_SEQUENCE_OFFSET..FRONTIER_SEQUENCE_OFFSET + size_of::<u64>()]
             .copy_from_slice(&sequence.to_le_bytes());
-        bytes[..8].copy_from_slice(STATE_MAGIC);
+        let magic = if self.seal_commit_op == 0 {
+            STATE_MAGIC
+        } else {
+            SEAL_COMMIT_STATE_MAGIC
+        };
+        bytes[..8].copy_from_slice(magic);
         bytes[SEGMENT_REFERENCES_FLAG] = u8::from(self.segment_references);
         for (offset, value) in [
             (16, self.group),
@@ -2151,6 +2508,7 @@ impl JournalState {
             (40, self.length),
             (48, self.checkpoint),
             (72, self.head),
+            (SEAL_COMMIT_OP_OFFSET, self.seal_commit_op),
         ] {
             bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -2160,7 +2518,6 @@ impl JournalState {
         bytes[97] = u8::from(self.checkpoint_prepare);
         bytes[98] = u8::from(self.certified_log_view.is_some());
         bytes[120..124].copy_from_slice(&self.certified_log_view.unwrap_or(0).to_le_bytes());
-        // Bytes 104..120 are reserved and stay zero.
         bytes[segments::SEGMENT_STATE_FLAG] = self
             .segment_storage
             .map_or(segments::SEGMENTS_ABSENT, |segments| segments.flag());
@@ -2176,11 +2533,13 @@ impl JournalState {
                 );
             }
             if segments.bodies == SegmentBodies::Either {
-                segments.encode_shapes(
-                    &mut bytes[SEGMENT_SHAPE_OFFSET
-                        ..SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES],
-                );
+                segments.encode_shapes(&mut bytes[SEGMENT_SHAPE_OFFSET..RESERVED_SEGMENT_OFFSET]);
             }
+            let reserved = segments
+                .reserved_generation
+                .map_or(0, |generation| generation + 1);
+            bytes[RESERVED_SEGMENT_OFFSET..RESERVED_SEGMENT_OFFSET + size_of::<u64>()]
+                .copy_from_slice(&reserved.to_le_bytes());
         }
         // Repeat the format tag inside the existing checksum range.
         bytes.copy_within(..8, SEALED_STATE_MAGIC_OFFSET);
@@ -2190,9 +2549,14 @@ impl JournalState {
     }
 
     fn decode(bytes: &[u8]) -> io::Result<(Self, u64)> {
-        if bytes.len() != PARTITION_WAL_BLOCK_SIZE || &bytes[..8] != STATE_MAGIC {
+        if bytes.len() != PARTITION_WAL_BLOCK_SIZE {
             return Err(invalid("unknown partition WAL frontier format"));
         }
+        let seal_commit = match &bytes[..8] {
+            magic if magic == STATE_MAGIC => false,
+            magic if magic == SEAL_COMMIT_STATE_MAGIC => true,
+            _ => return Err(invalid("unknown partition WAL frontier format")),
+        };
         let read_u64 = |offset| -> io::Result<u64> {
             Ok(u64::from_le_bytes(
                 bytes[offset..offset + 8]
@@ -2213,45 +2577,21 @@ impl JournalState {
             1 => true,
             _ => return Err(invalid("invalid segment reference flag")),
         };
-        let segment_state = &bytes[segments::SEGMENT_STATE_OFFSET
-            ..segments::SEGMENT_STATE_OFFSET + segments::SEGMENT_STATE_BYTES];
-        let segment_age =
-            &bytes[SEGMENT_AGE_OFFSET..SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES];
-        let shapes =
-            &bytes[SEGMENT_SHAPE_OFFSET..SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES];
-        let decode_segments = |age: Option<&[u8]>, bodies: SegmentBodies| {
-            SegmentState::decode(segment_state, age, bodies, shapes)
-        };
+        let reserved_generation = read_u64(RESERVED_SEGMENT_OFFSET)?.checked_sub(1);
         let state = Self {
             segment_references,
-            segment_storage: match bytes[segments::SEGMENT_STATE_FLAG] {
-                segments::SEGMENTS_ABSENT => None,
-                segments::SEGMENTS_BY_SIZE if segment_references => {
-                    Some(decode_segments(None, SegmentBodies::Whole)?)
-                }
-                segments::SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
-                    Some(decode_segments(Some(segment_age), SegmentBodies::Whole)?)
-                }
-                segments::PLACED_SEGMENTS_BY_SIZE if segment_references => {
-                    Some(decode_segments(None, SegmentBodies::Placed)?)
-                }
-                segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
-                    Some(decode_segments(Some(segment_age), SegmentBodies::Placed)?)
-                }
-                segments::EITHER_SEGMENTS_BY_SIZE if segment_references => {
-                    Some(decode_segments(None, SegmentBodies::Either)?)
-                }
-                segments::EITHER_SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
-                    Some(decode_segments(Some(segment_age), SegmentBodies::Either)?)
-                }
-                _ => return Err(invalid("invalid segment storage flag")),
-            },
+            segment_storage: Self::decode_segments(bytes, segment_references, reserved_generation)?,
             group: read_u64(16)?,
             incarnation: read_u64(24)?,
             generation: read_u64(32)?,
             length: read_u64(40)?,
             checkpoint: read_u64(48)?,
             head: read_u64(72)?,
+            seal_commit_op: if seal_commit {
+                read_u64(SEAL_COMMIT_OP_OFFSET)?
+            } else {
+                0
+            },
             anchor_known: match bytes[96] {
                 0 => false,
                 1 => true,
@@ -2285,6 +2625,10 @@ impl JournalState {
         if state.length > PARTITION_WAL_CAPACITY_MAX
             || !state.length.is_multiple_of(PARTITION_WAL_BLOCK_SIZE as u64)
             || state.head < state.checkpoint
+            || (seal_commit
+                && (state.segment_storage.is_none()
+                    || state.seal_commit_op <= state.checkpoint
+                    || state.seal_commit_op > state.head))
             || (!state.anchor_known && state.head != state.checkpoint)
             || (state.checkpoint_prepare
                 && (state.checkpoint == 0 || state.length == 0 || !state.anchor_known))
@@ -2292,6 +2636,33 @@ impl JournalState {
             return Err(invalid("invalid partition WAL frontier bounds"));
         }
         Ok((state, read_u64(FRONTIER_SEQUENCE_OFFSET)?))
+    }
+
+    fn decode_segments(
+        bytes: &[u8],
+        segment_references: bool,
+        reserved_generation: Option<u64>,
+    ) -> io::Result<Option<SegmentState>> {
+        let (bodies, aged) = match bytes[segments::SEGMENT_STATE_FLAG] {
+            segments::SEGMENTS_ABSENT => return Ok(None),
+            segments::SEGMENTS_BY_SIZE => (SegmentBodies::Whole, false),
+            segments::SEGMENTS_BY_SIZE_AND_AGE => (SegmentBodies::Whole, true),
+            segments::PLACED_SEGMENTS_BY_SIZE => (SegmentBodies::Placed, false),
+            segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE => (SegmentBodies::Placed, true),
+            segments::EITHER_SEGMENTS_BY_SIZE => (SegmentBodies::Either, false),
+            segments::EITHER_SEGMENTS_BY_SIZE_AND_AGE => (SegmentBodies::Either, true),
+            _ => return Err(invalid("invalid segment storage flag")),
+        };
+        if !segment_references {
+            return Err(invalid("invalid segment storage flag"));
+        }
+        let segment_state = &bytes[segments::SEGMENT_STATE_OFFSET
+            ..segments::SEGMENT_STATE_OFFSET + segments::SEGMENT_STATE_BYTES];
+        let age = aged.then_some(
+            &bytes[SEGMENT_AGE_OFFSET..SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES],
+        );
+        let shapes = &bytes[SEGMENT_SHAPE_OFFSET..RESERVED_SEGMENT_OFFSET];
+        SegmentState::decode(segment_state, age, bodies, shapes, reserved_generation).map(Some)
     }
 }
 
@@ -2334,6 +2705,17 @@ pub fn record_length(frame_length: usize) -> io::Result<usize> {
         ));
     }
     Ok((RECORD_PREFIX + frame_length).next_multiple_of(PARTITION_WAL_BLOCK_SIZE))
+}
+
+fn record_lengths(prefix: &[u8]) -> io::Result<(usize, usize)> {
+    let frame_length = u32::from_le_bytes(
+        prefix[..4]
+            .try_into()
+            .map_err(|_| invalid("invalid WAL prefix"))?,
+    ) as usize;
+    let length = record_length(frame_length)
+        .map_err(|_| invalid("partition WAL record length is out of range"))?;
+    Ok((frame_length, length))
 }
 
 fn encode_record_into(

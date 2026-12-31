@@ -23,13 +23,13 @@
 //! formatter, and the `Debug` impls that keep cluster secrets unprinted.
 
 use super::cluster::{ClusterAuthConfig, ClusterJoinConfig};
-use super::external_auth::ExternalAuthConfig;
+use super::external_auth::{ExternalAuthConfig, ExternalAuthCredentialType};
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
 use super::partition::PartitionConfig;
 use super::quic::{QuicCertificateConfig, QuicConfig};
 use super::server::ServerConfig;
-use super::tcp::{TcpConfig, TcpTlsConfig};
+use super::tcp::{TcpConfig, TcpTlsClientAuthConfig, TcpTlsConfig};
 use std::fmt::{Debug, Display, Formatter};
 
 impl Display for ServerConfig {
@@ -41,7 +41,7 @@ impl Display for ServerConfig {
              encryption: {}, memory_pool: {:?}, sharding: {:?}, \
              quic: {}, tcp: {}, http: {}, telemetry: {}, \
              metadata: {}, message_bus: {}, partition: {}, external_auth: {}, \
-             tiered_storage: {}, geo: {} }}",
+             tiered_storage: {}, geo: {}, ipc: {} }}",
             self.consumer_group,
             self.data_maintenance,
             self.heartbeat,
@@ -61,6 +61,7 @@ impl Display for ServerConfig {
             self.external_auth,
             self.tiered_storage,
             self.geo,
+            self.ipc,
         )
     }
 }
@@ -69,7 +70,7 @@ impl Display for PartitionConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ wal_bytes_max: {}, wal_group_commit_delay_micros: {}, validate_checksum: {}, prepare_queue_depth: {}, dedup_clients_max: {}, consumer_offsets_max: {}, \
+            "{{ wal_bytes_max: {}, wal_group_commit_delay_micros: {}, disk_io: {}, validate_checksum: {}, prepare_queue_depth: {}, dedup_clients_max: {}, consumer_offsets_max: {}, \
              offset_reservation_lease: {}, \
              evicted_ring_capacity: {}, evicted_ring_bytes_max: {}, \
              journal_memory_node_bytes_max: {}, \
@@ -78,6 +79,7 @@ impl Display for PartitionConfig {
              transfer_served_cache_bytes_max: {}, transfer_artifact_bytes_max: {} }}",
             self.wal_bytes_max,
             self.wal_group_commit_delay_micros,
+            self.disk_io,
             self.validate_checksum,
             self.prepare_queue_depth,
             self.dedup_clients_max,
@@ -151,9 +153,15 @@ impl Display for TcpTlsConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ enabled: {}, self_signed: {}, cert_file: {}, key_file: {} }}",
-            self.enabled, self.self_signed, self.cert_file, self.key_file
+            "{{ enabled: {}, self_signed: {}, cert_file: {}, key_file: {}, client_auth: {} }}",
+            self.enabled, self.self_signed, self.cert_file, self.key_file, self.client_auth
         )
+    }
+}
+
+impl Display for TcpTlsClientAuthConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{{ mode: {}, ca_file: {} }}", self.mode, self.ca_file)
     }
 }
 
@@ -186,13 +194,30 @@ impl Display for QuicCertificateConfig {
     }
 }
 
+impl Display for ExternalAuthCredentialType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::UsernamePassword => "username_password",
+            Self::PersonalAccessToken => "personal_access_token",
+        };
+        f.write_str(name)
+    }
+}
+
 impl Display for ExternalAuthConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ enabled: {}, url: [redacted], timeout: {}, max_concurrent_callouts: {} }}",
+            "{{ enabled: {}, url: [redacted], timeout: {}, max_concurrent_callouts: {}, credential_types: [",
             self.enabled, self.timeout, self.max_concurrent_callouts,
-        )
+        )?;
+        for (index, credential_type) in self.credential_types.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{credential_type}")?;
+        }
+        f.write_str("] }")
     }
 }
 

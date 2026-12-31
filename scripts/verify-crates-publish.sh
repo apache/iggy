@@ -16,10 +16,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# End-to-end verification that the four published Rust crates can actually
+# End-to-end verification that the five published Rust crates can actually
 # be uploaded to a crates.io-like registry. Spins up cargo-http-registry as
 # a local alt-registry, then publishes iggy_binary_protocol, iggy_common,
-# iggy and iggy-cli in topological order. Catches missing `version = "..."`
+# iggy_ipc, iggy and iggy-cli in topological order. Catches missing `version = "..."`
 # on path deps, wrong publish order, and any manifest-level regression that
 # only surfaces at `cargo publish` time (the exact class of bug that broke
 # Apache Iggy 0.8.0 rc1).
@@ -40,9 +40,9 @@
 #   AUTO_INSTALL          If "1", install cargo-http-registry  (default: 0)
 #
 # Exit codes:
-#   0  success, all four crates published to the local registry
+#   0  success, all five crates published to the local registry
 #   1  tooling missing or preflight failure
-#   2  publish chain failed on one of the four crates
+#   2  publish chain failed on one of the five crates
 
 set -euo pipefail
 
@@ -64,6 +64,7 @@ AUTO_INSTALL="${AUTO_INSTALL:-0}"
 CRATES=(
     iggy_binary_protocol
     iggy_common
+    iggy_ipc
     iggy
     iggy-cli
 )
@@ -173,7 +174,7 @@ if ! git diff --quiet HEAD -- Cargo.toml; then
 fi
 
 # ---------------------------------------------------------------------------
-# 0b. MSRV contract: the four crates we publish must advertise an MSRV on
+# 0b. MSRV contract: the five crates we publish must advertise an MSRV on
 #     crates.io. The rust-msrv CI gate compile-checks against the floor, but
 #     it pins the toolchain regardless of the manifest, so it cannot notice
 #     the `rust-version` field silently disappearing. Assert it here, at the
@@ -184,6 +185,16 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 metadata="$(cargo metadata --format-version 1 --no-deps)"
+# A commit from before core/ipc has no iggy_ipc. The publish workflow can
+# run this script from master on such a commit.
+if ! jq -e 'any(.packages[]; .name == "iggy_ipc")' <<< "$metadata" >/dev/null; then
+    log "The workspace has no iggy_ipc, so the chain leaves it out"
+    chain=()
+    for crate in "${CRATES[@]}"; do
+        [[ "$crate" == "iggy_ipc" ]] || chain+=("$crate")
+    done
+    CRATES=("${chain[@]}")
+fi
 msrv=""
 for crate in "${CRATES[@]}"; do
     crate_msrv="$(jq -r --arg c "$crate" \
@@ -248,7 +259,7 @@ cainfo = "${CA_BUNDLE}"
 EOF
 
 # ---------------------------------------------------------------------------
-# 3. Patch root Cargo.toml so path deps on the four iggy crates resolve
+# 3. Patch root Cargo.toml so path deps on the five iggy crates resolve
 #    against local-dev during `cargo publish`. The edit is reverted by the
 #    cleanup trap, whether the script succeeds or fails.
 # ---------------------------------------------------------------------------
@@ -259,12 +270,13 @@ CARGO_TOML_PATCHED=true
 sed -i.bak -E \
     -e 's|^(iggy_binary_protocol = \{ path = "[^"]+", version = "[^"]+")( \})$|\1, registry = "local-dev"\2|' \
     -e 's|^(iggy_common = \{ path = "[^"]+", version = "[^"]+")( \})$|\1, registry = "local-dev"\2|' \
+    -e 's|^(iggy_ipc = \{ path = "[^"]+", version = "[^"]+")( \})$|\1, registry = "local-dev"\2|' \
     -e 's|^(iggy = \{ path = "[^"]+", version = "[^"]+")( \})$|\1, registry = "local-dev"\2|' \
     -e 's|^(iggy-cli = \{ path = "[^"]+", version = "[^"]+")( \})$|\1, registry = "local-dev"\2|' \
     Cargo.toml
 rm -f Cargo.toml.bak
 
-# Sanity check: all four lines must now carry the registry marker. This
+# Sanity check: all five lines must now carry the registry marker. This
 # catches formatting drift in Cargo.toml before it becomes a confusing
 # publish-time error.
 missing=0
@@ -278,12 +290,12 @@ if (( missing )); then
     err "One or more workspace deps did not match the expected format"
     err "Expected: <crate> = { path = \"...\", version = \"...\" }"
     err "Current state:"
-    grep -nE "^(iggy|iggy-cli|iggy_binary_protocol|iggy_common) = " Cargo.toml >&2 || true
+    grep -nE "^(iggy|iggy-cli|iggy_binary_protocol|iggy_common|iggy_ipc) = " Cargo.toml >&2 || true
     exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Publish the four crates to local-dev in topological order
+# 4. Publish the five crates to local-dev in topological order
 # ---------------------------------------------------------------------------
 # --no-verify: the PR build pipeline already compiles the workspace; this
 #              job only checks the publish path. Skipping verify means we
@@ -308,7 +320,7 @@ done
 # ---------------------------------------------------------------------------
 # 5. Cross-check: every crate's tarball must actually exist on the registry
 # ---------------------------------------------------------------------------
-log "Verifying all four crates appear in the local registry"
+log "Verifying all ${#CRATES[@]} crates appear in the local registry"
 # crates-index path layout for 4+ char names: "<first-2>/<next-2>/<name>".
 # Every published iggy crate is >=4 chars, so the shorter-name buckets
 # (1/, 2/, 3/<c>/) from the full layout are intentionally not handled.
@@ -322,6 +334,6 @@ for crate in "${CRATES[@]}"; do
     fi
 done
 
-log "All four crates published successfully to local-dev"
+log "All ${#CRATES[@]} crates published successfully to local-dev"
 log "Registry directory: $REGISTRY_DIR (will be cleaned up)"
 exit 0

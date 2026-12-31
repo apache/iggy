@@ -77,7 +77,7 @@ async fn writer_batches_pipelined_sends_in_order() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_0,
         bus0.config().reconnect_period,
     )

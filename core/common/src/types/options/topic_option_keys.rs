@@ -95,8 +95,8 @@ pub const POSITIONS_RESUME_TIMEOUT: &str = "positions_resume_timeout";
 /// The longest wait between two long-term rewrites of a geo topic's
 /// partition, at least [`super::LONG_TERM_REWRITE_MAX_INTERVAL_MIN`].
 pub const LONG_TERM_REWRITE_MAX_INTERVAL: &str = "long_term_rewrite_max_interval";
-/// The bytes of what the topic's reads fetch from the object store that
-/// the nodes keep in memory, divided between its partitions.
+/// Cache budget per node for object store reads and, in direct mode, local
+/// segment reads, divided evenly across the topic's partitions.
 ///
 /// `Uint64` or a byte-size string, zero for none, otherwise at least
 /// [`super::TOPIC_READ_CACHE_SIZE_MIN`]. Overrides `[tiered_storage]

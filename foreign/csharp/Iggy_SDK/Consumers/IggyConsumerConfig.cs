@@ -45,6 +45,15 @@ public class IggyConsumerConfig<T> : IggyConsumerConfig
 /// </summary>
 public class IggyConsumerConfig
 {
+    /// <inheritdoc cref="ReaderSettings.RejoinCheck" />
+    internal Func<CancellationToken, Task>? RejoinCheck { get; init; }
+
+    /// <summary>A copy that later changes of this configuration do not reach.</summary>
+    internal IggyConsumerConfig Copy()
+    {
+        return (IggyConsumerConfig)MemberwiseClone();
+    }
+
     /// <summary>
     ///     Whether to create a new Iggy client internally. If false, an existing client should be provided.
     /// </summary>
@@ -152,6 +161,12 @@ public class IggyConsumerConfig
     ///     See <see cref="IggyClientConfigurator.HeartbeatInterval" />.
     /// </summary>
     public TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    ///     The rack or zone of the created client, null for none.
+    ///     See <see cref="IggyClientConfigurator.ClientRack" />.
+    /// </summary>
+    public string? ClientRack { get; set; }
 
     /// <summary>The wait before a refused partition reads again. Null keeps the default of the reader.</summary>
     internal TimeSpan? RetryInterval { get; set; }

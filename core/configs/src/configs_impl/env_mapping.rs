@@ -27,6 +27,8 @@ pub struct EnvVarMapping {
     pub config_path: &'static str,
     /// Whether this field contains secret data
     pub is_secret: bool,
+    /// Preserve the environment value without type inference.
+    pub raw_string: bool,
 }
 
 /// Compact representation of a configuration environment variable.
@@ -41,6 +43,8 @@ pub struct EnvVarTemplate {
     pub config_path: &'static str,
     /// Whether this field contains secret data.
     pub is_secret: bool,
+    /// Preserve the environment value without type inference.
+    pub raw_string: bool,
     /// Maximum element count for each `<N>` placeholder, from left to right.
     pub max_elements: &'static [usize],
 }
@@ -117,6 +121,7 @@ impl EnvVarTemplate {
                 env_name: Box::leak(env_name.into_boxed_str()),
                 config_path: Box::leak(config_path.into_boxed_str()),
                 is_secret: self.is_secret,
+                raw_string: self.raw_string,
             })
             .collect()
     }
@@ -142,6 +147,7 @@ mod tests {
             env_name: "ITEMS_<N>_VALUES_<N>",
             config_path: "items.<N>.values.<N>",
             is_secret: false,
+            raw_string: false,
             max_elements: &[2, 2],
         }]);
 
@@ -158,6 +164,7 @@ mod tests {
             env_name: "ITEMS",
             config_path: "items.<N>",
             is_secret: false,
+            raw_string: false,
             max_elements: &[2],
         }]));
     }
@@ -170,6 +177,7 @@ mod tests {
             env_name: "ITEMS_<N>",
             config_path: "items",
             is_secret: false,
+            raw_string: false,
             max_elements: &[2],
         }]));
     }

@@ -17,26 +17,29 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use web_sys::RequestRedirect;
+use web_sys::{AbortController, AbortSignal, RequestRedirect};
 
 use crate::auth::Session;
+use crate::changes::MetadataChanges;
 use crate::models::{
-    CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions, IdentityInfo,
-    LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, Topic,
-    TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
+    ClusterMetadata, CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions,
+    IdentityInfo, LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate,
+    Topic, TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
 };
 
-/// Empty by default so requests go to the server that served the UI. Set at
-/// build time to point `dx serve` at a separately running server, see the
-/// crate README.
-const API_BASE_URL: &str = match option_env!("IGGY_WEB_UI_API_URL") {
-    Some(url) => url,
-    None => "",
-};
+/// Set once at start-up from `config.json`. Unset or empty means the server
+/// that served the UI, which is how the embedded UI reaches its API.
+static API_BASE_URL: OnceLock<String> = OnceLock::new();
+
+pub fn set_api_base_url(url: &str) {
+    // Only the first call wins, and start-up makes exactly one.
+    let _: Option<()> = API_BASE_URL.set(url.trim_end_matches('/').to_owned()).ok();
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
@@ -148,8 +151,30 @@ impl ApiClient {
         self.get(&format!("/users/{user_id}"), &[]).await
     }
 
+    pub async fn metadata_changes(
+        &self,
+        query: &[(&str, String)],
+    ) -> Result<MetadataChanges, ApiError> {
+        self.get("/metadata/changes", query).await
+    }
+
     pub async fn stats(&self) -> Result<Stats, ApiError> {
         self.get("/stats", &[]).await
+    }
+
+    pub async fn cluster_metadata(&self) -> Result<ClusterMetadata, ApiError> {
+        self.get("/cluster/metadata", &[]).await
+    }
+
+    /// The metrics of the node that answers, whichever that is.
+    pub async fn metrics(&self, path: &str) -> Result<String, ApiError> {
+        self.get_text(path).await
+    }
+
+    /// The metrics of node `replica_id`, relayed by the node that answers.
+    pub async fn node_metrics(&self, replica_id: u8) -> Result<String, ApiError> {
+        self.get_text(&format!("/cluster/nodes/{replica_id}/metrics"))
+            .await
     }
 
     pub async fn streams(&self) -> Result<Vec<Stream>, ApiError> {
@@ -295,9 +320,20 @@ impl ApiClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, ApiError> {
-        let builder =
-            Request::get(&url(path)).query(query.iter().map(|(key, value)| (*key, value.as_str())));
+        // Lives until the body is read, so dropping this future, as a
+        // cancelled task or resource does, also stops the browser's request.
+        let abort = AbortOnDrop::new();
+        let builder = Request::get(&url(path))
+            .query(query.iter().map(|(key, value)| (*key, value.as_str())))
+            .abort_signal(abort.signal().as_ref());
         decode(self.send(builder).await?).await
+    }
+
+    async fn get_text(&self, path: &str) -> Result<String, ApiError> {
+        let abort = AbortOnDrop::new();
+        let builder = Request::get(&url(path)).abort_signal(abort.signal().as_ref());
+        let body = body(self.send(builder).await?).await?;
+        String::from_utf8(body).map_err(|error| ApiError::Decode(error.to_string()))
     }
 
     async fn delete(&self, path: &str, query: &[(&str, String)]) -> Result<(), ApiError> {
@@ -334,6 +370,30 @@ impl ApiClient {
     }
 }
 
+/// Aborts its request when dropped. Aborting a request that already
+/// finished does nothing.
+struct AbortOnDrop(Option<AbortController>);
+
+impl AbortOnDrop {
+    /// Without `AbortController` the request still runs, it just cannot be
+    /// stopped early.
+    fn new() -> Self {
+        Self(AbortController::new().ok())
+    }
+
+    fn signal(&self) -> Option<AbortSignal> {
+        self.0.as_ref().map(AbortController::signal)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(controller) = &self.0 {
+            controller.abort();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InFlight;
 
@@ -351,18 +411,24 @@ impl Drop for InFlight {
 }
 
 fn url(path: &str) -> String {
-    format!("{API_BASE_URL}{path}")
+    let base = API_BASE_URL.get().map_or("", String::as_str);
+    format!("{base}{path}")
 }
 
-/// Reads the body as bytes, because `Response::json` goes through one JS
-/// string, which browsers cap well below a page of large messages.
 async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
-    let body = check_status(response)
+    serde_json::from_slice(&body(response).await?)
+        .map_err(|error| ApiError::Decode(error.to_string()))
+}
+
+/// Reads the body as bytes, because `Response::json` and `Response::text` go
+/// through one JS string, which browsers cap well below a page of large
+/// messages.
+async fn body(response: Response) -> Result<Vec<u8>, ApiError> {
+    check_status(response)
         .await?
         .binary()
         .await
-        .map_err(|error| ApiError::Network(error.to_string()))?;
-    serde_json::from_slice(&body).map_err(|error| ApiError::Decode(error.to_string()))
+        .map_err(|error| ApiError::Network(error.to_string()))
 }
 
 async fn check_status(response: Response) -> Result<Response, ApiError> {

@@ -24,8 +24,10 @@ import { isUtf8 } from 'node:buffer';
 import {
   FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError, PARTITION_LANE_BLOCKED, ReadError, ResponseError,
-  type ClusterMetadata, type ConsumerGroup, type ConsumerMessage, type Message, type OptionSpec,
-  type ParsedOptions, type PolledBatch, type Stream, type StreamDetails, type Topic, type User, type UserPermissions
+  type BaseUser, type ClientDetails, type ClientInfo, type ClusterMetadata, type ConsumerGroup,
+  type ConsumerGroupSummary, type ConsumerMessage, type ConsumerOffset, type Message, type OptionSpec, type Page,
+  type ParsedOptions, type Partition, type PersonalAccessToken, type PolledBatch, type Stats, type Stream,
+  type StreamDetails, type Topic, type User, type UserPermissions
 } from './iggy.js';
 
 /** The answer to a request: exactly one of a result, an SDK error, an unsupported call and a failure. */
@@ -95,6 +97,12 @@ const describe = (thrown: unknown): string => {
 
 export const identityView = ({ userId }: { userId: number }) => ({ user_id: userId });
 
+/** A page of a list, with the text form of the cursor of the next page, or null on the last page. */
+export const pageView = <T, R>(page: Page<T>, view: (item: T) => R) => ({
+  items: page.items.map(view),
+  next: page.next?.toString() ?? null
+});
+
 export const streamView = (stream: Stream) => ({
   id: stream.id,
   name: stream.name,
@@ -122,26 +130,38 @@ export const topicView = (topic: Topic) => ({
 
 export const topicDetailsView = (topic: Topic) => ({
   ...topicView(topic),
-  partitions: topic.partitions.map((partition) => ({
-    id: partition.id,
-    created_at: micros(partition.createdAt),
-    segments_count: partition.segmentsCount,
-    current_offset: partition.currentOffset,
-    size_bytes: partition.sizeBytes,
-    messages_count: partition.messagesCount
-  }))
+  partitions: topic.partitions.map(partitionView)
 });
 
-export const groupView = (group: ConsumerGroup) => ({
+export const partitionView = (partition: Partition) => ({
+  id: partition.id,
+  created_at: micros(partition.createdAt),
+  segments_count: partition.segmentsCount,
+  current_offset: partition.currentOffset,
+  size_bytes: partition.sizeBytes,
+  messages_count: partition.messagesCount
+});
+
+export const groupSummaryView = (group: ConsumerGroupSummary) => ({
   id: group.id,
   name: group.name,
   partitions_count: group.partitionsCount,
-  members_count: group.membersCount,
+  members_count: group.membersCount
+});
+
+export const groupView = (group: ConsumerGroup) => ({
+  ...groupSummaryView(group),
   members: group.members.map((member) => ({
     id: member.id,
     partitions_count: member.partitionsCount,
     partitions: member.partitions
   }))
+});
+
+export const offsetView = (offset: ConsumerOffset) => ({
+  partition_id: offset.partitionId,
+  current_offset: offset.currentOffset,
+  stored_offset: offset.storedOffset
 });
 
 export const polledView = (polled: PolledBatch) => ({
@@ -200,13 +220,80 @@ export const optionSpecView = (spec: OptionSpec) => ({
   critical: spec.critical
 });
 
-export const userView = (user: User) => ({
+export const clientInfoView = (client: ClientInfo) => ({
+  client_id: client.clientId,
+  user_id: client.userId,
+  address: client.address,
+  transport: transportName(client.transport),
+  consumer_groups_count: client.consumerGroupCount
+});
+
+export const clientDetailsView = (client: ClientDetails) => ({
+  ...clientInfoView(client),
+  consumer_groups: client.consumerGroups.map((group) => ({
+    stream_id: group.streamId,
+    topic_id: group.topicId,
+    group_id: group.groupId
+  }))
+});
+
+export const statsView = (stats: Stats) => ({
+  process_id: stats.processId,
+  cpu_usage: stats.cpuUsage,
+  total_cpu_usage: stats.totalCpuUsage,
+  memory_usage: stats.memoryUsage,
+  total_memory: stats.totalMemory,
+  available_memory: stats.availableMemory,
+  run_time: stats.runTime,
+  start_time: stats.startTime,
+  read_bytes: stats.readBytes,
+  written_bytes: stats.writtenBytes,
+  messages_size_bytes: stats.messagesSizeBytes,
+  streams_count: stats.streamsCount,
+  topics_count: stats.topicsCount,
+  partitions_count: stats.partitionsCount,
+  segments_count: stats.segmentsCount,
+  messages_count: stats.messagesCount,
+  clients_count: stats.clientsCount,
+  consumer_groups_count: stats.consumersGroupsCount,
+  hostname: stats.hostname,
+  os_name: stats.osName,
+  os_version: stats.osVersion,
+  kernel_version: stats.kernelVersion,
+  iggy_server_version: stats.iggyServerVersion,
+  // The SDK keeps the wire value, 0 for a server without a semantic version.
+  iggy_server_semver: stats.iggyServerSemver,
+  cache_metrics: stats.cacheMetrics.map((metrics) => ({
+    stream_id: metrics.streamId,
+    topic_id: metrics.topicId,
+    partition_id: metrics.partitionId,
+    hits: metrics.hits,
+    misses: metrics.misses,
+    hit_ratio: metrics.hitRatio
+  })),
+  threads_count: stats.threadsCount,
+  free_disk_space: stats.freeDiskSpace,
+  total_disk_space: stats.totalDiskSpace,
+  open_files_count: stats.openFilesCount,
+  open_files_limit: stats.openFilesLimit
+});
+
+export const userView = (user: BaseUser) => ({
   id: user.id,
   username: user.userName,
   status: user.status.toLowerCase(),
   created_at: micros(user.createdAt),
-  permissions: user.permissions === null ? null : { global: globalView(user.permissions.global) },
   options: optionsView(user.options, user.derivedOptions)
+});
+
+export const userDetailsView = (user: User) => ({
+  ...userView(user),
+  permissions: user.permissions === null ? null : { global: globalView(user.permissions.global) }
+});
+
+export const tokenView = (token: PersonalAccessToken) => ({
+  name: token.name,
+  expiry_at: token.expiry === null ? null : micros(token.expiry)
 });
 
 export const globalView = (global: UserPermissions['global']) => ({
@@ -256,6 +343,17 @@ const kindName = (code: number): string => {
   const name = KIND_NAMES[code - 1];
   if (name === undefined) throw new Failure(`unknown header kind ${code}`);
   return name;
+};
+
+/** The corpus name of a transport, such as `TCP` for the `tcp` of the SDK. Other names pass through. */
+const transportName = (transport: string): string => {
+  switch (transport) {
+    case 'tcp': return 'TCP';
+    case 'quic': return 'QUIC';
+    case 'ws': return 'WebSocket';
+    case 'ipc': return 'IPC';
+    default: return transport.startsWith('unknown_transport_') ? 'Unknown' : transport;
+  }
 };
 
 /**

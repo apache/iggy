@@ -38,6 +38,7 @@ export const ClusterNodeStatus = {
   Unreachable: 3,
   // Node is in maintenance mode
   Maintenance: 4,
+  Unknown: 5,
 } as const;
 
 export type ClusterNodeStatus = typeof ClusterNodeStatus;

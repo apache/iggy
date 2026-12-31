@@ -119,17 +119,19 @@ runs:
           -name '*.php' -print0 \
           | xargs -0 -n1 "${PHP}" -l
 
-    - name: Build PHP extension
+    - name: Build and load the PHP extension through the PIE build steps
       if: inputs.task == 'build'
       shell: bash
+      working-directory: foreign/php
       run: |
-        cargo build --release --manifest-path foreign/php/Cargo.toml
-        extension="$(find "${CARGO_TARGET_DIR}/release" -maxdepth 1 -name 'libiggy_php.so' -print -quit)"
-        if [ -z "$extension" ]; then
-          echo "PHP extension was not produced"
-          exit 1
-        fi
-        ls -lh "$extension"
+        "$PHP" "$COMPOSER_BIN" validate --strict --no-check-lock
+        phpize8.5
+        ./configure --with-php-config="$PHP_CONFIG"
+        make
+        "$PHP" -n -d extension="$PWD/modules/iggy_php.so" -r '
+          $name = json_decode(file_get_contents("composer.json"), true, flags: JSON_THROW_ON_ERROR)["php-ext"]["extension-name"];
+          exit(extension_loaded($name) && class_exists(Iggy\Client::class) ? 0 : 1);
+        '
 
     - name: Build PHP extension for tests
       if: inputs.task == 'test'

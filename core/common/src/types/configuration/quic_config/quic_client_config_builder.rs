@@ -17,13 +17,13 @@
 
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
-    QuicClientConfig, validate_server_address,
+    QuicClientConfig, validate_client_rack, validate_server_addresses,
 };
 
 /// Builder for the QUIC client configuration.
 ///
 /// Allows configuring the QUIC client with custom settings or using defaults:
-/// - `client_address`: Default is "127.0.0.1:0" (binds to any available port).
+/// - `client_address`: Default is "127.0.0.1:0" (binds to any address and port that reach the server).
 /// - `server_address`: Default is "127.0.0.1:8080".
 /// - `server_name`: Default is "localhost".
 /// - `auto_login`: Default is `AutoLogin::Disabled`.
@@ -49,7 +49,7 @@ impl QuicClientConfigBuilder {
         Self::default()
     }
 
-    /// Sets the client address. Defaults to "127.0.0.1:0".
+    /// Sets the client address. The default "127.0.0.1:0" stands for any address and port.
     #[must_use]
     pub fn with_client_address(mut self, client_address: String) -> Self {
         self.config.client_address = client_address;
@@ -188,16 +188,30 @@ impl QuicClientConfigBuilder {
         self
     }
 
+    /// Sets the rack, or zone, of the client. The fetches that store no offset
+    /// and read no stored one then go to an in-sync replica in that rack, and
+    /// the sends without a key to the partitions whose primary is in it.
+    /// `poll_messages` and the reads of a consumer group stay on the primary.
+    /// A partition with no such replica, or one that refuses, reads from its
+    /// primary.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config.client_rack = Some(client_rack.into());
+        self
+    }
+
     /// Finalizes the builder and returns the `QuicClientConfig`, with the
     /// server address trimmed.
     ///
     /// # Errors
     ///
-    /// `IggyError::InvalidIpAddress` when the trimmed server address is not
-    /// `host:port` or `[ipv6]:port` with a valid port.
+    /// `IggyError::InvalidIpAddress` when an endpoint of the trimmed server
+    /// address is not `host:port` or `[ipv6]:port` with a valid port.
+    /// `IggyError::InvalidConfiguration` when the client rack is empty.
     pub fn build(mut self) -> Result<QuicClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
-        validate_server_address(&self.config.server_address)?;
+        validate_server_addresses(&self.config.server_address)?;
+        validate_client_rack(self.config.client_rack.as_deref())?;
 
         Ok(self.config)
     }
@@ -225,6 +239,25 @@ mod tests {
             .expect("expected build() to trim before validation");
 
         assert_eq!(config.server_address, "localhost:8080");
+    }
+
+    #[test]
+    fn given_several_nodes_when_building_should_keep_every_node() {
+        let config = QuicClientConfigBuilder::default()
+            .with_server_address(" 10.0.0.1:8080, node-2:8080 ".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(config.server_address, "10.0.0.1:8080, node-2:8080");
+    }
+
+    #[test]
+    fn given_several_nodes_when_one_has_no_port_should_fail() {
+        let result = QuicClientConfigBuilder::default()
+            .with_server_address("10.0.0.1:8080,node-2".to_string())
+            .build();
+
+        assert!(result.is_err());
     }
 
     #[test]

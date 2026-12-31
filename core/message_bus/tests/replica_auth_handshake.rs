@@ -1246,7 +1246,7 @@ async fn spawn_connector(bus: &Rc<IggyMessageBus>, addr: std::net::SocketAddr) {
     start_connector(
         bus,
         0,
-        vec![(1, addr)],
+        vec![(1, addr.try_into().unwrap())],
         install_dialed_replicas_locally(bus.clone(), noop_handler()),
         LONG_PERIOD,
     )

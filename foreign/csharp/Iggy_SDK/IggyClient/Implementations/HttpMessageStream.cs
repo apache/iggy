@@ -48,7 +48,7 @@ namespace Apache.Iggy.IggyClient.Implementations;
 /// <summary>
 ///     Implementation of <see cref="IIggyClient" /> that uses <see cref="HttpClient" /> to communicate with the server.
 /// </summary>
-public class HttpMessageStream : IIggyClient
+public partial class HttpMessageStream : IIggyClient
 {
     private const string Context = "csharp-sdk";
     private const int DeferredRetryIntervalMs = 50;
@@ -97,6 +97,9 @@ public class HttpMessageStream : IIggyClient
             Converters = { new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseLower) }
         };
     }
+
+    /// <inheritdoc />
+    public ConnectionState State => ConnectionState.Authenticated;
 
     /// <inheritdoc />
     public async Task<StreamResponse?> CreateStreamAsync(string name, StreamOptions? options = null,
@@ -252,11 +255,18 @@ public class HttpMessageStream : IIggyClient
         return null;
     }
 
+    /// <summary>Per-call timeout enforced on HTTP sends, independent of the longer HttpClient timeout used for deferred polls.</summary>
+    internal TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <inheritdoc />
     public async Task<SendMessagesResponse> SendMessagesAsync(Identifier streamId, Identifier topicId,
         Partitioning partitioning, IList<Message> messages,
         CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(WriteTimeout);
+        var deadline = TransientHttpRetryHandler.NewDeadline(WriteTimeout);
         if (MessageEncryptor is not null)
         {
             var encrypted = new List<Message>(messages.Count);
@@ -268,55 +278,97 @@ public class HttpMessageStream : IIggyClient
             messages = encrypted;
         }
 
-        if (partitioning.Kind != Enums.Partitioning.PartitionId)
-        {
-            partitioning = await ResolvePartitioningAsync(streamId, topicId, partitioning, token);
-        }
-
         var key = new TopicKey(streamId, topicId);
-        var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(partitioning.Value);
-        // The server refuses a replaced incarnation with status 87 before admission, so the send goes out once more
-        // under a fresh context.
-        var refreshAvailable = true;
+        // The server refuses a replaced incarnation with a 400 and error 87 before admission, so the send goes out
+        // once more under a fresh context, within the retry budget of the first attempt.
+        IggyInvalidStatusCodeException? refusal = null;
         while (true)
         {
+            Partitioning resolved;
+            PartitionContext? context;
+            try
+            {
+                resolved = partitioning.Kind != Enums.Partitioning.PartitionId
+                    ? await ResolvePartitioningAsync(streamId, topicId, partitioning, budget.Token)
+                    : partitioning;
+                var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(resolved.Bytes);
+                context = _groupState.SendContext(key, partitionId)
+                          ?? await DiscoverSendContextAsync(streamId, topicId, partitionId, budget.Token);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                if (refusal is not null)
+                {
+                    throw refusal;
+                }
+
+                throw VsrError.Exception(VsrError.TRANSIENT_NOT_ACCEPTED, "The send deadline expired.");
+            }
+
             var request = new MessageSendRequest
             {
                 StreamId = streamId,
                 TopicId = topicId,
-                Partitioning = partitioning,
+                Partitioning = resolved,
                 Messages = messages,
-                Context = _groupState.SendContext(key, partitionId)
-                          ?? await DiscoverSendContextAsync(streamId, topicId, partitionId, token)
+                Context = context
             };
             var json = JsonSerializer.Serialize(request, _jsonSerializerOptions);
-            var data = new StringContent(json, Encoding.UTF8, "application/json");
-
-            var response = await _httpClient.PostAsync(
-                $"/streams/{request.StreamId}/topics/{request.TopicId}/messages", data, token);
-
-            if (!response.IsSuccessStatusCode)
+            using var post = new HttpRequestMessage(HttpMethod.Post,
+                $"/streams/{request.StreamId}/topics/{request.TopicId}/messages");
+            post.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            post.Options.Set(TransientHttpRetryHandler.Deadline, deadline);
+            token.ThrowIfCancellationRequested();
+            if (budget.IsCancellationRequested || Environment.TickCount64 >= deadline)
             {
-                try
-                {
-                    await HandleResponseAsync(response);
-                }
-                catch (IggyInvalidStatusCodeException error) when (error.FromServer
-                    && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
-                {
-                    _groupState.InvalidateTopic(key);
-                    if (!refreshAvailable)
-                    {
-                        throw;
-                    }
-
-                    refreshAvailable = false;
-                    continue;
-                }
+                throw refusal ?? VsrError.Exception(VsrError.TRANSIENT_NOT_ACCEPTED, "The send deadline expired.");
             }
 
-            return await response.Content.ReadFromJsonAsync<SendMessagesResponse>(_jsonSerializerOptions, token)
-                   ?? throw new InvalidResponseException("Send messages reply carried no confirmation body.");
+            HttpResponseMessage response;
+            try
+            {
+                response = await SendWriteAsync(post, budget.Token);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw refusal ?? VsrError.Exception(VsrError.TRANSIENT_NOT_ACCEPTED, "The send deadline expired.");
+            }
+
+            using var reply = response;
+            try
+            {
+                await CheckWriteResponseAsync(reply);
+            }
+            catch (IggyInvalidStatusCodeException error) when (
+                (reply.StatusCode == HttpStatusCode.BadRequest && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
+                || (reply.StatusCode == HttpStatusCode.NotFound && error.StatusCode == VsrError.PARTITION_NOT_FOUND))
+            {
+                _groupState.InvalidateTopic(key);
+                if (refusal is not null)
+                {
+                    throw;
+                }
+
+                refusal = error;
+                continue;
+            }
+
+            try
+            {
+                var sent = await reply.Content.ReadFromJsonAsync<SendMessagesResponse>(_jsonSerializerOptions,
+                    budget.Token);
+                if (sent?.Confirmations is null || sent.Confirmations.Any(item => item is null))
+                {
+                    throw new InvalidResponseException("Send messages reply carried no usable confirmation list.");
+                }
+
+                return sent;
+            }
+            catch (Exception error) when (error is JsonException or HttpRequestException or IOException
+                or OperationCanceledException or InvalidResponseException or InvalidOperationException)
+            {
+                throw new VsrRequestOutcomeUnknownException(error);
+            }
         }
     }
 
@@ -507,8 +559,7 @@ public class HttpMessageStream : IIggyClient
                     {
                         response = await _httpClient.SendAsync(request, budget.Token);
                     }
-                    catch (HttpRequestException error) when (commits
-                                                             && error.HttpRequestError != HttpRequestError.ConnectionError)
+                    catch (HttpRequestException error) when (commits && !IsPreSendHttpError(error))
                     {
                         throw Lose(progress!.Value, error);
                     }
@@ -698,42 +749,62 @@ public class HttpMessageStream : IIggyClient
         ThrowIfProgressBlocked(new ProgressKey(streamId.ToString(), topicId.ToString(), request.PartitionId ?? 0,
             request.Context?.Incarnation));
         var json = JsonSerializer.Serialize(request, _jsonSerializerOptions);
-        var data = new StringContent(json, Encoding.UTF8, "application/json");
+        using var message = new HttpRequestMessage(HttpMethod.Put,
+            $"/streams/{streamId}/topics/{topicId}/consumer-offsets");
+        message.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-        await WriteOffsetAsync(
-            () => _httpClient.PutAsync($"/streams/{streamId}/topics/{topicId}/consumer-offsets", data, token), token);
+        await WriteOffsetAsync(message, token);
     }
 
     /// <summary>
-    ///     Sends a store or a delete of an offset. The server may have applied it before a server error other than 503,
-    ///     a timeout or a connection lost after the send, so these end with an unknown outcome, as on TCP.
+    ///     Sends a batch or an offset write. The server may have applied it before a server error other than 503,
+    ///     a timeout, a cancel while on the wire, or a connection lost after the send, so these end with an unknown
+    ///     outcome, as on TCP.
     /// </summary>
     /// <exception cref="VsrRequestOutcomeUnknownException">The write may have landed.</exception>
-    private async Task WriteOffsetAsync(Func<Task<HttpResponseMessage>> send, CancellationToken token)
+    private async Task<HttpResponseMessage> SendWriteAsync(HttpRequestMessage request, CancellationToken token)
     {
-        HttpResponseMessage response;
+        token.ThrowIfCancellationRequested();
+        var dispatch = new TransientHttpRetryHandler.WriteDispatchState { Dispatched = true };
+        request.Options.Set(TransientHttpRetryHandler.DispatchState, dispatch);
         try
         {
-            response = await send();
+            return await _httpClient.SendAsync(request, token);
         }
-        catch (HttpRequestException error) when (error.HttpRequestError != HttpRequestError.ConnectionError)
+        catch (Exception error) when (error is IOException
+            || error is HttpRequestException httpError && !IsPreSendHttpError(httpError)
+            || error is OperationCanceledException && dispatch.Dispatched)
         {
             throw new VsrRequestOutcomeUnknownException(error);
         }
-        catch (OperationCanceledException error) when (!token.IsCancellationRequested)
-        {
-            throw new VsrRequestOutcomeUnknownException(error);
-        }
+    }
 
+    private static bool IsPreSendHttpError(HttpRequestException error) =>
+        error.HttpRequestError is HttpRequestError.ConnectionError
+            or HttpRequestError.NameResolutionError
+            or HttpRequestError.SecureConnectionError
+            or HttpRequestError.ProxyTunnelError;
+
+    private async Task CheckWriteResponseAsync(HttpResponseMessage response)
+    {
         try
         {
             await HandleResponseAsync(response);
         }
-        catch (IggyInvalidStatusCodeException error) when (response.StatusCode >= HttpStatusCode.InternalServerError
-                                                           && response.StatusCode != HttpStatusCode.ServiceUnavailable)
+        catch (Exception error) when (response.StatusCode >= HttpStatusCode.InternalServerError
+            && response.StatusCode != HttpStatusCode.ServiceUnavailable
+            && !(response.StatusCode == HttpStatusCode.InsufficientStorage
+                 && error is IggyInvalidStatusCodeException { StatusCode: VsrError.FREE_SPACE_RESERVE_REACHED })
+            && error is IggyInvalidStatusCodeException or HttpRequestException or IOException)
         {
             throw new VsrRequestOutcomeUnknownException(error);
         }
+    }
+
+    private async Task WriteOffsetAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        using var response = await SendWriteAsync(request, token);
+        await CheckWriteResponseAsync(response);
     }
 
     /// <inheritdoc />
@@ -759,8 +830,9 @@ public class HttpMessageStream : IIggyClient
     {
         ThrowIfProgressBlocked(new ProgressKey(streamId.ToString(), topicId.ToString(), partitionId ?? 0, null));
         var partitionIdParam = partitionId.HasValue ? $"?partition_id={partitionId.Value}" : string.Empty;
-        await WriteOffsetAsync(() => _httpClient.DeleteAsync(
-            $"/streams/{streamId}/topics/{topicId}/consumer-offsets/{consumer}{partitionIdParam}", token), token);
+        using var request = new HttpRequestMessage(HttpMethod.Delete,
+            $"/streams/{streamId}/topics/{topicId}/consumer-offsets/{consumer}{partitionIdParam}");
+        await WriteOffsetAsync(request, token);
     }
 
     /// <inheritdoc />
@@ -1627,7 +1699,10 @@ public class HttpMessageStream : IIggyClient
             return;
         }
 
-        var err = await response.Content.ReadAsStringAsync();
+        // A charset that .NET does not know makes ReadAsStringAsync throw, so the body is read as UTF-8, the
+        // encoding of the server's JSON.
+        var body = await response.Content.ReadAsByteArrayAsync();
+        var err = Encoding.UTF8.GetString(body);
         ErrorResponse? errorModel = null;
         try
         {
@@ -1639,7 +1714,17 @@ public class HttpMessageStream : IIggyClient
             // the exception message.
         }
 
-        var error = new IggyInvalidStatusCodeException(errorModel?.Id ?? -1, err, true);
+        var id = errorModel?.Id ?? -1;
+        // Only the server's 507 proves that the partition committed nothing of a write, so a body that names 4109
+        // under another status, or that is not the server's refusal, names no error.
+        if (id == VsrError.FREE_SPACE_RESERVE_REACHED
+            && (response.StatusCode != HttpStatusCode.InsufficientStorage
+                || !TransientHttpRetryHandler.IsFreeSpaceRefusal(body)))
+        {
+            id = -1;
+        }
+
+        var error = new IggyInvalidStatusCodeException(id, err, true);
         if (error.StatusCode == VsrError.REQUEST_TOO_OLD)
         {
             // The server no longer knows whether the request committed, so a resend could duplicate it.

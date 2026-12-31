@@ -133,8 +133,8 @@ mod tests {
     use super::*;
     use crate::options::{
         BenchmarkClientOptions, BenchmarkConsumerOptions, BenchmarkDurability,
-        BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkTcpOptions, BenchmarkTopicOptions,
-        BenchmarkTopicStorage,
+        BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkOffsets, BenchmarkTcpOptions,
+        BenchmarkTopicOptions, BenchmarkTopicStorage,
     };
     use serde_json::{Value, json};
 
@@ -190,6 +190,10 @@ mod tests {
                     max_wait_us: 250_000,
                     min_count: 10,
                     max_bytes: Some(2_097_152),
+                    offsets: Some(BenchmarkOffsets::Random {
+                        start_offset: 1,
+                        seed: 42,
+                    }),
                 }),
                 client: BenchmarkClientOptions {
                     warmup_time_us: 5_000_000,
@@ -199,6 +203,7 @@ mod tests {
                 tcp: BenchmarkTcpOptions {
                     nodelay: true,
                     tls: true,
+                    ipc: true,
                 },
             }),
             data_volume: Some(BenchmarkDataVolume::TotalDataBytes(1_048_576)),
@@ -224,10 +229,11 @@ mod tests {
                     "consumer_offset_durability": "persisted",
                     "max_wait_us": 250_000,
                     "min_count": 10,
-                    "max_bytes": 2_097_152
+                    "max_bytes": 2_097_152,
+                    "offsets": {"start_offset": 1, "offset_pattern": "random", "seed": 42}
                 },
                 "client": {"warmup_time_us": 5_000_000, "high_level_api": true, "reuse_streams": true},
-                "tcp": {"nodelay": true, "tls": true}
+                "tcp": {"nodelay": true, "tls": true, "ipc": true}
             })
         );
         assert_eq!(json["data_volume"], json!({"total_data_bytes": 1_048_576}));

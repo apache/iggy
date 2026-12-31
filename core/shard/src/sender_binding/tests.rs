@@ -24,6 +24,7 @@
 
 use super::*;
 use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
+use crate::replication_flow_tests::ready_reply;
 use crate::shards_table::PapayaShardsTable;
 use crate::test_support::connect_replica_on;
 use crate::{
@@ -106,8 +107,15 @@ fn given_a_group_ordered_unlike_its_node_ids_when_classifying_should_translate_t
 fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repair_pulls() {
     let (shard, _inbox) = shard_of(&[0, 1, 2], &[LEARNER_NODE]);
     let learner = from(LEARNER_NODE);
+    let metadata = shard.group_consensus(METADATA_GROUP).unwrap();
+    metadata.init();
+    let progress = ready_reply(metadata, u8::MAX, 0, 0, 0);
 
     for (frame, case) in [
+        (
+            MessageBag::PrepareProgress(progress),
+            "partition progress in the metadata group",
+        ),
         (do_view_change(u8::MAX, 4), "DoViewChange"),
         (do_view_change(u8::MAX, 0), "empty vote"),
         (prepare_ok(u8::MAX), "PrepareOk"),
@@ -906,6 +914,7 @@ fn shard_around(
         PartitionsConfig {
             messages_required_to_save: 100,
             size_of_messages_required_to_save: segment_size,
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: true,
             segment_size,
             preallocate_segments: false,

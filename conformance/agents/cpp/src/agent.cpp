@@ -180,6 +180,19 @@ Json Reads::Next(const std::function<Json()> &read, const Cancellation &cancelle
     }
 }
 
+void LastPoll::Keep(ffi::PolledMessages polled) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    polled_ = std::move(polled);
+}
+
+std::optional<rust::Box<ffi::Checkpoint>> LastPoll::CheckpointAt(std::uint32_t message) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!polled_ || message >= polled_->messages.size()) {
+        return std::nullopt;
+    }
+    return polled_->checkpoint_at(message);
+}
+
 void Threads::Spawn(std::function<void()> work) {
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -249,6 +262,7 @@ Json Agent::CreateClient(const Json &request, const Scope &scope) {
     const auto transport = Text(args.Required("transport"), "transport");
     const auto address   = Text(args.Required("address"), "address");
     const auto *login    = args.Optional("login");
+    const auto *rack     = args.Optional("rack");
     args.Finish();
     if (transport != "tcp") {
         throw Unsupported("the " + transport + " transport");
@@ -265,6 +279,9 @@ Json Agent::CreateClient(const Json &request, const Scope &scope) {
     ffi::IggyClientConfig config{};
     config.server_address  = address;
     config.auto_login_kind = ffi::AutoLoginKind::Disabled;
+    if (rack != nullptr) {
+        config.client_rack = Text(*rack, "rack");
+    }
     const auto client =
         std::make_shared<ClientEntity>(Sdk([&](ffi::ErrorInfo &) { return ffi::new_connection(std::move(config)); }));
     Sdk([&](ffi::ErrorInfo &info) { client->Handle().connect(info); });
@@ -297,7 +314,9 @@ Json Agent::Call(const std::string &entity,
         }
     }
     if (client) {
-        return WireForm(CallClient(ClientCall{*this, client->Handle(), save_as, cancelled}, method, args), method);
+        return WireForm(
+            CallClient(ClientCall{*this, client->Handle(), client->Polled(), save_as, cancelled}, method, args),
+            method);
     }
     if (!reader && !consumer) {
         throw AgentFailure("no entity " + entity);

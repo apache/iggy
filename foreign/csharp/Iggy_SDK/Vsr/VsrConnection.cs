@@ -18,6 +18,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Threading.Channels;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Exceptions;
@@ -38,20 +39,45 @@ internal sealed class VsrConnection : IDisposable
     internal const int MAX_PENDING_REQUESTS = 256;
     private const int TransientRetryIntervalMs = 50;
 
-    private sealed class PendingRequest(byte[] frame, int code, long deadline, bool clearSensitiveReply, SharedRequestFrame? owner)
+    private sealed class PendingRequest(ReadOnlyMemory<byte> frame, int code, long deadline, bool clearSensitiveReply,
+        SharedRequestFrame? owner, byte[]? pooledBuffer = null, bool clearPooledOnReturn = false)
     {
-        internal readonly byte[] Frame = frame;
+        internal readonly ReadOnlyMemory<byte> Frame = frame;
         internal readonly int Code = code;
         internal readonly long Deadline = deadline;
         internal readonly bool ClearSensitiveReply = clearSensitiveReply;
         internal readonly SharedRequestFrame? Owner = owner;
+        internal readonly byte[]? PooledBuffer = pooledBuffer;
+        internal readonly bool ClearPooledOnReturn = clearPooledOnReturn;
         internal readonly TaskCompletionSource<VsrAttempt> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal readonly ulong RequestId = BinaryPrimitives.ReadUInt64LittleEndian(frame.AsSpan(VsrHeader.REQUEST_ID_OFFSET));
-        internal readonly UInt128 ClientId = BinaryPrimitives.ReadUInt128LittleEndian(frame.AsSpan(VsrHeader.REQUEST_CLIENT_OFFSET));
-        internal readonly UInt128 RequestChecksum = BinaryPrimitives.ReadUInt128LittleEndian(frame.AsSpan(VsrHeader.REQUEST_CHECKSUM_OFFSET));
-        internal readonly ulong Incarnation = BinaryPrimitives.ReadUInt64LittleEndian(frame.AsSpan(VsrHeader.REQUEST_INCARNATION_OFFSET));
+        internal readonly ulong RequestId = BinaryPrimitives.ReadUInt64LittleEndian(frame.Span[VsrHeader.REQUEST_ID_OFFSET..]);
+        internal readonly UInt128 ClientId = BinaryPrimitives.ReadUInt128LittleEndian(frame.Span[VsrHeader.REQUEST_CLIENT_OFFSET..]);
+        internal readonly UInt128 RequestChecksum = BinaryPrimitives.ReadUInt128LittleEndian(frame.Span[VsrHeader.REQUEST_CHECKSUM_OFFSET..]);
+        internal readonly ulong Incarnation = BinaryPrimitives.ReadUInt64LittleEndian(frame.Span[VsrHeader.REQUEST_INCARNATION_OFFSET..]);
+        internal readonly ulong Session = BinaryPrimitives.ReadUInt64LittleEndian(frame.Span[VsrHeader.REQUEST_SESSION_OFFSET..]);
         internal bool Started;
         internal bool CancelSent;
+        private int _bufferReleased;
+
+        internal void ReleaseFrame()
+        {
+            if (Interlocked.Exchange(ref _bufferReleased, 1) != 0)
+            {
+                return;
+            }
+            if (Owner is not null)
+            {
+                Owner.Release();
+            }
+            else if (PooledBuffer is not null)
+            {
+                if (ClearPooledOnReturn)
+                {
+                    Array.Clear(PooledBuffer, 0, Frame.Length);
+                }
+                ArrayPool<byte>.Shared.Return(PooledBuffer);
+            }
+        }
     }
 
     private readonly object _gate = new();
@@ -78,10 +104,63 @@ internal sealed class VsrConnection : IDisposable
     private long _replySilenceDeadline;
     private bool _waitingForActiveDeadlines;
     private Exception? _failure;
+    private long _replyBytesRead;
+    private bool _sessionBound;
+
+    private volatile uint _declaredProtocol = LoginRegister.PROTOCOL_VERSION_MIN;
+    internal uint Protocol { get; set; } = LoginRegister.PROTOCOL_VERSION_MIN;
 
     internal Task Closed => _closed.Task;
     internal bool IsReady => Failure is null && !_closed.Task.IsCompleted;
     internal Exception? Failure => Volatile.Read(ref _failure);
+    internal long ReplyBytesRead => Volatile.Read(ref _replyBytesRead);
+
+    internal bool HasNonPingPending
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pending.Values.Any(request => request.Code != CommandCodes.PING_CODE);
+            }
+        }
+    }
+
+    internal bool SessionBound
+    {
+        get => Volatile.Read(ref _sessionBound);
+        set => Volatile.Write(ref _sessionBound, value);
+    }
+
+    internal bool TryFailIfIdle(long expectedReplyBytesRead, Exception error)
+    {
+        lock (_gate)
+        {
+            if (_failure is not null || Interlocked.Read(ref _replyBytesRead) != expectedReplyBytesRead)
+            {
+                return false;
+            }
+            foreach (var request in _pending.Values)
+            {
+                if (request.Code != CommandCodes.PING_CODE)
+                {
+                    return false;
+                }
+            }
+            _failure = error;
+            _writes.Writer.TryComplete(error);
+            foreach (var request in _pending.Values)
+            {
+                request.Completion.TrySetResult(VsrAttempt.Failed(true, error, request.Started));
+            }
+            _pending.Clear();
+        }
+        _lifetime.Cancel();
+        _stream.Dispose();
+        _closed.TrySetResult();
+        _onDropped(this);
+        return true;
+    }
 
     internal VsrConnection(Stream stream, ConsensusSession session, long maxResponseFrameSize, int requestTimeoutMs,
         Action<VsrConnection> onDropped, ILogger logger, Action<ulong>? observeMetadataCommit = null)
@@ -174,25 +253,64 @@ internal sealed class VsrConnection : IDisposable
         PartitionContext context, long deadline, bool clearSensitiveReply, CancellationToken token,
         SharedRequestFrame? owner = null, CancellationToken serverCancellation = default)
     {
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
-        cancellation.CancelAfter((int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue));
+        var remainingMs = (int)Math.Clamp(deadline - Environment.TickCount64, 0, int.MaxValue);
+        var usePooledCts = !token.CanBeCanceled && !serverCancellation.CanBeCanceled;
+        var cancellation = usePooledCts
+            ? CancellationSourcePool.Rent(remainingMs)
+            : CancellationTokenSource.CreateLinkedTokenSource(token, _lifetime.Token);
+        CancellationTokenRegistration lifetimeReg = default;
+        if (usePooledCts)
+        {
+            lifetimeReg = _lifetime.Token.UnsafeRegister(
+                static state => ((CancellationTokenSource)state!).Cancel(), cancellation);
+        }
+        else
+        {
+            cancellation.CancelAfter(remainingMs);
+        }
         using var unsent = serverCancellation.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token, serverCancellation)
             : null;
         var sendToken = unsent?.Token ?? cancellation.Token;
         var admitted = false;
         PendingRequest? request = null;
+        var handedToWriter = false;
         try
         {
-            await _pendingCapacity.WaitAsync(sendToken);
-            admitted = true;
-            var encoded = owner?.Bytes ?? new byte[checked(VsrHeader.HEADER_SIZE + body.Length)];
-            if (owner is null)
+            if (!_pendingCapacity.Wait(0))
             {
-                VsrHeader.EncodeRequestHeader(encoded, _session, code, body.Span, context, frame);
-                body.CopyTo(encoded.AsMemory(VsrHeader.HEADER_SIZE));
+                await _pendingCapacity.WaitAsync(sendToken);
             }
-            request = new PendingRequest(encoded, code, deadline, clearSensitiveReply, owner);
+            admitted = true;
+            ReadOnlyMemory<byte> encoded;
+            byte[]? pooledBuffer = null;
+            var clearPooled = false;
+            if (owner is not null)
+            {
+                encoded = owner.FrameMemory;
+            }
+            else
+            {
+                var totalSize = checked(VsrHeader.HEADER_SIZE + body.Length);
+                pooledBuffer = ArrayPool<byte>.Shared.Rent(totalSize);
+                clearPooled = MutationLanes.HasSensitiveRequest(code);
+                try
+                {
+                    VsrHeader.EncodeRequestHeader(pooledBuffer, _session, code, body.Span, context, frame);
+                    body.CopyTo(pooledBuffer.AsMemory(VsrHeader.HEADER_SIZE));
+                }
+                catch
+                {
+                    if (clearPooled)
+                    {
+                        Array.Clear(pooledBuffer, 0, totalSize);
+                    }
+                    ArrayPool<byte>.Shared.Return(pooledBuffer);
+                    throw;
+                }
+                encoded = pooledBuffer.AsMemory(0, totalSize);
+            }
+            request = new PendingRequest(encoded, code, deadline, clearSensitiveReply, owner, pooledBuffer, clearPooled);
             lock (_gate)
             {
                 if (_failure is { } failure)
@@ -211,11 +329,22 @@ internal sealed class VsrConnection : IDisposable
                     _ = Task.Run(WriteFramesAsync);
                 }
             }
-            using var registration = cancellation.Token.Register(() => Cancel(request, token));
-            using var serverRegistration = serverCancellation.Register(() => CancelOnServer(request, serverCancellation));
+            using var registration = cancellation.Token.UnsafeRegister(
+                static state =>
+                {
+                    var (conn, req, callerToken) = ((VsrConnection, PendingRequest, CancellationToken))state!;
+                    conn.Cancel(req, callerToken);
+                },
+                (this, request, token));
+            using var serverRegistration = serverCancellation.CanBeCanceled
+                ? serverCancellation.Register(() => CancelOnServer(request, serverCancellation))
+                : default;
             try
             {
-                await _writeSlots.WaitAsync(sendToken);
+                if (!_writeSlots.Wait(0))
+                {
+                    await _writeSlots.WaitAsync(sendToken);
+                }
                 lock (_gate)
                 {
                     // Fail completes every pending request under this lock before it completes the channel, so an
@@ -228,6 +357,7 @@ internal sealed class VsrConnection : IDisposable
                     {
                         owner?.Acquire();
                         request.Started = true;
+                        handedToWriter = true;
                         _writes.Writer.TryWrite(request);
                         if (_replySilenceDeadline == 0)
                         {
@@ -270,6 +400,19 @@ internal sealed class VsrConnection : IDisposable
         }
         finally
         {
+            if (request is not null && !handedToWriter && owner is null)
+            {
+                request.ReleaseFrame();
+            }
+            lifetimeReg.Dispose();
+            if (usePooledCts)
+            {
+                CancellationSourcePool.Return(cancellation);
+            }
+            else
+            {
+                cancellation.Dispose();
+            }
             if (admitted)
             {
                 _pendingCapacity.Release();
@@ -331,19 +474,22 @@ internal sealed class VsrConnection : IDisposable
     }
 
     private static bool IsDeferred(int code) =>
-        code is CommandCodes.POLL_MESSAGES_DEFERRED_CODE or CommandCodes.FETCH_MESSAGES_CODE;
+        code is CommandCodes.POLL_MESSAGES_DEFERRED_CODE or CommandCodes.FETCH_MESSAGES_CODE
+            or CommandCodes.FETCH_MESSAGES_FROM_REPLICA_CODE;
 
     private PendingRequest DeferredCancellation(PendingRequest request)
     {
-        var frame = new byte[VsrHeader.HEADER_SIZE];
-        var session = BinaryPrimitives.ReadUInt64LittleEndian(request.Frame.AsSpan(VsrHeader.REQUEST_SESSION_OFFSET));
+        var frame = ArrayPool<byte>.Shared.Rent(VsrHeader.HEADER_SIZE);
         VsrHeader.EncodeRequestHeader(frame, _session, CommandCodes.CANCEL_DEFERRED_REQUEST_CODE,
-            ReadOnlySpan<byte>.Empty, retainedFrame: new SessionFrame(request.ClientId, request.RequestId, session));
-        return new PendingRequest(frame, CommandCodes.CANCEL_DEFERRED_REQUEST_CODE, request.Deadline, false, null);
+            ReadOnlySpan<byte>.Empty, retainedFrame: new SessionFrame(request.ClientId, request.RequestId, request.Session));
+        return new PendingRequest(frame.AsMemory(0, VsrHeader.HEADER_SIZE), CommandCodes.CANCEL_DEFERRED_REQUEST_CODE,
+            request.Deadline, false, null, frame, clearPooledOnReturn: false);
     }
 
     private async Task WriteFramesAsync()
     {
+        var writeCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        var needsFlush = _stream is not NetworkStream;
         try
         {
             await foreach (var request in _writes.Reader.ReadAllAsync(_lifetime.Token))
@@ -357,15 +503,27 @@ internal sealed class VsrConnection : IDisposable
                     }
                     if (!request.Completion.Task.IsCompleted)
                     {
-                        using var writeCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-                        writeCancellation.CancelAfter(_requestTimeoutMs);
-                        await _stream.WriteAsync(request.Frame, writeCancellation.Token);
-                        await _stream.FlushAsync(writeCancellation.Token);
+                        writeCts.CancelAfter(_requestTimeoutMs);
+                        if (request.Code is CommandCodes.LOGIN_REGISTER_CODE or CommandCodes.LOGIN_REGISTER_WITH_PAT_CODE
+                            or CommandCodes.BIND_SESSION_CODE && request.Frame.Length >= VsrHeader.HEADER_SIZE + sizeof(uint))
+                        {
+                            _declaredProtocol = BinaryPrimitives.ReadUInt32LittleEndian(request.Frame.Span[VsrHeader.HEADER_SIZE..]);
+                        }
+                        await _stream.WriteAsync(request.Frame, writeCts.Token);
+                        if (needsFlush)
+                        {
+                            await _stream.FlushAsync(writeCts.Token);
+                        }
+                        if (!writeCts.TryReset())
+                        {
+                            writeCts.Dispose();
+                            writeCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                        }
                     }
                 }
                 finally
                 {
-                    request.Owner?.Release();
+                    request.ReleaseFrame();
                 }
             }
         }
@@ -375,45 +533,155 @@ internal sealed class VsrConnection : IDisposable
         }
         finally
         {
+            writeCts.Dispose();
             while (_writes.Reader.TryRead(out var queued))
             {
-                queued.Owner?.Release();
+                queued.ReleaseFrame();
             }
         }
     }
 
+    private const int InitialReadBufferSize = 64 * 1024;
+    private const int MaxReadBufferSize = 2 * 1024 * 1024;
+    private const int ZeroCopyHandoffThreshold = 8 * 1024;
+
     private async Task ReadRepliesAsync()
     {
         var header = new byte[VsrHeader.HEADER_SIZE];
+        byte[]? readBuf = ArrayPool<byte>.Shared.Rent(InitialReadBufferSize);
+        var readPos = 0;
+        var readEnd = 0;
+        var readCap = InitialReadBufferSize;
+        var frameCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         try
         {
             while (true)
             {
-                await ReadFirstReplyByteAsync(header);
-                using var frameCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-                frameCancellation.CancelAfter(_requestTimeoutMs);
-                await _stream.ReadExactlyAsync(header.AsMemory(1), frameCancellation.Token);
+                if (readPos == readEnd)
+                {
+                    if (readBuf is null)
+                    {
+                        readBuf = ArrayPool<byte>.Shared.Rent(readCap);
+                    }
+                    else if (readBuf.Length < readCap)
+                    {
+                        ArrayPool<byte>.Shared.Return(readBuf);
+                        readBuf = ArrayPool<byte>.Shared.Rent(readCap);
+                    }
+                    readPos = 0;
+                    readEnd = 0;
+                    var toRead = Math.Min(readBuf.Length, readCap);
+                    var firstRead = await ReadFirstChunkAsync(readBuf, toRead);
+                    readEnd = firstRead;
+                    if (firstRead == toRead && readCap < MaxReadBufferSize)
+                    {
+                        readCap = Math.Min(readCap * 2, MaxReadBufferSize);
+                    }
+                }
+
+                var frameTimeoutArmed = false;
+                if (readEnd - readPos >= VsrHeader.HEADER_SIZE)
+                {
+                    Buffer.BlockCopy(readBuf!, readPos, header, 0, VsrHeader.HEADER_SIZE);
+                    readPos += VsrHeader.HEADER_SIZE;
+                }
+                else
+                {
+                    var copied = readEnd - readPos;
+                    Buffer.BlockCopy(readBuf!, readPos, header, 0, copied);
+                    readPos = 0;
+                    readEnd = 0;
+                    frameCts.CancelAfter(_requestTimeoutMs);
+                    frameTimeoutArmed = true;
+                    await _stream.ReadExactlyAsync(header.AsMemory(copied), frameCts.Token);
+                }
+
                 if (VsrHeader.PeekCommand(header) == Command.Eviction)
                 {
+                    Interlocked.Add(ref _replyBytesRead, VsrHeader.HEADER_SIZE);
                     var eviction = VsrHeader.ReadEviction(header);
                     _logger.LogWarning("Consensus link evicted by the server: {Reason}", eviction.Reason);
-                    var verdict = VsrReplyDecoder.ToException(eviction);
+                    var verdict = VsrReplyDecoder.ToException(eviction, _declaredProtocol);
                     throw new VsrSessionEvictedException(eviction.Reason, verdict);
                 }
                 if (VsrHeader.PeekCommand(header) != Command.Reply)
                 {
+                    Interlocked.Add(ref _replyBytesRead, VsrHeader.HEADER_SIZE);
                     throw VsrError.Exception(VsrError.INVALID_COMMAND, "Unexpected consensus frame on a client connection.");
                 }
                 var bodySize = VsrReplyDecoder.ReadBodySize(header);
                 if (VsrHeader.HEADER_SIZE + (long)bodySize > _maxResponseFrameSize)
                 {
+                    Interlocked.Add(ref _replyBytesRead, VsrHeader.HEADER_SIZE);
                     throw VsrError.Exception(VsrError.INVALID_COMMAND, "Reply frame exceeds the configured maximum.");
                 }
+                var totalFrameBytes = VsrHeader.HEADER_SIZE + (long)bodySize;
+                if (totalFrameBytes > readCap && readCap < MaxReadBufferSize)
+                {
+                    var targetCap = (int)Math.Min(totalFrameBytes, MaxReadBufferSize);
+                    var rounded = (int)Math.Min(BitOperations.RoundUpToPowerOf2((uint)targetCap), (uint)MaxReadBufferSize);
+                    readCap = Math.Max(readCap, rounded);
+                }
                 var requestId = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_REQUEST_ID_OFFSET));
-                var buffer = ArrayPool<byte>.Shared.Rent(Math.Max(bodySize, 1));
+                byte[]? buffer = null;
+                byte[]? bodyArray = null;
+                var bodyStart = 0;
+                var zeroCopyFromReadBuf = false;
+                var clearBuffer = true;
                 try
                 {
-                    await _stream.ReadExactlyAsync(buffer.AsMemory(0, bodySize), frameCancellation.Token);
+                    if (bodySize > 0)
+                    {
+                        var buffered = readEnd - readPos;
+                        if (bodySize >= ZeroCopyHandoffThreshold && readBuf is not null
+                            && buffered <= bodySize && readPos + bodySize <= readBuf.Length)
+                        {
+                            // Complete the frame directly in readBuf so large fetch replies avoid an extra rental and copy.
+                            if (buffered < bodySize)
+                            {
+                                if (!frameTimeoutArmed)
+                                {
+                                    frameCts.CancelAfter(_requestTimeoutMs);
+                                    frameTimeoutArmed = true;
+                                }
+                                await _stream.ReadExactlyAsync(readBuf.AsMemory(readEnd, bodySize - buffered), frameCts.Token);
+                            }
+                            bodyArray = readBuf;
+                            bodyStart = readPos;
+                            zeroCopyFromReadBuf = true;
+                            readPos = 0;
+                            readEnd = 0;
+                        }
+                        else
+                        {
+                            buffer = ArrayPool<byte>.Shared.Rent(bodySize);
+                            bodyArray = buffer;
+                            bodyStart = 0;
+                            var toCopy = Math.Min(bodySize, buffered);
+                            if (toCopy > 0)
+                            {
+                                Buffer.BlockCopy(readBuf!, readPos, buffer, 0, toCopy);
+                                readPos += toCopy;
+                            }
+                            if (toCopy < bodySize)
+                            {
+                                if (!frameTimeoutArmed)
+                                {
+                                    frameCts.CancelAfter(_requestTimeoutMs);
+                                    frameTimeoutArmed = true;
+                                }
+                                await _stream.ReadExactlyAsync(buffer.AsMemory(toCopy, bodySize - toCopy), frameCts.Token);
+                            }
+                        }
+                    }
+
+                    if (frameTimeoutArmed && !frameCts.TryReset())
+                    {
+                        frameCts.Dispose();
+                        frameCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    }
+
+                    Interlocked.Add(ref _replyBytesRead, VsrHeader.HEADER_SIZE + bodySize);
                     PendingRequest? request;
                     lock (_gate)
                     {
@@ -426,6 +694,7 @@ internal sealed class VsrConnection : IDisposable
                     {
                         continue;
                     }
+                    clearBuffer = request.ClearSensitiveReply;
                     var operation = VsrHeader.ReadReplyOperation(header);
                     if (operation.RequestOperation() != VsrOperations.ForCode(request.Code))
                     {
@@ -440,23 +709,59 @@ internal sealed class VsrConnection : IDisposable
                         {
                             throw VsrError.Exception(VsrError.INVALID_COMMAND, "Committed reply does not match the original request.");
                         }
-                        var payload = VsrReplyDecoder.Decode(header, buffer.AsMemory(0, bodySize));
+                        var bodyMemory = bodyArray is null
+                            ? ReadOnlyMemory<byte>.Empty
+                            : bodyArray.AsMemory(bodyStart, bodySize);
+                        var payload = VsrReplyDecoder.Decode(header, bodyMemory);
                         if (committed && (operation.IsMetadata() || operation == VsrOperation.DeleteSegments)
                             || request.Code == CommandCodes.GET_CONSUMER_GROUP_CODE)
                         {
                             _observeMetadataCommit?.Invoke(BinaryPrimitives.ReadUInt64LittleEndian(
                                 header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET)));
                         }
-                        IMemoryOwner<byte> response = payload.IsEmpty ? EmptyMemoryOwner.Instance
-                            : new PooledMemoryOwner(buffer, bodySize - payload.Length, payload.Length, request.ClearSensitiveReply);
-                        if (!payload.IsEmpty)
+                        IMemoryOwner<byte> response;
+                        if (payload.IsEmpty)
                         {
+                            response = EmptyMemoryOwner.Instance;
+                        }
+                        else if (zeroCopyFromReadBuf)
+                        {
+                            var payloadOffset = bodyStart + (bodySize - payload.Length);
+                            if (request.ClearSensitiveReply && payloadOffset > bodyStart)
+                            {
+                                Array.Clear(readBuf!, bodyStart, payloadOffset - bodyStart);
+                            }
+                            response = new PooledMemoryOwner(readBuf!, payloadOffset, payload.Length,
+                                request.ClearSensitiveReply);
+                            readBuf = null;
+                        }
+                        else
+                        {
+                            response = new PooledMemoryOwner(buffer!, bodySize - payload.Length, payload.Length,
+                                request.ClearSensitiveReply);
                             buffer = null;
                         }
                         if (request.Code == CommandCodes.SYNC_CONSUMER_GROUP_CODE)
                         {
                             var commit = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET));
-                            response = new SyncConsumerGroupReply(response, () => _observeMetadataCommit?.Invoke(commit));
+                            response = new SyncConsumerGroupReply(response, commit, () => _observeMetadataCommit?.Invoke(commit));
+                        }
+                        if (request.Code == CommandCodes.GET_CLUSTER_OPERATION_CODE)
+                        {
+                            response = new ClusterOperationReply(response, Protocol);
+                        }
+                        if (request.Code is CommandCodes.LOGIN_REGISTER_CODE or CommandCodes.LOGIN_REGISTER_WITH_PAT_CODE)
+                        {
+                            var cluster = BinaryPrimitives.ReadUInt128LittleEndian(
+                                header.AsSpan(VsrHeader.CLUSTER_OFFSET));
+                            response = new RegisterReply(response, cluster);
+                        }
+                        if (request.Code == CommandCodes.GET_CLUSTER_METADATA_CODE)
+                        {
+                            var commit = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET));
+                            var cluster = BinaryPrimitives.ReadUInt128LittleEndian(
+                                header.AsSpan(VsrHeader.CLUSTER_OFFSET));
+                            response = new ClusterMetadataReply(response, commit, cluster);
                         }
                         result = VsrAttempt.Ok(response, committed);
                     }
@@ -469,12 +774,14 @@ internal sealed class VsrConnection : IDisposable
                                 header.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET)));
                         }
                         if (error.FromServer && !error.Committed && request.Code != CommandCodes.BIND_SESSION_CODE
-                            && BinaryPrimitives.ReadUInt64LittleEndian(request.Frame.AsSpan(VsrHeader.REQUEST_SESSION_OFFSET)) != 0
+                            && request.Session != 0
                             && error.StatusCode == VsrError.UNAUTHENTICATED)
                         {
                             detached = error;
-                            var refusal = VsrError.FromServer(VsrError.TRANSIENT_NOT_ACCEPTED,
-                                "The server detached this connection from its session.");
+                            // The verdict stays the cause, so a read in the rack tells a detached link of a bound
+                            // session from a refusal of the request, which pauses the replica.
+                            var refusal = new IggyInvalidStatusCodeException(VsrError.TRANSIENT_NOT_ACCEPTED,
+                                "The server detached this connection from its session.", true, error);
                             refusal.CommandCode = request.Code;
                             result = VsrAttempt.Failed(true, refusal, true);
                         }
@@ -505,7 +812,15 @@ internal sealed class VsrConnection : IDisposable
                 {
                     if (buffer is not null)
                     {
-                        ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                        if (clearBuffer)
+                        {
+                            Array.Clear(buffer, 0, bodySize);
+                        }
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    }
+                    else if (zeroCopyFromReadBuf && clearBuffer && readBuf is not null)
+                    {
+                        Array.Clear(readBuf, bodyStart, bodySize);
                     }
                 }
             }
@@ -514,17 +829,48 @@ internal sealed class VsrConnection : IDisposable
         {
             Fail(error);
         }
+        finally
+        {
+            frameCts.Dispose();
+            if (readBuf is not null)
+            {
+                ArrayPool<byte>.Shared.Return(readBuf);
+            }
+        }
     }
 
-    private async Task ReadFirstReplyByteAsync(byte[] header)
+    private async Task<int> ReadFirstChunkAsync(byte[] readBuf, int count)
     {
-        var read = _stream.ReadExactlyAsync(header.AsMemory(0, 1), _lifetime.Token).AsTask();
+        var readValueTask = _stream.ReadAsync(readBuf.AsMemory(0, count), _lifetime.Token);
+        if (readValueTask.IsCompletedSuccessfully)
+        {
+            var n = readValueTask.Result;
+            if (n == 0)
+            {
+                throw new EndOfStreamException("Connection closed while reading consensus reply.");
+            }
+            return n;
+        }
+
+        var read = readValueTask.AsTask();
         while (true)
         {
+            long waitMs;
+            lock (_gate)
+            {
+                var now = Environment.TickCount64;
+                waitMs = _replySilenceDeadline > 0
+                    ? Math.Clamp(_replySilenceDeadline - now, 1, _requestTimeoutMs)
+                    : _requestTimeoutMs;
+            }
             try
             {
-                await read.WaitAsync(TimeSpan.FromMilliseconds(_requestTimeoutMs), _lifetime.Token);
-                return;
+                var n = await read.WaitAsync(TimeSpan.FromMilliseconds(waitMs), _lifetime.Token);
+                if (n == 0)
+                {
+                    throw new EndOfStreamException("Connection closed while reading consensus reply.");
+                }
+                return n;
             }
             catch (TimeoutException)
             {
@@ -596,6 +942,36 @@ internal sealed class VsrConnection : IDisposable
     }
 }
 
+internal sealed class ClusterOperationReply(IMemoryOwner<byte> reply, uint protocol) : IMemoryOwner<byte>
+{
+    public Memory<byte> Memory => reply.Memory;
+
+    internal uint Protocol => protocol;
+
+    public void Dispose() => reply.Dispose();
+}
+
+internal sealed class RegisterReply(IMemoryOwner<byte> reply, UInt128 cluster) : IMemoryOwner<byte>
+{
+    public Memory<byte> Memory => reply.Memory;
+
+    internal UInt128 Cluster => cluster;
+
+    public void Dispose() => reply.Dispose();
+}
+
+internal sealed class ClusterMetadataReply(IMemoryOwner<byte> reply, ulong commit, UInt128 cluster = default)
+    : IMemoryOwner<byte>
+{
+    public Memory<byte> Memory => reply.Memory;
+
+    internal ulong Commit => commit;
+
+    internal UInt128 Cluster => cluster;
+
+    public void Dispose() => reply.Dispose();
+}
+
 /// <summary>A correlated attempt outcome. Committed is independent of a successful weak acknowledgement.</summary>
 internal readonly record struct VsrAttempt(
     bool Encoded,
@@ -642,7 +1018,11 @@ internal sealed class PooledMemoryOwner(byte[] buffer, int start, int length, bo
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            ArrayPool<byte>.Shared.Return(buffer, clearOnReturn);
+            if (clearOnReturn)
+            {
+                Array.Clear(buffer, start, length);
+            }
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 }

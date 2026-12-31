@@ -45,7 +45,7 @@ use message_bus::SendError;
 use message_bus::lifecycle::ShutdownToken;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
-use partitions::{BatchRetirement, RetirementDebtStatus};
+use partitions::{BatchRetirement, RetirementDebtStatus, RetirementSlice};
 use server_common::Message;
 use server_common::sharding::{CONSUMER_SESSION_REPORT_TIMEOUT, IggyNamespace};
 use shard::Receiver;
@@ -282,7 +282,8 @@ fn absorb_retirement_debts(
 
 /// `Some(Paid)` once a committed payment covers `debt_op`, `Some(Gone)` when
 /// the incarnation no longer exists, `None` while it is still owed. Only the
-/// node whose replica is a normal primary with an idle pipeline pays.
+/// node whose replica is a normal primary pays, once its pipeline holds every
+/// op above its commit point.
 async fn pay_retirement_debt<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
@@ -306,13 +307,13 @@ where
         )
     };
     let metadata = shard.plane.metadata();
-    let sessions = match read().await {
+    let slice = match read().await {
         Some(shard::PartitionReadReply::RetirementDebt(RetirementDebtStatus::Paid)) => {
             return Some(DebtSettlement::Paid);
         }
         Some(shard::PartitionReadReply::RetirementDebt(RetirementDebtStatus::Unpaid(Some(
-            sessions,
-        )))) => sessions,
+            slice,
+        )))) => slice,
         Some(shard::PartitionReadReply::NotFound) => {
             return metadata
                 .mux_stm
@@ -328,23 +329,12 @@ where
     if applied < debt_op {
         return None;
     }
-    // A session absent from the table at `applied` but registered at or
-    // below it was finalized; newer ones are left alone.
-    let mut finalized: Vec<SessionIdentity> = {
+    let finalized = {
         let table = metadata.client_table.borrow();
-        sessions
-            .into_iter()
-            .filter(|&(client_id, session)| {
-                session <= applied && table.session_epoch(client_id) != Some(session)
-            })
-            .map(|(client_id, session)| SessionIdentity {
-                client_id,
-                session,
-                metadata_watermark: debt_op.max(session),
-            })
-            .collect()
+        retired_identities(slice, debt_op, applied, |client_id| {
+            table.session_epoch(client_id)
+        })?
     };
-    finalized.sort_unstable_by_key(|identity| identity.client_id);
     let batch_limit = MAX_SESSIONS_PER_RETIREMENT.min(
         shard
             .bus_max_message_size()
@@ -377,16 +367,47 @@ where
             return None;
         }
     }
-    let paid = matches!(
+    matches!(
         read().await,
         Some(shard::PartitionReadReply::RetirementDebt(
             RetirementDebtStatus::Paid
         ))
-    );
-    if paid {
-        shard.metrics().record_retirement_debt_paid();
+    )
+    .then_some(DebtSettlement::Paid)
+}
+
+/// The identities a payment of `debt_op` retires: the sessions of `slice`
+/// finalized at `applied`, by client. A session absent from the table at
+/// `applied` but registered at or below it was finalized; newer ones are left
+/// alone. `None` while a finalized session still has a request in the
+/// pipeline: that request commits ahead of the payment and writes a receipt
+/// the payment must forget. The gate admits no new request of the session, so
+/// a later sweep finds it committed.
+fn retired_identities(
+    slice: RetirementSlice,
+    debt_op: u64,
+    applied: u64,
+    session_epoch: impl Fn(u128) -> Option<u64>,
+) -> Option<Vec<SessionIdentity>> {
+    let finalized = |&(client_id, session): &(u128, u64)| {
+        let current = session_epoch(client_id);
+        session <= applied && current != Some(session)
+    };
+    if slice.pending.iter().any(finalized) {
+        return None;
     }
-    paid.then_some(DebtSettlement::Paid)
+    let mut identities: Vec<SessionIdentity> = slice
+        .sessions
+        .into_iter()
+        .filter(finalized)
+        .map(|(client_id, session)| SessionIdentity {
+            client_id,
+            session,
+            metadata_watermark: debt_op.max(session),
+        })
+        .collect();
+    identities.sort_unstable_by_key(|identity| identity.client_id);
+    Some(identities)
 }
 
 fn reply_committed(reply: &Message<GenericHeader>) -> bool {

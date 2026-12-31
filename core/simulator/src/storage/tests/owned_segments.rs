@@ -55,7 +55,7 @@ async fn segment_roll_during_wal_open(operation: StorageOperation) {
     let second = owned_prepare(2, first.header().checksum, 1);
     let public = Path::new(DIRECTORY).join(format!("{:020}.log", 1));
     let retained = Path::new(WAL).join("segment-1-1.log");
-    storage.state.borrow_mut().paused = Some(operation);
+    storage.pause_next(operation, StoragePhase::BeforeEffect);
     let mut append = Box::pin(journal.append(second.clone().into_frozen()));
     assert!(poll!(&mut append).is_pending());
     storage.resume();
@@ -363,7 +363,7 @@ fn owned_segment_fault_sweep_preserves_acknowledged_bodies_and_checkpoint_bounds
                         for crash in [Crash::Process, Crash::PowerLoss] {
                             for writeback in [false, true] {
                                 let (storage, mut journal) = owned_segment_baseline(buffered).await;
-                                storage.fail_at(cut, mode);
+                                storage.fail_at(cut, mode.clone());
                                 let completed =
                                     mutate_owned_segments(&storage, &mut journal, mutation)
                                         .await
@@ -446,7 +446,7 @@ fn given_a_kept_tail_when_the_recovering_open_crashes_at_any_io_boundary_should_
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     for writeback in [false, true] {
                         let storage = buffered_tail_after_process_crash().await;
-                        storage.fail_at(cut, mode);
+                        storage.fail_at(cut, mode.clone());
                         let completed = PartitionPrepareJournal::open_with_storage(
                             Path::new(WAL),
                             42,
@@ -527,7 +527,7 @@ fn given_a_crash_anywhere_across_an_age_roll_when_replaying_should_roll_at_the_s
                 for crash in [Crash::Process, Crash::PowerLoss] {
                     for writeback in [false, true] {
                         let (storage, mut journal) = aged_baseline(&prepares).await;
-                        storage.fail_at(cut, mode);
+                        storage.fail_at(cut, mode.clone());
                         let _ = append_aged_from(&mut journal, &prepares, 2).await;
                         drop(journal);
                         if writeback {

@@ -221,6 +221,7 @@ internal static partial class BinaryMapper
             2 => ClientTransport.Quic,
             3 => ClientTransport.Http,
             4 => ClientTransport.WebSocket,
+            5 => ClientTransport.Ipc,
             _ => ClientTransport.Unknown
         };
         position += 9;
@@ -527,6 +528,178 @@ internal static partial class BinaryMapper
         }
 
         return total;
+    }
+
+    private static readonly SendMessagesResponse EmptySendMessagesResponse = new() { Confirmations = [] };
+
+    /// <summary>
+    ///     Decodes batch records directly into materialized <see cref="MessageResponse" /> instances without
+    ///     intermediate rented wrapper allocations.
+    /// </summary>
+    internal static PolledMessages MapMaterializedRecords(ReadOnlySpan<byte> span, uint partitionId,
+        ulong currentOffset, uint messagesCount, PartitionContext context, IMessageEncryptor? encryptor)
+    {
+        var length = span.Length;
+        var position = 0;
+        if (length == 0)
+        {
+            if (messagesCount != 0)
+            {
+                throw new MalformedResponseException("Poll count does not match its messages.", span);
+            }
+
+            return new PolledMessages
+            {
+                PartitionId = partitionId,
+                Context = context,
+                CurrentOffset = currentOffset,
+                Messages = []
+            };
+        }
+
+        var maxMessages = length / BatchWireFormat.FRAME_HEADER_SIZE;
+        var capacity = (int)Math.Min(messagesCount, (uint)maxMessages);
+        List<MessageResponse> messages = new(capacity);
+        byte[]? decryptScratch = null;
+        try
+        {
+            while (position < length)
+            {
+                var batchEnd = ReadBatchExtent(span, length, position, out var baseOffset, out var baseTimestamp,
+                    out var batchOriginTimestamp);
+                var timestamp = DateTimeOffsetUtils.FromUnixTimeMicroSeconds(baseTimestamp);
+                var cursor = position + BatchWireFormat.BATCH_HEADER_SIZE;
+                while (cursor < batchEnd)
+                {
+                    ReadFrameLengths(span, cursor, batchEnd, out var headersLength, out var payloadLength);
+
+                    var checksum = BinaryPrimitives.ReadUInt64LittleEndian(span.Slice(cursor, 8));
+                    var id = BinaryPrimitives.ReadUInt128LittleEndian(span.Slice(cursor + 8, 16));
+                    var offsetDelta = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(cursor + 24, 4));
+                    var timestampDelta = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(cursor + 28, 4));
+                    var offset = baseOffset + offsetDelta;
+
+                    var payloadRangeStart = cursor + BatchWireFormat.FRAME_HEADER_SIZE;
+                    var headersRangeStart = payloadRangeStart + payloadLength;
+
+                    byte[] payloadBytes;
+                    byte[]? rawHeadersBytes = null;
+                    var storedPayloadLength = payloadLength;
+                    var storedHeadersLength = headersLength;
+
+                    if (encryptor is null)
+                    {
+                        if (payloadLength == 0)
+                        {
+                            payloadBytes = [];
+                        }
+                        else
+                        {
+                            payloadBytes = GC.AllocateUninitializedArray<byte>(payloadLength);
+                            span.Slice(payloadRangeStart, payloadLength).CopyTo(payloadBytes);
+                        }
+                        if (headersLength > 0)
+                        {
+                            rawHeadersBytes = GC.AllocateUninitializedArray<byte>(headersLength);
+                            span.Slice(headersRangeStart, headersLength).CopyTo(rawHeadersBytes);
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var maxPayload = encryptor.GetMaxDecryptedLength(payloadLength);
+                            var maxHeaders = headersLength > 0 ? encryptor.GetMaxDecryptedLength(headersLength) : 0;
+                            var needed = Math.Max(maxPayload, maxHeaders);
+                            if (needed > 0 && (decryptScratch is null || decryptScratch.Length < needed))
+                            {
+                                if (decryptScratch is not null)
+                                {
+                                    ArrayPool<byte>.Shared.Return(decryptScratch, true);
+                                }
+                                decryptScratch = ArrayPool<byte>.Shared.Rent(needed);
+                            }
+
+                            var writtenPayload = encryptor.Decrypt(span.Slice(payloadRangeStart, payloadLength),
+                                decryptScratch.AsSpan(0, maxPayload));
+                            if (writtenPayload == 0)
+                            {
+                                payloadBytes = [];
+                            }
+                            else
+                            {
+                                payloadBytes = GC.AllocateUninitializedArray<byte>(writtenPayload);
+                                decryptScratch.AsSpan(0, writtenPayload).CopyTo(payloadBytes);
+                            }
+                            storedPayloadLength = writtenPayload;
+
+                            if (headersLength > 0)
+                            {
+                                var writtenHeaders = encryptor.Decrypt(span.Slice(headersRangeStart, headersLength),
+                                    decryptScratch.AsSpan(0, maxHeaders));
+                                if (writtenHeaders == 0)
+                                {
+                                    rawHeadersBytes = null;
+                                }
+                                else
+                                {
+                                    rawHeadersBytes = GC.AllocateUninitializedArray<byte>(writtenHeaders);
+                                    decryptScratch.AsSpan(0, writtenHeaders).CopyTo(rawHeadersBytes);
+                                }
+                                storedHeadersLength = writtenHeaders;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            throw new MessageDecryptionException(offset, partitionId, ex,
+                                span.Slice(cursor, BatchWireFormat.FRAME_HEADER_SIZE + payloadLength + headersLength)
+                                    .ToArray());
+                        }
+                    }
+
+                    messages.Add(new MessageResponse
+                    {
+                        Header = new MessageHeader
+                        {
+                            Checksum = checksum,
+                            Id = id,
+                            Offset = offset,
+                            OriginTimestamp = batchOriginTimestamp + timestampDelta,
+                            PayloadLength = storedPayloadLength,
+                            Timestamp = timestamp,
+                            UserHeadersLength = storedHeadersLength,
+                            Reserved = 0
+                        },
+                        RawUserHeaders = rawHeadersBytes,
+                        Payload = payloadBytes
+                    });
+
+                    cursor = headersRangeStart + headersLength;
+                }
+
+                position = batchEnd;
+            }
+        }
+        finally
+        {
+            if (decryptScratch is not null)
+            {
+                ArrayPool<byte>.Shared.Return(decryptScratch, true);
+            }
+        }
+
+        if (messages.Count != messagesCount)
+        {
+            throw new MalformedResponseException("Poll count does not match its messages.", span);
+        }
+
+        return new PolledMessages
+        {
+            PartitionId = partitionId,
+            Context = context,
+            CurrentOffset = currentOffset,
+            Messages = messages
+        };
     }
 
     internal static PolledMessages MaterializeMessages(PolledMessagesRental rental)
@@ -939,6 +1112,11 @@ internal static partial class BinaryMapper
         {
             throw new InvalidResponseException(
                 $"Send messages reply length {payload.Length} does not match {count} confirmations.");
+        }
+
+        if (count == 0)
+        {
+            return EmptySendMessagesResponse;
         }
 
         var confirmations = new SendMessagesConfirmation[count];
@@ -1498,14 +1676,27 @@ internal static partial class BinaryMapper
         }
 
         var sections = new (uint PartitionId, uint Status, int RecordsAt, int RecordsLength)[count];
-        var seen = new HashSet<uint>();
+        HashSet<uint>? seen = count > 8 ? new HashSet<uint>((int)count) : null;
         for (var index = 0; index < sections.Length; index++)
         {
             var header = span[(FetchedMessages.SECTIONS_COUNT_SIZE + index * FetchedMessages.SECTION_HEADER_SIZE)..];
             var partitionId = BinaryPrimitives.ReadUInt32LittleEndian(header);
-            if (!seen.Add(partitionId))
+            if (seen is not null)
             {
-                throw new MalformedResponseException($"Fetch reply repeats partition {partitionId}.");
+                if (!seen.Add(partitionId))
+                {
+                    throw new MalformedResponseException($"Fetch reply repeats partition {partitionId}.");
+                }
+            }
+            else
+            {
+                for (var prev = 0; prev < index; prev++)
+                {
+                    if (sections[prev].PartitionId == partitionId)
+                    {
+                        throw new MalformedResponseException($"Fetch reply repeats partition {partitionId}.");
+                    }
+                }
             }
             var status = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]);
             var recordsLength = BinaryPrimitives.ReadUInt32LittleEndian(header[52..]);
@@ -1531,17 +1722,57 @@ internal static partial class BinaryMapper
         return sections;
     }
 
-    internal static PartitionRoute MapPartitionRoute(ReadOnlySpan<byte> payload)
+    internal static PartitionRoute MapPartitionRoute(ReadOnlySpan<byte> payload, bool byEpoch = false)
     {
-        if (payload.Length != PartitionRoute.ENCODED_SIZE)
+        var length = byEpoch ? PartitionRoute.EPOCH_ENCODED_SIZE : PartitionRoute.ENCODED_SIZE;
+        if (payload.Length != length)
         {
-            throw new MalformedResponseException($"Partition route requires exactly {PartitionRoute.ENCODED_SIZE} bytes.");
+            throw new MalformedResponseException($"Partition route requires exactly {length} bytes.");
         }
 
+        var tail = payload[^17..];
         return new PartitionRoute(BinaryPrimitives.ReadUInt64LittleEndian(payload),
-            BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]),
-            BinaryPrimitives.ReadUInt32LittleEndian(payload[16..]),
-            BinaryPrimitives.ReadUInt32LittleEndian(payload[20..]), payload[24]);
+            BinaryPrimitives.ReadUInt64LittleEndian(tail),
+            BinaryPrimitives.ReadUInt32LittleEndian(tail[8..]),
+            BinaryPrimitives.ReadUInt32LittleEndian(tail[12..]), tail[16],
+            byEpoch ? BinaryPrimitives.ReadUInt64LittleEndian(payload[8..]) : 0);
+    }
+
+    /// <summary>A GetNodeRacks reply: [count u8], then count of [node_id u8][rack_len u8][rack], node ids ascending.</summary>
+    internal static Dictionary<byte, string> MapNodeRacks(ReadOnlySpan<byte> payload)
+    {
+        if (payload.IsEmpty)
+        {
+            throw new MalformedResponseException("Node racks reply is missing its count.");
+        }
+
+        var nodes = new Dictionary<byte, string>(payload[0]);
+        var position = 1;
+        var previous = -1;
+        for (var index = 0; index < payload[0]; index++)
+        {
+            if (position + 2 > payload.Length)
+            {
+                throw new MalformedResponseException("Node racks reply is truncated.");
+            }
+            var node = payload[position];
+            var length = payload[position + 1];
+            position += 2;
+            if (position + length > payload.Length || node <= previous)
+            {
+                throw new MalformedResponseException("Node racks reply is truncated or out of order.");
+            }
+            nodes[node] = Encoding.UTF8.GetString(payload.Slice(position, length));
+            previous = node;
+            position += length;
+        }
+
+        if (position != payload.Length)
+        {
+            throw new MalformedResponseException("Node racks reply holds bytes after its last node.");
+        }
+
+        return nodes;
     }
 
     internal static ClusterNode MapClusterNode(ReadOnlySpan<byte> payload, ref int position)

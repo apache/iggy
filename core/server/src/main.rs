@@ -28,6 +28,8 @@ use server::boot::{
     apply_default_root_credentials, bootstrap, load_boot_config, prepare_runtime_dirs,
     raise_open_file_limit, storage_preflight,
 };
+use server::build_identity::BuildIdentity;
+use server::init_attestation_key;
 use server::join::{JoinRecord, join_cluster};
 use server::server_error::ServerError;
 use server_common::fatal::{FatalReason, descriptors_exhausted, fatal_with_log_flush};
@@ -66,20 +68,7 @@ fn run() -> Result<(), Box<ServerError>> {
     // visible. `create_shard_executor` also reads its capacity knob from the
     // environment, which is why the `.env` load has to precede it.
     let args = Args::parse();
-    if args.list_config_env_vars {
-        print_config_env_vars().map_err(ServerError::ListConfigEnvVars)?;
-        return Ok(());
-    }
-    if args.storage_preflight {
-        load_environment();
-        let runtime = server_common::create_shard_executor().map_err(|error| {
-            ServerError::ShardRuntimeCreateFailed {
-                shard_id: 0,
-                source: server_common::diagnostics::enrich_runtime_create_error(error),
-            }
-        })?;
-        let result = runtime.block_on(storage_preflight(args.replica_id))?;
-        println!("{result}");
+    if run_report(&args)? {
         return Ok(());
     }
     banner::print(server::VERSION);
@@ -129,10 +118,15 @@ fn run() -> Result<(), Box<ServerError>> {
     // per-shard runtimes - each shard thread builds its OWN
     // `compio::runtime::Runtime` via `create_shard_executor`, pinned to
     // its CPU.
+    let mut resolver = None;
     let bootstrap_result: Result<(ServerConfig, Option<JoinRecord>), ServerError> =
         bootstrap_runtime.block_on(async {
             let mut config = load_boot_config(args.replica_id, args.fresh).await?;
             prepare_runtime_dirs(&config, &mut logging, args.fresh).await?;
+            if config.cluster.enabled {
+                resolver =
+                    Some(message_bus::resolver::start().map_err(ServerError::ReplicaResolver)?);
+            }
             let admission = join_cluster(&config, args.replica_id).await?;
             if let Some(record) = &admission {
                 record.restore_formation(&mut config)?;
@@ -144,6 +138,7 @@ fn run() -> Result<(), Box<ServerError>> {
         });
     let (config, admission) = bootstrap_result?;
     drop(bootstrap_runtime);
+    init_attestation_key(&config.cluster.migration).map_err(ServerError::from)?;
 
     let shards = bootstrap(
         config,
@@ -162,6 +157,7 @@ fn run() -> Result<(), Box<ServerError>> {
 
     info!("server running; waiting on shard threads");
     let joined = shards.join_all();
+    drop(resolver);
     #[cfg(feature = "systemd")]
     if let Err(error) = &joined {
         server::boot::systemd::notify_shutdown_failure(error);
@@ -183,6 +179,23 @@ fn run() -> Result<(), Box<ServerError>> {
     Ok(())
 }
 
+/// Prints what a reporting flag asks for and returns whether the process should exit.
+fn run_report(args: &Args) -> Result<bool, Box<ServerError>> {
+    if args.list_config_env_vars {
+        print_config_env_vars().map_err(ServerError::ListConfigEnvVars)?;
+        return Ok(true);
+    }
+    if args.build_identity {
+        println!("{}", BuildIdentity::current());
+        return Ok(true);
+    }
+    if args.storage_preflight {
+        run_preflight(args.replica_id)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn load_environment() {
     // The .env file is optional.
     if let Ok(env_path) = std::env::var("IGGY_ENV_PATH") {
@@ -201,4 +214,25 @@ fn print_config_env_vars() -> std::io::Result<()> {
             .chain(configs::server::server_runtime_env_vars()),
         &mut stdout,
     )
+}
+
+fn run_preflight(replica_id: Option<u8>) -> Result<(), Box<ServerError>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .init();
+    load_environment();
+    let runtime = server_common::create_shard_executor().map_err(|error| {
+        ServerError::ShardRuntimeCreateFailed {
+            shard_id: 0,
+            source: server_common::diagnostics::enrich_runtime_create_error(error),
+        }
+    })?;
+    eprintln!(
+        "Storage preflight is read-only. Recovery messages describe what boot would do to these files."
+    );
+    let result = runtime.block_on(storage_preflight(replica_id))?;
+    println!("{result}");
+    Ok(())
 }

@@ -1,0 +1,92 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Installed as .github/workflows/publish.yml in apache/iggy-swift-sdk.
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full apache/iggy commit SHA approved by the PMC"
+        required: true
+        type: string
+      version:
+        description: "Approved stable Swift SDK version (X.Y.Z)"
+        required: true
+        type: string
+      dry_run:
+        description: "Validate and build without creating a SwiftPM tag"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'apache/iggy-swift-sdk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: apache/iggy
+          ref: master
+          fetch-depth: 0
+          sparse-checkout: foreign/swift
+          persist-credentials: false
+
+      - name: Check approved source
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [[ $(git cat-file -t "$COMMIT") != commit ]] ||
+             ! git merge-base --is-ancestor "$COMMIT" origin/master; then
+            echo "::error::Provide a full commit SHA from apache/iggy master"
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Provide a stable X.Y.Z version"
+            exit 1
+          fi
+          git checkout --detach "$COMMIT"
+          cd foreign/swift
+          for file in Package.swift Package.resolved LICENSE NOTICE; do
+            test -s "$file" || { echo "::error::Missing $file"; exit 1; }
+          done
+          declared=$(sed -n 's/.*sdkVersion = "\(.*\)"/\1/p' Sources/Iggy/Iggy.swift)
+          if [[ "$declared" != "$VERSION" ]]; then
+            echo "::error::$COMMIT declares $declared, expected $VERSION"
+            exit 1
+          fi
+
+      - name: Build Swift package
+        run: swift build --package-path foreign/swift --force-resolved-versions -c release --target Iggy
+
+  publish:
+    needs: verify
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/mirror.yml
+    with:
+      commit: ${{ inputs.commit }}
+      version: ${{ inputs.version }}

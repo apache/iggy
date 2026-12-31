@@ -40,7 +40,7 @@ Bind mounts from compose files or testcontainers resolve to /workspaces/iggy/...
 which the host daemon cannot reach.
 
 ${BOLD}Affected tests:${NC}
-  - BDD tests:          ./scripts/run-bdd-tests.sh
+  - Tests that bind-mount a file of the workspace into a container
 
 ${BOLD}Workarounds:${NC}
   - Run affected tests on the host directly, outside the devcontainer

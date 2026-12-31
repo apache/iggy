@@ -30,6 +30,8 @@ use futures::channel::oneshot;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, GenericHeader,
 };
+#[cfg(test)]
+use iggy_common::StorageIncarnation;
 use message_bus::client_listener::RequestHandler;
 use message_bus::fd_transfer::DupedFd;
 use message_bus::installer::conn_info::ClientConnMeta;
@@ -161,6 +163,12 @@ pub struct SimOutbox {
     retired_nodes: Cell<u32>,
     /// Replicas whose process is down, so no link to them is up.
     down_replicas: Cell<u32>,
+    /// The local disk bound by the activated cluster, independent of transport identity.
+    #[cfg(test)]
+    pub(crate) activation_disk: Cell<Option<StorageIncarnation>>,
+    /// Each peer's current connection generation in an authenticated cluster.
+    #[cfg(test)]
+    link_epochs: RefCell<Option<[u32; 32]>>,
     #[cfg(test)]
     next_replica_send: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -203,6 +211,10 @@ impl SimOutbox {
             retired_nodes: Cell::new(0),
             down_replicas: Cell::new(0),
             #[cfg(test)]
+            activation_disk: Cell::new(Some(crate::disk_incarnation(self_id))),
+            #[cfg(test)]
+            link_epochs: RefCell::new(None),
+            #[cfg(test)]
             next_replica_send: RefCell::new(None),
         }
     }
@@ -220,10 +232,28 @@ impl SimOutbox {
         self.retired_nodes.set(nodes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn authenticate_links(&self) {
+        *self.link_epochs.borrow_mut() = Some([1; 32]);
+    }
+
     /// Mark `replica`'s process down or back up.
     pub fn set_replica_down(&self, replica: u8, down: bool) {
         let bit = 1u32 << replica;
         let replicas = self.down_replicas.get();
+        #[cfg(test)]
+        if down
+            && replicas & bit == 0
+            && let Some(epochs) = self.link_epochs.borrow_mut().as_mut()
+        {
+            if self.self_id == replica {
+                for epoch in epochs {
+                    *epoch += 1;
+                }
+            } else {
+                epochs[usize::from(replica)] += 1;
+            }
+        }
         self.down_replicas.set(if down {
             replicas | bit
         } else {
@@ -394,6 +424,26 @@ impl Deref for SharedSimOutbox {
 }
 
 impl MessageBus for SharedSimOutbox {
+    #[cfg(test)]
+    fn release_activation_disk(&self) -> Option<StorageIncarnation> {
+        self.0.activation_disk.get()
+    }
+
+    #[cfg(test)]
+    fn authenticated_metadata_link(&self, replica: u8) -> Option<ReplicaLinkId> {
+        let epoch = *self
+            .0
+            .link_epochs
+            .borrow()
+            .as_ref()?
+            .get(usize::from(replica))?;
+        self.replica_is_up(replica).then_some(ReplicaLinkId {
+            replica,
+            link: 0,
+            epoch,
+        })
+    }
+
     fn track_background(&self, handle: message_bus::JoinHandle<()>) {
         self.0.track_background(handle);
     }
@@ -566,7 +616,7 @@ mod tests {
     use super::*;
     use futures::FutureExt;
     use message_bus::installer::conn_info::ClientTransportKind;
-    use partitions::PreparedPrimaryTransfer;
+    use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
     use std::cell::Cell;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -597,6 +647,7 @@ mod tests {
             expected_view: 0,
             target: 1,
             expires_at: start + timeout,
+            origin: PrimaryTransferOrigin::Coordinator,
         };
         assert!(grant.is_active_at(MessageBus::monotonic_now(&bus)));
         assert_eq!(MessageBus::monotonic_now(&bus), start);

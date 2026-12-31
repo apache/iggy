@@ -136,21 +136,8 @@ impl ConsensusSession {
         0
     }
 
-    pub(crate) fn register_request_identifier(&mut self) -> Result<u128, IggyError> {
-        if let Some(identifier) = self.register_request_identifier {
-            return Ok(identifier);
-        }
-        let random = ring::rand::SystemRandom::new();
-        loop {
-            let mut bytes = [0u8; 16];
-            ring::rand::SecureRandom::fill(&random, &mut bytes)
-                .map_err(|_| IggyError::InvalidConfiguration)?;
-            let identifier = u128::from_le_bytes(bytes);
-            if identifier != 0 {
-                self.register_request_identifier = Some(identifier);
-                return Ok(identifier);
-            }
-        }
+    pub(crate) fn register_request_identifier(&mut self, identifier: u128) -> u128 {
+        *self.register_request_identifier.get_or_insert(identifier)
     }
 
     /// Get the next application request ID and advance the counter.

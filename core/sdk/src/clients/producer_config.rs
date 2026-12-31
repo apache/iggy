@@ -64,15 +64,21 @@ pub enum BackpressureMode {
 /// | [`linger_time`](Self::linger_time) | 1 ms | how long a worker holds a non-empty buffer before flushing it |
 /// | [`max_buffer_size`](Self::max_buffer_size) | 32 MiB | bytes the whole producer may hold |
 /// | [`failure_mode`](Self::failure_mode) | [`BackpressureMode::Block`] | what a send does when that budget is full |
-/// | [`max_in_flight`](Self::max_in_flight) | 1 | requests being written at once |
+/// | [`max_in_flight`](Self::max_in_flight) | 0, no bound | requests being written at once |
 /// | [`error_callback`](Self::error_callback) | [`LogErrorCallback`] | what happens to a failed write |
 ///
-/// The default [`OrderedSharding`] strategy preserves dispatch order for each stream/topic pair by
-/// routing that pair to one worker. That worker awaits each request, including its retries, before
-/// starting the next. [`BalancedSharding`] can route consecutive batches for one destination to
-/// different workers and therefore gives up that ordering. [`max_in_flight`](Self::max_in_flight)
-/// only controls how many workers may write concurrently. It does not make a single worker process
-/// more than one request at a time.
+/// The default [`OrderedSharding`] strategy routes every batch of one stream/topic pair to one
+/// worker. That worker writes the batches of one partition one at a time, in dispatch order, each
+/// with its retries, and the batches of different partitions independently, so a partition that
+/// answers late holds up only its own batches. A batch without a partition goes to the next
+/// partition that has no write in flight. [`BalancedSharding`] can route consecutive batches for
+/// one destination to different workers and therefore gives up that ordering.
+/// [`max_in_flight`](Self::max_in_flight) bounds the requests in flight across all workers.
+///
+/// A worker writes a batch alone when it cannot tell the partition before the write: it waits for
+/// the writes in flight and starts no other until that one returns. Over HTTP this holds for
+/// balanced and keyed partitioning, and on any transport for a custom partitioner combined with
+/// an encryptor, because the partitioner sees the encrypted messages.
 ///
 /// # Zero values
 ///
@@ -94,7 +100,7 @@ pub enum BackpressureMode {
 /// let ordered = BackgroundConfig::builder().build();
 ///
 /// // Throughput: four workers share one topic, flushing at 4 MiB, with a 256 MiB byte budget.
-/// // Up to 4 requests can be in flight at the same time, one per worker.
+/// // Up to 4 requests can be in flight at the same time.
 /// let fast = BackgroundConfig::builder()
 ///     .num_shards(4)
 ///     .sharding(Box::new(BalancedSharding::default()))
@@ -198,15 +204,17 @@ pub struct BackgroundConfig {
     /// bounds write concurrency across the producer rather than per worker, and it does not bound
     /// queued bytes.
     ///
-    /// Each worker still sends sequentially regardless of this value. Raising it only lets different
-    /// workers write concurrently. Per-destination order is therefore governed by
-    /// [`sharding`](Self::sharding): [`OrderedSharding`] keeps one destination on one sequential
-    /// worker, while strategies that spread a destination across workers may reorder it.
-    /// A nonzero value greater than `Semaphore::MAX_PERMITS` makes
-    /// [`ProducerDispatcher::new`] panic.
+    /// A worker writes one request at a time per partition whatever this value, so per-partition
+    /// order is governed by [`sharding`](Self::sharding): [`OrderedSharding`] keeps one destination
+    /// on one worker, while strategies that spread a destination across workers may reorder it.
+    ///
+    /// The default `0` sets no bound beyond that, so a partition that answers late holds one permit
+    /// and the other partitions keep writing. `1` writes one request at a time for the whole
+    /// producer, and then a partition that answers late holds up every other. A nonzero value
+    /// greater than `Semaphore::MAX_PERMITS` makes [`ProducerDispatcher::new`] panic.
     ///
     /// [`ProducerDispatcher::new`]: crate::clients::producer_dispatcher::ProducerDispatcher::new
-    #[builder(default = 1)]
+    #[builder(default = 0)]
     pub max_in_flight: usize,
 }
 

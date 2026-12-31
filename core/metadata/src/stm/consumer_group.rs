@@ -582,10 +582,7 @@ impl StateHandler for CreateConsumerGroupRequest {
     type State = StreamsInner;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "the partition count stays below `MAX_PARTITIONS` and the group count below \
-                  `CONSUMER_GROUP_OWNERS_MAX`, and a group id passes `u32::MAX` only after about \
-                  4 billion creates on one topic, which `Topic::next_consumer_group_id` calls \
-                  unreachable in practice"
+        reason = "the partition and group counts are bounded by MAX_PARTITIONS and CONSUMER_GROUP_OWNERS_MAX"
     )]
     fn apply(
         &self,
@@ -621,6 +618,9 @@ impl StateHandler for CreateConsumerGroupRequest {
         if committed_topic.consumer_group_index.contains_key(&name) {
             return ApplyReply::err(CreateConsumerGroupResult::NameAlreadyExists);
         }
+        let Ok(group_id) = u32::try_from(committed_topic.next_consumer_group_id) else {
+            return ApplyReply::err(CreateConsumerGroupResult::TooManyConsumerGroups);
+        };
         if !admits_consumer_group(committed_topic.consumer_groups.len()) {
             return ApplyReply::err(CreateConsumerGroupResult::TooManyConsumerGroups);
         }
@@ -648,7 +648,7 @@ impl StateHandler for CreateConsumerGroupRequest {
                 AppliedChange::new(
                     &WireMetadataChange::ConsumerGroupCreated(WireConsumerGroupCreatedBody {
                         topic,
-                        group_id: id as u32,
+                        group_id,
                         name: self.name.clone(),
                         consumer_groups_count,
                     }),
@@ -663,7 +663,7 @@ impl StateHandler for CreateConsumerGroupRequest {
             ..ApplyReply::ok(
                 ConsumerGroupDetailsResponse {
                     group: ConsumerGroupResponse {
-                        id: id as u32,
+                        id: group_id,
                         partitions_count,
                         members_count: 0,
                         name: self.name.clone(),

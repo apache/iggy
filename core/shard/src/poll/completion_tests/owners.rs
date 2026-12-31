@@ -313,7 +313,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
                 Change::Delete | Change::RevokePermissions | Change::Rotation
             ) || (matches!(change, Change::Logout) && !unbound)
                 || (matches!(change, Change::Leave) && group.is_some());
-            completion.complete(result);
+            completion.complete(result).await;
             assert!(futures::poll!(pump.as_mut()).is_pending());
             let reply = replies
                 .try_recv()
@@ -722,6 +722,95 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
     }
 }
 
+/// The owner allows a poll, and its partition can start to replace its history
+/// while the poll reads outside the pump.
+#[compio::test]
+async fn given_a_detached_poll_when_its_history_changes_before_completion_should_refuse_it() {
+    const CREATED_REVISION: u64 = 1;
+    for history_changes in [false, true] {
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (partition, config) = partition_with_messages(&bus, namespace, &["message"]).await;
+        let mut topic = Topic::default();
+        topic.partitions.push(Partition::new(
+            0,
+            namespace.inner(),
+            IggyTimestamp::default(),
+            CREATED_REVISION,
+            0,
+        ));
+        let mut stream = Stream::default();
+        stream.topics.insert(topic);
+        let mut inner = StreamsInner::default();
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
+        let users = Users::default();
+        users.ensure_root_user("iggy", "password-hash");
+        let metadata = PollTestMetadata::new((users, (inner.into(), ())));
+        let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
+        owner.shards_table.insert(
+            namespace,
+            PartitionLocation::new(ShardId::new(0), CREATED_REVISION),
+        );
+        let partitions = owner.plane.partitions();
+        partitions.insert(namespace, partition);
+        let attachment = super::super::PollAttachment::Unbound {
+            user_id: DEFAULT_ROOT_USER_ID,
+            credential: CredentialProof::account(
+                ROOT_USER_CREATED_AT_MICROS,
+                ROOT_USER_ACCESS_REVISION,
+            ),
+            metadata: owner
+                .plane
+                .metadata()
+                .mux_stm
+                .streams()
+                .poll_metadata(namespace, None, BOUND_CLIENT)
+                .expect("metadata names the partition"),
+        };
+        let (reply, replies) = channel(1);
+        let result = partitions
+            .build_poll_snapshot(
+                &namespace,
+                PollingConsumer::Consumer(1, 0),
+                &PollingArgs::new(PollingStrategy::first(), 1, false),
+            )
+            .expect("the partition holds a message")
+            .execute_resident();
+        owner
+            .poll_completions
+            .try_reserve(namespace, reply, Some(attachment))
+            .expect("reserve the attached read")
+            .complete(result)
+            .await;
+        let completion = owner
+            .poll_completions
+            .try_recv()
+            .expect("the read reached its owner");
+
+        if history_changes {
+            let partition = partitions
+                .get_mut_by_ns(&namespace)
+                .expect("partition exists");
+            partition.begin_quarantine(partition.offset_frontier());
+            assert!(partition.read_history_is_changing());
+        }
+        owner.on_poll_completed(*completion).await;
+
+        let reply = replies.try_recv().expect("the owner answers the poll");
+        let refused = matches!(
+            reply,
+            PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
+        );
+        let served =
+            matches!(&reply, PartitionReadReply::Poll { fragments, .. } if !fragments.is_empty());
+        assert_eq!(
+            (served, refused),
+            (!history_changes, history_changes),
+            "{reply:?}"
+        );
+    }
+}
+
 #[compio::test]
 async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after_it_lands() {
     const CREATED_REVISION: u64 = 1;
@@ -816,6 +905,7 @@ async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after
         if landed {
             let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
             assert!(partition.persist_superblock_if_needed().await);
+            grant_quorum_lease(partition.consensus());
             // The tick finds the primary started. It serves nothing itself:
             // a held read runs again through the inbox, or is refused when
             // the inbox is full.

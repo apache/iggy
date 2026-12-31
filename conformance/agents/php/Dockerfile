@@ -21,11 +21,11 @@
 # starts it with:
 #   docker run -i --rm --init --network host iggy-conformance-php
 
-ARG RUST_VERSION=1.100
+ARG RUST_VERSION=1.101
 FROM rust:${RUST_VERSION}-slim-trixie AS rust-toolchain
 
-# The Ubuntu release and the PHP version of the BDD image, which is the lowest
-# PHP that the SDK supports. CI runs the agent with the PHP of its runner.
+# Ubuntu 24.04 ships PHP 8.3, the lowest PHP that the SDK supports. CI runs
+# the agent with the PHP of its runner.
 FROM ubuntu:24.04 AS extension
 
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo

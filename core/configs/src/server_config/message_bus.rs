@@ -134,8 +134,8 @@ pub struct MessageBusConfig {
     pub client_request_queue_bytes_max: IggyByteSize,
 
     /// Interval between outbound reconnect attempts to peers with
-    /// `peer_id > self_id`. Also bounds each dial, so a peer that drops
-    /// SYNs cannot stall the sweep.
+    /// `peer_id > self_id`. Also bounds the TCP dial across all resolved
+    /// addresses. DNS has a separate timeout.
     #[config_env(leaf)]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     pub reconnect_period: IggyDuration,

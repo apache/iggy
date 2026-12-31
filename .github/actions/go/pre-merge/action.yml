@@ -33,7 +33,7 @@ runs:
       shell: bash
       if: inputs.task == 'lint'
       run: |
-        for dir in foreign/go bdd/go examples/go; do
+        for dir in foreign/go examples/go; do
           if [ -d "$dir" ]; then
             echo "Checking formatting in $dir..."
             if [ -n "$(gofmt -l "$dir")" ]; then
@@ -48,7 +48,7 @@ runs:
       shell: bash
       if: inputs.task == 'test' || inputs.task == 'lint'
       run: |
-        for dir in foreign/go bdd/go examples/go; do
+        for dir in foreign/go examples/go; do
           if [ -f "$dir/go.mod" ]; then
             echo "Checking go mod tidy in $dir..."
             (cd "$dir" && go mod tidy && git diff --exit-code go.mod go.sum)
@@ -87,15 +87,6 @@ runs:
       with:
         version: v2.13.2
         working-directory: foreign/go
-        args: --timeout=5m
-        skip-cache: true
-
-    - name: Lint BDD
-      if: inputs.task == 'lint' && hashFiles('bdd/go/go.mod') != ''
-      uses: golangci/golangci-lint-action@v9
-      with:
-        version: v2.13.2
-        working-directory: bdd/go
         args: --timeout=5m
         skip-cache: true
 

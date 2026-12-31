@@ -169,6 +169,12 @@ impl Streams {
         self.with_committed_partition(namespace, |partition| partition.created_view)
     }
 
+    /// Local primaries already own their counters. Only refresh their directory entries.
+    pub fn record_local_partition_statuses(&self, statuses: &[PartitionStatusEntry], now: Instant) {
+        self.inner
+            .read(|inner| inner.stats_registry.directory().record_local(statuses, now));
+    }
+
     /// Take in partition reports from their primaries, received at `now`.
     /// Counters of a partition `self_node` does not store follow its report;
     /// a stored one keeps its own.
@@ -293,6 +299,17 @@ impl Streams {
         });
     }
 
+    /// Stop counting the copies of `node` in sync on a report received until
+    /// `confirmed_at`, when this node confirmed a new boot of `node`.
+    pub fn record_partition_directory_boot(&self, node: u8, confirmed_at: Instant) {
+        self.inner.read(|inner| {
+            inner
+                .stats_registry
+                .directory()
+                .record_boot(node, confirmed_at);
+        });
+    }
+
     /// The directory's latest report of `namespace`, if it still names the
     /// committed incarnation.
     #[cfg(any(test, feature = "simulator"))]
@@ -320,18 +337,10 @@ impl Streams {
             inner
                 .stats_registry
                 .directory()
-                .retain_chunk(after, limit, |status| {
-                    let namespace = IggyNamespace::from_raw(status.namespace);
+                .retain_chunk(after, limit, |namespace, revision| {
                     inner
-                        .items
-                        .get(namespace.stream_id())
-                        .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                        .and_then(|topic| {
-                            find_partition(&topic.partitions, namespace.partition_id())
-                        })
-                        .is_some_and(|partition| {
-                            partition.created_revision == status.created_revision
-                        })
+                        .committed_partition(IggyNamespace::from_raw(namespace))
+                        .is_some_and(|partition| partition.created_revision == revision)
                 })
         })
     }

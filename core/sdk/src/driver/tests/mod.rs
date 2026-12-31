@@ -59,6 +59,8 @@ use tokio::time::{sleep, sleep_until, timeout};
 
 mod fetches;
 mod lanes;
+mod progress;
+mod racks;
 mod refusals;
 mod retries;
 mod routes;

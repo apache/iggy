@@ -467,6 +467,7 @@ async fn fetch_after_create(rowless: &[usize]) -> Vec<(usize, u32, u32)> {
                     reply
                         .try_send(PartitionReadReply::Poll {
                             context: fixture.context(partition_id),
+                            empty_permit: None,
                             fragments,
                             current_offset: u64::from(messages.saturating_sub(1)),
                             encryptor: None,

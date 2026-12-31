@@ -37,6 +37,8 @@ pub fn compute_latency_distribution(sorted_latencies_ms: &[f64]) -> LatencyDistr
         p50_ms: calculate_percentile(sorted_latencies_ms, 50.0),
         p95_ms: calculate_percentile(sorted_latencies_ms, 95.0),
         p99_ms: calculate_percentile(sorted_latencies_ms, 99.0),
+        p999_ms: Some(calculate_percentile(sorted_latencies_ms, 99.9)),
+        p9999_ms: Some(calculate_percentile(sorted_latencies_ms, 99.99)),
     };
     let log_normal_params = estimate_log_normal(sorted_latencies_ms);
     let bins = build_histogram(sorted_latencies_ms, percentiles.p99_ms);
@@ -172,6 +174,9 @@ mod tests {
         assert!(dist.percentiles.p05_ms < dist.percentiles.p50_ms);
         assert!(dist.percentiles.p50_ms < dist.percentiles.p95_ms);
         assert!(dist.percentiles.p95_ms < dist.percentiles.p99_ms);
+        let tail = dist.percentiles.p999_ms.unwrap();
+        assert!(dist.percentiles.p99_ms < tail);
+        assert!(tail < dist.percentiles.p9999_ms.unwrap());
     }
 
     #[test]

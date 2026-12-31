@@ -22,10 +22,14 @@
               step"
 )]
 
+use super::placement::StagedCut;
 use super::*;
 use bytes::Bytes;
 use configs::server::ServerConfig;
-use consensus::{ConfigurationEpoch, Sequencer};
+use consensus::{
+    AuthorizedTransition, ConfigurationEpoch, ConfigurationMismatch, GroupConfiguration,
+    RecordedConfiguration, ReplicaSet, Sequencer,
+};
 use iggy_binary_protocol::batch::BATCH_HEADER_SIZE;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode};
@@ -35,6 +39,7 @@ use journal::superblock::SuperblockStore;
 use nix::errno::Errno;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use partitions::PartitionPathLayout;
+use partitions::handover::Handover;
 use server_common::Message;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
@@ -48,7 +53,11 @@ use std::process::Stdio;
 
 mod disk_records;
 mod frontier_rebuilds;
+mod legacy_wal_recovery;
+mod lost_chains;
+mod peer_receipts;
 mod placement;
+mod retention_recovery;
 mod superblocks;
 
 const CLUSTER: u128 = 7;
@@ -93,7 +102,8 @@ async fn given_a_partition_created_inside_clock_skew_when_recovering_the_disk_sh
                     created_op: REVISION,
                     ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
                 },
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -141,7 +151,8 @@ async fn given_a_legacy_epoch_when_loading_a_missing_singleton_should_preserve_t
                     created_op: 7,
                     ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
                 },
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -225,7 +236,7 @@ async fn given_a_disk_older_than_its_storage_records_when_building_a_copy_it_lac
             created_revision: REVISION,
             created_op: CUTOFF,
             created_at_us: 0,
-            runtime_options: TopicRuntimeOptions::default(),
+            runtime_options: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
         },
@@ -290,7 +301,8 @@ async fn given_a_foreign_legacy_partition_without_a_wal_when_recovering_should_w
                 revision,
                 0,
             ),
-            topic_runtime: TopicRuntimeOptions::default(),
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -352,7 +364,8 @@ async fn assert_uninitialized_partition_recovers(replica_count: u8) {
                     REVISION,
                     0,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -399,7 +412,7 @@ async fn given_a_copy_restored_from_before_its_initialization_record_when_loadin
             created_revision: REVISION,
             created_op: 0,
             created_at_us: 0,
-            runtime_options: TopicRuntimeOptions::default(),
+            runtime_options: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -432,7 +445,8 @@ async fn given_a_copy_restored_from_before_its_initialization_record_when_loadin
                 REVISION,
                 0,
             ),
-            topic_runtime: TopicRuntimeOptions::default(),
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -475,7 +489,7 @@ async fn given_initialized_partition_when_directory_lost_should_preserve_recover
                 created_revision: REVISION,
                 created_op: 0,
                 created_at_us: 0,
-                runtime_options: TopicRuntimeOptions::default(),
+                runtime_options: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -502,7 +516,8 @@ async fn given_initialized_partition_when_directory_lost_should_preserve_recover
                     REVISION,
                     0,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -570,7 +585,8 @@ async fn given_storage_younger_than_an_unrecorded_partition_when_loading_should_
                         created_op,
                         ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
                     },
-                    topic_runtime: TopicRuntimeOptions::default(),
+                    peer_prefix: None,
+                    topic_runtime: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: 0,
                 },
@@ -644,7 +660,7 @@ async fn given_storage_younger_than_an_unrecorded_partition_when_building_fresh_
                 created_revision: REVISION,
                 created_op,
                 created_at_us: 0,
-                runtime_options: TopicRuntimeOptions::default(),
+                runtime_options: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -719,7 +735,7 @@ async fn given_a_lost_wider_member_when_built_should_hold_no_history_record_unti
                 created_revision: REVISION,
                 created_op,
                 created_at_us: 0,
-                runtime_options: TopicRuntimeOptions::default(),
+                runtime_options: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -821,7 +837,7 @@ async fn given_a_lost_wider_member_when_its_build_stops_at_the_prepare_wal_shoul
             created_revision: REVISION,
             created_op: CUTOFF,
             created_at_us: 0,
-            runtime_options: TopicRuntimeOptions::default(),
+            runtime_options: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
         },
@@ -876,7 +892,7 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                 created_revision: 0,
                 created_op: 0,
                 created_at_us: 0,
-                runtime_options: TopicRuntimeOptions::default(),
+                runtime_options: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },
@@ -919,7 +935,8 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                         0,
                         CREATED_VIEW,
                     ),
-                    topic_runtime: TopicRuntimeOptions::default(),
+                    peer_prefix: None,
+                    topic_runtime: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: REPLICA,
                 },
@@ -942,7 +959,7 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                     created_revision: 0,
                     created_op: 0,
                     created_at_us: 0,
-                    runtime_options: TopicRuntimeOptions::default(),
+                    runtime_options: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: REPLICA,
                 },
@@ -1005,7 +1022,8 @@ async fn given_durable_state_below_creation_view_when_loading_should_refuse_unch
                     0,
                     CREATED_VIEW,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },
@@ -1041,7 +1059,7 @@ async fn given_durable_state_below_creation_view_when_loading_should_refuse_unch
                     created_revision: 0,
                     created_op: 0,
                     created_at_us: 0,
-                    runtime_options: TopicRuntimeOptions::default(),
+                    runtime_options: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: REPLICA,
                 },
@@ -1086,7 +1104,8 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
-            topic_runtime: runtime,
+            peer_prefix: None,
+            topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -1113,7 +1132,8 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &metadata,
-            topic_runtime: runtime,
+            peer_prefix: None,
+            topic_runtime: runtime.into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -1221,7 +1241,8 @@ async fn given_a_record_under_another_configuration_when_loading_should_tombston
                     0,
                     0,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: self_node,
             },
@@ -1360,7 +1381,7 @@ async fn given_retirement_fence_when_restarting_should_require_a_new_incarnation
                     created_revision: REVISION,
                     created_op: 0,
                     created_at_us: 0,
-                    runtime_options: TopicRuntimeOptions::default(),
+                    runtime_options: TopicRuntimeOptions::default().into(),
                     cluster_id: CLUSTER,
                     self_replica_id: REPLICA,
                 },
@@ -1435,7 +1456,8 @@ async fn given_an_unreadable_superblock_when_loading_should_tombstone_only_a_sin
                     7,
                     0,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -1509,7 +1531,8 @@ async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_err
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
             partition_metadata: &partition,
-            topic_runtime: TopicRuntimeOptions::default(),
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
         },
@@ -1710,7 +1733,7 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
                 created_revision: 0,
                 created_op: 0,
                 created_at_us: 0,
-                runtime_options: runtime,
+                runtime_options: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },
@@ -1783,7 +1806,8 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
                     0,
                     CREATED_VIEW,
                 ),
-                topic_runtime: runtime,
+                peer_prefix: None,
+                topic_runtime: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },
@@ -1874,7 +1898,8 @@ async fn missing_or_corrupt_retry_checkpoints_fence_only_the_partition() {
                     0,
                     0,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -1938,7 +1963,8 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
                     0,
                     0,
                 ),
-                topic_runtime: TopicRuntimeOptions::default(),
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -1986,7 +2012,7 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
                 created_revision: 0,
                 created_op: 0,
                 created_at_us: 0,
-                runtime_options: runtime,
+                runtime_options: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -2031,7 +2057,8 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
                     0,
                     0,
                 ),
-                topic_runtime: runtime,
+                peer_prefix: None,
+                topic_runtime: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: 0,
             },
@@ -2059,129 +2086,6 @@ async fn given_a_tiered_singleton_without_a_chain_or_a_log_when_loading_should_r
 }
 
 #[compio::test]
-async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_chain_is_empty() {
-    let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
-    let namespace = IggyNamespace::new(1, 1, 0);
-    let mut parent = 0;
-    let prepares = [0, 1].map(|offset| {
-        let prepare = send_prepare(&config, offset + 1, parent, offset);
-        parent = prepare.header().checksum;
-        prepare
-    });
-    let tail_body = prepares[1].as_slice()[size_of::<PrepareHeader>()..].to_vec();
-    // One batch fills a segment, so the second batch starts the next one.
-    let segment_size = IggyByteSize::from(tail_body.len() as u64);
-    let runtime = TopicRuntimeOptions {
-        durability: iggy_common::Durability::Persisted,
-        segment_size: Some(segment_size),
-        preallocate_segments: Some(false),
-        ..Default::default()
-    };
-    drop(
-        build_partition_fresh(
-            &config,
-            StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            &solo_partitions_config(&config),
-            FreshPartition {
-                namespace,
-                stats: Arc::new(PartitionStats::default()),
-                created_revision: 0,
-                created_op: 0,
-                created_at_us: 0,
-                runtime_options: runtime,
-                cluster_id: CLUSTER,
-                self_replica_id: REPLICA,
-            },
-            ReplicaSet::all(REPLICAS),
-            0,
-            Rc::new(IggyMessageBus::new(0)),
-        )
-        .await
-        .unwrap(),
-    );
-    let wal = Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0");
-    let mut journal = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-        .await
-        .unwrap();
-    for prepare in prepares {
-        journal.append(prepare.into_frozen()).await.unwrap();
-    }
-    let mut protection = OFFSETS_MAGIC.to_vec();
-    protection.push(OFFSETS_VERSION);
-    // next_offset, emptied_at, required_metadata_frontier
-    for value in [1_u64, 0, 0] {
-        protection.extend_from_slice(&value.to_le_bytes());
-    }
-    protection.extend_from_slice(
-        &u32::try_from(config.partition.dedup_clients_max)
-            .unwrap()
-            .to_le_bytes(),
-    );
-    protection.extend_from_slice(&[0; (ConsumerKind::COUNT + 1) * size_of::<u32>()]);
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.push(0);
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.push(0);
-    protection.extend_from_slice(&0_u128.to_le_bytes());
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.extend_from_slice(&0_u64.to_le_bytes());
-    protection.extend_from_slice(&0_u32.to_le_bytes());
-    protection.extend_from_slice(&consensus::state_artifact_checksum(&protection).to_le_bytes());
-    let mut checkpoint = RETRY_CHECKPOINT_MAGIC.to_vec();
-    checkpoint.extend_from_slice(&namespace.inner().to_le_bytes());
-    checkpoint.extend_from_slice(&0_u64.to_le_bytes());
-    checkpoint.extend_from_slice(&1_u64.to_le_bytes());
-    checkpoint.extend_from_slice(&protection);
-    checkpoint.extend_from_slice(&consensus::state_artifact_checksum(&checkpoint).to_le_bytes());
-    std::fs::write(wal.join("receipts-1.checkpoint"), checkpoint).unwrap();
-    journal.checkpoint(1).await.unwrap();
-    drop(journal);
-    let partitions_config = solo_partitions_config(&config);
-    std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
-    std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
-    let partitions = solo_partitions(&config);
-    let partition = Box::pin(load_partition(
-        PartitionLoad {
-            config: &config,
-            dates: StorageDates::read(&config.get_system_path())
-                .await
-                .expect("storage dates"),
-            namespace,
-            partition_stats: Arc::new(PartitionStats::default()),
-            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
-            topic_runtime: runtime,
-            cluster_id: CLUSTER,
-            self_replica_id: REPLICA,
-        },
-        partitions.config(),
-        ReplicaSet::all(REPLICAS),
-        Rc::new(IggyMessageBus::new(0)),
-        None,
-    ))
-    .await
-    .unwrap();
-    assert_eq!(partition.log.active_segment().start_offset, 1);
-    assert_eq!(partition.log.active_segment().size.as_bytes_u64(), 0);
-    assert!(partition.log.messages_writers().last().unwrap().is_none());
-    assert_eq!(
-        std::fs::read(partitions_config.get_messages_path(1, 1, 0, 1)).unwrap(),
-        tail_body
-    );
-    drop(partition);
-    let recovered = journal::PartitionPrepareJournal::open(&wal, namespace.inner(), 0)
-        .await
-        .unwrap();
-    assert_eq!(recovered.head(), 2);
-    assert_eq!(
-        recovered.prepares().await.unwrap()[1].as_slice()[size_of::<PrepareHeader>()..],
-        tail_body
-    );
-}
-
-#[compio::test]
 async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
@@ -2204,7 +2108,7 @@ async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() 
                 created_revision: 0,
                 created_op: 0,
                 created_at_us: 0,
-                runtime_options: runtime,
+                runtime_options: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },
@@ -2244,7 +2148,8 @@ async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() 
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
                 partition_metadata: &metadata,
-                topic_runtime: runtime,
+                peer_prefix: None,
+                topic_runtime: runtime.into(),
                 cluster_id: CLUSTER,
                 self_replica_id: REPLICA,
             },
@@ -2344,7 +2249,7 @@ async fn build_solo_partition(
             created_revision: 0,
             created_op: 0,
             created_at_us: 0,
-            runtime_options: TopicRuntimeOptions::default(),
+            runtime_options: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: 0,
         },
@@ -2361,6 +2266,7 @@ fn solo_partitions_config(config: &ServerConfig) -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1024_u64),
+        disk_io: config.partition.disk_io,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1_048_576_u64),
         preallocate_segments: false,
@@ -2395,7 +2301,7 @@ async fn build_incarnation(
             created_revision,
             created_op: 0,
             created_at_us: 0,
-            runtime_options: TopicRuntimeOptions::default(),
+            runtime_options: TopicRuntimeOptions::default().into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -2442,11 +2348,13 @@ async fn try_load_incarnation(
                 created_revision,
                 created_view,
             ),
+            peer_prefix: None,
             topic_runtime: TopicRuntimeOptions {
                 durability: iggy_common::Durability::Persisted,
                 consumer_offset_durability: iggy_common::Durability::Persisted,
                 ..TopicRuntimeOptions::default()
-            },
+            }
+            .into(),
             cluster_id: CLUSTER,
             self_replica_id: REPLICA,
         },
@@ -2553,6 +2461,70 @@ async fn given_a_recorded_reservation_when_building_fresh_should_plant_at_the_ap
         "a rebuild resumes ON its recorded reservation, so re-claiming here would \
          burn a lease block and two fsyncs per rebuild"
     );
+
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let loaded = Box::pin(load_partition(
+        PartitionLoad {
+            config: &config,
+            dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        &solo_partitions_config(&config),
+        ReplicaSet::all(1),
+        Rc::new(IggyMessageBus::new(0)),
+        None,
+    ))
+    .await
+    .expect("reopen the rebuilt partition and its WAL");
+    assert_eq!(loaded.mint_frontier(), RESERVED);
+    assert_eq!(
+        loaded.offset_frontier(),
+        0,
+        "an empty WAL checkpoint at a reservation does not commit any offsets"
+    );
+}
+
+fn write_receipt_checkpoint(
+    wal: &Path,
+    config: &ServerConfig,
+    namespace: IggyNamespace,
+    op: u64,
+    next_offset: u64,
+) {
+    let mut protection = OFFSETS_MAGIC.to_vec();
+    protection.push(OFFSETS_VERSION);
+    // next_offset, emptied_at, required_metadata_frontier
+    for value in [next_offset, 0, 0] {
+        protection.extend_from_slice(&value.to_le_bytes());
+    }
+    protection.extend_from_slice(
+        &u32::try_from(config.partition.dedup_clients_max)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    protection.extend_from_slice(&[0; (ConsumerKind::COUNT + 1) * size_of::<u32>()]);
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.push(0);
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.push(0);
+    protection.extend_from_slice(&0_u128.to_le_bytes());
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.extend_from_slice(&0_u64.to_le_bytes());
+    protection.extend_from_slice(&0_u32.to_le_bytes());
+    protection.extend_from_slice(&consensus::state_artifact_checksum(&protection).to_le_bytes());
+    let mut checkpoint = RETRY_CHECKPOINT_MAGIC.to_vec();
+    checkpoint.extend_from_slice(&namespace.inner().to_le_bytes());
+    checkpoint.extend_from_slice(&0_u64.to_le_bytes());
+    checkpoint.extend_from_slice(&op.to_le_bytes());
+    checkpoint.extend_from_slice(&protection);
+    checkpoint.extend_from_slice(&consensus::state_artifact_checksum(&checkpoint).to_le_bytes());
+    std::fs::write(wal.join(format!("receipts-{op}.checkpoint")), checkpoint).unwrap();
 }
 
 /// One-message `SendMessages` prepare of partition 1/1/0 stamped at
@@ -2592,4 +2564,42 @@ fn send_prepare(
         header.size = u32::try_from(total).unwrap();
         header.checksum = header.identity_checksum();
     })
+}
+
+#[test]
+fn given_a_superblock_when_restoring_durable_view_should_require_the_same_epoch() {
+    let static_state = recorded_state(9, 9);
+    assert_eq!(
+        durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::STATIC),
+        Some((9, 9))
+    );
+    assert_eq!(
+        durable_view_for_epoch(Some(&static_state), ConfigurationEpoch::from(1)),
+        None
+    );
+
+    let incarnations: Vec<StorageIncarnation> = (0..REPLICAS)
+        .map(|id| StorageIncarnation::from(1 + u128::from(id)))
+        .collect();
+    let target_cfg = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::all(REPLICAS),
+        &incarnations,
+    )
+    .expect("target config");
+    let epoch_one_state = VsrState {
+        configuration: Some(Box::new(RecordedConfiguration {
+            group: IggyNamespace::new(1, 1, 0).inner(),
+            partition_incarnation: 7,
+            configuration: target_cfg,
+        })),
+        ..recorded_state(4, 4)
+    };
+    assert_eq!(
+        durable_view_for_epoch(Some(&epoch_one_state), ConfigurationEpoch::from(1)),
+        Some((4, 4))
+    );
+    for epoch in [ConfigurationEpoch::STATIC, ConfigurationEpoch::from(2)] {
+        assert_eq!(durable_view_for_epoch(Some(&epoch_one_state), epoch), None);
+    }
 }

@@ -39,6 +39,8 @@ pub enum Kind {
     /// An ordinary append proposed after a cancellation, above the cut, or by a
     /// target primary whose log lacks the cut.
     LateUser,
+    /// A source decision to abandon the authorized move.
+    Abandon,
 }
 
 /// Every prepare header the scenario can produce, built with the production
@@ -74,7 +76,10 @@ impl HeaderTable {
         let parent_checksum = parent.map_or(0, |id| self.headers[usize::from(id)].checksum);
         let mut header = PrepareHeader {
             command: Command::Prepare,
-            operation: Operation::SendMessages,
+            operation: match kind {
+                Kind::User | Kind::LateUser => Operation::SendMessages,
+                Kind::Handover | Kind::Confirm | Kind::Abandon => Operation::StateMachineCommand,
+            },
             op,
             parent: parent_checksum,
             client: kind as u128 + 1,
@@ -137,6 +142,7 @@ const fn kind_allowed(spec: &Spec, kind: Kind, op: u64) -> bool {
     match kind {
         Kind::User => op < op_cut,
         Kind::Handover => op == op_cut,
+        Kind::Abandon => spec.cancellation && op == op_cut,
         Kind::Confirm => op == spec.op_confirm(),
         Kind::LateUser => true,
     }

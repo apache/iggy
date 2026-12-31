@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::GroupConfiguration;
+use crate::LearnerSet;
+use crate::is_empty_vote;
 use crate::oneshot::{self, Receiver, Sender};
 use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TimeoutManager};
@@ -24,25 +27,21 @@ use crate::{
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
+use iggy_binary_protocol::requests::consumer_offsets::{
+    PREPARED_OFFSET_OVERHEAD, PREPARED_OFFSET_TAG,
+};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
-    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, frame_body,
+    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
 };
 use iggy_common::IggyTimestamp;
-use iggy_common::calculate_checksum;
-use message_bus::IggyMessageBus;
-use message_bus::MessageBus;
-
+use message_bus::{ClientKind, IggyMessageBus, MessageBus};
 use server_common::Message;
-
 use server_common::poll::AutoCommitReservation;
-
-use crate::GroupConfiguration;
-use crate::LearnerSet;
-use crate::is_empty_vote;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -565,10 +564,9 @@ where
         }
         let pending: HashSet<_> = pipeline
             .pending_client_ids()
-            .filter(|candidate| {
-                *candidate != 0
-                    && !message_bus::is_auto_commit_client(*candidate)
-                    && !table.contains(*candidate)
+            .filter(|candidate| match ClientKind::of(*candidate) {
+                ClientKind::Reserved | ClientKind::Shared => false,
+                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
             })
             .collect();
         pending.contains(&client) || table.count() + pending.len() < capacity
@@ -620,6 +618,37 @@ pub enum PrepareRollback {
     TailMismatch,
 }
 
+/// A queued request whose operation can change during an in-place update.
+pub struct QueuedRequestMut<'queue> {
+    entry: &'queue mut RequestEntry,
+    queued_commands: &'queue Cell<Option<usize>>,
+    other_commands: Option<usize>,
+}
+
+impl Deref for QueuedRequestMut<'_> {
+    type Target = RequestEntry;
+
+    fn deref(&self) -> &Self::Target {
+        self.entry
+    }
+}
+
+impl DerefMut for QueuedRequestMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.entry
+    }
+}
+
+impl Drop for QueuedRequestMut<'_> {
+    fn drop(&mut self) {
+        let command = self.entry.message.header().operation == Operation::StateMachineCommand;
+        self.queued_commands.set(
+            self.other_commands
+                .map(|count| count + usize::from(command)),
+        );
+    }
+}
+
 /// Two-queue pipeline: in-flight prepares + buffered requests.
 #[derive(Debug)]
 pub struct LocalPipeline {
@@ -627,6 +656,8 @@ pub struct LocalPipeline {
     prepare_queue: VecDeque<PipelineEntry>,
     /// Requests awaiting a prepare slot; cap [`Self::request_queue_max`].
     request_queue: VecDeque<RequestEntry>,
+    /// Recount lazily after a retain or an update whose guard never returned.
+    queued_commands: Cell<Option<usize>>,
     /// Depth bound for `prepare_queue`; [`PIPELINE_PREPARE_QUEUE_MAX`]
     /// unless the operator overrode it (`[metadata]` in the server
     /// config).
@@ -683,6 +714,7 @@ impl LocalPipeline {
         Self {
             prepare_queue: VecDeque::new(),
             request_queue: VecDeque::new(),
+            queued_commands: Cell::new(Some(0)),
             prepare_queue_max,
             request_queue_max,
         }
@@ -696,18 +728,18 @@ impl LocalPipeline {
     }
 
     #[must_use]
-    pub(crate) fn prepare_count(&self) -> usize {
+    pub(crate) const fn prepare_count(&self) -> usize {
         self.prepare_queue.len()
     }
 
     #[must_use]
-    pub(crate) fn prepare_queue_full(&self) -> bool {
+    pub(crate) const fn prepare_queue_full(&self) -> bool {
         self.prepare_queue.len() >= self.prepare_queue_max
     }
 
     /// Requests parked behind a full prepare queue.
     #[must_use]
-    pub fn request_queue_len(&self) -> usize {
+    pub const fn request_queue_len(&self) -> usize {
         self.request_queue.len()
     }
 
@@ -731,13 +763,13 @@ impl LocalPipeline {
 
     /// Whether the request queue is at its depth bound.
     #[must_use]
-    pub fn request_queue_full(&self) -> bool {
+    pub const fn request_queue_full(&self) -> bool {
         self.request_queue.len() >= self.request_queue_max
     }
 
     /// Whether no request is parked.
     #[must_use]
-    pub fn request_queue_is_empty(&self) -> bool {
+    pub const fn request_queue_is_empty(&self) -> bool {
         self.request_queue.is_empty()
     }
 
@@ -749,13 +781,42 @@ impl LocalPipeline {
         if self.request_queue_full() {
             return Err(entry);
         }
+        if entry.message.header().operation == Operation::StateMachineCommand {
+            self.queued_commands
+                .update(|count| count.map(|value| value + 1));
+        }
         self.request_queue.push_back(entry);
         Ok(())
     }
 
     /// Pop request-queue head. Called when a prepare commits and frees a slot.
     pub fn pop_request(&mut self) -> Option<RequestEntry> {
-        self.request_queue.pop_front()
+        let entry = self.request_queue.pop_front()?;
+        if entry.message.header().operation == Operation::StateMachineCommand {
+            self.queued_commands
+                .update(|count| count.map(|value| value - 1));
+        }
+        Some(entry)
+    }
+
+    /// Whether a state machine command is parked behind the prepare queue.
+    #[must_use]
+    pub fn has_queued_commands(&self) -> bool {
+        self.queued_command_count() != 0
+    }
+
+    /// The number of state machine commands parked behind the prepare queue.
+    #[must_use]
+    pub fn queued_command_count(&self) -> usize {
+        self.queued_commands.get().unwrap_or_else(|| {
+            let count = self
+                .request_queue
+                .iter()
+                .filter(|entry| entry.message.header().operation == Operation::StateMachineCommand)
+                .count();
+            self.queued_commands.set(Some(count));
+            count
+        })
     }
 
     /// The parked requests, oldest first.
@@ -767,11 +828,22 @@ impl LocalPipeline {
     pub fn last_request_mut(
         &mut self,
         mut matches: impl FnMut(&RequestEntry) -> bool,
-    ) -> Option<&mut RequestEntry> {
-        self.request_queue
+    ) -> Option<QueuedRequestMut<'_>> {
+        let entry = self
+            .request_queue
             .iter_mut()
             .rev()
-            .find(|request| matches(request))
+            .find(|request| matches(request))?;
+        let command = entry.message.header().operation == Operation::StateMachineCommand;
+        let other_commands = self
+            .queued_commands
+            .take()
+            .map(|count| count - usize::from(command));
+        Some(QueuedRequestMut {
+            entry,
+            queued_commands: &self.queued_commands,
+            other_commands,
+        })
     }
 
     /// The oldest parked request.
@@ -783,13 +855,13 @@ impl LocalPipeline {
     /// True iff `prepare_queue` is full (NOT including `request_queue`).
     /// Callers branch on this between direct push and [`Self::push_request`].
     #[must_use]
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.prepare_queue_full()
     }
 
     /// Whether both queues are empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.prepare_queue.is_empty() && self.request_queue.is_empty()
     }
 
@@ -977,6 +1049,7 @@ impl LocalPipeline {
     pub fn clear(&mut self) {
         self.prepare_queue = VecDeque::new();
         self.request_queue = VecDeque::new();
+        self.queued_commands.set(Some(0));
     }
 
     /// Drop reply senders on all prepare entries; receivers wake with
@@ -993,6 +1066,7 @@ impl LocalPipeline {
     /// Removed entries drop their reply senders and automatic commit reservations.
     /// Prepare entries are unaffected.
     pub fn retain_requests(&mut self, mut keep: impl FnMut(&RequestEntry) -> bool) {
+        self.queued_commands.set(None);
         self.request_queue.retain(|request| keep(request));
     }
 
@@ -1005,6 +1079,7 @@ impl LocalPipeline {
     /// `is_primary() && is_normal()` and panics the shard pump.
     pub fn clear_request_queue(&mut self) {
         self.request_queue.clear();
+        self.queued_commands.set(Some(0));
     }
 }
 
@@ -1207,6 +1282,8 @@ impl CommitOutcome {
                 group: entry.group,
                 timestamp_monotonic: entry.timestamp_monotonic,
                 target: entry.replica,
+                configuration_epoch: entry.configuration_epoch,
+                partition_incarnation: entry.partition_incarnation,
             }),
             Self::Ignored | Self::RespondStartView => None,
         }
@@ -1364,6 +1441,10 @@ pub enum VsrAction {
         timestamp_monotonic: u64,
         /// Member index of the primary.
         target: u8,
+        /// Configuration that accepted the heartbeat.
+        configuration_epoch: u64,
+        /// Partition history that accepted the heartbeat.
+        partition_incarnation: u64,
     },
     /// Ask `member` which boot it runs: a recovery probe carrying `challenge`,
     /// whose answer registers the incarnation it echoes back.
@@ -1376,6 +1457,31 @@ pub enum VsrAction {
 }
 
 impl VsrAction {
+    /// Keep the latest accepted heartbeat while this group waits for its view write.
+    #[must_use]
+    pub fn supersedes_commit_reply(&self, held: &Self) -> bool {
+        let key = |action: &Self| {
+            if let Self::SendCommitReply {
+                partition_incarnation,
+                configuration_epoch,
+                view,
+                timestamp_monotonic,
+                ..
+            } = *action
+            {
+                Some((
+                    partition_incarnation,
+                    configuration_epoch,
+                    view,
+                    timestamp_monotonic,
+                ))
+            } else {
+                None
+            }
+        };
+        key(self) > key(held)
+    }
+
     /// Whether this is the log-less `DoViewChange` of [`is_empty_vote`].
     #[must_use]
     pub fn is_empty_vote(&self) -> bool {
@@ -1418,6 +1524,56 @@ pub enum PrepareOkOutcome {
     },
 }
 
+/// One heartbeat emitted by the primary in the current quorum window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentHeartbeat {
+    /// Per-view heartbeat counter (`timestamp_monotonic`).
+    seq: u64,
+    /// Consensus tick when this heartbeat was emitted.
+    sent_tick: u64,
+    /// Bus monotonic microseconds when this heartbeat was emitted.
+    sent_micros: u64,
+}
+
+/// Monotonic heartbeat evidence recorded for one member in the current term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuorumEvidence {
+    /// Heartbeat that this member answered.
+    heartbeat: SentHeartbeat,
+    /// Whether that reply confirmed the member can acknowledge in this view.
+    acknowledging: bool,
+}
+
+impl QuorumEvidence {
+    fn record(slot: &mut Option<Self>, heartbeat: SentHeartbeat, acknowledging: bool) {
+        if slot.is_none_or(|last| {
+            heartbeat.seq > last.heartbeat.seq
+                || (heartbeat.seq == last.heartbeat.seq && !acknowledging)
+        }) {
+            *slot = Some(Self {
+                heartbeat,
+                acknowledging,
+            });
+        }
+    }
+
+    const fn acknowledging_tick(self) -> Option<u64> {
+        if self.acknowledging {
+            Some(self.heartbeat.sent_tick)
+        } else {
+            None
+        }
+    }
+
+    const fn acknowledging_micros(self) -> Option<u64> {
+        if self.acknowledging {
+            Some(self.heartbeat.sent_micros)
+        } else {
+            None
+        }
+    }
+}
+
 /// Eager commits wait for each backup's confirmed durable progress. A peer
 /// paused for progress must not repair fresh operations still waiting to be sent.
 #[derive(Debug)]
@@ -1433,6 +1589,8 @@ struct CommitAnnouncements {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ReplicaCommitProgress {
+    /// The latest heartbeat send tick and whether its reply confirmed a usable copy.
+    service_reply: Option<(u64, bool)>,
     /// Highest op the replica acknowledged in this view.
     acked: u64,
     /// Highest commit point sent to the replica in this view.
@@ -1444,6 +1602,21 @@ struct ReplicaCommitProgress {
 }
 
 impl ReplicaCommitProgress {
+    fn record_service_reply(&mut self, sent: u64, serving: bool) {
+        // A delayed reply cannot revive a copy that has since been fenced or disconnected.
+        if self
+            .service_reply
+            .is_none_or(|(last, _)| sent > last || (sent == last && !serving))
+        {
+            self.service_reply = Some((sent, serving));
+        }
+    }
+
+    fn recently_serving(self, now: u64, window: u64) -> bool {
+        self.service_reply
+            .is_some_and(|(sent, serving)| serving && sent.saturating_add(window) > now)
+    }
+
     /// Whether the replica acked an op up to `eager` that no `Commit` sent to
     /// it covers.
     fn owes(self, eager: u64) -> bool {
@@ -1500,16 +1673,16 @@ impl CommitAnnouncements {
             .is_some_and(|(_, since)| now.saturating_sub(since) >= lag_max)
     }
 
-    /// Whether a replica other than `own` trails the commit point at `now`
-    /// for less than `lag_max` microseconds, so that time alone makes it
-    /// [`Self::lagging`].
-    fn lag_pending(&self, own: u8, now: u64, lag_max: u64) -> bool {
+    /// When time alone next moves a trailing peer out of the in-sync set.
+    fn lag_deadline(&self, own: u8, now: u64, lag_max: u64) -> Option<u64> {
         self.replicas
             .iter()
             .enumerate()
             .filter(|(replica, _)| *replica != usize::from(own))
             .filter_map(|(_, progress)| progress.behind)
-            .any(|(_, since)| now.saturating_sub(since) < lag_max)
+            .map(|(_, since)| since.saturating_add(lag_max))
+            .filter(|deadline| *deadline > now)
+            .min()
     }
 
     fn record_broadcast(&mut self, commit: u64) {
@@ -1573,6 +1746,14 @@ where
     // * `replica.log_view ≥ replica.log_view_durable`
     // * `replica.log_view = 0` when replica_count=1.
     log_view: Cell<u32>,
+    /// Current configuration epoch, mirrored from `installed` so const gates
+    /// can compare it against [`Self::configuration_epoch_durable`] without
+    /// borrowing `installed`.
+    configuration_epoch: Cell<u64>,
+    /// The configuration epoch last made durable in the superblock.
+    /// A newly entered epoch must persist before this replica sends any
+    /// view-scoped message in it.
+    configuration_epoch_durable: Cell<u64>,
     /// The `view` last made durable in the superblock. `view_durable <= view`; a
     /// view-scoped message must not leave until they are equal, or a crash could
     /// recover an older view than one this replica already acted in (split brain).
@@ -1695,6 +1876,10 @@ where
     /// only a safeguard: each runs at boot, before anything but `join` sets
     /// the flag, and `join` sets it after `init_as_backup` returns.
     rejoined_on_recovered_log: Cell<bool>,
+    /// This replica began its view probe from normal status on a log it has
+    /// kept since: every op in it was acknowledged in `log_view`, so a late
+    /// `StartView` of that view must not rewind it.
+    probing_acknowledged_log: Cell<bool>,
     /// This replica left `Recovering` through the probe-exhaustion election
     /// on a log read back after a restart (see
     /// [`Self::rejoined_on_recovered_log`]) while
@@ -1714,7 +1899,10 @@ where
     /// holds. See [`Self::begin_storage_recovery`].
     storage_recovering: Cell<bool>,
     storage_recovering_durable: Cell<bool>,
-    recovery_view: Cell<Option<RecoveryView>>,
+    recovery_view: RefCell<Option<Box<RecoveryView>>>,
+    /// This learner's disk may be an old copy of one that already voted, so it
+    /// enters a configuration as a recovering voter.
+    entry_fenced: Cell<bool>,
     storage_recovery_head: Cell<Option<u64>>,
     peer_incarnations: RefCell<PeerIncarnations>,
     history: Cell<CopyHistory>,
@@ -1747,12 +1935,12 @@ where
     /// replica's log, and silently retracting one lets the new primary assemble a
     /// quorum that never simultaneously existed.
     ///
-    /// Tagged by `(op, commit, journal_mutations)`, not by view, because that is
-    /// what the suffix describes: a view advance leaves the log alone so the
-    /// snapshot survives, while anything moving the head, the commit point or the
-    /// journal's contents makes the tag mismatch, which reads as no snapshot at
-    /// all.
-    local_dvc_suffix: RefCell<Option<(u64, u64, u64, DvcSuffix)>>,
+    /// Tagged by `(op, commit, journal_mutations, log_view)`, not by view,
+    /// because that is what the suffix describes: a view advance leaves the log
+    /// alone so the snapshot survives, while anything moving the head, the
+    /// commit point, the journal's contents or the view of the log makes the tag
+    /// mismatch, which reads as no snapshot at all.
+    local_dvc_suffix: RefCell<Option<(LocalDvcSuffixTag, DvcSuffix)>>,
 
     /// Counts mutations of the journal this replica's suffix is read from.
     ///
@@ -1830,14 +2018,21 @@ where
     /// View and counter of the last emitted or accepted heartbeat. A new
     /// primary's counter can be lower, so freshness is scoped to its view.
     heartbeat_watermark: Cell<(u32, u64)>,
-    /// The counter and the consensus tick of each heartbeat sent in the
-    /// current quorum window, oldest first. A reply counts only if it echoes
-    /// one of them.
-    heartbeats_sent: RefCell<VecDeque<(u64, u64)>>,
-    /// For each member, the send tick of the newest heartbeat that it
-    /// answered in this term as primary. The quorum holds while a quorum of
-    /// members has a tick within the window.
-    quorum_evidence: RefCell<Vec<Option<u64>>>,
+    /// The counter, consensus tick, and monotonic microseconds of each
+    /// heartbeat sent in the current quorum window, oldest first. A reply
+    /// counts only if it echoes one of them.
+    heartbeats_sent: RefCell<VecDeque<SentHeartbeat>>,
+    /// For each member, the newest heartbeat reply seen in this term as
+    /// primary and whether it confirmed an acknowledging member. The quorum
+    /// holds while a quorum of acknowledging members has evidence within the
+    /// window on both the tick clock and the bus's monotonic clock.
+    quorum_evidence: RefCell<Box<[Option<QuorumEvidence>]>>,
+    /// Bus monotonic microseconds when the current primary quorum window
+    /// started (or was held behind a pending superblock write).
+    quorum_window_started_micros: Cell<u64>,
+    /// Whether this acting primary has earned a quorum heartbeat lease at
+    /// least once in its current term.
+    quorum_lease_established: Cell<bool>,
     heartbeat_schedule: Cell<HeartbeatSchedule>,
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.
@@ -1917,6 +2112,8 @@ pub enum EntryError {
         /// Head op of the source log.
         op: u64,
     },
+    /// A state transfer still installs the history of this replica.
+    Installing,
     /// The target's first view does not follow the current view.
     View {
         /// Current view of the group.
@@ -1941,6 +2138,16 @@ pub enum ConfigurationInstallError {
     },
 }
 
+/// What a cached `DoViewChange` suffix was built from. A snapshot whose tag no
+/// longer matches the replica reads as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalDvcSuffixTag {
+    op: u64,
+    commit: u64,
+    journal_mutations: u64,
+    log_view: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct RecoveryView {
     responders: u32,
@@ -1950,8 +2157,15 @@ struct RecoveryView {
     /// Voters whose copy is gone from a disk that began after the partition.
     gone: u32,
     highest: u32,
-    /// Nodes every counted responder reported retired as lost.
+    /// Nodes that every responder of the current round reported retired as
+    /// lost.
     retired_reports: u32,
+    /// The responders whose answers the current round holds. A round restarts
+    /// when this node retires a node the round's intersection lacks, or when an
+    /// answer names such a node. That answer is newer than the round, or it
+    /// predates the lift of a retirement, which only makes the round ask its
+    /// responders again.
+    retired_round: u32,
     /// Members whose latest reply said they retired this node.
     retired_by: u32,
     established: bool,
@@ -2132,21 +2346,17 @@ pub struct FreshGroupStart {
     pub seed_view: Option<u32>,
 }
 
-/// Decide how a group being materialised should join, and the floor and seed
-/// it feeds into the [`VsrConsensus::restore_view`] ladder.
+/// Choose the join mode and supply the floor and seed for
+/// [`VsrConsensus::restore_view`].
 ///
-/// One function because there are two materialisation paths and they must not
-/// drift: `build_partition_fresh` on the server, and the simulator's
-/// `init_partition`, which cannot call it (that builder does real filesystem
-/// work, and the simulator runs on in-memory storage). Both previously decided
-/// this for themselves, which is how the simulator came to exercise neither
-/// the seed nor the split it closes.
+/// The server and simulator set `restarted` when a voter must probe as
+/// a backup. For a group with multiple replicas, the
+/// simulator's `PartitionMaterialisation::restored_consensus` sets it if
+/// the copy recovered its log, completed an earlier initialization or joins
+/// an existing history.
 ///
-/// `restarted` is the caller's own evidence of a prior life, since the two
-/// paths read it differently: a partition directory already on disk for the
-/// server, a retained in-memory log for the simulator. `created_view` is the
-/// view the metadata plane created the group in; see
-/// [`VsrRestore::seed_view`].
+/// `created_view` is the view in which the metadata plane created the
+/// group. See [`VsrRestore::seed_view`].
 #[must_use]
 pub const fn fresh_group_start(
     restarted: bool,
@@ -2180,7 +2390,7 @@ where
 
     #[expect(
         clippy::expect_used,
-        reason = "an admitted request is within the message size limit, so 8 more bytes fit a `u32`"
+        reason = "an admitted request is within the message size limit, so the offset context fits a `u32`"
     )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareHeader> {
         let message = if matches!(
@@ -2188,20 +2398,24 @@ where
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             let header = *self.header();
+            let body_start = size_of::<RoutedRequestHeader>();
             let payload_end = header.size as usize;
-            let total_size = payload_end
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE;
+            let total_size = payload_end + PREPARED_OFFSET_OVERHEAD;
             let mut prepared = if message_bus::is_auto_commit_client(header.client)
                 && self.as_slice().len() == total_size
             {
-                self
+                let mut prepared = self;
+                prepared
+                    .as_mut_slice()
+                    .copy_within(body_start..payload_end, body_start + 1);
+                prepared
             } else {
                 let mut prepared = Self::new(total_size);
-                prepared.as_mut_slice()[size_of::<RoutedRequestHeader>()..payload_end]
-                    .copy_from_slice(self.body());
+                prepared.as_mut_slice()[body_start + 1..=payload_end].copy_from_slice(self.body());
                 prepared
             };
-            prepared.as_mut_slice()[payload_end..total_size]
+            prepared.as_mut_slice()[body_start] = PREPARED_OFFSET_TAG;
+            prepared.as_mut_slice()[payload_end + 1..total_size]
                 .copy_from_slice(&header.owner_generation.to_le_bytes());
             prepared.transmute_header(|_, expanded: &mut RoutedRequestHeader| {
                 *expanded = header;
@@ -2220,49 +2434,14 @@ where
         // `VsrConsensus::next_monotonic_timestamp`.
         let timestamp = consensus.next_monotonic_timestamp();
 
-        // Seal the body integrity field over the payload past the 256-byte header
-        // (the client request bytes, carried through the transmute unchanged).
-        // Computed once by the primary and replicated verbatim, so every backup
-        // stores the same value and the scan verifies it after a crash. The body is
-        // never re-stamped (`restamp_prepare_view` patches only `view`), so this
-        // survives view-change retransmits. The header `checksum` and its `parent`
-        // chain are sealed too, for both planes, by `seal_prepare_checksum` below;
-        // they exclude `view`, which is what lets a restamp leave them valid.
-        //
-        // A partition produce prepare already carries a verified
-        // `batch_checksum` over the same bytes, so a second full-payload pass is pure
-        // cost on the produce path, and it would describe the WRONG bytes:
-        // `stamp_prepare_for_persistence` rewrites the command header INSIDE this
-        // sealed region before the entry is journaled. Leaving those prepares at `0`
-        // is the designed "nothing to verify" sentinel for produce. Offset and
-        // control bodies include their fencing identities in this checksum.
-        //
-        // TODO(consensus): a partition prepare's `checksum` covers its header alone,
-        // so two at one op with matching header fields are indistinguishable however
-        // far their batch bytes diverge. The merge then counts a divergent replica as
-        // holding a servable copy, and the partition repair ingest (no merged-log
-        // identity gate) short-circuits `verify_prepare_integrity`'s body branch on
-        // the zero. Two closures, both larger than they look:
-        //
-        // 1. The batch checksum, recomputed after `stamp_prepare_for_persistence`.
-        //    But stamping runs after this projection and folds `base_offset` in,
-        //    so identity would change at stamp time and the journaled entry would
-        //    no longer match the pipeline entry `handle_prepare_ok` compares.
-        // 2. The stamp-invariant cover: everything past the 256-byte command header,
-        //    which stamping never touches. Identical on every replica, safe to seal
-        //    here, but costs a produce-path pass and retires the "0 means nothing to
-        //    verify" sentinel that lets an existing WAL replay.
-        //
-        // Bounded by `size`, the range every verifier re-reads; the prepare
-        // inherits it verbatim below.
-        let checksum_body = if message.header().operation == Operation::SendMessages {
-            0
-        } else {
-            u128::from(calculate_checksum(frame_body(
-                message.as_slice(),
-                message.header().size,
-            )))
-        };
+        // Admission already checked each message. Bind its checksum into the
+        // identity before the primary stamps the local offsets and time.
+        let checksum_body = prepare_body_checksum(
+            message.header().operation,
+            message.header().client,
+            message.as_slice(),
+            message.header().size,
+        );
 
         let prepared = message.transmute_header(|old, new| {
             *new = PrepareHeader {

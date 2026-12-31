@@ -1,0 +1,199 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: >-
+  An SDK reads its own client info, the info of other clients and the stats of the server, and
+  takes a snapshot.
+initial_data:
+  - name: create_stream
+    arguments: {name: orders}
+    expect_result: {id: {$$capture: stream_id}}
+  - name: create_topic
+    arguments: {stream_id: orders, name: events, partitions_count: 2, message_expiry: never}
+    expect_result: {id: {$$capture: topic_id}}
+  - name: create_consumer_group
+    arguments: {stream_id: orders, topic_id: events, name: readers}
+    expect_result: {id: {$$capture: group_id}}
+  - name: send_messages
+    arguments:
+      stream_id: orders
+      topic_id: events
+      partitioning: {partition_id: 0}
+      messages:
+        - {payload: first}
+        - {payload: second}
+        - {payload: third}
+
+tests:
+  - description: A client reads its own info.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_me
+        expect_result:
+          client_id: {$$type: integer}
+          user_id: {$$type: integer}
+          address: {$$type: string}
+          transport: {$$ref: transport}
+          consumer_groups_count: 0
+          consumer_groups: []
+
+  # The admin finds a client by its own user, so the test does not depend on
+  # the get_me of the SDK.
+  - description: A client reads the info of another client by its id.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+      - client: {id: client1, login: none}
+    operations:
+      - object: admin
+        name: create_user
+        arguments: {username: info-other, password: other-password}
+        expect_result: {id: {$$capture: other_user}}
+      - object: client1
+        name: login_user
+        arguments: {username: info-other, password: other-password}
+      - object: admin
+        name: get_clients
+        expect_result:
+          $$contains:
+            - {user_id: {$$ref: other_user}, client_id: {$$capture: other_id}}
+      - object: client0
+        name: get_client
+        arguments: {client_id: {$$ref: other_id}}
+        expect_result:
+          client_id: {$$ref: other_id}
+          user_id: {$$ref: other_user}
+          transport: {$$ref: transport}
+          consumer_groups_count: 0
+          consumer_groups: []
+
+  - description: A read of a client that does not exist answers none.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_client
+        arguments: {client_id: 4000000000}
+        expect_result: null
+
+  # Each client signs in as its own user, so the admin can tell them apart.
+  - description: The list of clients holds each connected client.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0, login: none}
+      - client: {id: client1, login: none}
+    operations:
+      - object: admin
+        name: create_user
+        arguments: {username: info-lister, password: lister-password, permissions: {global: {read_servers: true}}}
+        expect_result: {id: {$$capture: lister_user}}
+      - object: admin
+        name: create_user
+        arguments: {username: info-other, password: other-password}
+        expect_result: {id: {$$capture: other_user}}
+      - object: client0
+        name: login_user
+        arguments: {username: info-lister, password: lister-password}
+      - object: client1
+        name: login_user
+        arguments: {username: info-other, password: other-password}
+      - object: admin
+        name: get_clients
+        expect_result:
+          $$contains:
+            - {user_id: {$$ref: lister_user}, client_id: {$$capture: first_id}}
+            - {user_id: {$$ref: other_user}, client_id: {$$capture: second_id}}
+      - object: client0
+        name: get_clients
+        expect_result:
+          $$contains:
+            - {client_id: {$$ref: first_id}, user_id: {$$ref: lister_user}, transport: {$$ref: transport}, consumer_groups_count: 0}
+            - {client_id: {$$ref: second_id}, user_id: {$$ref: other_user}, transport: {$$ref: transport}, consumer_groups_count: 0}
+
+  - description: A member finds the group that it joined in its own info.
+    run_on:
+      - transports: [tcp, quic, websocket]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: join_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+      - object: client0
+        name: get_me
+        expect_result:
+          consumer_groups_count: 1
+          consumer_groups:
+            - {stream_id: {$$ref: stream_id}, topic_id: {$$ref: topic_id}, group_id: {$$ref: group_id}}
+
+  - description: The stats count the resources and the messages of the server.
+    # The counts cover every stream of the server.
+    run_on:
+      - disposable: true
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: get_stats
+        expect_result:
+          process_id: {$$type: integer}
+          cpu_usage: {$$type: number}
+          total_cpu_usage: {$$type: number}
+          memory_usage: {$$type: integer}
+          total_memory: {$$type: integer}
+          available_memory: {$$type: integer}
+          run_time: {$$type: integer}
+          start_time: {$$type: integer}
+          read_bytes: {$$type: integer}
+          written_bytes: {$$type: integer}
+          messages_size_bytes: {$$gte: 1}
+          streams_count: 1
+          topics_count: 1
+          partitions_count: 2
+          segments_count: {$$gte: 2}
+          messages_count: 3
+          clients_count: {$$gte: 1}
+          consumer_groups_count: 1
+          hostname: {$$type: string}
+          os_name: {$$type: string}
+          os_version: {$$type: string}
+          kernel_version: {$$type: string}
+          iggy_server_version: {$$type: string}
+          iggy_server_semver: {$$type: [integer, "null"]}
+          cache_metrics: {$$type: array}
+          threads_count: {$$gte: 1}
+          free_disk_space: {$$type: integer}
+          total_disk_space: {$$type: integer}
+          open_files_count: {$$type: integer}
+          open_files_limit: {$$type: integer}
+
+  - description: A snapshot of the test kind is an archive.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: snapshot
+        arguments: {compression: stored, snapshot_types: [test]}
+        expect_result: {payload_hex: {$$zip: {test.txt: "test\n"}}}
+

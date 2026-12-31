@@ -32,6 +32,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getMe = 20
     case getClient = 21
     case getClients = 22
+    case getIpcKey = 23
+    case getNodeRacks = 24
     case getUser = 31
     case getUsers = 32
     case createUser = 33
@@ -57,6 +59,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case cancelDeferredRequest = 108
     case fetchMessages = 109
     case getPartitionEpochRoute = 110
+    case fetchMessagesFromReplica = 111
     case getConsumerOffset = 120
     case storeConsumerOffset = 121
     case deleteConsumerOffset = 122
@@ -87,6 +90,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getClusterMembers = 700
     case getClusterOperation = 701
     case manageCluster = 702
+    case attestMigration = 703
+    case importPartition = 704
 
     /// Human-readable name, identical to the Rust dispatch table.
     public var name: String {
@@ -104,6 +109,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getMe: "me"
         case .getClient: "client.get"
         case .getClients: "client.list"
+        case .getIpcKey: "ipc.key"
+        case .getNodeRacks: "cluster.node_racks"
         case .getUser: "user.get"
         case .getUsers: "user.list"
         case .createUser: "user.create"
@@ -125,6 +132,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .pollMessagesDeferred: "message.poll_deferred"
         case .cancelDeferredRequest: "message.cancel_deferred"
         case .fetchMessages: "message.fetch"
+        case .fetchMessagesFromReplica: "message.fetch_from_replica"
         case .getConsumerOffset: "consumer_offset.get"
         case .storeConsumerOffset: "consumer_offset.store"
         case .deleteConsumerOffset: "consumer_offset.delete"
@@ -152,6 +160,8 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getClusterMembers: "cluster.members"
         case .getClusterOperation: "cluster.operation"
         case .manageCluster: "cluster.manage"
+        case .attestMigration: "cluster.attest_migration"
+        case .importPartition: "cluster.import_partition"
         }
     }
 
@@ -172,6 +182,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     /// deadline is their own request timeout, and command 108 cancels them.
     static func isDeferred(_ code: UInt32) -> Bool {
         code == CommandCode.pollMessagesDeferred.rawValue || code == CommandCode.fetchMessages.rawValue
+            || code == CommandCode.fetchMessagesFromReplica.rawValue
     }
 
     /// Codes that carry the sign-in handshake.

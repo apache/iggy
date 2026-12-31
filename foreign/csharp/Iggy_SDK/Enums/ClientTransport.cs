@@ -45,5 +45,10 @@ public enum ClientTransport : byte
     /// <summary>
     ///     WebSocket.
     /// </summary>
-    WebSocket = 4
+    WebSocket = 4,
+
+    /// <summary>
+    ///     Shared memory link of a client on the same host as the server.
+    /// </summary>
+    Ipc = 5
 }

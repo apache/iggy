@@ -38,7 +38,13 @@ enabled = false
 self_signed = true
 cert_file = "core/certs/iggy_cert.pem"
 key_file = "core/certs/iggy_key.pem"
+
+[tcp.tls.client_auth]
+mode = "disabled"
+ca_file = ""
 ```
+
+`[tcp.tls.client_auth]` makes the listener verify client certificates. See [Configuration](/docs/server/configuration) and [Client certificates](/docs/server/security#client-certificates).
 
 ## QUIC
 
@@ -77,7 +83,8 @@ HTTP is the most accessible protocol but has the highest overhead due to JSON se
 
 The HTTP server also hosts:
 
-- **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). The `/ping` API route, CORS preflight responses, and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
+- **Prometheus metrics** at `/metrics` (endpoint configurable via `[http.metrics]`). The route authenticates like every other read: scrapers must present a bearer credential (JWT or personal access token). CORS preflight responses and enabled `/ui` static assets are public. Login and refresh routes prove credentials in the request body.
+- **Public health probes** use `GET /ping` for liveness and `GET /ready` for local metadata readiness. The latter returns an empty 200 when the node has verified its storage, settled its metadata view and applied the recovery barrier. It returns an empty 503 during recovery or the primary handoff of a stopping node. A node that hands off its partition primaries because it is overloaded stays ready. Neither probe checks quorum or individual partitions.
 - **Embedded Web UI** at `/ui`, which requires `web_ui = true` in `[http]` (**off by default**) on a server built with the `iggy-web` feature (part of the default build) and the Web UI static assets. Build the assets before compiling the server. See [Configuration](/docs/server/configuration).
 
 ## WebSocket
@@ -91,6 +98,10 @@ The `[websocket]` section exposes the frame-tuning knobs (`read_buffer_size`, `w
 - Producer avg latency: TCP 2.61ms vs WebSocket 3.43ms (+31%)
 - Consumer avg latency: TCP 0.70ms vs WebSocket 1.44ms (+106%)
 
+## Shared memory link
+
+The server can also serve clients on its own host over shared memory. The link is on by default on Linux. See [Shared memory link](/docs/server/shared-memory-link).
+
 ## TLS
 
 Each transport configures TLS in its own section, and the `self_signed` semantics differ per transport:
@@ -103,6 +114,8 @@ Each transport configures TLS in its own section, and the `self_signed` semantic
 | HTTP | `[http.tls]` | No `self_signed` option: HTTPS requires certificate and key files in `cert_file`/`key_file`. |
 
 With `self_signed = false`, `cert_file` and `key_file` must both exist. For production, provide proper certificate files everywhere. Ephemeral certificates **change on every start**, so a trust configuration pinned to one generated certificate does not survive a restart.
+
+A TLS connection of a TCP or WebSocket client, and a replica link with TLS, has a read buffer and a write buffer of 64 KiB each and keeps both until it closes. After a burst of traffic it holds up to 128 KiB of memory, so 10,000 TLS clients can need about 1.2 GiB for these buffers.
 
 ## Heartbeat
 

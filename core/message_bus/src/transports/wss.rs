@@ -25,8 +25,8 @@
 //! manual WebSocket frame parser with the compio-native stack:
 //!
 //! 1. TCP accept (already done by listener) gives us a `TcpStream`.
-//! 2. `compio_tls::TlsAcceptor::accept` (server) or `TlsConnector::connect`
-//!    (client) drives the rustls handshake.
+//! 2. `compio_tls::TlsAcceptor::accept_compat` (server) or
+//!    `TlsConnector::connect_compat` (client) drives the rustls handshake.
 //! 3. `compio_ws::accept_async` (server) or `compio_ws::client_async`
 //!    (client) runs the WebSocket HTTP-Upgrade exchange over the
 //!    encrypted channel. No subprotocol negotiation: the bus accepts any
@@ -39,15 +39,9 @@
 //!
 //! # Cancel safety
 //!
-//! Same `compio_ws` 0.3.1 narrow hazard as `super::ws`:
-//! `WebSocketStream::read` awaits on `fill_read_buf` (cancel-safe; bytes
-//! survive in the underlying compio-tls `AsyncStream`'s read buffer and
-//! tungstenite's parser state) or on `flush` after a successful sync
-//! decode (drops drop the just-decoded `Message`, parser has advanced).
-//! Pure consensus traffic on a healthy connection has an empty write
-//! buffer and `flush` resolves synchronously. See `super::ws` for the
-//! full analysis and the `compio_ws` 0.4 fix path. See `super::tcp_tls`
-//! for the TLS-layer rationale.
+//! The shared pump `super::ws::run_pump` drops a `ws.read()` that loses its
+//! `select!`. That loses no message and no TLS bytes, for the reasons in the
+//! doc of `run_pump`.
 //!
 //! Sends are run to completion outside any `select!`. The token signals
 //! the *start* of close, never cancels an in-flight send.
@@ -60,30 +54,20 @@
 //! two structural copies on the WSS plane (the same as the prior
 //! hand-rolled implementation).
 
-use super::tls::TlsRole;
-use super::ws::decode_consensus_frame;
-use super::{ActorContext, TransportConn};
-use crate::lifecycle::BusMessage;
-use bytes::Bytes;
+use super::tls::{TlsRole, handshake as tls_handshake};
+use super::ws::{PumpTransport, run_pump as run_ws_pump};
+use super::{ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn};
 use compio::io::AsyncWrite;
 use compio::net::TcpStream;
-use compio::tls::{MaybeTlsStream, TlsAcceptor, TlsConnector, TlsStream};
-use compio::ws::tungstenite::{self, Message as WsMessage, protocol::WebSocketConfig};
+use compio::tls::{MaybeTlsStream, TlsStream};
+use compio::ws::tungstenite::client::IntoClientRequest;
+use compio::ws::tungstenite::{self, protocol::WebSocketConfig};
 use compio::ws::{WebSocketStream, accept_async_with_config, client_async_with_config};
 use futures::FutureExt;
 use rustls::pki_types::ServerName;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
-
-/// Default wall-clock bound on the WS Close + TLS shutdown sequence.
-const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-/// Default wall-clock bound on the combined TLS + WS handshake
-/// sequence. Mirrors [`crate::MessageBusConfig::handshake_grace`]; set
-/// independently here so test / single-conn callers that do not go
-/// through the installer get the same DoS-hardening default.
-const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
+use tracing::warn;
 
 /// In-process WSS transport: a [`TcpStream`] paired with a role-specific
 /// rustls configuration. The WebSocket layer rides on top of the TLS
@@ -247,25 +231,10 @@ impl TransportConn for WssTransportConn {
         };
 
         // 3. Steady-state pump.
-        run_pump(&mut ws, ctx).await;
+        run_ws_pump(&mut ws, ctx, PumpTransport::Wss).await;
 
         // 4. Cooperative close: WS Close frame + bounded TLS shutdown.
         drive_close(&mut ws, self.close_grace, label, &peer).await;
-    }
-}
-
-/// Run the role-specific rustls handshake on `stream` and return the
-/// encrypted [`TlsStream`].
-async fn tls_handshake(role: TlsRole, stream: TcpStream) -> std::io::Result<TlsStream<TcpStream>> {
-    match role {
-        TlsRole::Server(cfg) => TlsAcceptor::from(cfg).accept(stream).await,
-        TlsRole::Client {
-            config,
-            server_name,
-        } => {
-            let domain = server_name.to_str();
-            TlsConnector::from(config).connect(&domain, stream).await
-        }
     }
 }
 
@@ -302,8 +271,6 @@ async fn ws_handshake(
 
 /// Build the client-side Upgrade request: `wss://{peer}/`.
 fn client_request(peer: &str) -> Result<tungstenite::http::Request<()>, tungstenite::Error> {
-    use compio::ws::tungstenite::client::IntoClientRequest;
-
     // The peer field is a free-form trace label from the bus; for the
     // request URI fall back to "localhost" so tungstenite's host
     // validation does not reject exotic identifiers (replica ids,
@@ -321,130 +288,6 @@ const fn is_hostname_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == ':'
 }
 
-/// Per-iteration outcome of the single-task select.
-enum PumpAction {
-    Shutdown,
-    Send(BusMessage),
-    Recv(Result<WsMessage, tungstenite::Error>),
-    MailboxClosed,
-}
-
-/// Drive the WSS connection until shutdown, peer Close, or an
-/// unrecoverable error.
-async fn run_pump(ws: &mut WebSocketStream<TcpStream>, ctx: ActorContext) {
-    let ActorContext {
-        in_tx,
-        rx,
-        shutdown,
-        max_batch,
-        max_message_size,
-        label,
-        peer,
-        ..
-    } = ctx;
-    let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
-    let mut batch: Vec<BusMessage> = Vec::with_capacity(max_batch);
-
-    loop {
-        let action = {
-            let read_fut = ws.read();
-            let recv_fut = rx.recv();
-            futures::pin_mut!(read_fut);
-            futures::pin_mut!(recv_fut);
-
-            futures::select_biased! {
-                () = shutdown_fut.as_mut() => PumpAction::Shutdown,
-                msg = recv_fut.fuse() => msg.map_or(PumpAction::MailboxClosed, PumpAction::Send),
-                res = read_fut.fuse() => PumpAction::Recv(res),
-            }
-        };
-
-        match action {
-            PumpAction::Shutdown => {
-                debug!(%label, %peer, "wss pump: shutdown observed");
-                return;
-            }
-            PumpAction::MailboxClosed => {
-                debug!(%label, %peer, "wss pump: mailbox closed");
-                return;
-            }
-            PumpAction::Send(first) => {
-                // Drain mailbox up to `max_batch` and flush once.
-                // Each tungstenite `send` is one Binary frame; coalescing
-                // the flush turns N TLS records into one writer wakeup
-                // and avoids per-frame AEAD-tag amplification.
-                batch.push(first);
-                while batch.len() < max_batch {
-                    match rx.try_recv() {
-                        Ok(m) => batch.push(m),
-                        Err(_) => break,
-                    }
-                }
-                let drained = batch.len();
-                let write_receipts: Vec<_> = batch
-                    .iter_mut()
-                    .filter_map(BusMessage::take_write_receipt)
-                    .collect();
-                #[expect(
-                    clippy::iter_with_drain,
-                    reason = "`drain(..)` consumes the batch in FIFO order and keeps its allocation \
-                              for the next round; `into_iter` would move the buffer out"
-                )]
-                // One WS frame per message: tungstenite takes a single payload
-                // buffer, so a multi-fragment frame is joined here (the only
-                // record copy left on this plane; single-fragment frames move).
-                for msg in batch.drain(..) {
-                    let payload = Bytes::from_owner(msg.into_contiguous());
-                    if let Err(e) = ws.send(WsMessage::Binary(payload)).await {
-                        warn!(%label, %peer, error = ?e, batch_len = drained, "wss writer: send failed");
-                        return;
-                    }
-                }
-                if let Err(e) = ws.flush().await {
-                    warn!(%label, %peer, error = ?e, batch_len = drained, "wss writer: flush failed");
-                    return;
-                }
-                for receipt in write_receipts {
-                    receipt.complete();
-                }
-            }
-            PumpAction::Recv(Ok(msg)) => match msg {
-                WsMessage::Binary(bytes) => {
-                    match decode_consensus_frame(&bytes, max_message_size) {
-                        Ok(frame) => {
-                            if in_tx.send(frame).await.is_err() {
-                                debug!(%label, %peer, "wss reader: inbound queue dropped");
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(%label, %peer, error = ?e, "wss reader: bad consensus frame");
-                            return;
-                        }
-                    }
-                }
-                WsMessage::Ping(_) | WsMessage::Pong(_) => {
-                    // Tungstenite queues an auto-Pong for inbound Pings;
-                    // `compio_ws::WebSocketStream::read` flushes before
-                    // returning, so no explicit reply needed.
-                }
-                WsMessage::Close(_) => {
-                    debug!(%label, %peer, "wss reader: peer initiated close");
-                    return;
-                }
-                WsMessage::Text(_) | WsMessage::Frame(_) => {
-                    warn!(%label, %peer, "wss reader: unexpected text/raw frame, closing");
-                    return;
-                }
-            },
-            PumpAction::Recv(Err(e)) => {
-                debug!(%label, %peer, error = ?e, "wss reader: read error");
-                return;
-            }
-        }
-    }
-}
-
 /// Best-effort cooperative close: send WS Close frame, flush, then drop
 /// the stream. Bounded by `close_grace`; on timeout the OS sends RST.
 ///
@@ -457,7 +300,8 @@ async fn drive_close(
 ) {
     // Three-step close: send the WS Close frame, drain tungstenite's
     // write buffer, then drive the inner TLS layer's shutdown
-    // (close_notify + TCP `SHUT_WR`). Symmetric with `tcp_tls::drive_close`.
+    // (close_notify + TCP `SHUT_WR`). Symmetric with `tcp_tls::run_pump`'s
+    // close path.
     // RFC 8446 §6.1 treats a missing `close_notify` as a truncation
     // hazard; relying on `WebSocketStream`'s Drop to tear down the TLS
     // half silently elides it. `WebSocketStream::get_mut` returns a
@@ -494,123 +338,18 @@ async fn drive_close(
 mod tests {
     use super::*;
     use crate::framing;
-    use crate::lifecycle::Shutdown;
     use crate::transports::batch_test_support::{
-        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+        context_with_queued_frames, failed_writes, shut_down_writes,
     };
-    use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
-    use async_channel::{Receiver, Sender, bounded};
-    use compio::net::TcpListener;
-    use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
-    use rustls::RootCertStore;
-    use server_common::MESSAGE_ALIGN;
-    use server_common::Message;
-    use server_common::iobuf::Frozen;
+    use crate::transports::test_support::{
+        connected_pair, drive, drive_with_cap, header_only, padded,
+    };
+    use crate::transports::tls::test_support::{client_cfg_trusting, server_cfg};
+    use bytes::Bytes;
+    use compio::ws::tungstenite::Message as WsMessage;
+    use iggy_binary_protocol::{Command, HEADER_SIZE};
     use server_common::tracing_capture::logged_events_while;
-    use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
-    use std::sync::OnceLock;
-
-    fn ensure_provider() {
-        static GUARD: OnceLock<()> = OnceLock::new();
-        GUARD.get_or_init(install_default_crypto_provider);
-    }
-
-    fn server_cfg() -> (
-        Arc<rustls::ServerConfig>,
-        Vec<rustls::pki_types::CertificateDer<'static>>,
-    ) {
-        ensure_provider();
-        let creds = self_signed_for_loopback();
-        let cert_chain = creds.cert_chain.clone();
-        let mut cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain.clone(), creds.key_der)
-            .expect("server config");
-        cfg.max_early_data_size = 0;
-        (Arc::new(cfg), cert_chain)
-    }
-
-    fn client_cfg_trusting(
-        server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
-    ) -> Arc<rustls::ClientConfig> {
-        ensure_provider();
-        let mut roots = RootCertStore::empty();
-        for cert in server_cert_chain {
-            roots.add(cert.clone()).expect("add cert");
-        }
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(Arc::new(roots))
-                .with_no_client_auth(),
-        )
-    }
-
-    async fn connected_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let server_addr: SocketAddr = listener.local_addr().expect("local_addr");
-        let connect = TcpStream::connect(server_addr);
-        let accept = listener.accept();
-        let (client_res, accept_res) = futures::join!(connect, accept);
-        let (server, _peer) = accept_res.expect("accept");
-        (client_res.expect("connect"), server)
-    }
-
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
-    fn padded(command: Command, total_size: usize) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(total_size)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = u32::try_from(total_size).expect("test frame size fits u32");
-            })
-            .into_frozen()
-    }
-
-    fn drive(
-        conn: WssTransportConn,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        drive_with_cap(conn, framing::MAX_MESSAGE_SIZE)
-    }
-
-    fn drive_with_cap(
-        conn: WssTransportConn,
-        max_message_size: usize,
-    ) -> (
-        Sender<BusMessage>,
-        Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: crate::lifecycle::FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size,
-            label: "test",
-            peer: "localhost".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
-    }
 
     #[compio::test]
     async fn wss_loopback_round_trip_with_self_signed_cert() {
@@ -807,9 +546,17 @@ mod tests {
         let (_client_ws, mut server_ws) = futures::join!(client, server);
         shut_down_writes(server_fd);
 
-        let ((), events) =
-            logged_events_while(run_pump(&mut server_ws, context_with_queued_frames())).await;
+        let ((), events) = logged_events_while(run_ws_pump(
+            &mut server_ws,
+            context_with_queued_frames(),
+            PumpTransport::Wss,
+        ))
+        .await;
 
-        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
+        assert_eq!(
+            failed_writes(&events),
+            [("message_bus::transports::wss", "2")],
+            "{events:?}"
+        );
     }
 }

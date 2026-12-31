@@ -17,11 +17,10 @@
 
 use super::{MAX_RECOVERABLE_BATCH_BYTES, ProbeBudget, SCAN_WINDOW_CAPACITY, ScanScratch};
 
-use compio::buf::{IntoInner, IoBuf};
-use compio::fs;
-use compio::io::AsyncReadAtExt;
+use crate::WalFile;
+use crate::io::ReadWindow;
+use crate::read_runtime::yield_between_chunks;
 use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, decode_batch_slice};
-use server_common::yield_to_reactor;
 use std::io;
 
 /// Verdict of the damage probe over the residue past the walked prefix.
@@ -48,18 +47,18 @@ pub(super) enum ProbeOutcome {
 /// Window refills use async reads so online partition recovery can share a
 /// shard with request handling, including when the runtime has no blocking pool.
 pub(super) struct FileScanner<'scan> {
-    file: &'scan fs::File,
+    file: &'scan WalFile,
     file_len: u64,
-    window: &'scan mut Vec<u8>,
+    window: &'scan mut ReadWindow,
     window_start: u64,
-    spill: &'scan mut Vec<u8>,
+    spill: &'scan mut ReadWindow,
     pub(super) budget: &'scan mut ProbeBudget,
     refilled: bool,
 }
 
 impl<'scan> FileScanner<'scan> {
     pub(super) fn new(
-        file: &'scan fs::File,
+        file: &'scan WalFile,
         file_len: u64,
         scratch: &'scan mut ScanScratch,
     ) -> Self {
@@ -67,6 +66,7 @@ impl<'scan> FileScanner<'scan> {
             window,
             spill,
             probe_budget,
+            ..
         } = scratch;
         window.clear();
         Self {
@@ -103,13 +103,12 @@ impl<'scan> FileScanner<'scan> {
         if len > SCAN_WINDOW_CAPACITY {
             // A batch larger than the window: one direct read, no windowing.
             // Callers only pass lengths from headers that already passed the
-            // plausibility cap, which is what bounds this resize.
-            self.spill.resize(len, 0);
-            read_scan_window(self.file, self.spill, position).await?;
+            // plausibility cap, which bounds this allocation.
+            self.spill.read_segment(self.file, position, len).await?;
             self.refilled = true;
-            return Ok(Some(&self.spill[..]));
+            return Ok(Some(self.spill.as_slice()));
         }
-        let window_end = self.window_start + self.window.len() as u64;
+        let window_end = self.window_start + self.window.as_slice().len() as u64;
         if position < self.window_start || end > window_end {
             // A forward move anchors the window at `position`, so the walks
             // and the probe stream ahead through it. A backward move (the
@@ -125,15 +124,16 @@ impl<'scan> FileScanner<'scan> {
             let fill =
                 usize::try_from((self.file_len - window_start).min(SCAN_WINDOW_CAPACITY as u64))
                     .unwrap_or(SCAN_WINDOW_CAPACITY);
-            self.window.resize(fill, 0);
-            read_scan_window(self.file, self.window, window_start).await?;
+            self.window
+                .read_segment(self.file, window_start, fill)
+                .await?;
             self.window_start = window_start;
             self.refilled = true;
         }
         // In-window by the branch above, and the window is capacity-bounded,
         // so the try_from cannot fail.
         let start = usize::try_from(position - self.window_start).unwrap_or(0);
-        Ok(Some(&self.window[start..start + len]))
+        Ok(Some(&self.window.as_slice()[start..start + len]))
     }
 
     /// The batch command header at `position`, or `None` when it does not fit
@@ -191,7 +191,7 @@ impl<'scan> FileScanner<'scan> {
         let mut candidate = damage_position.saturating_add(1);
         while candidate.saturating_add(header_len) <= self.file_len {
             self.fill_window_at(candidate).await?;
-            let window_end = self.window_start + self.window.len() as u64;
+            let window_end = self.window_start + self.window.as_slice().len() as u64;
             while candidate.saturating_add(header_len) <= window_end {
                 if !self.budget.charge_candidate() {
                     return Ok(ProbeOutcome::BudgetExhausted);
@@ -199,7 +199,8 @@ impl<'scan> FileScanner<'scan> {
                 // In-window by the loop bound, and the window is
                 // capacity-bounded, so the try_from cannot fail.
                 let at = usize::try_from(candidate - self.window_start).unwrap_or(0);
-                if let Ok(header) = BatchHeader::decode(&self.window[at..at + COMMAND_HEADER_SIZE])
+                if let Ok(header) =
+                    BatchHeader::decode(&self.window.as_slice()[at..at + COMMAND_HEADER_SIZE])
                 {
                     let advances_chain = chain_end_offset
                         .map_or(header.base_offset >= start_offset, |chain_end| {
@@ -228,14 +229,14 @@ impl<'scan> FileScanner<'scan> {
                         // is a take, so this and the outer per-window yield
                         // can never double-fire on the same read.
                         if self.take_refilled() {
-                            yield_to_reactor().await;
+                            yield_between_chunks().await;
                         }
                     }
                 }
                 candidate += 1;
             }
             if self.take_refilled() {
-                yield_to_reactor().await;
+                yield_between_chunks().await;
             }
         }
         Ok(ProbeOutcome::NoSurvivor)
@@ -245,7 +246,7 @@ impl<'scan> FileScanner<'scan> {
     /// inside it. The probe's outer loop refills through this, so its
     /// windows advance strictly forward.
     async fn fill_window_at(&mut self, position: u64) -> io::Result<()> {
-        let window_end = self.window_start + self.window.len() as u64;
+        let window_end = self.window_start + self.window.as_slice().len() as u64;
         if position >= self.window_start
             && position.saturating_add(COMMAND_HEADER_SIZE as u64) <= window_end
         {
@@ -253,8 +254,7 @@ impl<'scan> FileScanner<'scan> {
         }
         let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
             .unwrap_or(SCAN_WINDOW_CAPACITY);
-        self.window.resize(fill, 0);
-        read_scan_window(self.file, self.window, position).await?;
+        self.window.read_segment(self.file, position, fill).await?;
         self.window_start = position;
         self.refilled = true;
         Ok(())
@@ -266,18 +266,17 @@ impl<'scan> FileScanner<'scan> {
     /// `len` against the file and the plausibility cap before calling, which
     /// is what bounds the spill's growth.
     async fn verify_slice(&mut self, position: u64, len: usize) -> io::Result<&[u8]> {
-        let window_end = self.window_start + self.window.len() as u64;
+        let window_end = self.window_start + self.window.as_slice().len() as u64;
         let end = position.saturating_add(len as u64);
         if position >= self.window_start && end <= window_end {
             // In-window by the branch above, and the window is
             // capacity-bounded, so the try_from cannot fail.
             let at = usize::try_from(position - self.window_start).unwrap_or(0);
-            return Ok(&self.window[at..at + len]);
+            return Ok(&self.window.as_slice()[at..at + len]);
         }
-        self.spill.resize(len, 0);
-        read_scan_window(self.file, self.spill, position).await?;
+        self.spill.read_segment(self.file, position, len).await?;
         self.refilled = true;
-        Ok(&self.spill[..])
+        Ok(self.spill.as_slice())
     }
 }
 
@@ -290,20 +289,6 @@ pub(super) fn push_index_entry(
     rebuilt_index.extend_from_slice(&offset.to_le_bytes());
     rebuilt_index.extend_from_slice(&timestamp.to_le_bytes());
     rebuilt_index.extend_from_slice(&position.to_le_bytes());
-}
-
-pub(super) async fn read_scan_window(
-    file: &fs::File,
-    window: &mut Vec<u8>,
-    position: u64,
-) -> io::Result<()> {
-    let length = window.len();
-    let (result, bytes) = file
-        .read_exact_at(std::mem::take(window).slice(..length), position)
-        .await
-        .into();
-    *window = bytes.into_inner();
-    result
 }
 
 pub(super) fn read_u64_le(bytes: &[u8], at: usize) -> u64 {

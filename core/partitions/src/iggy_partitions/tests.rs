@@ -25,14 +25,15 @@
 
 use super::*;
 
+use crate::handover::GroupCut;
 use crate::journal::{BodyPosition, EvictedHeader, MessageLookup};
 use crate::repair_memory::LOW_WATERMARK_DIVISOR;
 use crate::{DiskSample, FreeSpaceReserve};
 use crate::{RepairRingBudget, Segment};
 use bytes::Bytes;
-use consensus::LocalPipeline;
+use consensus::{ConfigurationEpoch, GroupConfiguration, LocalPipeline, ReplicaSet, Sequencer};
 use iggy_binary_protocol::Operation;
-use iggy_common::{IggyByteSize, PartitionStats, PollingStrategy};
+use iggy_common::{IggyByteSize, PartitionStats, PollingStrategy, StorageIncarnation};
 use journal::Journal as _;
 use message_bus::IggyMessageBus;
 
@@ -48,6 +49,7 @@ use server_common::{
 use std::fmt::Debug;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -68,6 +70,7 @@ fn partitions() -> IggyPartitions<IggyMessageBus> {
         PartitionsConfig {
             messages_required_to_save: 1,
             size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+            disk_io: server_common::disk_io::DiskIo::Buffered,
             validate_checksum: false,
             segment_size: IggyByteSize::from(1024 * 1024),
             preallocate_segments: false,
@@ -75,6 +78,31 @@ fn partitions() -> IggyPartitions<IggyMessageBus> {
             path_layout: crate::PartitionPathLayout::default(),
         },
     )
+}
+
+#[test]
+fn given_recovery_across_shards_when_transfers_back_off_should_keep_the_node_busy_for_placement() {
+    static USAGE: DiskUsage = DiskUsage::new();
+    let node = Arc::new(FreeSpaceReserve::new(0, &USAGE));
+    let shard = |id| {
+        IggyPartitions::<IggyMessageBus>::new(ShardId::new(id), shard_config())
+            .with_transfer_space(Some(Arc::clone(&node)))
+    };
+    let first = shard(0);
+    let second = shard(1);
+    let cap = 2;
+    first.set_recovering_partitions(1);
+    first.set_recovering_partitions(1);
+    assert!(!second.recovery_at_capacity(cap));
+    second.set_recovering_partitions(1);
+    assert!(first.recovery_at_capacity(cap));
+    assert!(second.try_transfer_slot(cap).is_some());
+    first.set_recovering_partitions(0);
+    assert!(!second.recovery_at_capacity(cap));
+    second.set_recovering_partitions(cap);
+    assert!(first.recovery_at_capacity(cap));
+    drop(second);
+    assert!(!first.recovery_at_capacity(cap));
 }
 
 #[test]
@@ -100,7 +128,9 @@ fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_dis
     let first = shard(0);
     let second = shard(1);
     let active = first.try_transfer_slot(2).expect("first shard starts");
+    assert!(!second.transfer_slots_full(2));
     let stalled = second.try_transfer_slot(2).expect("second shard starts");
+    assert!(first.transfer_slots_full(2));
     assert!(
         second.try_transfer_slot(2).is_none(),
         "two transfers already own the node slots"
@@ -121,6 +151,7 @@ fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_dis
     assert!(second.try_transfer_slot(2).is_none());
     assert_eq!(node.pending_bytes(), 100);
     drop(pending_io);
+    assert!(!first.transfer_slots_full(2));
     let retry = second
         .try_transfer_slot(2)
         .expect("a failed transfer returns its node slot");
@@ -334,7 +365,7 @@ async fn given_a_get_in_flight_when_its_partition_leaves_the_shard_should_keep_n
             .unwrap()
             .placed_read_plan(None)
             .read_settings
-            .current();
+            .current(None);
         let segment = crate::remote_segments::RemoteRange {
             key: iggy_object_store::SegmentKey {
                 prefix: crate::object_prefix(namespace, created_revision),
@@ -386,6 +417,7 @@ async fn loopback_readiness_tracks_mount_tombstone_and_replacement() {
     let config = PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024_u64),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024_u64),
         preallocate_segments: false,
@@ -727,6 +759,7 @@ async fn given_accepted_poll_when_namespace_is_tombstoned_should_trip_invariant(
     let config = PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: false,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,
@@ -786,6 +819,7 @@ fn given_commits_waiting_for_the_writer_when_resolving_segment_delete_should_set
     let config = PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: false,
         segment_size,
         preallocate_segments: false,
@@ -834,6 +868,87 @@ fn given_commits_waiting_for_the_writer_when_resolving_segment_delete_should_set
     }
 }
 
+/// Commits a cut of `partition` to a new configuration, which seals this copy
+/// as the source of the move.
+async fn seal_as_source(partition: &mut IggyPartition<IggyMessageBus>, config: &PartitionsConfig) {
+    partition
+        .register_builtin_state_machines()
+        .expect("registers the handover");
+    partition.begin_handover_drain(Instant::now() + Duration::from_secs(60));
+    let target = GroupConfiguration::new(
+        ConfigurationEpoch::from(1),
+        ReplicaSet::new(&[0, 1, 3]).expect("members"),
+        &[100, 101, 103].map(StorageIncarnation::from),
+    )
+    .expect("target");
+    let cut = GroupCut {
+        authorized_op: 1,
+        source_epoch: ConfigurationEpoch::STATIC,
+        target,
+        designated: 0,
+    };
+    let request = partition.cut_request(&cut, 2).expect("cut request");
+    Box::pin(partition.on_request(request, None)).await;
+    let op = partition.consensus().sequencer().current_sequence();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(config).await;
+    partition.end_handover_drain();
+    assert!(
+        partition.sealed_source(),
+        "the committed cut seals the source"
+    );
+}
+
+/// A sealed source handed its history to the move target, so resolving a
+/// segment delete on it must report the copy as lagging rather than truncate
+/// against history it no longer owns.
+#[compio::test]
+async fn given_a_sealed_source_when_resolving_segment_delete_should_report_lagging() {
+    const SEALED_END: u64 = 9;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let segment_size = IggyByteSize::from(1024 * 1024);
+    let config = PartitionsConfig {
+        messages_required_to_save: 1,
+        size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
+        validate_checksum: false,
+        segment_size,
+        preallocate_segments: false,
+        key_context: Arc::default(),
+        path_layout: crate::PartitionPathLayout::default(),
+    };
+    let partitions = IggyPartitions::new(ShardId::new(0), config.clone());
+    partitions.insert(namespace, build_replicated_partition(namespace));
+    {
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let first = &mut partition.log.segments_mut()[0];
+        first.end_offset = SEALED_END;
+        first.sealed = true;
+        partition.log.add_persisted_segment(
+            Segment::new(SEALED_END + 1, segment_size),
+            SegmentStorage::default(),
+            None,
+            None,
+        );
+    }
+    assert_eq!(
+        partitions
+            .segment_delete_resolution(&namespace, 1)
+            .map(|(up_to_offset, lagging, _)| (up_to_offset, lagging)),
+        Some((Some(SEALED_END), false)),
+        "a converged primary resolves the sealed segment"
+    );
+
+    seal_as_source(partitions.get_mut_by_ns(&namespace).unwrap(), &config).await;
+    assert_eq!(
+        partitions
+            .segment_delete_resolution(&namespace, 1)
+            .map(|(_, lagging, _)| lagging),
+        Some(true),
+        "a sealed source reports itself lagging"
+    );
+}
+
 /// A shard whose repair rings share `bytes_max`, holding a replicated
 /// partition for each of `namespaces`.
 fn shard_with_ring_budget(
@@ -850,15 +965,36 @@ fn shard_with_ring_budget(
 
 #[test]
 fn given_shards_sharing_one_receive_slot_when_a_session_ends_should_admit_the_other_shard() {
-    let slots = Arc::new(AtomicUsize::new(1));
-    let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(Arc::clone(&slots));
+    let slots = TransferSlots::new(1);
+    let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots.clone());
     let second = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots);
     let session = first.try_transfer_slot(4).unwrap();
     assert!(second.try_transfer_slot(4).is_none());
     assert_eq!(first.transfers_inflight(), 1);
     drop(session);
     assert_eq!(first.transfers_inflight(), 0);
+    first.set_recovering_partitions(2);
+    assert!(first.recovery_at_capacity(4));
     assert!(second.try_transfer_slot(4).is_some());
+    first.set_recovering_partitions(0);
+    assert!(!first.recovery_at_capacity(4));
+}
+
+#[test]
+fn given_two_shards_when_install_holds_a_slot_should_block_only_its_donor() {
+    const CAPACITY: usize = 2;
+    let slots = TransferSlots::new(CAPACITY);
+    let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots.clone());
+    let second = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let other = IggyNamespace::new(1, 1, 1);
+    let session = first.try_recovery_slot(CAPACITY, 0, namespace).unwrap();
+    let install = session.clone();
+    drop(session);
+    assert!(second.try_recovery_slot(CAPACITY, 0, other).is_none());
+    assert!(second.try_recovery_slot(CAPACITY, 1, other).is_some());
+    drop(install);
+    assert!(second.try_recovery_slot(CAPACITY, 0, other).is_some());
 }
 
 #[compio::test]
@@ -1112,6 +1248,7 @@ fn shard_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 100,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024_u64),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024_u64),
         preallocate_segments: false,
@@ -1263,8 +1400,24 @@ fn given_a_live_namespace_when_inserting_it_again_should_replace_its_partition()
 /// The partition ids that a shard tick at `now` visits.
 fn due(partitions: &IggyPartitions<IggyMessageBus>, now: u64) -> Vec<usize> {
     let mut due = Vec::new();
-    partitions.due_namespaces(now, &mut due);
+    partitions.due_namespaces(now, 0, &mut due);
     due.iter().map(IggyNamespace::partition_id).collect()
+}
+
+#[test]
+fn given_a_slow_tick_when_the_bus_deadline_passes_should_visit_before_the_logical_timeout() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let partitions = shard_with(&[namespace]);
+    let deadline = WakeAt {
+        tick: 10,
+        micros: 500,
+    };
+    partitions.settle(&namespace, Some(deadline));
+    let mut due = Vec::new();
+    partitions.due_namespaces(1, deadline.micros - 1, &mut due);
+    assert_eq!(due, []);
+    partitions.due_namespaces(2, deadline.micros, &mut due);
+    assert_eq!(due, [namespace]);
 }
 
 #[test]
@@ -1273,7 +1426,13 @@ fn given_a_settled_partition_when_ticks_pass_should_be_due_from_its_wake_tick_on
     let partitions = shard_with(&[quiet, busy]);
     assert_eq!(due(&partitions, 1), [0, 1], "a new partition is due");
 
-    partitions.settle(&quiet, Some(10));
+    partitions.settle(
+        &quiet,
+        Some(WakeAt {
+            tick: 10,
+            ..WAKE_NEVER
+        }),
+    );
     partitions.settle(&busy, None);
     assert_eq!(due(&partitions, 9), [1]);
     assert_eq!(due(&partitions, 10), [0, 1]);
@@ -1316,7 +1475,7 @@ fn given_a_sleeping_partition_when_the_table_hands_it_out_should_be_due_again() 
     let namespace = IggyNamespace::new(1, 1, 0);
     for (name, access) in accesses {
         let partitions = shard_with(&[namespace]);
-        partitions.settle(&namespace, Some(u64::MAX));
+        partitions.settle(&namespace, Some(WAKE_NEVER));
         assert!(due(&partitions, 1).is_empty(), "{name}: asleep");
         assert!(partitions.sleeper(0, 1).is_some(), "{name}: a sleeper");
 
@@ -1330,7 +1489,7 @@ fn given_a_sleeping_partition_when_the_table_hands_it_out_should_be_due_again() 
 fn given_a_sleeping_partition_when_removed_should_leave_its_slot_awake_for_the_next_one() {
     let [removed, newcomer] = [0, 1].map(|id| IggyNamespace::new(1, 1, id));
     let partitions = shard_with(&[removed]);
-    partitions.settle(&removed, Some(u64::MAX));
+    partitions.settle(&removed, Some(WAKE_NEVER));
 
     drop(partitions.remove(&removed));
     assert!(due(&partitions, 1).is_empty(), "a vacant slot is never due");
@@ -1348,8 +1507,14 @@ fn given_sleeping_partitions_when_waking_all_should_make_each_one_due() {
     let namespaces = [0, 1, 2].map(|id| IggyNamespace::new(1, 1, id));
     let partitions = shard_with(&namespaces);
     drop(partitions.remove(&namespaces[1]));
-    partitions.settle(&namespaces[0], Some(u64::MAX));
-    partitions.settle(&namespaces[2], Some(50));
+    partitions.settle(&namespaces[0], Some(WAKE_NEVER));
+    partitions.settle(
+        &namespaces[2],
+        Some(WakeAt {
+            tick: 50,
+            ..WAKE_NEVER
+        }),
+    );
 
     partitions.wake_all();
     assert_eq!(due(&partitions, 1), [0, 2]);
@@ -1366,16 +1531,16 @@ async fn given_sleeping_ring_owners_when_shedding_should_wake_only_the_shed_ones
     let partitions = shard_with_ring_budget(budget, &[shed, kept]);
     grow_ring(&partitions, shed, RING_OPS).await;
     grow_ring(&partitions, kept, RING_OPS).await;
-    partitions.settle(&shed, Some(u64::MAX));
-    partitions.settle(&kept, Some(u64::MAX));
+    partitions.settle(&shed, Some(WAKE_NEVER));
+    partitions.settle(&kept, Some(WAKE_NEVER));
 
     assert!(partitions.shed_repair_rings().unwrap().bodies_released > 0);
     assert_eq!(due(&partitions, 1), [0]);
     // The layout read hands the partition out, so it comes after.
     assert_eq!(ring_layout(&partitions, kept, RING_OPS), "BBBB");
 
-    partitions.settle(&shed, Some(u64::MAX));
-    partitions.settle(&kept, Some(u64::MAX));
+    partitions.settle(&shed, Some(WAKE_NEVER));
+    partitions.settle(&kept, Some(WAKE_NEVER));
     assert_eq!(partitions.shed_repair_rings().unwrap().bodies_released, 0);
     assert!(
         due(&partitions, 1).is_empty(),
@@ -1393,7 +1558,7 @@ async fn given_settled_partitions_when_reading_the_gauge_sums_should_count_each_
     grow_ring(&partitions, second, 1..=1).await;
     assert_eq!(partitions.gauge_sums(), GaugeShare::default());
 
-    partitions.settle(&first, Some(u64::MAX));
+    partitions.settle(&first, Some(WAKE_NEVER));
     let first_share = partitions.gauge_sums();
     assert_eq!(first_share.repair_ring_entries, RING_OPS.count());
     assert!(first_share.repair_ring_bytes > 0);
@@ -1407,7 +1572,7 @@ async fn given_settled_partitions_when_reading_the_gauge_sums_should_count_each_
 
     // The ring grows with no settle: the sums keep the old share, and the
     // check for missed wake-ups sees the difference.
-    partitions.settle(&second, Some(u64::MAX));
+    partitions.settle(&second, Some(WAKE_NEVER));
     let journal = &partitions.slots()[1].as_ref().unwrap().partition().log;
     journal
         .journal()
@@ -1426,6 +1591,35 @@ async fn given_settled_partitions_when_reading_the_gauge_sums_should_count_each_
     drop(partitions.remove(&second));
     assert_eq!(partitions.gauge_sums(), first_share);
     drop(partitions.remove(&first));
+    assert_eq!(partitions.gauge_sums(), GaugeShare::default());
+}
+
+#[compio::test]
+async fn given_a_tombstoned_copy_when_settling_should_keep_only_its_resource_charges() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let partitions = shard_with_ring_budget(usize::MAX, &[namespace]);
+    grow_ring(&partitions, namespace, RING_OPS).await;
+    partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .begin_storage_recovery();
+    partitions.settle(&namespace, None);
+    let before = partitions.gauge_sums();
+    assert_eq!(before.storage_recovering, 1);
+    assert_eq!(before.recovery_backlog, 1);
+    assert!(before.repair_ring_bytes > 0);
+    partitions.tombstone(namespace);
+    partitions.settle(&namespace, None);
+    assert_eq!(
+        partitions.gauge_sums(),
+        GaugeShare {
+            storage_recovering: 0,
+            recovery_backlog: 0,
+            ..before
+        }
+    );
+    drop(partitions.remove(&namespace));
     assert_eq!(partitions.gauge_sums(), GaugeShare::default());
 }
 

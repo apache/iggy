@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::server::scenarios::{PARTITIONS_COUNT, STREAM_NAME, TOPIC_NAME};
+use crate::server::scenarios::{STREAM_NAME, TOPIC_NAME};
 use iggy::prelude::*;
 use iggy_common::{Identifier, IggyByteSize, IggyDuration, IggyExpiry, MaxTopicSize};
 use integration::harness::{TestHarness, TestServerConfig};
@@ -35,7 +35,12 @@ const RETENTION_SECS: u64 = 30;
 /// `logging.retention` of 0 never deletes an archive by age.
 const RETENTION_OFF_SECS: u64 = 0;
 const OPERATION_TIMEOUT_SECS: u64 = 10;
-const OPERATION_LOOP_COUNT: usize = 300;
+const FILE_LIMIT: u64 = 20_000;
+const TOTAL_LIMIT: u64 = 4 * FILE_LIMIT;
+// Creation and cleanup log per partition. Batch them so crossing the
+// archive limit only needs a handful of durable stream deletions.
+const LOG_BATCHES: u32 = 10;
+const PARTITIONS_PER_BATCH: u32 = 24;
 const FROM_BYTES_TO_KB: u64 = 1000;
 const IGGY_LOG_BASE_NAME: &str = "iggy-server.log";
 const LOGGING_INITIALIZED_LINE: &str = "Logging initialized";
@@ -55,8 +60,8 @@ pub struct LogRotationTestConfig {
 fn config_regular_rotation() -> LogRotationTestConfig {
     LogRotationTestConfig {
         name: "log_regular_rotation".to_string(),
-        max_single_log_size: IggyByteSize::new(100_000),
-        max_total_log_size: IggyByteSize::new(400_000),
+        max_single_log_size: IggyByteSize::new(FILE_LIMIT),
+        max_total_log_size: IggyByteSize::new(TOTAL_LIMIT),
         rotation_check_interval: IggyDuration::ONE_SECOND,
         retention: IggyDuration::new_from_secs(RETENTION_SECS),
     }
@@ -66,7 +71,7 @@ fn config_unlimited_size() -> LogRotationTestConfig {
     LogRotationTestConfig {
         name: "log_unlimited_size".to_string(),
         max_single_log_size: IggyByteSize::new(0),
-        max_total_log_size: IggyByteSize::new(400_000),
+        max_total_log_size: IggyByteSize::new(TOTAL_LIMIT),
         rotation_check_interval: IggyDuration::ONE_SECOND,
         retention: IggyDuration::new_from_secs(RETENTION_SECS),
     }
@@ -75,7 +80,7 @@ fn config_unlimited_size() -> LogRotationTestConfig {
 fn config_unlimited_archives() -> LogRotationTestConfig {
     LogRotationTestConfig {
         name: "log_unlimited_archives".to_string(),
-        max_single_log_size: IggyByteSize::new(100_000),
+        max_single_log_size: IggyByteSize::new(FILE_LIMIT),
         max_total_log_size: IggyByteSize::new(0),
         rotation_check_interval: IggyDuration::ONE_SECOND,
         // The check counts archives, so none may expire before it runs.
@@ -111,7 +116,6 @@ fn build_server_config(log_config: &LogRotationTestConfig) -> TestServerConfig {
         "IGGY_LOGGING_RETENTION".to_string(),
         format!("{}", log_config.retention),
     );
-    // The log generator performs hundreds of durable partition deletions.
     extra_envs.insert(
         "IGGY_SHARDING_RECONCILE_PERIODIC_INTERVAL".to_string(),
         "100ms".to_string(),
@@ -128,6 +132,7 @@ fn build_server_config(log_config: &LogRotationTestConfig) -> TestServerConfig {
 async fn log_rotation_should_be_valid(present_log_config: LogRotationTestConfig) {
     let mut harness = TestHarness::builder()
         .server(build_server_config(&present_log_config))
+        .cluster_nodes(1)
         .build()
         .unwrap();
 
@@ -276,7 +281,7 @@ async fn init_valid_client(harness: &TestHarness) -> Result<IggyClient, String> 
 /// sufficient log data to meet the trigger conditions for the
 /// log rotation test.
 async fn generate_enough_logs(client: &IggyClient) -> Result<(), String> {
-    for i in 0..OPERATION_LOOP_COUNT {
+    for i in 0..LOG_BATCHES {
         let stream_name = format!("{STREAM_NAME}-{i}");
         let topic_name = format!("{TOPIC_NAME}-{i}");
 
@@ -293,7 +298,7 @@ async fn generate_enough_logs(client: &IggyClient) -> Result<(), String> {
                 &stream_identifier,
                 &topic_name,
                 &TopicCreateOptions {
-                    partitions_count: Some(PARTITIONS_COUNT),
+                    partitions_count: Some(PARTITIONS_PER_BATCH),
                     message_expiry: Some(IggyExpiry::NeverExpire),
                     max_topic_size: Some(MaxTopicSize::Unlimited),
                     ..TopicCreateOptions::default()
@@ -361,35 +366,32 @@ async fn validate_log_rotation_rules(
         return Err(format!(
             "Log size should be unlimited if `max_file_size` is set to 0, found {present_file_amount} files.",
         ));
-    } else if max_total_kb == 0 && max_single_kb != 0 {
-        if present_file_amount as u64 <= 1 {
-            return Err(format!(
-                "Archives should be unlimited if `max_total_size` is set to 0, found {present_file_amount} files.",
-            ));
-        }
-    } else {
-        for log_file in valid_log_files {
-            let file_metadata = fs::metadata(&log_file).await.map_err(|e| {
-                format!(
-                    "Failed to get metadata for file '{}': {}",
-                    log_file.display(),
-                    e
-                )
-            })?;
+    }
+    if max_single_kb != 0 && present_file_amount == 1 {
+        return Err("The workload did not rotate the server log".to_string());
+    }
 
-            let file_size_bytes = file_metadata.len();
-            if max_single_kb != 0 {
-                let current_single_kb = file_size_bytes / FROM_BYTES_TO_KB;
-                if current_single_kb > max_single_kb {
-                    return Err(format!(
-                        "Single log file exceeds maximum allowed size: '{}'",
-                        log_file.display()
-                    ));
-                }
+    for log_file in valid_log_files {
+        let file_metadata = fs::metadata(&log_file).await.map_err(|e| {
+            format!(
+                "Failed to get metadata for file '{}': {}",
+                log_file.display(),
+                e
+            )
+        })?;
+
+        let file_size_bytes = file_metadata.len();
+        if max_single_kb != 0 {
+            let current_single_kb = file_size_bytes / FROM_BYTES_TO_KB;
+            if current_single_kb > max_single_kb {
+                return Err(format!(
+                    "Single log file exceeds maximum allowed size: '{}'",
+                    log_file.display()
+                ));
             }
-
-            total_log_size += IggyByteSize::new(file_size_bytes);
         }
+
+        total_log_size += IggyByteSize::new(file_size_bytes);
     }
 
     let current_total_kb = total_log_size.as_bytes_u64() / FROM_BYTES_TO_KB;

@@ -16,6 +16,11 @@
 // under the License.
 
 import Logging
+import NIOConcurrencyHelpers
+
+/// Thrown internally when ``IggyConsumer/shutdown()`` interrupts
+/// ``IggyConsumer/waitForStreamAndTopic()``.
+struct ConsumerInitCancelledError: Error {}
 
 /// Reads the partitions of one topic and hands their messages over one at a
 /// time, a port of `IggyConsumer` in the Rust SDK, on one
@@ -61,29 +66,42 @@ public actor IggyConsumer: AsyncSequence {
     /// The partition of the last message handed over, zero before the first.
     public private(set) var currentPartitionID: UInt32 = 0
 
+    private static let lastConsumerID = NIOLockedValueBox<UInt64>(0)
+    @TaskLocal private static var currentHandler: (consumer: UInt64, sequence: UInt64)?
+
+    private let id: UInt64
     private let client: IggyClient
     private let configuration: ConsumerConfiguration
     private let logger: Logger
+    private let rejoinCheck: (@Sendable () async throws -> Void)?
     private let reading = AsyncMutex()
+    private let shutdownSignal = AsyncSemaphore(permits: 0)
     private(set) var reader: PartitionReader?
     private var initialization: Task<Void, any Error>?
-    private var isShutDown = false
+    private(set) var isShutDown = false
+    private var initCancelled = false
+    private var offsetsClosed = false
     private var shutdownTask: Task<Void, Never>?
+    private var activeHandlers = 0
+    private var nextHandler: UInt64 = 0
+    private var runningHandlers: Set<UInt64> = []
+    private var handlerWaiter: (target: Int, continuation: CheckedContinuation<Void, Never>)?
     private var buffer: PolledMessages?
     private var bufferIndex = 0
-    /// With ``CommitAfter/processing``: the message ``next()`` handed over
-    /// last, which counts once the next one is asked for.
-    private var unprocessed: (checkpoint: Checkpoint, endsBatch: Bool)?
     /// The last message handed over from each partition, which the replay
     /// filter skips up to.
     private var lastConsumed: [UInt32: Checkpoint] = [:]
 
     init(
         client: IggyClient, name: String, consumer: Consumer, streamID: Identifier, topicID: Identifier, partitions: [UInt32]?,
-        configuration: ConsumerConfiguration
+        configuration: ConsumerConfiguration, rejoinCheck: (@Sendable () async throws -> Void)? = nil
     ) throws {
         try configuration.validate()
         try configuration.reader(partitions: partitions).validate(group: consumer.kind == .consumerGroup)
+        id = Self.lastConsumerID.withLockedValue { last in
+            last += 1
+            return last
+        }
         self.client = client
         self.name = name
         self.consumer = consumer
@@ -91,6 +109,7 @@ public actor IggyConsumer: AsyncSequence {
         self.topicID = topicID
         self.partitions = partitions
         self.configuration = configuration
+        self.rejoinCheck = rejoinCheck
         logger = client.logger
     }
 
@@ -128,70 +147,159 @@ public actor IggyConsumer: AsyncSequence {
     /// calls share one run, and calling it again after it succeeded, or after
     /// ``shutdown()``, does nothing.
     public func initialize() async throws {
+        try await initialize(lookingUp: true)
+    }
+
+    /// ``initialize()`` for a stream and topic that the caller just found, so
+    /// the reader starts without looking them up again.
+    func initializeFound() async throws {
+        try await initialize(lookingUp: false)
+    }
+
+    private func initialize(lookingUp: Bool) async throws {
         if reader != nil || isShutDown {
             return
         }
         if let initialization {
             return try await initialization.value
         }
-        let task = Task { try await self.start() }
+        let task = Task { try await self.start(lookingUp: lookingUp) }
         initialization = task
         defer { initialization = nil }
         try await task.value
     }
 
-    private func start() async throws {
+    private func start(lookingUp: Bool) async throws {
         logger.info("Initializing the consumer", metadata: metadata)
-        try await waitForStreamAndTopic()
-        let built = try await client.reader(
-            streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions))
-        guard !isShutDown else {
-            try? await built.close()
+        do {
+            if lookingUp {
+                try await waitForStreamAndTopic()
+            }
+            guard !isShutDown, !initCancelled else {
+                return
+            }
+            let built = try PartitionReader(
+                client: client, streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration.reader(partitions: partitions),
+                rejoinCheck: rejoinCheck)
+            try await built.start { try await self.checkInitialization() }
+            guard !isShutDown, !initCancelled else {
+                try? await built.close()
+                return
+            }
+            reader = built
+            logger.info("The consumer has been initialized", metadata: metadata)
+        } catch is ConsumerInitCancelledError {
             return
         }
-        reader = built
-        logger.info("The consumer has been initialized", metadata: metadata)
     }
 
-    /// Stops reading, counts the last message under
-    /// ``CommitAfter/processing``, and closes the reader, which stores the
-    /// counted positions, moves an `onRead` offset back to the last message
-    /// handed over, and leaves the group. At
+    /// Wakes an in-flight ``waitForStreamAndTopic()`` sleep when an enclosing
+    /// geo consumer shuts down before opening this local consumer.
+    func cancelInitWait() {
+        guard !initCancelled else { return }
+        initCancelled = true
+        shutdownSignal.release(1)
+    }
+
+    private func checkInitialization() throws {
+        if isShutDown || initCancelled { throw ConsumerInitCancelledError() }
+    }
+
+    /// Stops reading, waits for any running ``consumeMessages(_:)`` handler
+    /// within ``ConsumerConfiguration/offsetDrainTimeout`` and closes the reader, which
+    /// stores the counted positions, moves an `onRead` offset back to the last
+    /// message handed over, and leaves the group. At
     /// ``ConsumerConfiguration/offsetDrainTimeout``, it cancels the close and
-    /// waits for its end, as ``PartitionReader/close()`` describes. Every
-    /// caller waits for the same shutdown. Failures are logged.
+    /// waits for its end, as ``PartitionReader/close()`` describes. Once
+    /// running handlers finish or the drain timeout expires, ``commit(_:)``
+    /// and ``mark(_:)`` fail with ``IggyErrorCode/invalidCommand``. A handler
+    /// that calls shutdown from the handler task or tasks it creates (not
+    /// detached tasks) does not wait for itself. Its message can replay
+    /// under ``CommitAfter/processing`` if the final store precedes its return.
+    /// Other callers wait for the same shutdown. Failures are logged.
     public func shutdown() async {
+        await shutdown(deadline: ContinuousClock.now + configuration.offsetDrainTimeout)
+    }
+
+    func stopWaitingForShutdown() async {
+        await reader?.stopWaitingForShutdown()
+    }
+
+    func shutdown(deadline: ContinuousClock.Instant) async {
+        let waitForHandlers = Self.currentHandler.map { $0.consumer != id || !runningHandlers.contains($0.sequence) } ?? true
         if let shutdownTask {
-            await shutdownTask.value
+            if waitForHandlers { await shutdownTask.value }
             return
         }
         isShutDown = true
-        let task = Task { await self.drain() }
+        cancelInitWait()
+        let effectiveDeadline = Swift.min(ContinuousClock.now + configuration.offsetDrainTimeout, deadline)
+        let task = Task { await self.drain(waitForHandlers: waitForHandlers, deadline: effectiveDeadline) }
         shutdownTask = task
         await task.value
     }
 
-    private func drain() async {
+    private func drain(waitForHandlers: Bool, deadline: ContinuousClock.Instant) async {
         logger.info("Shutting down the consumer", metadata: metadata)
         if let initialization {
             _ = try? await initialization.value
         }
+        let targetHandlers = waitForHandlers ? 0 : 1
+        if activeHandlers > targetHandlers {
+            let drained = try? await withDeadline(deadline) {
+                await self.waitForHandlers(downTo: targetHandlers)
+                return true
+            }
+            if drained == nil {
+                logger.warning("A message handler did not finish within the offset drain timeout", metadata: metadata)
+            }
+        }
+        offsetsClosed = true
         guard let reader else {
             return
         }
-        await countUnprocessed()
-        do {
-            let closed = try await withDeadline(.now + configuration.offsetDrainTimeout) {
+        let closed = try? await withDeadline(deadline) { [logger, metadata] in
+            do {
                 try await reader.close()
-                return true
+            } catch {
+                logger.warning("The reader closed with an error", metadata: metadata.merging(["error": "\(error)"]) { $1 })
             }
-            if closed == nil {
-                logger.warning("The reader did not close within the offset drain timeout", metadata: metadata)
-            }
-        } catch {
-            logger.warning("The reader closed with an error", metadata: metadata.merging(["error": "\(error)"]) { $1 })
+            return true
+        }
+        if closed == nil {
+            logger.warning("The reader did not close within the offset drain timeout", metadata: metadata)
         }
         logger.info("The consumer has been shut down", metadata: metadata)
+    }
+
+    private func waitForHandlers(downTo target: Int) async {
+        guard activeHandlers > target else {
+            return
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if activeHandlers <= target || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    handlerWaiter = (target, continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.resumeHandlerWaiter() }
+        }
+    }
+
+    private func resumeHandlerWaiter() {
+        let waiter = handlerWaiter
+        handlerWaiter = nil
+        waiter?.continuation.resume()
+    }
+
+    private func finishHandler() {
+        activeHandlers -= 1
+        if let handlerWaiter, activeHandlers <= handlerWaiter.target {
+            resumeHandlerWaiter()
+        }
     }
 
     // MARK: Reading
@@ -200,13 +308,34 @@ public actor IggyConsumer: AsyncSequence {
     /// ``ReadError`` and can be called again after it threw.
     public func next() async throws -> ReceivedMessage? {
         await countUnprocessed()
-        guard let received = try await take() else {
+        return try await take(counting: .onNext)
+    }
+
+    /// Waits until the consumer holds a message, and hands nothing over, so
+    /// the message does not count. False once the consumer is shut down.
+    /// Throws what ``next()`` throws.
+    func hold() async throws -> Bool {
+        try await reading.lock()
+        defer { reading.unlock() }
+        return try await fill()
+    }
+
+    /// Hands over a message that ``hold()`` left, without a wait. Never runs
+    /// at the same time as ``hold()`` or ``next()``.
+    func takeHeld() async throws -> ReceivedMessage? {
+        guard !isShutDown, let held = buffer, bufferIndex < held.messages.count else {
             return nil
         }
-        if configuration.pollOptions.autoCommit?.after == .processing {
-            unprocessed = (received.checkpoint, isLastOfBatch)
+        if let reader, try await !reader.holds(held) {
+            buffer = nil
+            bufferIndex = 0
+            return nil
         }
-        return received
+        // A seek or shutdown can have arrived while checking `reader.holds`.
+        guard !isShutDown, let buffered = buffer, bufferIndex < buffered.messages.count else {
+            return nil
+        }
+        return await handOver(buffered, counting: .onNext)
     }
 
     /// Hands every message to `handler` until the consumer shuts down, the
@@ -227,6 +356,11 @@ public actor IggyConsumer: AsyncSequence {
     /// are logged and reading goes on. Under ``CommitAfter/processing`` a
     /// message counts once its handler returned, and a handler that throws
     /// leaves its message uncounted and ends the reading with its error.
+    /// Shutdown shares ``ConsumerConfiguration/offsetDrainTimeout`` between
+    /// active handlers and the reader close. Once the handlers finish or the
+    /// deadline passes, ``commit(_:)`` and ``mark(_:)`` throw ``IggyErrorCode/invalidCommand``.
+    /// If a handler calls shutdown or misses the deadline, its message can
+    /// replay under ``CommitAfter/processing``.
     /// Under any other policy a handler that throws is logged.
     public func consumeMessages(_ handler: @Sendable (ReceivedMessage) async throws -> Void) async throws {
         await countUnprocessed()
@@ -234,7 +368,7 @@ public actor IggyConsumer: AsyncSequence {
         while true {
             let received: ReceivedMessage
             do {
-                guard let next = try await take() else {
+                guard let next = try await take(counting: .onConsume) else {
                     return
                 }
                 received = next
@@ -248,8 +382,17 @@ public actor IggyConsumer: AsyncSequence {
                 continue
             }
             let endsBatch = isLastOfBatch
+            nextHandler += 1
+            let sequence = nextHandler
+            runningHandlers.insert(sequence)
+            defer {
+                runningHandlers.remove(sequence)
+                finishHandler()
+            }
             do {
-                try await handler(received)
+                try await Self.$currentHandler.withValue((id, sequence)) {
+                    try await handler(received)
+                }
             } catch {
                 logger.error(
                     "The handler failed", metadata: metadata.merging(["offset": "\(received.message.offset)", "error": "\(error)"]) { $1 })
@@ -268,16 +411,26 @@ public actor IggyConsumer: AsyncSequence {
 
     /// Stores the offset of a checkpoint the consumer handed over, now. A
     /// checkpoint of an older generation of its partition stores nothing.
-    /// Throws ``IggyErrorCode/invalidCommand`` under ``CommitPolicy/onRead``.
+    /// For a consumer group, throws ``IggyErrorCode/consumerGroupPartitionNotOwned``
+    /// under both ``CommitPolicy/manual`` and ``CommitPolicy/auto(_:)`` if
+    /// another group member already advanced the partition's stored offset.
+    /// Throws ``IggyErrorCode/invalidCommand`` under ``CommitPolicy/onRead``
+    /// and once ``shutdown()`` has drained running handlers.
     public func commit(_ checkpoint: Checkpoint) async throws {
+        guard !offsetsClosed else {
+            throw IggyError(.invalidCommand, context: "the consumer is shut down")
+        }
         try await requireReader().commit(checkpoint)
     }
 
     /// Counts a checkpoint the consumer handed over, under
     /// ``CommitPolicy/auto(_:)``, for messages processed concurrently with
     /// ``CommitAfter/marked``. Throws ``IggyErrorCode/invalidCommand``
-    /// without `auto`.
+    /// without `auto` and once ``shutdown()`` has drained running handlers.
     public func mark(_ checkpoint: Checkpoint) async throws {
+        guard !offsetsClosed else {
+            throw IggyError(.invalidCommand, context: "the consumer is shut down")
+        }
         try await requireReader().mark(checkpoint)
     }
 
@@ -285,14 +438,13 @@ public actor IggyConsumer: AsyncSequence {
     /// ``PartitionReader/seek(partitionID:to:)`` does, and drops its messages
     /// not handed over yet. A seek back hands the messages over again.
     public func seek(partitionID: UInt32, to start: PollingStrategy) async throws {
-        try await requireReader().seek(partitionID: partitionID, to: start)
-        if buffer?.partitionID == partitionID {
+        let sought = try await requireReader().seekPartition(partitionID: partitionID, to: start)
+        if let buffered = buffer, buffered.partitionID == partitionID, (buffered.stamp?.generation ?? 0) < sought {
             buffer = nil
             bufferIndex = 0
         }
-        lastConsumed[partitionID] = nil
-        if unprocessed?.checkpoint.partitionID == partitionID {
-            unprocessed = nil
+        if let consumed = lastConsumed[partitionID], (consumed.stamp?.generation ?? 0) < sought {
+            lastConsumed[partitionID] = nil
         }
     }
 
@@ -323,102 +475,157 @@ public actor IggyConsumer: AsyncSequence {
 
     /// The next message from the buffer, or from the next batch of the
     /// reader once it is empty, without those that replay skips.
-    private func take() async throws -> ReceivedMessage? {
+    private func take(counting: PartitionReader.HandOverCounting) async throws -> ReceivedMessage? {
         try await reading.lock()
         defer { reading.unlock() }
+        while !isShutDown {
+            if let buffered = buffer, bufferIndex < buffered.messages.count, let reader {
+                let index = bufferIndex
+                if counting == .onConsume {
+                    activeHandlers += 1
+                }
+                let checkpoint: Checkpoint?
+                do {
+                    checkpoint = try await reader.takeFromHeldBatch(buffered, at: index, counting: counting)
+                } catch {
+                    if counting == .onConsume {
+                        finishHandler()
+                    }
+                    throw error
+                }
+                if let checkpoint {
+                    if buffer != nil {
+                        bufferIndex = index + 1
+                    }
+                    currentPartitionID = buffered.partitionID
+                    lastConsumed[buffered.partitionID] = checkpoint
+                    return ReceivedMessage(
+                        message: buffered.messages[index], currentOffset: buffered.currentOffset, partitionID: buffered.partitionID, checkpoint: checkpoint)
+                }
+                if counting == .onConsume {
+                    finishHandler()
+                }
+                if isShutDown {
+                    return nil
+                }
+                buffer = nil
+                continue
+            }
+            guard try await fill() else {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// Reads the next batch unless the buffer holds a message. False once the
+    /// consumer is shut down. The caller holds ``reading``.
+    private func fill() async throws -> Bool {
         while !isShutDown {
             if let buffered = buffer, bufferIndex < buffered.messages.count {
                 // A seek of its partition can have replaced its generation since
                 // the batch was taken, as `yield_current` checks in the Rust SDK.
-                if let reader, await !reader.holds(buffered) {
+                if let reader, try await !reader.holds(buffered) {
                     buffer = nil
                     continue
                 }
-                return await handOver(buffered)
+                if isShutDown {
+                    return false
+                }
+                return true
             }
             buffer = nil
             guard let reader else {
                 throw IggyError(.invalidCommand, context: "the consumer is not initialized")
             }
             guard var batch = try await reader.nextBatch(), !isShutDown else {
-                return nil
+                return false
             }
             skipReplayed(&batch)
             buffer = batch
             bufferIndex = 0
         }
-        return nil
+        return false
     }
 
-    private func handOver(_ batch: PolledMessages) async -> ReceivedMessage {
+    private func handOver(_ batch: PolledMessages, counting: PartitionReader.HandOverCounting) async -> ReceivedMessage? {
+        guard !isShutDown, let reader else {
+            return nil
+        }
         let index = bufferIndex
-        bufferIndex += 1
         let message = batch.messages[index]
         let checkpoint = batch.checkpoint(at: index) ?? Checkpoint(partitionID: batch.partitionID, offset: message.offset, context: batch.context)
+        let endsBatch = index + 1 == batch.messages.count
+        guard await reader.handOver(checkpoint, endsBatch: endsBatch, counting: counting) else {
+            return nil
+        }
+        bufferIndex = index + 1
         currentPartitionID = batch.partitionID
         lastConsumed[batch.partitionID] = checkpoint
-        let endsBatch = bufferIndex == batch.messages.count
-        if let reader {
-            await reader.deliver(checkpoint)
-            if configuration.pollOptions.autoCommit?.after == .delivery {
-                await reader.count(checkpoint, messages: 1, endsBatch: endsBatch)
-            }
-        }
         return ReceivedMessage(message: message, currentOffset: batch.currentOffset, partitionID: batch.partitionID, checkpoint: checkpoint)
     }
 
-    private func countUnprocessed() async {
-        guard let (checkpoint, endsBatch) = unprocessed, let reader else {
-            return
-        }
-        unprocessed = nil
-        await reader.count(checkpoint, messages: 1, endsBatch: endsBatch)
+    /// Counts the message handed over last under ``CommitAfter/processing``.
+    func countUnprocessed() async {
+        guard configuration.pollOptions.autoCommit?.after == .processing else { return }
+        await reader?.flushUncounted()
     }
 
     /// Drops the messages at or below the last one handed over from the same
-    /// partition history, unless replay is allowed.
+    /// partition history, unless replay is allowed or a seek started a newer
+    /// generation since that message was handed over.
     private func skipReplayed(_ batch: inout PolledMessages) {
         guard !configuration.allowReplay, let consumed = lastConsumed[batch.partitionID],
             PartitionReader.sameHistory(consumed.context, batch.context)
         else {
             return
         }
+        if let sought = batch.stamp?.sought, sought > 0, (consumed.stamp?.generation ?? 0) < sought {
+            return
+        }
         batch.messages.removeAll { $0.offset <= consumed.offset }
         batch.count = UInt32(batch.messages.count)
     }
 
-    private func waitForStreamAndTopic() async throws {
+    @discardableResult
+    func waitForStreamAndTopic() async throws -> (stream: StreamDetails, topic: TopicDetails) {
         let retries = configuration.initRetries ?? 0
-        var ticker = RetryTicker(interval: configuration.initRetryInterval)
-        try await ticker.tick()
-        var streamExists = try await client.getStream(streamID) != nil
-        var topicExists = false
-        if streamExists {
-            topicExists = try await client.getTopic(streamID: streamID, topicID: topicID) != nil
+        try checkInitialization()
+        var stream = try await client.getStream(streamID)
+        try checkInitialization()
+        var topic: TopicDetails?
+        if stream != nil {
+            topic = try await client.getTopic(streamID: streamID, topicID: topicID)
+            try checkInitialization()
         }
         var attempt: UInt32 = 0
         // A stream or topic may still be being created by someone else.
-        while !(streamExists && topicExists), attempt < retries {
+        while stream == nil || topic == nil, attempt < retries {
             attempt += 1
             logger.warning(
                 "The stream or topic does not exist yet, retrying",
-                metadata: metadata.merging(["retry": "\(attempt)/\(retries)", "stream_exists": "\(streamExists)"]) { $1 })
-            try await ticker.tick()
-            if !streamExists {
-                streamExists = try await client.getStream(streamID) != nil
+                metadata: metadata.merging(["retry": "\(attempt)/\(retries)", "stream_exists": "\(stream != nil)"]) { $1 })
+            _ = try await shutdownSignal.acquire(1, deadline: ContinuousClock.now + configuration.initRetryInterval)
+            try Task.checkCancellation()
+            try checkInitialization()
+            if stream == nil {
+                stream = try await client.getStream(streamID)
+                try checkInitialization()
             }
-            if streamExists {
-                topicExists = try await client.getTopic(streamID: streamID, topicID: topicID) != nil
+            if stream != nil {
+                topic = try await client.getTopic(streamID: streamID, topicID: topicID)
+                try checkInitialization()
             }
         }
-        guard streamExists else {
+        guard let stream else {
             throw streamID.name.map { IggyError(.streamNameNotFound, context: "stream \($0) was not found") }
                 ?? IggyError(.streamIdNotFound, context: "stream \(streamID) was not found")
         }
-        guard topicExists else {
+        guard let topic else {
             throw topicID.name.map { IggyError(.topicNameNotFound, context: "topic \($0) was not found in stream \(streamID)") }
                 ?? IggyError(.topicIdNotFound, context: "topic \(topicID) was not found in stream \(streamID)")
         }
+        return (stream, topic)
     }
 
     static func endsConsumption(_ error: IggyError) -> Bool {

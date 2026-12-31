@@ -21,7 +21,7 @@ inputs:
   node-version:
     description: "Node.js version to use"
     required: false
-    default: "24"
+    default: "26"
   workspace:
     description: "Workspace directory"
     required: false
@@ -34,7 +34,7 @@ runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@v7
       with:
         node-version: ${{ inputs.node-version }}
         package-manager-cache: false

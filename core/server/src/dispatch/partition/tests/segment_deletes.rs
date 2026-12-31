@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use metadata::stm::stream::Partition;
 
 #[compio::test]
 async fn given_unapplied_history_when_resolving_segment_deletes_should_retry() {
@@ -74,6 +75,20 @@ async fn given_unapplied_history_when_resolving_segment_deletes_should_retry() {
 
 #[compio::test]
 async fn given_split_primaries_when_deleting_segments_should_resolve_on_partition_primary() {
+    for (kind, offset, watermark) in [
+        (SegmentDeleteKind::Resolved, 0, None),
+        (SegmentDeleteKind::FirstOffset, 0, Some(0)),
+        (SegmentDeleteKind::Resolved, 17, Some(17)),
+    ] {
+        Box::pin(assert_remote_segment_delete(kind, offset, watermark)).await;
+    }
+}
+
+async fn assert_remote_segment_delete(
+    kind: SegmentDeleteKind,
+    offset: u64,
+    watermark: Option<u64>,
+) {
     let bus = SpyBus::default();
     let mut shard = test_shard(&bus, 0, 3, 1);
     let (namespace, created_revision) = create_segment_delete_topic(&shard);
@@ -105,9 +120,9 @@ async fn given_split_primaries_when_deleting_segments_should_resolve_on_partitio
                 .transmute_header(|_, header| {
                     *header = SegmentDeleteHeader {
                         replica: 1,
-                        kind: SegmentDeleteKind::Resolved,
+                        kind,
                         created_revision: revision,
-                        up_to_offset: 17,
+                        up_to_offset: offset,
                         ..query
                     };
                     header.seal();
@@ -123,8 +138,26 @@ async fn given_split_primaries_when_deleting_segments_should_resolve_on_partitio
     );
     let resolved = resolved.unwrap();
     let truncate = TruncatePartitionRequest::decode_from(request_body(&resolved)).unwrap();
-    assert_eq!(truncate.up_to_offset, 17);
+    assert_eq!(truncate.up_to_offset, offset);
+    assert_eq!(truncate.delete_first_offset, watermark == Some(0));
     assert_eq!(truncate.expected_history, Some(created_revision));
+    let stm = &shard.plane.metadata().mux_stm;
+    assert_eq!(
+        stm.update(prepare_message(
+            Operation::TruncatePartition,
+            1,
+            1,
+            request_body(&resolved)
+        ))
+        .unwrap()
+        .code,
+        0
+    );
+    assert_eq!(
+        stm.streams()
+            .with_committed_partition(namespace, Partition::delete_watermark),
+        Some(watermark)
+    );
 }
 
 /// A segment delete resolves its offset on the owning shard before it
@@ -215,7 +248,7 @@ async fn given_recreate_after_segment_resolution_when_committing_should_report_h
         request_checksum: REQUEST_CHECKSUM,
         ..*request.header()
     };
-    for up_to_offset in [Some(7), None] {
+    for up_to_offset in [Some(7), None, Some(0)] {
         let created_revision = shard
             .plane
             .metadata()
@@ -273,6 +306,7 @@ async fn given_recreate_after_segment_resolution_when_committing_should_report_h
             .unwrap()
             .0;
         assert_eq!(truncate.up_to_offset, up_to_offset.unwrap_or(0));
+        assert_eq!(truncate.delete_first_offset, up_to_offset == Some(0));
         assert_eq!(truncate.expected_history, Some(created_revision));
         let reply = shard
             .plane
@@ -392,6 +426,7 @@ fn create_topic_prepare() -> Message<PrepareHeader> {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     )

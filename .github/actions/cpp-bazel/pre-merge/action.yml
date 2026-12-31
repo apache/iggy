@@ -76,7 +76,7 @@ runs:
 
     - name: Install cargo-llvm-cov
       if: inputs.task == 'test'
-      uses: taiki-e/install-action@v2.87.18
+      uses: taiki-e/install-action@v2.91.2
       with:
         tool: cargo-llvm-cov
 

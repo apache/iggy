@@ -84,6 +84,7 @@ async fn given_cached_offer_when_installing_snapshot_should_invalidate_without_r
             ClientTable::new(CLIENTS_TABLE_MAX),
             1,
             1,
+            0,
         )
         .await
         .unwrap();
@@ -140,6 +141,7 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         table(),
         NEW_SEQ,
         NEW_SEQ,
+        0,
     ));
     assert!(futures::poll!(&mut installing).is_pending());
     assert!(matches!(
@@ -163,7 +165,7 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         "the read must suspend"
     );
     metadata
-        .install_state_transfer(&newer_bytes, Vec::new(), table(), NEWER_SEQ, NEWER_SEQ)
+        .install_state_transfer(&newer_bytes, Vec::new(), table(), NEWER_SEQ, NEWER_SEQ, 0)
         .await
         .unwrap();
     assert!(matches!(
@@ -507,6 +509,7 @@ async fn given_a_transferred_table_when_its_committed_capacity_differs_from_the_
             client_table_of(capacity, committed),
             SNAPSHOT_OP,
             SNAPSHOT_OP,
+            0,
         ))
         .await;
 
@@ -656,6 +659,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 TRANSFER_OP,
                 TRANSFER_OP - 1,
+                0,
             )
             .await,
         Err(SnapshotError::IncoherentManifest { .. })
@@ -674,6 +678,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
             ClientTable::new(CLIENTS_TABLE_MAX),
             TRANSFER_OP,
             TRANSFER_OP,
+            0,
         )
         .await
         .unwrap();
@@ -691,6 +696,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
             ClientTable::new(CLIENTS_TABLE_MAX),
             TRANSFER_OP,
             TRANSFER_OP,
+            0,
         )
         .await
         .unwrap();
@@ -766,6 +772,7 @@ async fn given_commits_during_snapshot_io_when_installing_should_preserve_the_ne
             table,
             table_frontier,
             table_frontier,
+            0,
         ));
         assert!(futures::poll!(&mut install).is_pending());
         let consensus = metadata.consensus.as_ref().unwrap();
@@ -822,6 +829,7 @@ async fn given_commits_reaching_the_snapshot_during_io_when_installing_should_ke
         table,
         SNAPSHOT_OP,
         SNAPSHOT_OP,
+        0,
     ));
     assert!(futures::poll!(&mut install).is_pending());
     metadata
@@ -863,7 +871,7 @@ async fn given_a_transfer_at_the_applied_frontier_when_installing_should_neither
     assert_ne!(incoming, local);
 
     let installed = metadata
-        .install_state_transfer(&incoming, Vec::new(), table, SNAPSHOT_OP, SNAPSHOT_OP)
+        .install_state_transfer(&incoming, Vec::new(), table, SNAPSHOT_OP, SNAPSHOT_OP, 0)
         .await
         .unwrap();
     assert_eq!(installed.installed_frontier, SNAPSHOT_OP);
@@ -880,6 +888,7 @@ async fn given_a_transfer_at_the_applied_frontier_when_installing_should_neither
         table,
         SNAPSHOT_OP,
         SNAPSHOT_OP,
+        0,
     ));
     assert!(
         futures::poll!(&mut install).is_ready(),
@@ -902,7 +911,7 @@ async fn given_a_table_frontier_when_installing_should_keep_a_replay_table_only_
         let frontier = SNAPSHOT_OP + tail;
 
         metadata
-            .install_state_transfer(&incoming, Vec::new(), table, frontier, frontier)
+            .install_state_transfer(&incoming, Vec::new(), table, frontier, frontier, 0)
             .await
             .unwrap();
 
@@ -1108,7 +1117,9 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
                 change_log,
             )
             .unwrap();
-        let (checksum, sizes) = coordinator.persist_capture(capture, false).await.unwrap();
+        let (checksum, sizes) = Box::pin(coordinator.persist_capture(capture, false))
+            .await
+            .unwrap();
 
         let path = coordinator.snapshot_path();
         let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
@@ -1168,7 +1179,7 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
             async move {
                 let mut encoder = SegmentEncoder::new(changes, SEGMENT_BYTES_MAX);
                 for path in &chunked_segments {
-                    write_snapshot_file(path, &mut encoder, SnapshotIo::Compio, 1).await?;
+                    write_snapshot_file(path, &mut encoder, &SnapshotIo::Compio, 1).await?;
                 }
                 if encoder.has_file() {
                     return Err(SnapshotError::InvalidState("a segment file is left"));
@@ -1176,7 +1187,7 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
                 write_snapshot_file(
                     &chunked_root,
                     one_step_chunks.into_encoder(),
-                    SnapshotIo::Compio,
+                    &SnapshotIo::Compio,
                     1,
                 )
                 .await
@@ -1250,7 +1261,7 @@ fn given_one_byte_chunks_when_writing_a_checkpoint_should_yield_after_every_step
         let mut write = std::pin::pin!(write_snapshot_file(
             &path,
             payload,
-            SnapshotIo::Synchronous,
+            &SnapshotIo::Synchronous,
             1
         ));
         let mut pending_polls = 0;
@@ -1361,7 +1372,7 @@ async fn given_a_snapshot_file_that_fails_to_sync_when_writing_should_not_publis
     let written = write_snapshot_file(
         &path,
         b"payload".to_vec(),
-        SnapshotIo::Compio,
+        &SnapshotIo::Compio,
         SNAPSHOT_CHUNK_BYTES,
     )
     .await;

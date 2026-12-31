@@ -19,6 +19,9 @@
 
 package org.apache.iggy.system;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonValue;
+
 import java.util.Arrays;
 import java.util.Optional;
 
@@ -51,6 +54,7 @@ public final class PageCursor {
      *
      * @throws org.apache.iggy.exception.IggyValidationException invalid command for any refused text
      */
+    @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
     public static PageCursor parse(String text) {
         if (text == null || text.length() > MAX_TEXT_LENGTH || !text.startsWith(PREFIX)) {
             throw MetadataChangeEncoding.refused("A page cursor is pg1_ followed by Base64url");
@@ -76,6 +80,7 @@ public final class PageCursor {
 
     /** The {@code pg1_} text form. */
     @Override
+    @JsonValue
     public String toString() {
         return PREFIX + MetadataChangeEncoding.encode(bytes);
     }

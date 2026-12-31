@@ -52,6 +52,7 @@ public sealed class ReaderBuilder
     private TimeSpan _retryInterval = DefaultRetryInterval;
     private PollingStrategy _start = PollingStrategy.Next();
     private bool _countsMessages;
+    private Func<CancellationToken, Task>? _rejoinCheck;
 
     internal ReaderBuilder(IIggyClient client, Identifier streamId, Identifier topicId, Consumer consumer)
     {
@@ -124,6 +125,13 @@ public sealed class ReaderBuilder
         return this;
     }
 
+    /// <summary>The check of <see cref="ReaderSettings.RejoinCheck" />.</summary>
+    internal ReaderBuilder WithRejoinCheck(Func<CancellationToken, Task>? rejoinCheck)
+    {
+        _rejoinCheck = rejoinCheck;
+        return this;
+    }
+
     /// <summary>The wait before a refused partition reads again.</summary>
     internal ReaderBuilder WithRetryInterval(TimeSpan retryInterval)
     {
@@ -189,7 +197,8 @@ public sealed class ReaderBuilder
             _start.Kind == MessagePolling.First ? first : _start, _options, _prefetchBytes,
             _prefetchMessages, _retryInterval)
         {
-            CountsMessages = _countsMessages
+            CountsMessages = _countsMessages,
+            RejoinCheck = _rejoinCheck
         };
         return new PartitionReader(_client, group ? assignment : null, settings, logger);
     }
@@ -209,4 +218,10 @@ internal sealed record ReaderSettings(
 {
     /// <summary>Whether the owner of the reader reports and counts each delivered message.</summary>
     internal bool CountsMessages { get; init; }
+
+    /// <summary>
+    ///     Runs before and after each join that follows the first one, and its error refuses the join. Another stream or
+    ///     topic can have taken a numeric id while the client had no session.
+    /// </summary>
+    internal Func<CancellationToken, Task>? RejoinCheck { get; init; }
 }

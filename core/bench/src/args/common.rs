@@ -27,6 +27,7 @@ use super::{
 };
 use bench_report::benchmark_kind::BenchmarkKind;
 use bench_report::numeric_parameter::BenchmarkNumericParameter;
+use bench_report::options::BenchmarkOffsets;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use iggy::prelude::{
@@ -91,8 +92,7 @@ pub struct IggyBenchArgs {
     pub rate_limit: Option<IggyByteSize>,
 
     /// Warmup time in human readable format, e.g. "1s", "2m", "3h".
-    /// After the warmup, consumer-only runs read the topic again from offset zero,
-    /// including consumer group members.
+    /// Consumer-only runs restart the configured offset sequence after warmup.
     #[arg(long, short = 'w', verbatim_doc_comment, default_value_t = IggyDuration::from_str(DEFAULT_WARMUP_TIME).unwrap())]
     pub warmup_time: IggyDuration,
 
@@ -212,6 +212,13 @@ impl IggyBenchArgs {
         )
     }
 
+    pub fn offsets(&self) -> Option<BenchmarkOffsets> {
+        if let BenchmarkKindCommand::PinnedConsumer(consumer) = &self.benchmark_kind {
+            return consumer.offsets();
+        }
+        None
+    }
+
     /// The request timeout that the SDK derives from `--max-wait`. Result names keep it, so
     /// they stay comparable with older results.
     fn request_timeout(&self) -> IggyDuration {
@@ -234,6 +241,13 @@ impl IggyBenchArgs {
     }
 
     pub fn validate(&mut self) {
+        if let BenchmarkKindCommand::PinnedConsumer(consumer) = &self.benchmark_kind
+            && let Err(error) = consumer.validate_offsets(self.high_level_api)
+        {
+            Self::command()
+                .error(ErrorKind::ArgumentConflict, error)
+                .exit();
+        }
         if let Err(error) = self.poll_options().validate() {
             Self::command()
                 .error(ErrorKind::ValueValidation, self.poll_options_error(&error))
@@ -653,6 +667,9 @@ impl IggyBenchArgs {
             );
         }
 
+        if let Some(offsets) = self.offsets() {
+            name = format!("{name}, {offsets}");
+        }
         if let Some(remark) = &self.remark() {
             name = format!("{name} ({remark})");
         }
@@ -680,6 +697,29 @@ mod tests {
         let args = parse(arguments);
         let error = args.poll_options().validate().unwrap_err();
         args.poll_options_error(&error)
+    }
+
+    #[test]
+    fn offset_flags_require_a_low_level_pinned_consumer_and_seed_requires_random() {
+        for command in [
+            "iggy-bench ppc --start-offset 1 tcp",
+            "iggy-bench balanced-consumer-group --offset-pattern random tcp",
+            "iggy-bench pc --offset-pattern invalid tcp",
+        ] {
+            assert!(IggyBenchArgs::try_parse_from(command.split_ascii_whitespace()).is_err());
+        }
+        for command in [
+            "iggy-bench -H pc --start-offset 0 tcp",
+            "iggy-bench -H pc --offset-pattern random tcp",
+            "iggy-bench pc --seed 1 tcp",
+            "iggy-bench pc --offset-pattern sequential --seed 1 tcp",
+        ] {
+            let args = IggyBenchArgs::try_parse_from(command.split_ascii_whitespace()).unwrap();
+            let BenchmarkKindCommand::PinnedConsumer(consumer) = args.benchmark_kind else {
+                unreachable!()
+            };
+            assert!(consumer.validate_offsets(args.high_level_api).is_err());
+        }
     }
 
     #[test]

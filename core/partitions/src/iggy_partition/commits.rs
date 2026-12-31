@@ -19,7 +19,7 @@ use super::{
     CommitPhase, CommitStep, CommittedBatchStats, ConsumerOffsetAction, ConsumerOffsetEffect,
     ConsumerOffsetPlan, IggyPartition, MaterializationStep, PartitionLifecycle, PendingCommit,
     PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, ReliefFlush, committed_reply_body,
-    send_messages_reply_body,
+    persistence_state::passes_checkpoint, send_messages_reply_body,
 };
 use crate::PartitionsConfig;
 use crate::producer_state::StampedBatch;
@@ -33,7 +33,8 @@ use consensus::{
 };
 use iggy_binary_protocol::placement::Placement;
 use iggy_binary_protocol::requests::consumer_offsets::{
-    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest, split_prepared_offset,
+    DeleteConsumerOffsetRequest, PREPARED_OFFSET_TAG, StoreConsumerOffsetRequest,
+    split_prepared_offset,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{
@@ -69,6 +70,15 @@ where
                   `drive_quarantine_io` clear it"
     )]
     pub(super) fn drive_validated_commit(&mut self) -> Result<CommitStep, IggyError> {
+        // A commit that passes a checkpoint runs while the WAL writer works, so
+        // the WAL can fail during its offset I/O. It must not publish then.
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|persistence| persistence.failure().is_some())
+        {
+            return Err(IggyError::CannotSyncFile);
+        }
         // Selection bounds the commit run. Revalidate after yielding or I/O,
         // while CPU-only phases can share this validation in the same turn.
         loop {
@@ -328,7 +338,7 @@ where
             .offset_effects
             .iter()
             .rev()
-            .find(|effect| {
+            .find(|(_, effect)| {
                 effect.pending.kind == offset.kind
                     && effect.pending.consumer_id == offset.consumer_id
             })
@@ -337,7 +347,7 @@ where
                     self.durable_consumer_offsets
                         .get(offset.kind, offset.consumer_id)
                 },
-                |effect| effect.state,
+                |(_, effect)| effect.state,
             );
         let emptied_at = pending.emptied_at.unwrap_or(pending.initial_emptied_at);
         let mut plan = self.plan_consumer_offset_effect(offset, tracked, emptied_at);
@@ -576,7 +586,7 @@ where
         if let Some(emptied_at) = plan.emptied_at {
             pending.emptied_at = Some(emptied_at);
         }
-        pending.offset_effects.push(effect);
+        pending.offset_effects.push((header.op, effect));
         pending.next_entry += 1;
         pending.phase = CommitPhase::Offsets;
         Ok(())
@@ -609,10 +619,24 @@ where
         {
             headers.truncate(index.max(1));
         }
+        let during_checkpoint = self.messages_wait_for_checkpoint();
+        if during_checkpoint
+            && let Some(index) = headers.iter().position(|header| !passes_checkpoint(header))
+        {
+            headers.truncate(index);
+        }
         let applied_floor = self.consensus.commit_min();
+        let apply_unblocks_flush = self
+            .maintenance
+            .flush_through
+            .is_some_and(|through| through > applied_floor);
         if self.transition.is_some()
             || self.commit_waits_for_checkpoint()
-            || matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted))
+            // An offer cannot drive a parked flush, and shutdown no longer
+            // drives offers. In either case the apply walk can go first.
+            || (!self.is_shutting_down()
+                && !apply_unblocks_flush
+                && matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted)))
             || self.consensus.is_transferring()
             || self.io_active.is_retiring()
             || headers
@@ -627,6 +651,19 @@ where
         {
             return false;
         }
+        let has_sends = headers
+            .iter()
+            .any(|header| header.operation == Operation::SendMessages);
+        let flush_due = self.commit_flush_due(has_sends, config);
+        let materialize = flush_due && self.commit_materializes();
+        if headers.last().is_some_and(|last| {
+            self.running_flush_blocks_commit(last.op, has_sends, config)
+                || (materialize
+                    && self.checkpoint_staging_precedes(last.op)
+                    && self.materialization_may_rotate(self.materializable_prefix_len(last.op)))
+        }) {
+            return false;
+        }
         let from_pipeline = self.consensus.pipeline_head_header().as_ref() == headers.first();
         let journal_headers = self
             .log
@@ -637,20 +674,10 @@ where
         let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
             return false;
         };
-        let has_sends = headers
-            .iter()
-            .any(|header| header.operation == Operation::SendMessages);
-        let flush_due = if has_sends {
-            self.should_persist_messages(config)
-                || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
-        } else {
-            self.control_ops_due(config)
-        };
-        // Replicated sends defer message materialization to maintenance. A
-        // commit run containing offset writes still needs the partition's slot
-        // before it can publish its replies.
-        let materialize =
-            flush_due && (self.durability().is_persisted() || !self.has_io_dispatcher());
+        if !has_sends && during_checkpoint && self.control_ops_due(config) {
+            // The flush would write the files that the checkpoint syncs.
+            self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
+        }
         if flush_due
             && !materialize
             && let Some(last) = headers.last()
@@ -687,6 +714,40 @@ where
             touched.set(None);
         }
         true
+    }
+
+    /// Whether a commit through `last_op` has to wait for the running flush.
+    /// It would take the end of that flush for its own, and publish ops whose
+    /// index the flush never wrote. The I/O lane selects the commit again once
+    /// the flush ends.
+    pub(super) fn running_flush_blocks_commit(
+        &self,
+        last_op: u64,
+        has_sends: bool,
+        config: &PartitionsConfig,
+    ) -> bool {
+        self.materialization
+            .as_ref()
+            .is_some_and(|running| last_op > running.through_op)
+            && self.commit_materializes()
+            && self.commit_flush_due(has_sends, config)
+    }
+
+    /// Whether a commit flushes its own messages when a flush is due.
+    /// Replicated sends defer message materialization to maintenance. A commit
+    /// run containing offset writes still needs the partition's slot before it
+    /// can publish its replies.
+    fn commit_materializes(&self) -> bool {
+        self.durability().is_persisted() || !self.has_io_dispatcher()
+    }
+
+    fn commit_flush_due(&self, has_sends: bool, config: &PartitionsConfig) -> bool {
+        if has_sends {
+            self.should_persist_messages(config)
+                || (self.consensus.replica_count() == 1 && self.durability().is_persisted())
+        } else {
+            self.control_ops_due(config) && !self.messages_wait_for_checkpoint()
+        }
     }
 
     fn pending_commit_is_current(&self) -> bool {
@@ -758,7 +819,7 @@ where
             return None;
         };
 
-        for effect in &pending.offset_effects {
+        for (_, effect) in &pending.offset_effects {
             self.publish_consumer_offset_effect(*effect);
             self.apply_consumer_offset_commit(effect.pending);
         }
@@ -780,7 +841,7 @@ where
                 let _: bool = offset_keys.insert((offset.kind, offset.consumer_id));
             }
             if let Some((_, retirement)) = retirements.next_if(|(op, _)| *op == header.op) {
-                self.apply_session_retirement(retirement);
+                self.apply_session_retirement(retirement, pending.send_client_replies);
             }
             let reply = match self.commit_receipt(
                 &entry,
@@ -803,9 +864,7 @@ where
             };
             // After the receipt, so a commit that fences never leaves the
             // machines applied past `commit_min`.
-            if header.operation == Operation::StateMachineCommand
-                && !self.apply_committed_command(header)
-            {
+            if !self.apply_post_receipt_state(header, &pending.offset_effects) {
                 return None;
             }
             self.consensus.advance_commit_min(header.op);
@@ -838,9 +897,44 @@ where
         Some(committed)
     }
 
+    /// Apply state-machine commands and geo position resets after the receipt
+    /// of `header` is retained. Returns `false` when a command fenced the
+    /// partition.
+    fn apply_post_receipt_state(
+        &mut self,
+        header: &PrepareHeader,
+        offset_effects: &[(u64, ConsumerOffsetEffect)],
+    ) -> bool {
+        if header.operation == Operation::StateMachineCommand {
+            if !self.apply_committed_command(header) {
+                return false;
+            }
+            self.publish_poll_visibility();
+        } else if matches!(
+            header.operation,
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+        ) && let Some((_, effect)) =
+            offset_effects.iter().find(|(op, _)| *op == header.op)
+            && effect.pending.geo_effects
+        {
+            let pending = effect.pending;
+            match pending.mutation {
+                PendingConsumerOffsetMutation::Upsert(offset) => {
+                    self.apply_geo_store(header.op, pending.kind, pending.consumer_id, offset);
+                }
+                PendingConsumerOffsetMutation::Delete => {
+                    self.apply_geo_delete(header.op, pending.kind, pending.consumer_id);
+                }
+            }
+        }
+        true
+    }
+
     /// Forgets the sessions that a committed retirement ended, and raises the
-    /// frontiers that keep them from writing here again.
-    fn apply_session_retirement(&mut self, retirement: RetireSessionsRequest) {
+    /// frontiers that keep them from writing here again. `as_primary` is set
+    /// on the replica that committed the retirement from its pipeline, which
+    /// counts the debt that it pays.
+    fn apply_session_retirement(&mut self, retirement: RetireSessionsRequest, as_primary: bool) {
         for identity in retirement.identities {
             let _: bool = self
                 .dedup
@@ -852,7 +946,13 @@ where
         // A finalized session absent from the slice still must not
         // start writing here, so the frontier covers the whole debt,
         // and a walk barrier covers its whole batch.
-        self.retirement_paid_through = self.retirement_paid_through.max(retirement.paid_through);
+        if retirement.paid_through > self.retirement_paid_through {
+            self.retirement_paid_through = retirement.paid_through;
+            if as_primary {
+                let paid = &self.commit_signals.retirement_debts_paid;
+                paid.set(paid.get() + 1);
+            }
+        }
         self.required_metadata_frontier = self
             .required_metadata_frontier
             .max(retirement.paid_through)
@@ -1118,7 +1218,7 @@ where
         kinds: [bool; ConsumerKind::COUNT],
     ) -> [bool; ConsumerKind::COUNT] {
         let job = self.prepare_consumer_offset_directories(kinds);
-        let result = job.execute().await;
+        let result = job.execute_with_storage(&self.storage()).await;
         self.accept_consumer_offset_directories(&result);
         result.failed
     }
@@ -1223,9 +1323,11 @@ where
                 base_offset: batch_stats.base_offset,
                 timestamp: batch_stats.timestamp,
             });
+            if !self.stats.has_producers() {
+                self.stats.set_has_producers(true);
+            }
         }
-        self.widest_batch_bytes
-            .set(self.widest_batch_bytes.get().max(batch_stats.size_bytes));
+        self.read_policy.note_batch(batch_stats.size_bytes);
         let end_offset = batch_stats.end_offset();
         if let Some((placement, placed_checksum)) = batch_stats.placed {
             self.take_proof_row(&batch_stats, placement, placed_checksum);
@@ -1359,7 +1461,7 @@ where
             .as_slice()
             .get(std::mem::size_of::<RoutedRequestHeader>()..total_size)
             .ok_or(IggyError::InvalidCommand)?;
-        Self::parse_consumer_offset_payload(operation, body)
+        PendingConsumerOffsetCommit::parse_consumer_offset_payload(operation, body)
     }
 
     /// Send `header`'s deny reply with `status` on `ReplyHeader.status` (empty
@@ -1419,11 +1521,6 @@ where
         }
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "only the two consumer offset `Operation`s named here restage an offset commit, \
-                  and every other operation of the protocol is refused as `InvalidCommand`"
-    )]
     pub(super) fn restage_consumer_offset_from_journal(
         &self,
         op: u64,
@@ -1444,6 +1541,17 @@ where
         let body = bytes
             .get(size_of::<PrepareHeader>()..header.size as usize)
             .ok_or(IggyError::InvalidCommand)?;
+        PendingConsumerOffsetCommit::decode(header, body)
+    }
+}
+
+impl PendingConsumerOffsetCommit {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only the two consumer offset `Operation`s named here restage an offset commit, \
+                  and every other operation of the protocol is refused as `InvalidCommand`"
+    )]
+    pub(super) fn decode(header: &PrepareHeader, body: &[u8]) -> Result<Self, IggyError> {
         let (payload, owner_generation) =
             split_prepared_offset(body).map_err(|_| IggyError::InvalidCommand)?;
         let (kind, consumer_id, offset, _) =
@@ -1452,29 +1560,17 @@ where
             Operation::StoreConsumerOffset => {
                 let offset = offset.ok_or(IggyError::InvalidCommand)?;
                 if is_auto_commit_client(header.client) {
-                    PendingConsumerOffsetCommit::upsert_auto_commit(kind, consumer_id, offset)
+                    Self::upsert_auto_commit(kind, consumer_id, offset)
                 } else {
-                    PendingConsumerOffsetCommit::upsert(kind, consumer_id, offset)
+                    Self::upsert(kind, consumer_id, offset)
                 }
             }
-            Operation::DeleteConsumerOffset => {
-                PendingConsumerOffsetCommit::delete(kind, consumer_id)
-            }
+            Operation::DeleteConsumerOffset => Self::delete(kind, consumer_id),
             _ => return Err(IggyError::InvalidCommand),
         };
         pending.owner_generation = owner_generation;
+        pending.geo_effects = body.first() == Some(&PREPARED_OFFSET_TAG);
         Ok(pending)
-    }
-
-    pub(super) fn parse_staged_consumer_offset_commit(
-        operation: Operation,
-        message: &Message<PrepareHeader>,
-    ) -> Result<(ConsumerKind, u32, Option<u64>, AckLevel, u64), IggyError> {
-        let (payload, owner_generation) =
-            split_prepared_offset(message.body()).map_err(|_| IggyError::InvalidCommand)?;
-        let (kind, consumer_id, offset, ack) =
-            Self::parse_consumer_offset_payload(operation, payload)?;
-        Ok((kind, consumer_id, offset, ack, owner_generation))
     }
 
     #[expect(

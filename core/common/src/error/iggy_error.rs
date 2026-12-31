@@ -704,9 +704,12 @@ pub enum IggyError {
     /// path.
     #[error("Cannot open consumer offsets file for path: {0}")]
     CannotOpenConsumerOffsetsFile(String) = 3023,
-    /// The partition holds the maximum number of consumer offsets, `[partition]
-    /// consumer_offsets_max`, so a new consumer cannot store one.
-    #[error("Consumer offset limit reached for partition, raise [partition] consumer_offsets_max")]
+    /// The partition holds the maximum number of consumer offsets: either
+    /// `[partition] consumer_offsets_max` for local offsets, or the fixed
+    /// 4,096 positions per consumer kind on a geo or shadow partition.
+    #[error(
+        "Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind"
+    )]
     TooManyConsumerOffsets = 3024,
     /// The server and the Rust SDK do not return it. The code stays assigned,
     /// so that the SDK error tables keep their meaning.
@@ -920,9 +923,11 @@ pub enum IggyError {
         cause: Box<Self>,
         /// The messages of the send that no confirmation covers, in send order.
         failed: Arc<Vec<IggyMessage>>,
-        /// How many messages at the head of `failed` the request of an
-        /// `OperationUncertain` or `TransientNotCommitted` cause carried, which
-        /// may have committed. Zero for any other cause.
+        /// How many messages at the start of `failed` may have committed: those
+        /// carried by an `OperationUncertain` or `TransientNotCommitted` cause,
+        /// or by a `LaneBlocked` cause when another operation blocked an
+        /// idempotent retry after an earlier attempt lost its reply. Zero for
+        /// any other cause.
         uncertain: usize,
         /// Confirmations of the chunks that committed before `cause`; the
         /// durable prefix of a send that was split into several requests.
@@ -969,6 +974,17 @@ pub enum IggyError {
     /// Only the root user may do that, and it can never make itself inactive.
     #[error("Cannot modify root user")]
     CannotModifyRootUser = 4108,
+    /// The free space on the data disk of the partition primary, minus the
+    /// space this batch needs, would be below `[node] free_space_reserve`, so
+    /// the primary refuses the batch. The partition commits nothing of it, so a
+    /// resend is safe. A topic in the `geo` mode stores the batch in the object
+    /// store before this check, so an origin recovery with
+    /// `[geo] recover_unproven` can take back the refused batch and its resend.
+    /// The refusal lasts until space is freed or the reserve is lowered.
+    #[error(
+        "Free space on the data disk would fall below [node] free_space_reserve with this batch; retry after backoff on the same replica"
+    )]
+    FreeSpaceReserveReached = 4109,
     /// The topic has no consumer group with this id. Holds the group and the
     /// topic identifiers.
     #[error("Consumer group with ID: {0} for topic with ID: {1} was not found.")]
@@ -1191,10 +1207,10 @@ pub enum IggyError {
     /// Field order: `(partition_id, operation_id)`.
     #[error("Lane of partition {0} blocked by operation {1} with an unknown outcome")]
     PartitionLaneBlocked(u32, u64) = 14009,
-    /// A committing read, a fetch or a poll with `CommitPolicy::OnRead`,
-    /// has no replayable receipt. Its local recovery ID survives session
-    /// replacement. Only explicit abandonment frees progress.
-    #[error("Read {0} has unknown progress, explicit abandonment is required")]
+    /// A committing read has no replayable receipt. While its outcome is unknown, the client
+    /// blocks progress on the affected partitions even across sessions. A definitive late binary
+    /// reply or `abandon_operation` releases the block.
+    #[error("Read {0} may have advanced the stored offset")]
     FetchProgressUncertain(u64) = 14010,
 
     /// A cluster change named a membership revision that is no longer the
@@ -1318,6 +1334,26 @@ pub enum IggyError {
         "Cluster node has no replica certificate pin, which this cluster requires of every voter"
     )]
     ClusterVoterCertificateUnpinned = 15046,
+    /// The metadata primary could not freshly confirm the voters that the next
+    /// configuration of a change of the metadata voters needs: the larger of
+    /// its replication and view-change quorums, its designated primary
+    /// included. The metadata primary refuses the request before it prepares
+    /// it, and the current voters keep committing. The server log names the
+    /// required count and the missing voters, and the members read shows each
+    /// node's reachability.
+    #[error("Metadata voter change needs a live quorum and primary among its target voters")]
+    ClusterMetadataQuorumUnavailable = 15047,
+    /// A cancellation names a change of the metadata voters or a partition
+    /// move whose cut already committed. The operation continues to its target
+    /// configuration and its status shows the committed phase.
+    #[error("Cluster operation already committed its cut and continues to its target")]
+    ClusterCutCommitted = 15048,
+    /// A voter promotion or a placement names a node whose disk a committed
+    /// change removed from the metadata group. That disk stays fenced. Release
+    /// the admission of its slot and bind a fresh disk there to name the slot
+    /// again.
+    #[error("Cluster node disk was removed from the metadata group and stays fenced")]
+    ClusterMetadataVoterRemoved = 15049,
     /// The node that a voter removal names still claims the root of the object
     /// store, and the claim has not moved to a successor yet.
     #[error("Cluster node claims the store root until the claim moves to a successor")]
@@ -1327,10 +1363,10 @@ pub enum IggyError {
     #[error("Cluster node has store objects that it has not settled or handed to a successor")]
     ClusterStoreObjectsHeld = 15052,
     /// Activation requires authenticated connections between replicas.
-    #[error("Release activation requires authenticated replica links")]
+    #[error("This operation requires authenticated replica links")]
     ClusterActivationRequiresAuth = 15053,
     /// The requested source level differs from the published cluster level.
-    #[error("Release activation source level differs from the active cluster level")]
+    #[error("This operation requires a different active cluster level")]
     ClusterActivationLevelMismatch = 15054,
     /// The operation already authorized barrier dispatch and can no longer be cancelled.
     #[error("Release activation cancellation closed when dispatch was authorized")]
@@ -1338,6 +1374,32 @@ pub enum IggyError {
     /// The frozen inventory requires a store root for which no node holds a claim.
     #[error("No node claims the store root required for release activation")]
     ClusterStoreAuthorityUnknown = 15056,
+    /// The source granted write authority to the destination cluster.
+    #[error("This cluster completed a migration. Connect to the destination cluster")]
+    ClusterMigrated = 15057,
+    /// An import must open before the destination accepts application traffic.
+    #[error("This cluster is closed for import")]
+    ClusterImportClosed = 15058,
+    /// Producer deduplication state cannot be transferred to another cluster.
+    #[error("Migration cannot preserve this cluster's idempotent producer state")]
+    ClusterMigrationProducerState = 15059,
+    /// Migration attestation does not match the requested operation or challenge.
+    #[error("Migration attestation does not match the requested operation or challenge")]
+    ClusterAttestationMismatch = 15060,
+    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    #[error(
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+    )]
+    ClusterMigrationUnsupportedProfile = 15061,
+    /// Import requires an empty destination with no previous migration.
+    #[error("Import requires an empty destination with no previous migration")]
+    ClusterImportNotEmpty = 15062,
+    /// Migration receipt or manifest differs from the frozen inventory.
+    #[error("Migration receipt or manifest differs from the frozen inventory")]
+    ClusterMigrationReceiptMismatch = 15063,
+    /// Import signature does not verify the prepared destination and grant evidence.
+    #[error("Import signature does not verify the prepared destination and grant evidence")]
+    ClusterImportSignatureInvalid = 15064,
 }
 
 impl IggyError {
@@ -1477,6 +1539,15 @@ mod tests {
         assert_eq!(error.as_code(), 3024);
         assert_eq!(IggyError::from_code(3024), error);
         assert_eq!(IggyError::from_code_as_string(3024), error.as_string());
+    }
+
+    #[test]
+    fn free_space_reserve_reached_round_trips_by_code() {
+        let error = IggyError::FreeSpaceReserveReached;
+        assert_eq!(error.as_code(), 4109);
+        assert_eq!(IggyError::from_code(4109), error);
+        assert_eq!(error.as_string(), "free_space_reserve_reached");
+        assert_eq!(IggyError::from_code_as_string(4109), error.as_string());
     }
 
     #[test]

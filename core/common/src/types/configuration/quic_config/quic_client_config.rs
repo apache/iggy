@@ -25,9 +25,12 @@ use std::str::FromStr;
 /// Configuration for the QUIC client.
 #[derive(Debug, Clone)]
 pub struct QuicClientConfig {
-    /// The address to bind the QUIC client to.
+    /// The address to bind the QUIC client to. The default value `127.0.0.1:0` stands for any
+    /// address and port of the address family of the server, and any other value binds as given.
     pub client_address: String,
-    /// The address of the QUIC server to connect to.
+    /// The address of the QUIC server to connect to, or the addresses of several nodes of one cluster separated by
+    /// commas. The client signs in on the first node that answers. While another node follows, it
+    /// waits at most 5 s for a sign-in that a node accepted the connection for.
     pub server_address: String,
     /// The server name to use.
     pub server_name: String,
@@ -57,6 +60,12 @@ pub struct QuicClientConfig {
     pub validate_certificate: bool,
     /// Interval of heartbeats sent by the client
     pub heartbeat_interval: NonZeroIggyDuration,
+    /// The rack, or zone, of this client. With a rack, the fetches that store
+    /// no offset and read no stored one go to an in-sync replica in that rack,
+    /// and the sends without a key go to the partitions whose primary is in
+    /// it. `poll_messages` and the reads of a consumer group stay on the
+    /// primary. `None` reads and sends through the primaries.
+    pub client_rack: Option<String>,
 }
 
 impl Default for QuicClientConfig {
@@ -79,6 +88,7 @@ impl Default for QuicClientConfig {
             keep_alive_interval: 5000,
             max_idle_timeout: 10000,
             validate_certificate: false,
+            client_rack: None,
         }
     }
 }
@@ -102,6 +112,7 @@ impl From<ConnectionString<QuicConnectionStringOptions>> for QuicClientConfig {
             max_idle_timeout: connection_string.options().max_idle_timeout(),
             validate_certificate: connection_string.options().validate_certificate(),
             heartbeat_interval: connection_string.options().heartbeat_interval(),
+            client_rack: connection_string.options().client_rack().map(str::to_owned),
         }
     }
 }

@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::types::cluster::{ClusterNodeId, StorageIncarnation};
-use crate::{IggyDuration, IggyTimestamp, Page};
+use crate::{IggyDuration, IggyTimestamp, Page, ReplicaEndpoint};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use strum::{Display as StrumDisplay, EnumString};
@@ -79,7 +79,7 @@ pub struct ClusterMember {
 pub struct ClusterNodeEndpoint {
     /// Node name, 1 to 255 bytes.
     pub name: String,
-    /// The replica plane address, a literal IP.
+    /// The replica plane host, a literal IP or DNS name.
     pub ip: String,
     /// TCP port for clients.
     pub tcp: u16,
@@ -94,8 +94,16 @@ pub struct ClusterNodeEndpoint {
 }
 
 impl ClusterNodeEndpoint {
+    /// The logical replica endpoint as recorded by the cluster. Replaying a
+    /// committed admission uses the same label rules on every node.
+    #[must_use]
+    pub fn replica_target(&self) -> Option<ReplicaEndpoint> {
+        ReplicaEndpoint::from_record(&self.ip, self.replica)
+    }
+
     /// The replica plane address, `None` when `ip` is no literal IP or the
     /// replica port is 0. An IPv4-mapped IPv6 address becomes IPv4.
+    /// Use [`Self::replica_target`] to retain DNS names.
     #[must_use]
     pub fn replica_endpoint(&self) -> Option<SocketAddr> {
         let ip = self.ip.parse::<IpAddr>().ok()?.to_canonical();

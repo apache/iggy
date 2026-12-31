@@ -101,7 +101,7 @@ async fn two_replicas_exchange_prepare_and_ack_over_tls() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -155,7 +155,7 @@ async fn tls_dialer_against_plaintext_acceptor_never_installs() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )
@@ -208,7 +208,7 @@ async fn plaintext_dialer_against_tls_acceptor_never_installs() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr1)],
+        vec![(1, addr1.try_into().unwrap())],
         dial_delegate_0,
         bus0.config().reconnect_period,
     )

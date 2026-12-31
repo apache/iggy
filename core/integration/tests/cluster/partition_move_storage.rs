@@ -15,18 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::time::Duration;
-
-use iggy::prelude::*;
-use iggy_common::ClusterNodeId;
-use integration::harness::{
-    BucketWatch, TestHarness, TestServerConfig, partition_primary, resolve_config_paths,
-};
-use tokio::time::{Instant, sleep};
-
 use super::common_move::{
     self, FirstPrimary, PlannedMove, admit_move, await_move, create_topic, expect_messages,
     expect_offset,
@@ -37,11 +25,26 @@ use super::metadata_membership::{
 use super::placement_operations::{ClusterAction, assert_removed, run};
 #[cfg(target_os = "linux")]
 use super::release_compatibility::{ServerBuild, assert_stopped_cleanly};
+use super::tiered_storage_fs::wait_for_identity_checks;
 use crate::server::geo_shadow_fs as shadow;
+use crate::server::http_client::{HttpClient, node_url};
 use crate::server::tiered_storage_fs::{
     MESSAGES, PARTITION_ID, POLL_INTERVAL, STREAM, TOPIC, create_tiered_topic_with, files,
     fs_store_envs, read_every_message, segment_logs, send_every_message, tiered_topic_options,
 };
+use iggy::prelude::*;
+use iggy_common::{ClusterNodeId, link_group_name};
+use integration::harness::{
+    Bucket, BucketWatch, GeoClusterPair, GeoSide, TestHarness, TestServerConfig, partition_primary,
+    resolve_config_paths,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::str::FromStr;
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 const NODES: usize = 4;
 const COPIES: u32 = 3;
@@ -434,7 +437,7 @@ async fn given_a_geo_origin_partition_when_it_moves_should_keep_its_objects_and_
     let mut harness = cluster(envs);
     harness.start().await.expect("the cluster boots");
     let client = harness.tcp_root_client().await.expect("tcp root client");
-    let stored = seed_geo_origin(&client, GEO_STREAM, store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, GEO_STREAM, store.path()).await;
     let stream = Identifier::named(GEO_STREAM).expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
     move_geo_origin(&harness, &client, (&stream, &topic), store.path(), &stored).await;
@@ -460,7 +463,7 @@ async fn audit_fixed_count_origin_move() {
         origin.assert_running(node, slot);
     }
     let client = harness.tcp_root_client().await.expect("origin client");
-    let stored = seed_geo_origin(&client, "orders", store.path()).await;
+    let stored = seed_geo_origin(&harness, &client, "orders", store.path()).await;
     let stream = Identifier::named("orders").expect("stream name");
     let topic = Identifier::named(GEO_TOPIC).expect("topic name");
 
@@ -504,7 +507,13 @@ async fn audit_fixed_count_origin_move() {
     .await;
 }
 
-async fn seed_geo_origin(client: &IggyClient, stream_name: &str, store: &Path) -> Vec<String> {
+async fn seed_geo_origin(
+    harness: &TestHarness,
+    client: &IggyClient,
+    stream_name: &str,
+    store: &Path,
+) -> Vec<String> {
+    wait_for_identity_checks(harness, [true; NODES]).await;
     client
         .create_stream(stream_name, &StreamCreateOptions::default())
         .await
@@ -904,7 +913,7 @@ async fn expect_records(
 
 async fn read_within(client: &IggyClient, stream: &Identifier, topic: &Identifier) {
     let deadline = Instant::now() + MOVE_DEADLINE;
-    while let Err(error) = read_every_message(client, stream, topic).await {
+    while let Err(error) = read_every_message(client, stream, topic, MESSAGES).await {
         assert!(
             Instant::now() < deadline,
             "within {MOVE_DEADLINE:?} the moved tiered partition did not serve every message: \
@@ -987,22 +996,197 @@ async fn await_stdout(harness: &TestHarness, node: usize, marker: &str, count: u
 #[serial_test::parallel]
 #[ignore = "requires two historical server builds"]
 async fn audit_stopped_three_voter_cluster() {
-    restart_three_voter_cluster(false).await;
+    restart_three_voter_cluster(false, None).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[serial_test::parallel]
-#[ignore = "requires revision 12 and candidate server builds"]
-async fn given_stopped_revision_12_voters_when_preflighting_should_reopen_all_three_disks() {
-    restart_three_voter_cluster(true).await;
+#[ignore = "requires source and destination server builds"]
+async fn given_stopped_voters_when_preflighting_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, None).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn restart_three_voter_cluster(preflight: bool) {
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires the wire 18 edge.11 and edge.12 server builds"]
+async fn given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reopen_all_three_disks()
+{
+    restart_three_voter_cluster(true, Some((11, 18))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 17 edge.4 and wire 23 edge.16 server builds"]
+async fn given_edge_4_wire_17_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((4, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.11 and wire 23 edge.16 server builds"]
+async fn given_edge_11_wire_18_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((11, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 18 edge.12 and wire 23 edge.16 server builds"]
+async fn given_edge_12_wire_18_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((12, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 19 edge.13 and wire 23 edge.16 server builds"]
+async fn given_edge_13_wire_19_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((13, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 20 edge.14 and wire 23 edge.16 server builds"]
+async fn given_edge_14_wire_20_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((14, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 21 edge.15 and wire 23 edge.16 server builds"]
+async fn given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((15, 23))).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::parallel]
+#[ignore = "requires wire 22 edge.16 and wire 28 edge.17 server builds"]
+async fn given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks() {
+    restart_three_voter_cluster(true, Some((16, 28))).await;
+}
+
+#[cfg(target_os = "linux")]
+struct RestartBuild {
+    wire: u32,
+    executable: blake3::Hash,
+    configuration: String,
+    config_digest: blake3::Hash,
+}
+
+#[cfg(target_os = "linux")]
+impl RestartBuild {
+    fn pin(side: &str, build: &ServerBuild, edge: u32, wire: u32) -> Self {
+        let version = Command::new(&build.executable)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        let release = format!("0.10.1-edge.{edge}");
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout)
+                .split_whitespace()
+                .last(),
+            Some(release.as_str())
+        );
+        if edge != 4 {
+            let output = Command::new(&build.executable)
+                .arg("--build-identity")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let identity: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(identity["server"], release);
+            assert_eq!(identity["replica_wire_revision"], wire);
+            assert_eq!(identity["checkpoint_written"], 9);
+            assert_eq!(identity.get("snapshot_migration").is_some(), wire >= 19);
+            assert_eq!(
+                identity["protocol_maximum"],
+                match edge {
+                    11 => 0x3005,
+                    12 | 13 => 0x3006,
+                    14..=17 => 0x3007,
+                    _ => panic!("unexpected server release {release}"),
+                }
+            );
+            assert_eq!(identity["snapshot_written"], 25);
+            assert_eq!(identity["activation_level"], 2);
+        }
+        let configuration = std::env::var(format!("AUDIT_{side}_CONFIG")).unwrap();
+        Self {
+            wire,
+            executable: Self::digest(Path::new(&build.executable)),
+            config_digest: Self::digest(Path::new(&configuration)),
+            configuration,
+        }
+    }
+
+    fn digest(path: &Path) -> blake3::Hash {
+        let mut hasher = blake3::Hasher::new();
+        let _updated = hasher
+            .update_reader(std::fs::File::open(path).unwrap())
+            .unwrap();
+        hasher.finalize()
+    }
+
+    fn check(&self, node: &integration::harness::ServerHandle) {
+        let pid = node.process_id().expect("a running voter");
+        let root = PathBuf::from(format!("/proc/{pid}"));
+        assert_eq!(Self::digest(&root.join("exe")), self.executable);
+        let config = format!("IGGY_CONFIG_PATH={}", self.configuration);
+        assert!(
+            std::fs::read(root.join("environ"))
+                .unwrap()
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == config.as_bytes())
+        );
+        assert_eq!(
+            Self::digest(Path::new(&self.configuration)),
+            self.config_digest
+        );
+        assert!(node.stdout_contains(&format!("replica_wire_revision={}", self.wire)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pin_restart_builds(
+    (edge, wire): (u32, u32),
+    old_build: &ServerBuild,
+    new_build: &ServerBuild,
+) -> (RestartBuild, RestartBuild) {
+    let source_wire = match edge {
+        4 => 17,
+        11 | 12 => 18,
+        13 => 19,
+        14 => 20,
+        15 => 21,
+        16 => 22,
+        _ => panic!("unexpected source edge {edge}"),
+    };
+    let destination_edge = match wire {
+        18 => 12,
+        23 => 16,
+        28 => 17,
+        _ => panic!("unexpected destination wire revision {wire}"),
+    };
+    (
+        RestartBuild::pin("OLD", old_build, edge, source_wire),
+        RestartBuild::pin("NEW", new_build, destination_edge, wire),
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_three_voter_cluster(preflight: bool, pair: Option<(u32, u32)>) {
     let old_build = ServerBuild::from_env("OLD");
     let new_build = ServerBuild::from_env("NEW");
     old_build.assert_distinct(&new_build);
+    let pinned = pair.map(|pair| pin_restart_builds(pair, &old_build, &new_build));
     let settings = HashMap::from([
         ("IGGY_SHARDING_CPU_ALLOCATION".to_owned(), "2".to_owned()),
         ("IGGY_METADATA_JOURNAL_SLOTS".to_owned(), "256".to_owned()),
@@ -1022,6 +1206,9 @@ async fn restart_three_voter_cluster(preflight: bool) {
     harness.start().await.expect("start the source cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         old_build.assert_running(node, slot);
+        if let Some((source, _)) = &pinned {
+            source.check(node);
+        }
     }
     let old = harness.tcp_root_client().await.unwrap();
     let options = TopicCreateOptions {
@@ -1048,16 +1235,16 @@ async fn restart_three_voter_cluster(preflight: bool) {
     write_checkpoint_and_tail(&harness, &old).await;
     drop(old);
     harness.stop_all_at_once().await.unwrap();
-    check_stopped_voters(
-        &harness,
-        preflight.then(|| Path::new(&new_build.executable)),
-    );
     for slot in 0..harness.cluster_size() {
         new_build.select(harness.node_mut(slot));
     }
+    check_stopped_voters(&harness, preflight.then_some(&new_build));
     harness.start().await.expect("reopen the stopped cluster");
     for (slot, node) in harness.all_servers().iter().enumerate() {
         new_build.assert_running(node, slot);
+        if let Some((_, target)) = &pinned {
+            target.check(node);
+        }
     }
     for index in 0..3 {
         let reader = harness.root_client_for_node(index).await.unwrap();
@@ -1090,6 +1277,24 @@ async fn restart_three_voter_cluster(preflight: bool) {
     );
 }
 
+/// A fourth roster entry that only the target configuration lists.
+#[cfg(target_os = "linux")]
+pub(super) fn extra_static_voter() -> HashMap<String, String> {
+    [
+        ("NAME", "node-3"),
+        ("IP", "127.0.0.1"),
+        ("REPLICA_ID", "3"),
+        ("PORTS_TCP", "1"),
+        ("PORTS_TCP_REPLICA", "2"),
+        ("PORTS_HTTP", "3"),
+        ("PORTS_QUIC", "4"),
+        ("PORTS_WEBSOCKET", "5"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (format!("IGGY_CLUSTER_NODES_3_{key}"), value.to_owned()))
+    .collect()
+}
+
 #[cfg(target_os = "linux")]
 async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
     for index in 0..140 {
@@ -1118,20 +1323,36 @@ async fn write_checkpoint_and_tail(harness: &TestHarness, old: &IggyClient) {
 }
 
 #[cfg(target_os = "linux")]
-fn check_stopped_voters(harness: &TestHarness, preflight: Option<&Path>) {
+pub(super) fn assert_storage_preflight(
+    build: &ServerBuild,
+    node: &integration::harness::ServerHandle,
+    slot: usize,
+) -> String {
+    let refused = build.storage_preflight(node, slot, &extra_static_voter());
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && diagnostic.contains("superblock replica_count in ")
+            && diagnostic.contains(" is 3 but this replica is configured with 4"),
+        "replica {slot} must refuse a target roster it did not form with: {diagnostic}"
+    );
+    let output = build.storage_preflight(node, slot, &HashMap::new());
+    assert!(
+        output.status.success(),
+        "replica {slot}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).expect("preflight report");
+    assert!(report.contains(&format!("Replica {slot}, storage marker")));
+    report
+}
+
+#[cfg(target_os = "linux")]
+fn check_stopped_voters(harness: &TestHarness, preflight: Option<&ServerBuild>) {
     for (slot, node) in harness.all_servers().iter().enumerate() {
         assert_stopped_cleanly(node);
-        if let Some(executable) = preflight {
-            let output = node.storage_preflight(executable, slot).unwrap();
-            assert!(
-                output.status.success(),
-                "replica {slot}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .contains(&format!("Replica {slot}, storage marker"))
-            );
+        if let Some(build) = preflight {
+            assert_storage_preflight(build, node, slot);
         }
         let meta = node.data_path().join("metadata");
         assert!(meta.join("snapshot.bin").is_file() && meta.join("journal.wal").is_file());
@@ -1167,5 +1388,440 @@ fn check_stopped_voters(harness: &TestHarness, preflight: Option<&Path>) {
             stream_segments.into_iter().all(|path| !contains_tail(path)),
             "tail stream was written to a checkpoint segment"
         );
+    }
+}
+
+async fn send_text(
+    client: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    partition_id: u32,
+    text: &str,
+) {
+    let mut messages = vec![
+        IggyMessage::builder()
+            .payload(text.as_bytes().to_vec().into())
+            .build()
+            .expect("build message"),
+    ];
+    client
+        .send_messages(
+            stream,
+            topic,
+            &Partitioning::partition_id(partition_id),
+            &mut messages,
+        )
+        .await
+        .expect("send message");
+}
+
+async fn wait_for_text(
+    client: &IggyClient,
+    stream: &Identifier,
+    topic: &Identifier,
+    partition_id: u32,
+    offset: u64,
+    expected: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let polled = client
+            .poll_messages(
+                stream,
+                topic,
+                partition_id,
+                &Consumer::default(),
+                &PollingStrategy::offset(offset),
+                PollOptions {
+                    count: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("poll shadow message");
+        let observed = polled
+            .messages
+            .first()
+            .filter(|message| message.header.offset == offset)
+            .map(|message| String::from_utf8_lossy(&message.payload).into_owned());
+        if observed.as_deref() == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing {expected:?} at partition {partition_id} offset {offset}; last={observed:?}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn given_a_direct_geo_link_when_an_origin_partition_moves_should_follow_the_new_epoch_and_keep_serving()
+ {
+    let mut pair = GeoClusterPair::builder()
+        .test_name("geo-link-origin-move")
+        .nodes(NODES)
+        .link_only()
+        .geo_mode(GeoMode::GeoLink)
+        .extra_env("IGGY_GEO_LINK_POSITION_INTERVAL", "250ms")
+        .build()
+        .expect("build geo cluster pair");
+    pair.start().await.expect("start geo cluster pair");
+
+    let origin = pair.a().root_client().await.expect("origin client");
+    let shadow_client = pair.b().root_client().await.expect("shadow client");
+    let stream_id = origin
+        .create_stream("orders", &StreamCreateOptions::default())
+        .await
+        .expect("create origin stream")
+        .id;
+    let origin_stream = Identifier::numeric(stream_id).expect("origin stream id");
+    let topic_options = TopicCreateOptions {
+        partitions_count: Some(2),
+        replication_factor: Some(COPIES),
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
+        ..Default::default()
+    };
+    let create_deadline = Instant::now() + Duration::from_secs(60);
+    let topic_id = loop {
+        match origin
+            .create_topic(&origin_stream, "events", &topic_options)
+            .await
+        {
+            Ok(topic) => break topic.id,
+            Err(IggyError::FeatureUnavailable) if Instant::now() < create_deadline => {
+                sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("create geo_link topic failed: {error}"),
+        }
+    };
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    let shadow_stream = Identifier::numeric(
+        pair.b()
+            .wait_for_shadow_topic(&shadow_client, "orders", topic_id)
+            .await
+            .expect("adopt shadow topic")
+            .id,
+    )
+    .expect("shadow stream id");
+
+    for part in 0..2 {
+        send_text(&origin, &origin_stream, &topic, part, "before").await;
+        wait_for_text(&shadow_client, &shadow_stream, &topic, part, 0, "before").await;
+    }
+
+    let _before_legacy = partition_primary(&origin, &origin_stream, &topic, 0)
+        .await
+        .expect("legacy lookup 105 succeeds before the partition moves");
+
+    let evicted = move_geo_link_partition(&origin, stream_id, topic_id).await;
+
+    send_text(&origin, &origin_stream, &topic, 0, "after-moved").await;
+    send_text(&origin, &origin_stream, &topic, 1, "after-control").await;
+    wait_for_text(&shadow_client, &shadow_stream, &topic, 0, 1, "after-moved").await;
+    wait_for_text(
+        &shadow_client,
+        &shadow_stream,
+        &topic,
+        1,
+        1,
+        "after-control",
+    )
+    .await;
+
+    // Stop the retired origin member so the peer link cannot rely on its old socket,
+    // then verify further writes on both moved and untouched partitions still arrive.
+    pair.cluster_mut(GeoSide::A)
+        .harness_mut()
+        .stop_node(usize::from(evicted))
+        .expect("stop evicted origin node");
+    send_text(&origin, &origin_stream, &topic, 0, "after-retired").await;
+    send_text(&origin, &origin_stream, &topic, 1, "after-retired-control").await;
+    wait_for_text(
+        &shadow_client,
+        &shadow_stream,
+        &topic,
+        0,
+        2,
+        "after-retired",
+    )
+    .await;
+    wait_for_text(
+        &shadow_client,
+        &shadow_stream,
+        &topic,
+        1,
+        2,
+        "after-retired-control",
+    )
+    .await;
+}
+
+async fn move_geo_link_partition(origin: &IggyClient, stream_id: u32, topic_id: u32) -> u8 {
+    let origin_stream = Identifier::numeric(stream_id).expect("origin stream id");
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    let members = origin
+        .get_topic(&origin_stream, &topic)
+        .await
+        .expect("get origin topic")
+        .expect("topic exists")
+        .partitions[0]
+        .members
+        .clone();
+    let evicted = members[0];
+    let incoming = (0..u8::try_from(NODES).expect("nodes fit in u8"))
+        .find(|node| !members.contains(node))
+        .expect("spare node exists");
+    let mut target = members.clone();
+    target[0] = incoming;
+
+    let mut movement = MoveClusterPartition {
+        request_id: ClusterRequestId::generate().expect("generate request id"),
+        expected_revision: 0,
+        stream_id,
+        topic_id,
+        partition_id: 0,
+        target_nodes: target
+            .iter()
+            .map(|node| ClusterNodeId::try_from(*node).expect("valid node id"))
+            .collect(),
+        primary_node: ClusterNodeId::try_from(incoming).expect("valid primary node"),
+    };
+    let deadline = Instant::now() + MOVE_DEADLINE;
+    let operation_id = loop {
+        movement.expected_revision = origin
+            .get_cluster_members_page(&PageQuery::default())
+            .await
+            .expect("read cluster members")
+            .revision;
+        match origin.move_cluster_partition(&movement).await {
+            Ok(mutation) => break mutation.operation_id,
+            Err(IggyError::ClusterNodeStorageUnknown | IggyError::ClusterRevisionChanged)
+                if Instant::now() < deadline =>
+            {
+                sleep(Duration::from_millis(200)).await;
+            }
+            Err(error) => panic!("move partition failed: {error}"),
+        }
+    };
+    loop {
+        let details = origin
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(operation_id),
+                &PageQuery::default(),
+            )
+            .await
+            .expect("read move operation");
+        if details.state == ClusterOperationState::Completed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "move did not complete: {details:?}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    // Legacy route command 105 must remain refused on the moved partition alone.
+    let legacy_moved = partition_primary(origin, &origin_stream, &topic, 0).await;
+    assert_eq!(
+        legacy_moved.expect_err("moved partition refuses legacy route 105"),
+        IggyError::EpochRoutesRequired
+    );
+    let _legacy_control = partition_primary(origin, &origin_stream, &topic, 1)
+        .await
+        .expect("untouched partition still serves legacy route 105");
+
+    let current_members = origin
+        .get_topic(&origin_stream, &topic)
+        .await
+        .expect("get moved topic")
+        .expect("topic exists")
+        .partitions[0]
+        .members
+        .clone();
+    assert_eq!(current_members, target);
+
+    evicted
+}
+
+#[tokio::test]
+async fn given_a_geo_link_behind_by_sealed_segments_when_its_origin_moves_should_catch_up_from_the_bucket_and_the_link()
+ {
+    const PULLED: u64 = 3;
+    const SENT: u64 = 45;
+    let mut pair = GeoClusterPair::builder()
+        .nodes(NODES)
+        .linked()
+        .geo_mode(GeoMode::GeoLink)
+        .extra_env("IGGY_GEO_LINK_POSITION_INTERVAL", "250ms")
+        .extra_env("IGGY_GEO_MANIFEST_POLL_INTERVAL", "1s")
+        .build()
+        .expect("build linked clusters");
+    pair.start().await.expect("start linked clusters");
+    let origin = pair.a().root_client().await.expect("origin client");
+    let follower = pair.b().root_client().await.expect("shadow client");
+    let (stream, topic, shadow_stream) = create_linked_topic(&pair, &origin, &follower).await;
+    let group = Consumer::external_group(
+        Identifier::named(&link_group_name(pair.b().origin())).expect("link group"),
+    );
+    let publish = async |index| {
+        let mut messages = vec![local_message(index)];
+        origin
+            .send_messages(
+                &stream,
+                &topic,
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await
+            .expect("send origin batch");
+    };
+    for index in 0..PULLED {
+        publish(index).await;
+    }
+    expect_offset(&origin, &group, (&stream, &topic), 0, PULLED - 1).await;
+    drop(follower);
+    pair.cluster_mut(GeoSide::B)
+        .stop()
+        .await
+        .expect("stop the shadow cluster");
+    for index in PULLED..SENT {
+        publish(index).await;
+    }
+    let before = read_records(&origin, &stream, &topic, 0, SENT)
+        .await
+        .expect("read origin history");
+    let bucket = pair.a().bucket();
+    let published = wait_for_sealed_prefix(bucket, SENT - 15).await;
+    let mut planned = plan_move(pair.a().harness(), &origin, &stream, &topic, 0).await;
+    planned.request.primary_node =
+        ClusterNodeId::try_from(planned.incoming).expect("incoming voter");
+    let admission = admit_move(&origin, &planned.request).await;
+    await_move(pair.a().harness(), &planned).await;
+    common_move::expect_single_move(&origin, admission.operation_id).await;
+    expect_records(&origin, &stream, &topic, 0, &before).await;
+    expect_offset(&origin, &group, (&stream, &topic), 0, PULLED - 1).await;
+    assert!(
+        bucket
+            .manifests()
+            .await
+            .expect("read moved origin manifests")
+            .iter()
+            .filter_map(|manifest| manifest.floor)
+            .any(|floor| floor >= published)
+    );
+    pair.cluster_mut(GeoSide::B)
+        .start()
+        .await
+        .expect("restart the shadow cluster");
+    let follower = pair
+        .b()
+        .root_client()
+        .await
+        .expect("restarted shadow client");
+    expect_records(&follower, &shadow_stream, &topic, 0, &before).await;
+    expect_offset(&origin, &group, (&stream, &topic), 0, SENT - 1).await;
+
+    send_text(&origin, &stream, &topic, 0, AFTER_MOVE_PAYLOAD).await;
+    wait_for_text(
+        &follower,
+        &shadow_stream,
+        &topic,
+        0,
+        SENT,
+        AFTER_MOVE_PAYLOAD,
+    )
+    .await;
+    expect_offset(&origin, &group, (&stream, &topic), 0, SENT).await;
+    let (via_bucket, via_link) = linked_batches(pair.b().harness()).await;
+    assert!(via_bucket > 0, "the shadow never read the bucket");
+    assert!(via_link > 0, "the shadow did not resume direct delivery");
+    assert_eq!(
+        via_bucket + via_link,
+        SENT + 1 - PULLED,
+        "every missing batch must arrive once"
+    );
+}
+
+async fn linked_batches(harness: &TestHarness) -> (u64, u64) {
+    let mut bucket = 0;
+    let mut link = 0;
+    for node in 0..harness.cluster_size() {
+        let client = HttpClient::login_root_no_redirect(node_url(harness, node)).await;
+        let response = client.get("/metrics").await;
+        assert!(response.status().is_success(), "metrics on node {node}");
+        let metrics = response.text().await.expect("read metrics");
+        for line in metrics.lines() {
+            let counter = if line.starts_with("geo_link_bucket_batches_total{") {
+                &mut bucket
+            } else if line.starts_with("geo_link_pulled_batches_total{") {
+                &mut link
+            } else {
+                continue;
+            };
+            *counter += line
+                .split_whitespace()
+                .last()
+                .expect("metric value")
+                .parse::<u64>()
+                .expect("batch count");
+        }
+    }
+    (bucket, link)
+}
+
+async fn create_linked_topic(
+    pair: &GeoClusterPair,
+    origin: &IggyClient,
+    follower: &IggyClient,
+) -> (Identifier, Identifier, Identifier) {
+    let stream = origin
+        .create_stream(GEO_STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create origin stream");
+    let stream = Identifier::numeric(stream.id).expect("origin stream id");
+    let options = TopicCreateOptions {
+        partitions_count: Some(1),
+        replication_factor: Some(COPIES),
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
+        segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
+        ..TopicCreateOptions::default()
+    };
+    let deadline = Instant::now() + MOVE_DEADLINE;
+    let topic_id = loop {
+        match origin.create_topic(&stream, GEO_TOPIC, &options).await {
+            Ok(topic) => break topic.id,
+            Err(IggyError::FeatureUnavailable) if Instant::now() < deadline => {
+                sleep(POLL_INTERVAL).await;
+            }
+            Err(error) => panic!("create geo_link topic failed: {error}"),
+        }
+    };
+    let topic = Identifier::numeric(topic_id).expect("topic id");
+    let adopted = pair
+        .b()
+        .wait_for_shadow_topic(follower, GEO_STREAM, topic_id)
+        .await
+        .expect("adopt shadow");
+    let shadow_stream = Identifier::numeric(adopted.id).expect("shadow stream id");
+    (stream, topic, shadow_stream)
+}
+
+async fn wait_for_sealed_prefix(bucket: &Bucket, floor_needed: u64) -> u64 {
+    let deadline = Instant::now() + MOVE_DEADLINE;
+    loop {
+        let manifests = bucket.manifests().await.expect("read origin manifests");
+        if let Some(floor) = manifests.iter().filter_map(|manifest| manifest.floor).max()
+            && floor >= floor_needed
+        {
+            return floor;
+        }
+        assert!(Instant::now() < deadline, "no sealed prefix in the bucket");
+        sleep(POLL_INTERVAL).await;
     }
 }

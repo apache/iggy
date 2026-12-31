@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+/.asf.yaml export-ignore
 /.gitattributes export-ignore
 /.gitignore export-ignore
+/.github export-ignore
 /Dockerfile.test export-ignore
 /composer.lock export-ignore
 /docker-compose.test.yml export-ignore

@@ -30,6 +30,7 @@ use system::SnapshotArgs;
 use crate::args::{
     client::ClientAction,
     cluster::ClusterAction,
+    connector::ConnectorAction,
     consumer_group::ConsumerGroupAction,
     consumer_offset::ConsumerOffsetAction,
     context::ContextAction,
@@ -54,6 +55,7 @@ use self::user::UserAction;
 pub mod client;
 pub mod cluster;
 pub mod common;
+pub mod connector;
 pub mod consumer_group;
 pub mod consumer_offset;
 pub mod context;
@@ -74,6 +76,7 @@ pub mod session;
 
 static CARGO_BIN_NAME: &str = env!("CARGO_BIN_NAME");
 static CARGO_PKG_HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
+static ENV_CONNECTORS_API_KEY: &str = "IGGY_CONNECTORS_API_KEY";
 
 #[derive(Debug, Parser)]
 #[command(author, version, about, long_about = None)]
@@ -154,6 +157,26 @@ pub struct CliOptions {
     #[clap(verbatim_doc_comment)]
     #[clap(long = "generate", value_enum)]
     pub(crate) generator: Option<Shell>,
+
+    /// Connectors runtime HTTP API base URL
+    ///
+    /// Used by the connector commands. Falls back to the active context,
+    /// defaulting to http://localhost:8081.
+    #[clap(long, verbatim_doc_comment)]
+    pub(crate) connectors_api_url: Option<String>,
+
+    /// Connectors runtime HTTP API key
+    ///
+    /// Sent as the api-key header. Falls back to IGGY_CONNECTORS_API_KEY,
+    /// then to the active context. When no key is set and the runtime
+    /// answers 401 on a terminal, the key is prompted for and the request
+    /// retried once.
+    #[clap(long, verbatim_doc_comment)]
+    pub(crate) connectors_api_key: Option<String>,
+
+    /// CA certificate file for a connectors runtime that uses TLS
+    #[clap(long)]
+    pub(crate) connectors_tls_ca_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -229,6 +252,9 @@ pub enum Command {
     /// context operations
     #[command(subcommand, visible_alias = "ctx")]
     Context(ContextAction),
+    /// connectors runtime operations
+    #[command(subcommand, visible_alias = "conn")]
+    Connector(ConnectorAction),
     #[cfg(feature = "login-session")]
     /// login to Iggy server
     ///
@@ -306,6 +332,16 @@ impl IggyMergedConsoleArgs {
             #[cfg(feature = "login-session")]
             token_name: args.cli.token_name.or(context.token_name),
             generator: args.cli.generator,
+            connectors_api_url: args.cli.connectors_api_url.or(context.connectors_api_url),
+            connectors_api_key: resolve_connectors_api_key(
+                args.cli.connectors_api_key,
+                std::env::var(ENV_CONNECTORS_API_KEY).ok(),
+                context.connectors_api_key,
+            ),
+            connectors_tls_ca_file: args
+                .cli
+                .connectors_tls_ca_file
+                .or_else(|| context.connectors_tls_ca_file.map(PathBuf::from)),
         };
 
         Self {
@@ -350,5 +386,61 @@ mod output_tests {
         ] {
             assert!(IggyConsoleArgs::try_parse_from(&args).is_err(), "{args:?}");
         }
+    }
+}
+
+/// Flag first, then the environment, then the saved context. An empty
+/// value counts as unset.
+fn resolve_connectors_api_key(
+    flag: Option<String>,
+    env: Option<String>,
+    context: Option<String>,
+) -> Option<String> {
+    [flag, env, context]
+        .into_iter()
+        .flatten()
+        .find(|key| !key.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(value: &str) -> String {
+        value.to_string()
+    }
+
+    #[test]
+    fn should_prefer_flag_over_env_over_context() {
+        assert_eq!(
+            resolve_connectors_api_key(Some(key("flag")), Some(key("env")), Some(key("context"))),
+            Some(key("flag"))
+        );
+        assert_eq!(
+            resolve_connectors_api_key(None, Some(key("env")), Some(key("context"))),
+            Some(key("env"))
+        );
+        assert_eq!(
+            resolve_connectors_api_key(None, None, Some(key("context"))),
+            Some(key("context"))
+        );
+        assert_eq!(resolve_connectors_api_key(None, None, None), None);
+    }
+
+    #[test]
+    fn should_ignore_empty_env_key() {
+        assert_eq!(
+            resolve_connectors_api_key(None, Some(key("")), Some(key("context"))),
+            Some(key("context"))
+        );
+    }
+
+    #[test]
+    fn should_ignore_empty_flag_and_context_keys() {
+        assert_eq!(
+            resolve_connectors_api_key(Some(key("")), Some(key("env")), Some(key("context"))),
+            Some(key("env"))
+        );
+        assert_eq!(resolve_connectors_api_key(None, None, Some(key(""))), None);
     }
 }

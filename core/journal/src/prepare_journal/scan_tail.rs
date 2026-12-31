@@ -15,25 +15,69 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{JournalError, MAX_ENTRY_SIZE, find_complete_entry, truncate_or_fail};
+use super::{JournalError, MAX_ENTRY_SIZE, PrepareJournal, find_complete_entry, truncate_or_fail};
+use crate::durable_storage::DurableStorage;
 use crate::file_storage::FileStorage;
 use std::io;
+use std::path::Path;
 
-#[derive(Clone, Copy)]
-pub(super) enum TailHandling {
+impl PrepareJournal {
+    /// Return the prefix boot would recover and any repair it would make to the tail.
+    ///
+    /// # Errors
+    /// Returns an error if the WAL is unreadable or has irreparable corruption.
+    pub async fn open_read_only(
+        path: &Path,
+        snapshot_op: u64,
+        slot_count: usize,
+    ) -> Result<(Self, Option<String>), JournalError> {
+        if slot_count == 0 {
+            return Err(JournalError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal slot_count must be non-zero",
+            )));
+        }
+        let storage = FileStorage::open_read_only(path).await?;
+        let mut repair = None;
+        let journal = Self::scan(
+            storage,
+            snapshot_op,
+            slot_count,
+            TailHandling::Inspect(&mut repair),
+        )
+        .await?;
+        Ok((journal, repair))
+    }
+}
+
+pub(super) enum TailHandling<'a> {
     Repair,
+    Inspect(&'a mut Option<String>),
+    #[cfg(test)]
     Refuse,
 }
 
-impl TailHandling {
-    pub(super) async fn damaged(
-        self,
-        storage: &FileStorage,
+impl TailHandling<'_> {
+    pub(super) async fn damaged<S>(
+        &mut self,
+        storage: &FileStorage<S>,
         pos: u64,
         reason: &'static str,
-    ) -> Result<(), JournalError> {
+    ) -> Result<(), JournalError>
+    where
+        S: DurableStorage,
+        S::File: Clone,
+    {
         match self {
             Self::Repair => truncate_or_fail(storage, pos, reason).await,
+            Self::Inspect(report) => {
+                let trailing = repairable_tail_len(storage, pos, reason).await?;
+                **report = Some(format!(
+                    "Boot would truncate the metadata WAL at byte {pos} ({trailing} trailing bytes): {reason}."
+                ));
+                Ok(())
+            }
+            #[cfg(test)]
             Self::Refuse => {
                 let trailing = repairable_tail_len(storage, pos, reason).await?;
                 Err(JournalError::Io(io::Error::new(
@@ -48,11 +92,15 @@ impl TailHandling {
     }
 }
 
-pub(super) async fn repairable_tail_len(
-    storage: &FileStorage,
+pub(super) async fn repairable_tail_len<S>(
+    storage: &FileStorage<S>,
     pos: u64,
     reason: &'static str,
-) -> Result<u64, JournalError> {
+) -> Result<u64, JournalError>
+where
+    S: DurableStorage,
+    S::File: Clone,
+{
     let file_len = storage.file_len();
     let trailing = file_len.saturating_sub(pos);
     if let Some(entry_pos) = find_complete_entry(storage, pos, file_len).await? {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/iggy/foreign/go/client/reader"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,6 +102,19 @@ func TestE2E_ReaderResolvesTimestampAndLastPositions(t *testing.T) {
 		second := startReader(t, connected, streamId, topicId, consumer, secondBatch, iggcon.OnReadCommit())
 		assert.Equal(t, []uint64{10}, nextOffsets(t, second, 1))
 	})
+}
+
+// The suite's server has no geo peer, so this covers only the refusal of a topic that is not a geo topic.
+func TestE2E_GeoConsumerRefusesAnOrdinaryTopic(t *testing.T) {
+	connected := connect(t)
+	streamId, topicId := scratchTopic(t, connected, 1)
+	group, err := iggcon.NewIdentifier("geo-group")
+	require.NoError(t, err)
+
+	_, err = reader.NewIggyGeoConsumer(context.Background(), connected, streamId, topicId,
+		iggcon.NewGroupConsumer(group), reader.GeoOptions{})
+
+	require.ErrorIs(t, err, ierror.ErrInvalidConfiguration)
 }
 
 // caseConsumer is a standalone consumer named after the running case, so each

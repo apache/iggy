@@ -68,6 +68,7 @@ impl IggyGeoConsumerBuilder {
             self.consumer.topic_id().clone(),
             self.sources,
             self.discovery_interval,
+            self.consumer.commits_on_read(),
             Arc::new(ClientCatalog::new(self.consumer, self.discovery_interval)),
         )
     }

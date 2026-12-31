@@ -25,6 +25,10 @@ import {
   type ParsedHeaderValue,
 } from './message/header.utils.js';
 import { OptionFlag, OptionsScope } from './system/describe-options.command.js';
+import { deserializeError, DeserializeError } from './error.utils.js';
+
+/** Byte length of the `u32_le` prefix that precedes an options block. */
+const OPTIONS_LENGTH_PREFIX_SIZE = 4;
 
 /** Maximum number of key-value entries in one options block. */
 export const MAX_OPTIONS = 1024;
@@ -286,23 +290,36 @@ export const deserializeOptions = (
 /**
  * Deserializes a `u32_le`-length-prefixed options block at `pos`.
  *
+ * A response carries two of these blocks in order, explicit then derived. The
+ * server writes each key into one block only, so a key never appears in both.
+ * Where a decoder resolves a key either block could carry, explicit wins, the
+ * order `resource_options_from_wire_split` uses in
+ * `core/common/src/wire_conversions.rs`.
+ *
  * @param p - Buffer containing `[options_len:u32_le][options TLV]`
  * @param pos - Starting position of the length prefix
  * @returns Bytes consumed (prefix included) and deserialized options
+ * @throws DeserializeError if the buffer ends inside the prefix or the block
  */
 export const deserializePrefixedOptions = (
   p: Buffer, pos = 0
 ): OptionsDeserialized => {
+  // A buffer that ends inside the length prefix would make the read below raise
+  // a RangeError, which no caller can tell from a truncated reply.
+  if (p.length - pos < OPTIONS_LENGTH_PREFIX_SIZE)
+    deserializeError('options', pos, p.length, OPTIONS_LENGTH_PREFIX_SIZE);
+
   const length = p.readUInt32LE(pos);
-  const end = pos + 4 + length;
+  const end = pos + OPTIONS_LENGTH_PREFIX_SIZE + length;
   // Without this, `subarray` clamps a truncated block silently: a known-kind
   // value throws inside `deserializeHeaderValue`, the forward-compat catch
   // swallows it and hands back raw bytes, and `bytesRead` over-reports so every
   // later field decodes from the wrong offset.
   if (end > p.length)
-    throw new Error(
+    throw new DeserializeError(
       `Options block overruns the payload: ${length} bytes declared at ${pos}, ` +
-      `${p.length - pos - 4} available`);
-  const options = deserializeOptions(p, pos + 4, end);
-  return { bytesRead: 4 + length, options };
+      `${p.length - pos - OPTIONS_LENGTH_PREFIX_SIZE} available`,
+      { cause: { position: pos, buffer_size: p.length, lookup: end - pos } });
+  const options = deserializeOptions(p, pos + OPTIONS_LENGTH_PREFIX_SIZE, end);
+  return { bytesRead: OPTIONS_LENGTH_PREFIX_SIZE + length, options };
 };

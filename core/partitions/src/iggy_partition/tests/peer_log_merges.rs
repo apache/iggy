@@ -240,12 +240,12 @@ fn read_keys(calls: &[StoreCall]) -> Vec<&str> {
     calls
         .iter()
         .map(|call| match call {
-            StoreCall::GetRange { key, .. } => key.as_str(),
+            StoreCall::GetRange { key, .. } | StoreCall::Head { key } => key.as_str(),
             other @ (StoreCall::Put { .. }
-            | StoreCall::Head { .. }
             | StoreCall::Delete { .. }
             | StoreCall::List { .. }
-            | StoreCall::Copy { .. }) => panic!("the follower sent {other:?}"),
+            | StoreCall::Copy { .. }
+            | StoreCall::Compose { .. }) => panic!("the follower sent {other:?}"),
         })
         .collect()
 }
@@ -268,6 +268,11 @@ async fn given_manifests_that_key_segments_by_both_offsets_when_a_follower_polls
         Box::pin(polled(&mut origin.partition, PollingStrategy::offset(0), 4)).await
     );
     let calls = calls.all();
+    assert!(
+        calls
+            .iter()
+            .all(|call| matches!(call, StoreCall::GetRange { .. }))
+    );
     for key in read_keys(&calls) {
         assert!(origin_layout().parse_long_term_key(key).is_some(), "{key}");
     }
@@ -391,7 +396,7 @@ async fn given_a_manifest_that_merges_a_run_in_the_middle_and_then_one_at_the_fr
         segments_counted - 2
     );
     assert_eq!(Box::pin(polls_up_to(&mut follower, 9)).await, before);
-    Box::pin(applied.remove_retired_indexes(&crate::DiskIndexFiles)).await;
+    Box::pin(applied.remove_retired_indexes(&crate::DiskIndexFiles::default())).await;
     assert!(first_index.exists(), "the first segment stayed");
 
     let front = Box::pin(store_merged(&origin.store, &[segments[0], middle])).await;
@@ -414,7 +419,7 @@ async fn given_a_manifest_that_merges_a_run_in_the_middle_and_then_one_at_the_fr
         segments_counted - 3
     );
     assert_eq!(Box::pin(polls_up_to(&mut follower, 9)).await, before);
-    Box::pin(applied.remove_retired_indexes(&crate::DiskIndexFiles)).await;
+    Box::pin(applied.remove_retired_indexes(&crate::DiskIndexFiles::default())).await;
     assert!(
         !first_index.exists(),
         "the index of a replaced segment is retired"

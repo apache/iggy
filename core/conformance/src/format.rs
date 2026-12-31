@@ -84,6 +84,10 @@ pub(crate) struct Requirements {
     pub transports: Vec<Transport>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// A server that belongs to the run, for a test that counts what the whole
+    /// server holds.
+    #[serde(default)]
+    pub disposable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -106,6 +110,19 @@ pub enum Transport {
     Quic,
     /// The binary protocol over WebSocket.
     Websocket,
+}
+
+impl Transport {
+    /// The name that a client info of the server gives the transport.
+    #[must_use]
+    pub const fn server_name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Http => "HTTP",
+            Self::Quic => "QUIC",
+            Self::Websocket => "WebSocket",
+        }
+    }
 }
 
 /// One test of a file.
@@ -144,6 +161,10 @@ pub(crate) struct ClientSpec {
     /// Routes the client through a fault proxy listener of its own.
     #[serde(default)]
     pub through_proxy: bool,
+    /// The rack of the client, for a rack-aware reader or balanced send.
+    /// Needs the `client_rack` capability.
+    #[serde(default)]
+    pub rack: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -279,8 +300,9 @@ pub(crate) struct FrameExpectation {
     #[serde(default)]
     pub include_pings: bool,
     /// The recorded frames as a list, so a failure can name the first frame
-    /// that does not match.
-    pub frames: Vec<Value>,
+    /// that does not match, or an operator on the list, such as `$$contains`
+    /// for frames whose count depends on timing.
+    pub frames: Value,
 }
 
 /// The proxy listeners that an expectation reads.
@@ -596,13 +618,14 @@ fn validate_test<'a>(
                 .listener(name)
                 .map_err(|message| format!("expect_frames: {message}"))?;
         }
-        for frame in &expectation.frames {
-            matcher::validate_expectation(frame)
-                .map_err(|error| format!("expect_frames: {error}"))?;
-            scope
-                .names(frame)
-                .map_err(|message| format!("expect_frames: {message}"))?;
+        if !expectation.frames.is_array() && matcher::operator(&expectation.frames).is_none() {
+            return Err("expect_frames: frames is neither a list nor an operator".to_owned());
         }
+        matcher::validate_expectation(&expectation.frames)
+            .map_err(|error| format!("expect_frames: {error}"))?;
+        scope
+            .names(&expectation.frames)
+            .map_err(|message| format!("expect_frames: {message}"))?;
     }
     for call in &test.outcome {
         check_admin_call(call, &mut scope)

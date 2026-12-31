@@ -105,6 +105,13 @@ describe('e2e -> consumer-group', async () => {
     }));
   });
 
+  it('e2e -> client::getMe names the joined group', async () => {
+    const joined = await c.group.get({ streamId: streamName, topicId: topicName, groupId: groupName });
+    const me = await c.client.getMe();
+    assert.equal(me.consumerGroupCount, 1);
+    assert.deepEqual(me.consumerGroups.map(({ groupId }) => groupId), [joined?.id]);
+  });
+
   it('e2e -> consumer-group::poll', async () => {
     const pollReq = {
       streamId: streamName,
@@ -157,6 +164,18 @@ describe('e2e -> consumer-group', async () => {
       c.consumerGroup({ name: 'e2e-cg-missing', streamId: streamName, topicId: topicName, createGroup: false }),
       (error: unknown) => error instanceof ResponseError && error.errorCode === 5003);
     assert.equal(await c.group.get({ streamId: streamName, topicId: topicName, groupId: 'e2e-cg-missing' }), null);
+  });
+
+  it('e2e -> consumerGroup creates a missing group by default and joins it', async () => {
+    const name = 'e2e-cg-created';
+    const consumer = await c.consumerGroup({ name, streamId: streamName, topicId: topicName });
+    try {
+      const group = await c.group.get({ streamId: streamName, topicId: topicName, groupId: name });
+      assert.equal(group?.name, name);
+      assert.equal(group?.membersCount, 1);
+    } finally {
+      await consumer.shutdown();
+    }
   });
 
   after(async () => {

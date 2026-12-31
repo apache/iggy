@@ -60,15 +60,18 @@ func TestGetConsumerGroups_DecodesTheRoster(t *testing.T) {
 	assert.Equal(t, "audit", groups[1].Name)
 }
 
-func TestGetConsumerGroup_ReportsAMissingGroupAsATypedError(t *testing.T) {
+// The server answers a missing group with an empty reply, and the Rust SDK
+// returns None for it.
+func TestGetConsumerGroup_ReturnsNoGroupAndNoErrorForAMissingGroup(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	serve(serverConn, func(_ int, _ request) []byte {
 		return replyFrame(vsr.OperationNonReplicated, nil)
 	})
 
-	_, err := client.GetConsumerGroup(context.Background(),
+	group, err := client.GetConsumerGroup(context.Background(),
 		numericIdentifier(t, 1), numericIdentifier(t, 2), numericIdentifier(t, 3))
-	assert.ErrorIs(t, err, ierror.ErrConsumerGroupIdNotFound)
+	require.NoError(t, err)
+	assert.Nil(t, group)
 }
 
 func TestCreateConsumerGroup_RejectsAnInvalidNameWithoutWriting(t *testing.T) {

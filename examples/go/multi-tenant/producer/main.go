@@ -47,7 +47,7 @@ const (
 )
 
 func main() {
-	serverAddr, tcpOptions := common.ServerOptions()
+	serverAddr, tcpOptions := common.ServerOptions(common.DefaultServerAddress)
 	tenantsCount := common.TenantsFromEnv()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -138,7 +138,10 @@ func ensureStream(ctx context.Context, cli iggcon.Client, name string) (*iggcon.
 		return nil, err
 	}
 	stream, err := cli.GetStream(ctx, identifier)
-	if err == nil {
+	if err != nil {
+		return nil, fmt.Errorf("read stream %q: %w", name, err)
+	}
+	if stream != nil {
 		log.Printf("Reusing stream %q (id %d) from an earlier run", name, stream.Id)
 		return stream, nil
 	}
@@ -155,6 +158,9 @@ func ensureStream(ctx context.Context, cli iggcon.Client, name string) (*iggcon.
 	if err != nil {
 		return nil, fmt.Errorf("read stream %q after it already existed: %w", name, err)
 	}
+	if stream == nil {
+		return nil, fmt.Errorf("stream %q already existed, and then it was deleted", name)
+	}
 	log.Printf("Reusing stream %q (id %d) from an earlier run", name, stream.Id)
 	return stream, nil
 }
@@ -169,7 +175,11 @@ func ensureTopic(ctx context.Context, cli iggcon.Client, streamID uint32, name s
 	if err != nil {
 		return err
 	}
-	if _, err := cli.GetTopic(ctx, streamIdentifier, topicIdentifier); err == nil {
+	topic, err := cli.GetTopic(ctx, streamIdentifier, topicIdentifier)
+	if err != nil {
+		return fmt.Errorf("read topic %q of stream %d: %w", name, streamID, err)
+	}
+	if topic != nil {
 		log.Printf("Reusing topic %q of stream %d", name, streamID)
 		return nil
 	}

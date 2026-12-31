@@ -47,8 +47,12 @@ pub trait Client:
     + Send
     + Debug
 {
-    /// Connect to the server. Depending on the selected transport and provided configuration it might also perform authentication, retry logic etc.
-    /// If the client is already connected, it will do nothing.
+    /// Connect to the server. If the client is already connected over HTTP or
+    /// already signed in on a binary transport, it does nothing. Depending on
+    /// the selected transport and provided configuration it might also perform
+    /// authentication and retry connection setup. Calling `connect()` again on
+    /// an already connected binary client retries a temporary automatic sign-in
+    /// failure, while calling it after logout leaves the client signed out.
     async fn connect(&self) -> Result<(), IggyError>;
 
     /// Disconnect from the server. Repeated calls are safe.
@@ -97,8 +101,8 @@ pub trait Client:
     /// a later denial without committed-result proof cannot settle an earlier send.
     /// TCP, QUIC and WebSocket support recovery; HTTP returns `FeatureUnavailable`.
     /// A retained committing fetch instead returns `FetchProgressUncertain(op)`
-    /// without I/O. It has no replayable receipt and remains blocked until
-    /// [`Self::abandon_operation`] explicitly accepts its unknown outcome.
+    /// without I/O. A definitive late binary reply releases the block.
+    /// Otherwise [`Self::abandon_operation`] accepts the unknown outcome and releases it.
     ///
     /// The client keeps the proved outcomes of its last
     /// [`max_operations`](crate::PendingOperationsConfig::max_operations) replays,
@@ -116,8 +120,11 @@ pub trait Client:
     /// Frees the lane that the retained operation `op` blocks, and the outcome
     /// of `op` stays unknown. A replay of `op` that is already running still
     /// keeps the outcome it proves for [`Self::resolve_operation`]. An operation
-    /// that is not retained gives `OperationNotRetained(op)`. A client that
-    /// retains no operations returns `FeatureUnavailable`.
+    /// that is not retained gives `OperationNotRetained(op)`. For a committing
+    /// fetch (`FetchProgressUncertain`), a definitive late binary reply can
+    /// settle and release the block before `abandon_operation` runs, in which
+    /// case `abandon_operation` also returns `OperationNotRetained(op)`. A
+    /// client that retains no operations returns `FeatureUnavailable`.
     /// For `FetchProgressUncertain`, this frees every affected progress lane,
     /// including after reconnect or session replacement. It does not stop an
     /// old server request. A later offset inspection cannot prove that it stopped.

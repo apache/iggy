@@ -17,8 +17,10 @@
 
 import asyncio
 import contextlib
+import sys
 import time
 import uuid
+from collections.abc import Sequence
 
 import pytest
 
@@ -39,7 +41,13 @@ from apache_iggy import (
 )
 from apache_iggy import SendMessage as Message
 
-from .utils import wait_for_consumer_group_assignment
+from .utils import (
+    get_quic_server_config,
+    get_server_config,
+    wait_for_consumer_group_assignment,
+    wait_for_ping,
+    wait_for_server,
+)
 
 INVALID_CONFIGURATION = 2
 INVALID_COMMAND = 3
@@ -460,7 +468,45 @@ class TestMessageOperations:
         self, iggy_client: IggyClient, unique_name
     ):
         """Test a cancelled OnRead poll settles its partition through its one reply."""
+        await self._assert_cancelled_on_read_poll_settles(iggy_client, unique_name)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scheme", ["tcp", "quic"])
+    async def test_cancelled_on_read_poll_settles_over_binary_transports(
+        self, scheme: str, unique_name
+    ):
+        """Test cancelling an OnRead poll over TCP or QUIC settles without panicking."""
+        if scheme == "tcp":
+            host, port = get_server_config()
+            wait_for_server(host, port)
+            query = ""
+        else:
+            host, port = get_quic_server_config()
+            query = "?reconnection_max_retries=0"
+        client = IggyClient.from_connection_string(
+            f"iggy+{scheme}://iggy:iggy@{host}:{port}{query}"
+        )
+        await client.connect()
+        await wait_for_ping(client)
+        await client.login_user("iggy", "iggy")
         stream_name = unique_name()
+        try:
+            await self._assert_cancelled_on_read_poll_settles(
+                client, unique_name, stream_name=stream_name
+            )
+        finally:
+            with contextlib.suppress(Exception):
+                await client.delete_stream(stream_name)
+            await client.disconnect()
+
+    async def _assert_cancelled_on_read_poll_settles(
+        self,
+        iggy_client: IggyClient,
+        unique_name,
+        *,
+        stream_name: str | None = None,
+    ):
+        stream_name = stream_name or unique_name()
         topic_name = unique_name()
         partition_id = 0
         consumer = Consumer.Single(1)
@@ -2091,3 +2137,74 @@ class TestMessageOperations:
         assert [
             message.payload().decode("utf-8") for message in polled_messages.messages
         ] == test_messages
+
+    @pytest.mark.unit
+    def test_send_message_batch_validation_and_empty(self):
+        """Test SendMessage.batch accepts str/bytes sequences and rejects bad inputs."""
+        assert Message.batch([]) == []
+        assert Message.batch(()) == []
+
+        class CustomSequence(Sequence[bytes | str]):
+            def __init__(self, items: list[bytes | str]):
+                self._items = items
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, index):
+                return self._items[index]
+
+        batch = Message.batch(CustomSequence([b"raw", "utf8-\u2713", b""]))
+        assert len(batch) == 3
+        assert all(isinstance(msg, Message) for msg in batch)
+
+        class LargeSequence(CustomSequence):
+            def __len__(self) -> int:
+                return sys.maxsize
+
+        with pytest.raises(MemoryError):
+            Message.batch(LargeSequence([]))
+
+        with pytest.raises(TypeError):
+            Message.batch("not-a-sequence-of-payloads")
+        with pytest.raises(TypeError):
+            # pyrefly: ignore  # bad-argument-type
+            Message.batch(b"not-a-sequence-of-payloads")
+        with pytest.raises(TypeError):
+            # pyrefly: ignore  # bad-argument-type
+            Message.batch([b"ok", 123])
+
+    @pytest.mark.asyncio
+    async def test_send_message_batch_round_trips_mixed_payloads(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test SendMessage.batch preserves payload boundaries across bytes and str."""
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+
+        payloads = [
+            b"",
+            b"\x00\x01\xff",
+            "hello",
+            "za\u017c\u00f3\u0142\u0107",
+            b"x" * 4096,
+        ]
+        expected = [p.encode("utf-8") if isinstance(p, str) else p for p in payloads]
+
+        await iggy_client.send_messages(
+            stream=stream_name,
+            topic=topic_name,
+            partitioning=0,
+            messages=Message.batch(payloads),
+        )
+        polled = await iggy_client.poll_messages(
+            stream=stream_name,
+            topic=topic_name,
+            partition_id=0,
+            consumer=Consumer.Single("batch-check"),
+            polling_strategy=PollingStrategy.First(),
+            options=PollOptions(count=len(payloads)),
+        )
+        assert [message.payload() for message in polled.messages] == expected

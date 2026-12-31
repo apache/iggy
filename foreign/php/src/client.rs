@@ -31,24 +31,29 @@ use ext_php_rs::{
     types::{ZendHashTable, Zval},
 };
 use iggy::prelude::{
-    Client, ClusterClient, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
-    ConsumerOffsetClient, GeoMode, GeoTopicDurations, Identifier, IggyByteSize,
-    IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder, IggyDuration, IggyError,
-    IggyExpiry, IggyMessage as RustMessage, IggyTimestamp, MaxTopicSize, MessageClient,
-    MetadataChangesQuery, NonZeroIggyDuration, OptionKey, PartitionClient, PartitionResizePolicy,
+    ActivateRelease, AdmitClusterNode, CancelClusterOperation, Client, ClusterClient,
+    ClusterRequestId, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
+    ConsumerOffsetClient, EvacuateClusterNode, GeoMode, GeoTopicDurations, Identifier,
+    IggyByteSize, IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder,
+    IggyDuration, IggyError, IggyExpiry, IggyMessage as RustMessage, IggyTimestamp,
+    JoinGrantSecret, MaintainClusterNode, MaxTopicSize, MessageClient, MetadataChangesQuery,
+    MoveClusterPartition, NonZeroIggyDuration, OptionKey, PartitionClient, PartitionResizePolicy,
     Partitioning, PollOptions as RustPollOptions, PollingStrategy as RustPollingStrategy,
-    ReaderBuilder, StreamClient, StreamCreateOptions, StreamEncryptionKey, StreamUpdateOptions,
-    SystemClient, TopicClient, TopicCreateOptions, TopicReadCache, TopicType, TopicUpdateOptions,
-    TransportProtocol, UserClient, UserCreateOptions, UserStatus, UserUpdateOptions,
+    PromoteMetadataVoters, ReaderBuilder, RedistributeClusterNodes, RemoveMetadataVoter,
+    ReplaceClusterNode, StreamClient, StreamCreateOptions, StreamEncryptionKey,
+    StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions, TopicReadCache, TopicType,
+    TopicUpdateOptions, TransportProtocol, UserClient, UserCreateOptions, UserStatus,
+    UserUpdateOptions,
 };
 use iggy_common::ConnectionStringUtils;
 use tokio::sync::Mutex;
 
-use crate::cluster::{ClusterIdentity, ClusterMetadata, ConnectionInfo};
+use crate::cluster::{self, ClusterIdentity, ClusterMetadata, ConnectionInfo};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
 use crate::error::to_php_exception;
+use crate::geo_consumer::{GeoSources, IggyGeoConsumer};
 use crate::identifier::PhpIdentifier;
 use crate::metadata_changes::{MetadataChangeGroup, MetadataChangeStart, MetadataChanges};
 use crate::options::{OptionSpec, OptionsScope, StreamOptionKey, TopicOptionKey, reset_names};
@@ -118,8 +123,17 @@ pub struct IggyClient {
 #[php_impl]
 impl IggyClient {
     /// Constructs a new `IggyClient` from a TCP server address.
+    ///
+    /// `$client_rack` names the rack, or zone, of the client. A partition reader and a consumer
+    /// without a group then read from an in-sync replica in this rack, unless they store offsets
+    /// on read or start from a stored one, and balanced sends prefer the partitions whose primary
+    /// is in it. The rack needs the `read_topic` permission to list the in-sync replicas.
     #[php(constructor)]
-    pub fn __construct(conn: Option<String>, pending_operations: Option<&Zval>) -> PhpResult<Self> {
+    pub fn __construct(
+        conn: Option<String>,
+        pending_operations: Option<&Zval>,
+        client_rack: Option<String>,
+    ) -> PhpResult<Self> {
         let pending_operations = pending_operations
             .filter(|value| !value.is_null())
             .map(|value| {
@@ -133,14 +147,16 @@ impl IggyClient {
         let server_address = conn
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "127.0.0.1:8090".to_string());
-        let client = IggyClientBuilder::new()
+        let mut builder = IggyClientBuilder::new()
             .with_tcp()
             .with_server_address(server_address)
             .with_pending_operations(
                 pending_operations.map_or_else(Default::default, |limits| limits.inner),
-            )
-            .build()
-            .map_err(to_php_exception)?;
+            );
+        if let Some(client_rack) = client_rack {
+            builder = builder.with_client_rack(client_rack);
+        }
+        let client = builder.build().map_err(to_php_exception)?;
 
         Ok(Self {
             inner: Arc::new(client),
@@ -197,11 +213,9 @@ impl IggyClient {
         runtime().block_on(async move { inner.connect().await.map_err(to_php_exception) })
     }
 
-    /// Closes the current connection. Repeated calls are safe. Call `connect()` to use the client
-    /// again, and `loginUser()` after it, because the sign-in is dropped. Until then requests
-    /// fail, and nothing connects the client in the background. A poll with
-    /// `CommitPolicy::onRead()` that waits throws `FetchProgressUncertain` (14010), and its partition
-    /// stays blocked across the reconnect until `abandonOperation()`.
+    /// Closes binary connections and clears the session. Call `connect()` to reconnect. Configured credentials can sign the client in again. Without them, call `loginUser()` explicitly. HTTP keeps its token. Repeated calls are safe.
+    ///
+    /// A binary `CommitPolicy::onRead()` poll interrupted by disconnect throws `FetchProgressUncertain` (14010). The closed link cannot deliver a late reply. The partition stays blocked across reconnects with `PartitionLaneBlocked` (14009) until `abandonOperation()` releases it.
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
@@ -241,10 +255,272 @@ impl IggyClient {
         })
     }
 
-    /// Replays an exact retained operation. A committed rejection raises its original error
-    /// and releases its lane; uncertainty keeps it retained. HTTP is unsupported.
-    /// A fetch progress block raises code 14010 without replay. Only explicit
-    /// abandonOperation releases it, accepting the unknown server outcome.
+    /// Generates a nonzero request ID of 32 hexadecimal digits.
+    pub fn generate_cluster_request_id() -> PhpResult<String> {
+        ClusterRequestId::generate()
+            .map(|id| id.to_string())
+            .map_err(to_php_exception)
+    }
+
+    /// Generates a join secret. Call `exposeHex()` once to configure the joining node.
+    pub fn generate_join_grant_secret() -> PhpResult<cluster::JoinGrantSecret> {
+        JoinGrantSecret::generate()
+            .map(|inner| cluster::JoinGrantSecret { inner })
+            .map_err(to_php_exception)
+    }
+
+    /// Derives the verifier for a 32-digit hexadecimal cluster ID and a `JoinGrantSecret` or its 64-digit hexadecimal value.
+    pub fn derive_join_grant_verifier(cluster_id: &str, secret: &Zval) -> PhpResult<String> {
+        let id = iggy_common::parse_hex_u128(cluster_id)
+            .ok_or_else(|| to_php_exception("'cluster_id' must contain 32 hexadecimal digits"))?;
+        let verifier = if let Some(secret) = secret.extract::<&cluster::JoinGrantSecret>() {
+            secret.inner.verifier(id)
+        } else {
+            let text = secret
+                .str()
+                .ok_or_else(|| to_php_exception(IggyError::InvalidFormat))?;
+            JoinGrantSecret::from_str(text)
+                .map_err(to_php_exception)?
+                .verifier(id)
+        };
+        Ok(verifier.expose_hex())
+    }
+
+    /// Reads a page of members. Pass the returned revision as `$expected_revision` when changing membership.
+    #[php(defaults(descending = false))]
+    pub fn get_cluster_members_page(
+        &self,
+        order: Option<PageOrder>,
+        descending: bool,
+        limit: Option<&Zval>,
+        cursor: Option<&str>,
+    ) -> PhpResult<cluster::ClusterMembers> {
+        let query = page_query(order, descending, limit, cursor)?;
+        runtime()
+            .block_on(self.inner.get_cluster_members_page(&query))
+            .map(Into::into)
+            .map_err(to_php_exception)
+    }
+
+    /// Reads one page of group progress. Pass `'active'`, `['operation' => $operation_id]` or `['request' => $request_id]` as `$selector`. An operation ID is an unsigned integer or a decimal string. A request ID has 32 hexadecimal digits.
+    #[php(defaults(descending = false))]
+    pub fn get_cluster_operation(
+        &self,
+        selector: &Zval,
+        order: Option<PageOrder>,
+        descending: bool,
+        limit: Option<&Zval>,
+        cursor: Option<&str>,
+    ) -> PhpResult<cluster::ClusterOperation> {
+        let query = page_query(order, descending, limit, cursor)?;
+        let selector = cluster::selector(selector)?;
+        runtime()
+            .block_on(self.inner.get_cluster_operation(selector, &query))
+            .map(Into::into)
+            .map_err(to_php_exception)
+    }
+
+    /// Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
+    /// Retry with the same request ID, expected revision and arguments.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one PHP argument per cluster request field"
+    )]
+    pub fn admit_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        endpoint: &ZendHashTable,
+        grant_verifier: &str,
+        expires_at: &Zval,
+        requested_slot: Option<&Zval>,
+        rack: Option<String>,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = AdmitClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            endpoint: cluster::endpoint(endpoint)?,
+            grant_verifier: grant_verifier.parse().map_err(|_| {
+                to_php_exception("'grant_verifier' must contain 64 hexadecimal digits")
+            })?,
+            expires_at: IggyTimestamp::checked_from_micros(unsigned_argument(
+                expires_at,
+                "expires_at",
+            )?)
+            .ok_or_else(|| {
+                to_php_exception("'expires_at' must be a valid Unix timestamp in microseconds")
+            })?,
+            requested_slot: requested_slot
+                .filter(|value| !value.is_null())
+                .map(|slot| cluster::node(slot, "requested_slot"))
+                .transpose()?,
+            rack,
+        };
+        cluster_mutation(self.inner.admit_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn cancel_cluster_operation(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        operation_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = CancelClusterOperation {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            operation_id: unsigned_argument(operation_id, "operation_id")?,
+        };
+        cluster_mutation(self.inner.cancel_cluster_operation(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one PHP argument per cluster request field"
+    )]
+    pub fn move_cluster_partition(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        stream_id: &Zval,
+        topic_id: &Zval,
+        partition_id: &Zval,
+        target_nodes: &ZendHashTable,
+        primary_node: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = MoveClusterPartition {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            stream_id: unsigned_argument(stream_id, "stream_id")?,
+            topic_id: unsigned_argument(topic_id, "topic_id")?,
+            partition_id: unsigned_argument(partition_id, "partition_id")?,
+            target_nodes: cluster::nodes(target_nodes, "target_nodes")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
+        };
+        cluster_mutation(self.inner.move_cluster_partition(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn evacuate_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = EvacuateClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_id: cluster::node(node_id, "node_id")?,
+        };
+        cluster_mutation(self.inner.evacuate_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn redistribute_cluster_nodes(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_ids: &ZendHashTable,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = RedistributeClusterNodes {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_ids: cluster::nodes(node_ids, "node_ids")?,
+        };
+        cluster_mutation(self.inner.redistribute_cluster_nodes(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn replace_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_id: &Zval,
+        spare_node_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = ReplaceClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_id: cluster::node(node_id, "node_id")?,
+            spare_node_id: cluster::node(spare_node_id, "spare_node_id")?,
+        };
+        cluster_mutation(self.inner.replace_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn maintain_cluster_node(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node_id: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = MaintainClusterNode {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node_id: cluster::node(node_id, "node_id")?,
+        };
+        cluster_mutation(self.inner.maintain_cluster_node(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn promote_metadata_voters(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        nodes: &ZendHashTable,
+        primary_node: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = PromoteMetadataVoters {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            nodes: cluster::nodes(nodes, "nodes")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
+        };
+        cluster_mutation(self.inner.promote_metadata_voters(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn remove_metadata_voter(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        node: &Zval,
+        primary_node: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = RemoveMetadataVoter {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            node: cluster::node(node, "node")?,
+            primary_node: cluster::node(primary_node, "primary_node")?,
+        };
+        cluster_mutation(self.inner.remove_metadata_voter(&request))
+    }
+
+    /// Retry with the same request ID, expected revision and arguments.
+    pub fn activate_release(
+        &self,
+        request_id: &str,
+        expected_revision: &Zval,
+        source_level: &Zval,
+        target_level: &Zval,
+    ) -> PhpResult<cluster::ClusterMutation> {
+        let request = ActivateRelease {
+            request_id: cluster_request_id(request_id)?,
+            expected_revision: unsigned_argument(expected_revision, "expected_revision")?,
+            source_level: unsigned_argument(source_level, "source_level")?,
+            target_level: unsigned_argument(target_level, "target_level")?,
+        };
+        cluster_mutation(self.inner.activate_release(&request))
+    }
+
+    /// Replays a retained operation. A committed rejection raises its original error and releases
+    /// its lane. An uncertain operation stays retained. HTTP does not support replay.
+    ///
+    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+    /// the block. Otherwise `abandonOperation()` releases it without stopping the server request.
+    /// If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
+    ///
     /// Operation IDs use decimal strings to preserve the full unsigned 64-bit range.
     pub fn resolve_operation(
         &self,
@@ -269,7 +545,8 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    /// Releases a retained operation without claiming whether it committed.
+    /// Releases a retained operation without claiming whether it committed. If a definitive late
+    /// binary reply already released a fetch block, this throws `OperationNotRetained` (14008).
     pub fn abandon_operation(&self, operation_id: &str) -> PhpResult {
         let operation_id = operation_id_from_decimal(operation_id)?;
         runtime()
@@ -386,8 +663,8 @@ impl IggyClient {
         })
     }
 
-    /// Creates a topic and returns its details. The counters in this reply are 0, so read them
-    /// with `getTopic()`.
+    /// Creates a topic and returns its details.
+    /// Every partition reports one empty segment, with its offset, size and message count at 0.
     ///
     /// Every option left null resolves against the server default at admission. The 64-bit
     /// sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -422,8 +699,8 @@ impl IggyClient {
     /// local retention, the durations and the read cache settings below, and can add partitions
     /// but never delete one.
     /// `geo_mode` says how a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`,
-    /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and
-    /// fixes `tiered_storage` to true. Every mode fixes both durabilities to `persisted`. A
+    /// and null resolves to `geo` there. `geo_link` needs a `[geo] origin` on the cluster, and an
+    /// object store only for `tiered_storage`. Every mode fixes both durabilities to `persisted`. A
     /// topic update switches a geo topic between `geo` and `geo_tiered`. The server refuses any
     /// mode on a normal topic.
     ///
@@ -1059,9 +1336,11 @@ impl IggyClient {
     /// `consumer` polls as a standalone consumer, or as a member of the consumer group of that
     /// id when `group` is true, which reads only the partitions assigned to it.
     ///
-    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010),
-    /// because the server can still store the offset. The partition stays blocked, and the
-    /// next poll of it throws `PartitionLaneBlocked` (14009), until `abandonOperation()`.
+    /// Under `CommitPolicy::onRead()`, a lost reply throws `FetchProgressUncertain` (14010)
+    /// because the server may have stored the offset. Progress calls on that partition throw
+    /// `PartitionLaneBlocked` (14009) until a definitive late binary reply or
+    /// `abandonOperation()` releases the block. If the reply arrived first, abandonment throws
+    /// `OperationNotRetained` (14008).
     #[expect(
         clippy::too_many_arguments,
         reason = "the PHP method exposes these arguments separately"
@@ -1394,23 +1673,75 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
-        let stream = self.identifier(stream)?;
-        let topic = self.identifier(topic)?;
-        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
-        // set them as the caller gives them: an id stays an id.
-        let builder = self
-            .inner
-            .consumer_group(name, &stream.to_string(), &topic.to_string())
-            .map_err(to_php_exception)?
-            .stream(stream)
-            .topic(topic)
-            .without_encryptor();
-        let builder = if create_consumer_group_if_not_exists {
-            builder.create_consumer_group_if_not_exists()
-        } else {
-            builder.do_not_create_consumer_group_if_not_exists()
-        };
+        let builder =
+            self.group_builder(name, stream, topic, create_consumer_group_if_not_exists)?;
         initialized_consumer(settings.apply(builder))
+    }
+
+    /// Creates and initializes a consumer group that reads a geo topic together with its shadow
+    /// topics, the topics in this cluster that serve the logs of the other datacenters.
+    ///
+    /// `stream` and `topic` name the topic in this cluster, and the consumer joins a group called
+    /// `name` on each topic. `sources` says which of these topics it reads, `GeoSources::Both`
+    /// when null, and `discovery_interval_micros` how often it looks for shadow topics that
+    /// appeared or went away, 5 seconds when null. The other arguments are those of
+    /// `consumerGroup()` and apply to the consumer of each topic. The call waits for the group of
+    /// the topic in this cluster and not for those of the shadow topics. It always creates a
+    /// missing group on a shadow topic. `create_consumer_group_if_not_exists` decides about the
+    /// one on the topic in this cluster.
+    ///
+    /// It throws `InvalidConfiguration` (2) when it reads the topic in this cluster and that is
+    /// not a geo topic or its stream is a shadow stream, and `FeatureUnavailable` (5) over HTTP.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the PHP method exposes these arguments separately"
+    )]
+    #[php(defaults(create_consumer_group_if_not_exists = true, allow_replay = false))]
+    pub fn geo_consumer_group(
+        &self,
+        name: &str,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
+        sources: Option<GeoSources>,
+        discovery_interval_micros: Option<&Zval>,
+        polling_strategy: Option<&PollingStrategy>,
+        poll_options: Option<&PollOptions>,
+        prefetch_bytes: Option<&Zval>,
+        prefetch_messages: Option<&Zval>,
+        create_consumer_group_if_not_exists: bool,
+        polling_retry_interval_micros: Option<&Zval>,
+        init_retries: Option<&Zval>,
+        init_retry_interval_micros: Option<&Zval>,
+        allow_replay: bool,
+    ) -> PhpResult<IggyGeoConsumer> {
+        let discovery_interval =
+            optional_unsigned::<u64>(discovery_interval_micros, "discovery_interval_micros")?
+                .map(|micros| non_zero_duration_micros("discovery_interval_micros", micros))
+                .transpose()?;
+        let settings = ConsumerSettings::new(
+            polling_strategy,
+            poll_options,
+            prefetch_bytes,
+            prefetch_messages,
+            polling_retry_interval_micros,
+            init_retries,
+            init_retry_interval_micros,
+            allow_replay,
+        )?;
+        let builder =
+            self.group_builder(name, stream, topic, create_consumer_group_if_not_exists)?;
+        let mut builder = settings
+            .apply(builder)
+            .with_shadows()
+            .sources(sources.unwrap_or(GeoSources::Both).into());
+        if let Some(interval) = discovery_interval {
+            builder = builder.discovery_interval(interval);
+        }
+        let mut consumer = builder.build();
+        runtime()
+            .block_on(consumer.init())
+            .map_err(to_php_exception)?;
+        Ok(IggyGeoConsumer::new(consumer))
     }
 
     /// Creates and initializes a standalone consumer of `partitions`, identified by `name`: it
@@ -1517,6 +1848,31 @@ impl IggyClient {
             )));
         }
         value.try_into()
+    }
+
+    fn group_builder(
+        &self,
+        name: &str,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
+        create_if_not_exists: bool,
+    ) -> PhpResult<IggyConsumerBuilder> {
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
+        // set them as the caller gives them: an id stays an id.
+        let builder = self
+            .inner
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
+            .map_err(to_php_exception)?
+            .stream(stream)
+            .topic(topic)
+            .without_encryptor();
+        Ok(if create_if_not_exists {
+            builder.create_consumer_group_if_not_exists()
+        } else {
+            builder.do_not_create_consumer_group_if_not_exists()
+        })
     }
 
     /// The consumer identity of a client call: a consumer group when `group` is true.
@@ -2027,6 +2383,21 @@ fn operation_id_from_decimal(value: &str) -> PhpResult<u64> {
         .map_err(|_| to_php_exception("'operation_id' exceeds the unsigned 64-bit range"))
 }
 
+fn cluster_request_id(text: &str) -> PhpResult<ClusterRequestId> {
+    text.parse().map_err(|_| {
+        to_php_exception("'request_id' must contain 32 hexadecimal digits and cannot be all zero")
+    })
+}
+
+fn cluster_mutation(
+    mutation: impl Future<Output = Result<iggy::prelude::ClusterMutation, IggyError>>,
+) -> PhpResult<cluster::ClusterMutation> {
+    runtime()
+        .block_on(mutation)
+        .map(Into::into)
+        .map_err(to_php_exception)
+}
+
 #[cfg(test)]
 #[expect(
     clippy::shadow_unrelated,
@@ -2258,62 +2629,11 @@ mod tests {
         }
     }
 
+    // Only the loaded extension can construct IggyException. RawCommandTest checks both topic methods and the invalid geo mode there.
     #[test]
-    fn given_negative_duration_when_building_options_should_refuse_before_sending() {
-        let negative = long(-1);
-
-        let created = topic_create_options(
-            1,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("geo"),
-            None,
-            None,
-            None,
-            None,
-            Some(&negative),
-            None,
-            None,
-            None,
-            None,
-        );
-        let updated = topic_update_options(
-            None,
-            None,
-            None,
-            Vec::new(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(&negative),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        assert!(created.is_err());
-        assert!(updated.is_err());
+    fn given_a_negative_php_integer_when_reading_an_unsigned_duration_should_reject_it() {
+        assert_eq!(integer_or_decimal::<u64>(&long(-1)), None);
+        assert_eq!(integer_or_decimal::<u64>(&long(0)), Some(0));
     }
 
     #[test]
@@ -2342,7 +2662,7 @@ mod tests {
             .to_patch()
             .expect_err("a mode cannot be reset");
         assert_eq!(reset, IggyError::OptionNotResettable("geo_mode".to_owned()));
-        assert!(update(Vec::new(), Some("tiered")).is_err());
+        assert!(GeoMode::from_str("tiered").is_err());
     }
 
     fn vectors(section: &str) -> Vec<Value> {

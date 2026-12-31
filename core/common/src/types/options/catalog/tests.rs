@@ -583,98 +583,90 @@ fn given_stored_replicated_durabilities_when_storing_the_fixed_durability_should
 }
 
 #[test]
-fn given_a_topic_in_each_mode_when_fixing_its_options_should_tier_a_geo_link_topic_and_its_shadow()
-{
-    let stored = |entries: &[(OptionKey, HeaderValue)], explicit: bool| -> ResourceOptions {
-        entries
-            .iter()
-            .map(|(key, value)| {
-                let value = if explicit {
-                    OptionValue::explicit(value.clone())
-                } else {
-                    OptionValue::derived(value.clone())
-                };
-                (HeaderKey::from(*key), value)
-            })
-            .collect()
-    };
+fn given_a_topic_in_each_mode_when_fixing_its_options_should_leave_its_tiering_as_stored() {
     let text = |value: &str| HeaderValue::try_from(value).unwrap();
     let tiered_key = HeaderKey::from(OptionKey::TieredStorage);
-    let geo_link = [
-        (OptionKey::TopicType, text("geo")),
-        (OptionKey::GeoMode, text("geo_link")),
-    ];
-
-    let mut origin = stored(&geo_link, true);
-    let resolved = fix_options_by_mode(&mut origin, None);
-    assert_eq!(
-        origin.get(&tiered_key),
-        Some(&OptionValue::derived(HeaderValue::from(true)))
-    );
-    assert!(resolved.tiered_storage && resolved.runtime.tiered_storage);
-    assert!(resolved.runtime.geo_link_origin && !resolved.runtime.geo_link_shadow);
-
-    // A stored `false` from before the mode fixed the key is replaced.
-    let mut stale = stored(&geo_link, true);
-    stale.insert(
-        tiered_key.clone(),
-        OptionValue::derived(HeaderValue::from(false)),
-    );
-    assert!(fix_options_by_mode(&mut stale, None).tiered_storage);
-    assert_eq!(
-        stale.get(&tiered_key),
-        Some(&OptionValue::derived(HeaderValue::from(true)))
-    );
-
-    // A create that named it keeps its explicit entry.
-    let mut named = stored(&geo_link, true);
-    named.insert(
-        tiered_key.clone(),
-        OptionValue::explicit(HeaderValue::from(true)),
-    );
-    assert!(fix_options_by_mode(&mut named, None).tiered_storage);
-    assert_eq!(
-        named.get(&tiered_key),
-        Some(&OptionValue::explicit(HeaderValue::from(true)))
-    );
-
-    let mut shadow = ResourceOptions::new();
-    let resolved = fix_options_by_mode(&mut shadow, Some(GeoMode::GeoLink));
-    assert_eq!(
-        shadow.get(&tiered_key),
-        Some(&OptionValue::derived(HeaderValue::from(true)))
-    );
-    assert_eq!(resolved.topic_type, TopicType::Normal);
-    assert!(resolved.tiered_storage && resolved.runtime.tiered_storage);
-    assert!(resolved.runtime.geo_link_shadow);
-    assert!(!resolved.runtime.geo_link_origin && !resolved.runtime.geo_topic);
-    assert!(!resolved.runtime.places_batches && !resolved.runtime.awaits_topic_object());
-    assert_eq!(resolved.runtime.durability, Durability::Persisted);
-    assert_eq!(
-        resolved.runtime.consumer_offset_durability,
-        Durability::Persisted
-    );
-
-    for (case, mut options, shadow) in [
+    let origin = |mode: &str| -> ResourceOptions {
+        [
+            (OptionKey::TopicType, text("geo")),
+            (OptionKey::GeoMode, text(mode)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (HeaderKey::from(key), OptionValue::explicit(value)))
+        .collect()
+    };
+    for (case, options, shadow) in [
+        ("geo_link", origin("geo_link"), None),
         (
-            "geo",
-            stored(&[(OptionKey::TopicType, text("geo"))], true),
-            None,
+            "shadow of geo_link",
+            ResourceOptions::new(),
+            Some(GeoMode::GeoLink),
         ),
+        ("geo", origin("geo"), None),
         ("normal", ResourceOptions::new(), None),
         ("shadow of geo", ResourceOptions::new(), Some(GeoMode::Geo)),
-        (
-            "shadow of geo_tiered",
-            ResourceOptions::new(),
-            Some(GeoMode::GeoTiered),
-        ),
     ] {
-        let resolved = fix_options_by_mode(&mut options, shadow);
-        assert_eq!(options.get(&tiered_key), None, "{case}");
-        assert!(!resolved.tiered_storage, "{case}");
-        assert!(!resolved.runtime.geo_link_shadow, "{case}");
-        assert!(!resolved.runtime.geo_link_origin, "{case}");
+        for tiered in [None, Some(false), Some(true)] {
+            let mut options = options.clone();
+            if let Some(tiered) = tiered {
+                options.insert(
+                    tiered_key.clone(),
+                    OptionValue::derived(HeaderValue::from(tiered)),
+                );
+            }
+            let resolved = fix_options_by_mode(&mut options, shadow);
+            assert_eq!(
+                options.get(&tiered_key).cloned(),
+                tiered.map(|tiered| OptionValue::derived(HeaderValue::from(tiered))),
+                "{case} {tiered:?}"
+            );
+            assert_eq!(resolved.tiered_storage, tiered == Some(true), "{case}");
+            assert_eq!(resolved.runtime.tiered_storage, resolved.tiered_storage);
+            assert_eq!(
+                resolved.runtime.geo_link_shadow,
+                shadow == Some(GeoMode::GeoLink),
+                "{case}"
+            );
+            assert_eq!(resolved.runtime.geo_link_origin, case == "geo_link");
+        }
     }
+}
+
+/// A `geo_link` topic turns tiering on as a normal topic does, and no other
+/// geo topic has the key.
+#[test]
+fn given_a_geo_topic_when_an_update_names_tiered_storage_should_only_turn_it_on_for_geo_link() {
+    let stored = |mode: &str| OptionAdmissionContext {
+        current: Some(
+            [(OptionKey::TopicType, "geo"), (OptionKey::GeoMode, mode)]
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        HeaderKey::from(key),
+                        OptionValue::explicit(HeaderValue::try_from(value).unwrap()),
+                    )
+                })
+                .collect(),
+        ),
+        create_columns: OptionColumns::default(),
+    };
+    let update = |tiered: bool, mode: &str| {
+        admit(
+            OptionsScope::Topic,
+            OptionOperation::Update,
+            &block(&[(OptionKey::TieredStorage, HeaderValue::from(tiered))]),
+            &[],
+            &stored(mode),
+        )
+        .map(|_| ())
+    };
+    let refused = Err(IggyError::OptionNotUpdatable(
+        OptionKey::TieredStorage.to_string(),
+    ));
+    assert_eq!(update(true, "geo_link"), Ok(()));
+    assert_eq!(update(false, "geo_link"), refused);
+    assert_eq!(update(true, "geo"), refused);
+    assert_eq!(update(true, "geo_tiered"), refused);
 }
 
 #[test]

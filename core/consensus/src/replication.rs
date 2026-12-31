@@ -100,6 +100,24 @@ impl PeerReplication {
             && self.replay_from.is_none()
             && !self.busy
     }
+
+    /// Earliest monotonic time at which `work` can return a probe or replay.
+    fn deadline(&self) -> u64 {
+        if self.is_idle() {
+            return u64::MAX;
+        }
+        if self.busy && self.outstanding() == 0 {
+            return self.due.max(self.retry_at);
+        }
+        if self.replay_from.is_some() && !self.busy {
+            // A probe can recover outstanding credit during history backoff.
+            if self.outstanding() > 0 {
+                return self.due.min(self.retry_at);
+            }
+            return self.retry_at;
+        }
+        self.due
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -264,6 +282,11 @@ impl ReplicationFlow {
             .is_some_and(|checkpoint| checkpoint.nonce == nonce)
         {
             peer.checkpoint = None;
+            // Replaying the same journal range over a link that just refused
+            // its probe cannot make progress. Preserve the earliest gap.
+            if peer.replay_from.is_some() {
+                peer.retry_at = peer.retry_at.max(peer.due);
+            }
         }
     }
 
@@ -332,11 +355,14 @@ impl ReplicationFlow {
         // The reply proves FIFO consumption, not readiness, so Busy credits too.
         peer.credited_bytes = peer.credited_bytes.max(checkpoint.bytes);
         if !ready {
+            // Recheck a transient stall immediately. Repeated Busy replies
+            // during a transfer must not start a probe on every tick.
+            if !peer.busy {
+                peer.due = 0;
+            }
             peer.busy = true;
             let next = peer.sent_through.saturating_add(1);
             let _: &mut u64 = peer.replay_from.get_or_insert(next);
-            // Readiness can change before the interval of a lost probe ends.
-            peer.due = 0;
             return Some(ReplicationProgress::Busy);
         }
         peer.busy = false;
@@ -396,9 +422,10 @@ where
 
     /// Whether the window of `replica` takes a copy of `op` of `size` bytes
     /// now. False when this replica may not replicate (not the acting primary,
-    /// a newer view seen, or a state transfer), or when the window, the replay
-    /// order or a busy backup refuses the copy. A refused live copy starts a
-    /// replay from `op`.
+    /// a newer view seen, a state transfer, or a view not yet in the
+    /// superblock), or when the window, the replay order or a busy backup
+    /// refuses the copy. A live copy that the flow refuses starts a replay
+    /// from `op`.
     pub fn admit_replication(
         &self,
         replica: u8,
@@ -406,7 +433,11 @@ where
         size: u64,
         send: ReplicationSend,
     ) -> bool {
-        if !self.is_acting_primary() || self.has_observed_newer_view() || self.is_transferring() {
+        if !self.is_acting_primary()
+            || self.has_observed_newer_view()
+            || self.is_transferring()
+            || self.needs_superblock_persist()
+        {
             return false;
         }
         let mut flow = self.replication.borrow_mut();
@@ -477,17 +508,30 @@ where
     /// change of role, view or log trust ends that.
     #[must_use]
     pub fn replication_is_idle(&self) -> bool {
+        self.replication_deadline() == u64::MAX
+    }
+
+    /// Monotonic microseconds of the next probe or replay. Frames and new
+    /// sends can bring work forward and wake the partition independently.
+    #[must_use]
+    pub fn replication_deadline(&self) -> u64 {
         if !self.is_acting_primary()
             || self.has_observed_newer_view()
             || self.is_transferring()
             || self.has_untrusted_log()
         {
-            return true;
+            return u64::MAX;
         }
         let flow = self.replication.borrow();
         // A flow of another epoch resets every peer at its next use.
-        flow.epoch != Some((self.view(), self.partition_incarnation()))
-            || flow.peers.iter().all(PeerReplication::is_idle)
+        if flow.epoch != Some((self.view(), self.partition_incarnation())) {
+            return u64::MAX;
+        }
+        flow.peers
+            .iter()
+            .map(PeerReplication::deadline)
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     /// Send the probe of a [`ReplicationWork::Probe`] behind every frame
@@ -1054,6 +1098,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_a_persistently_busy_backup_when_probing_should_wait_after_the_first_recheck() {
+        let mut flow = ReplicationFlow::new(3);
+        flow.in_epoch(0, 1);
+        flow.failed(1, 1);
+        for _ in 0..2 {
+            let Some(ReplicationWork::Probe { nonce, through, .. }) = flow.work(1, 1, 0) else {
+                panic!("expected the initial probe and immediate recheck");
+            };
+            assert_eq!(
+                flow.reply(busy(1, nonce, through).header(), 1, 0),
+                Some(ReplicationProgress::Busy)
+            );
+        }
+        assert_eq!(flow.peers[1].deadline(), PROGRESS_INTERVAL_MICROS);
+        assert!(flow.work(1, 1, PROGRESS_INTERVAL_MICROS - 1).is_none());
+        let Some(ReplicationWork::Probe { nonce, through, .. }) =
+            flow.work(1, 1, PROGRESS_INTERVAL_MICROS)
+        else {
+            panic!("a busy peer must be probed again");
+        };
+        assert!(
+            flow.reply(
+                ready(1, nonce, through, 0, 0).header(),
+                1,
+                PROGRESS_INTERVAL_MICROS
+            )
+            .is_some()
+        );
+        assert!(matches!(
+            flow.work(1, 1, PROGRESS_INTERVAL_MICROS),
+            Some(ReplicationWork::Replay { from_op: 1, .. })
+        ));
+    }
+
     /// Busy replies during a state transfer park the cursor on an op that the
     /// primary later drops from memory. A replay from there never succeeds, so
     /// the cursor would refuse every live send.
@@ -1315,6 +1394,66 @@ mod tests {
                 header.seal();
             },
         )
+    }
+
+    #[test]
+    fn given_an_unreachable_backup_when_its_probe_fails_should_park_only_that_gap_until_retry() {
+        let mut flow = ReplicationFlow::new(3);
+        flow.in_epoch(0, 1);
+        flow.failed(1, 1);
+        let Some(ReplicationWork::Probe { nonce: refused, .. }) = flow.work(1, 1, 0) else {
+            panic!("a failed live send must probe");
+        };
+        flow.probe_failed(1, refused);
+        assert_eq!(flow.peers[1].deadline(), PROGRESS_INTERVAL_MICROS);
+        assert!(!flow.admit(1, 2, 1, ReplicationSend::Live));
+        assert!(flow.admit(2, 2, 1, ReplicationSend::Live));
+        assert!(flow.work(1, 2, PROGRESS_INTERVAL_MICROS - 1).is_none());
+        let Some(ReplicationWork::Probe { nonce, through, .. }) =
+            flow.work(1, 2, PROGRESS_INTERVAL_MICROS)
+        else {
+            panic!("the deadline must trigger a new probe");
+        };
+        assert!(
+            flow.reply(
+                ready(1, nonce, through, 0, 0).header(),
+                2,
+                PROGRESS_INTERVAL_MICROS
+            )
+            .is_some()
+        );
+        assert!(matches!(
+            flow.work(1, 2, PROGRESS_INTERVAL_MICROS),
+            Some(ReplicationWork::Replay { from_op: 1, .. })
+        ));
+        flow.in_epoch(1, 1);
+        assert_eq!(flow.peers[1].deadline(), u64::MAX);
+    }
+
+    #[test]
+    fn given_a_deferred_replay_when_busy_credits_every_byte_should_sleep_until_retry() {
+        const SIZE: u64 = 100;
+        const DEFERRED_AT: u64 = 7;
+        let mut flow = ReplicationFlow::new(3);
+        flow.in_epoch(0, 1);
+        assert!(send(&mut flow, 1, 1, SIZE, ReplicationSend::Live, 0).is_none());
+        flow.failed(1, 2);
+        flow.defer(1, DEFERRED_AT);
+        let Some(ReplicationWork::Probe { nonce, through, .. }) = flow.work(1, 2, DEFERRED_AT)
+        else {
+            panic!("a deferred replay must still probe for outstanding credit");
+        };
+        assert_eq!(
+            flow.reply(busy(1, nonce, through).header(), 2, DEFERRED_AT),
+            Some(ReplicationProgress::Busy)
+        );
+        let resume_at = DEFERRED_AT + PROGRESS_INTERVAL_MICROS;
+        assert_eq!(flow.peers[1].deadline(), resume_at);
+        assert!(flow.work(1, 2, resume_at - 1).is_none());
+        assert!(matches!(
+            flow.work(1, 2, resume_at),
+            Some(ReplicationWork::Probe { .. })
+        ));
     }
 
     #[test]

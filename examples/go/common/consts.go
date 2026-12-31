@@ -18,6 +18,7 @@
 package common
 
 const (
-	DefaultRootUsername = "iggy"
-	DefaultRootPassword = "iggy"
+	DefaultRootUsername  = "iggy"
+	DefaultRootPassword  = "iggy"
+	DefaultServerAddress = "127.0.0.1:8090"
 )

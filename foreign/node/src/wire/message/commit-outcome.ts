@@ -26,7 +26,7 @@ export const CommitErrorScope = {
 export type CommitErrorScope = typeof CommitErrorScope[keyof typeof CommitErrorScope];
 
 const REQUEST_PROVES_NOTHING_STORED = new Set([5, 6, 58, 80, 87, 89, 90, 96, 1009, 1010, 2010, 2011, 3007, 3024, 4011,
-  4100, 5009]);
+  4100, 5009, 15002, 15057, 15058]);
 // A section whose read may have stored never carries one of these.
 const SECTION_PROVES_NOTHING_STORED = new Set([58, 80, 87, 89, 96, 3007, 3024, 4011, 5009]);
 

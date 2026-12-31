@@ -26,10 +26,12 @@ import org.apache.iggy.client.async.tcp.AsyncIggyTcpClientTransientFailoverTest.
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyOperationException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.DeferredPollOptions;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.Partitioning;
@@ -95,6 +97,7 @@ class AsyncIggyTcpClientPartitionContextTest {
     private static final int HISTORY_UNAVAILABLE = 87;
     private static final int LIFECYCLE_BUSY = IggyErrorCode.LIFECYCLE_BUSY.getCode();
     private static final int PARTITION_NOT_OWNED = 5009;
+    private static final int CONSUMER_OFFSET_NOT_FOUND = 3021;
     private static final int SHADOW_STREAM_READ_ONLY = IggyErrorCode.SHADOW_STREAM_READ_ONLY.getCode();
     private static final int ASSIGNED_PARTITION = 7;
     private static final int DEFERRED_PARAMETERS_BYTES = 2 * Long.BYTES + 2 * Integer.BYTES;
@@ -214,6 +217,85 @@ class AsyncIggyTcpClientPartitionContextTest {
             }
             oldLeader.get(5, TimeUnit.SECONDS);
             newLeader.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void shouldAskMetadataPrimaryWhenRecreatedTopicHitsLaggingCoordinator() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket coordinatorSocket = new ServerSocket(0, 4, loopback);
+                ServerSocket metadataLeaderSocket = new ServerSocket(0, 4, loopback)) {
+            int coordinatorPort = coordinatorSocket.getLocalPort();
+            int leaderPort = metadataLeaderSocket.getLocalPort();
+            AtomicInteger currentLeaderPort = new AtomicInteger(coordinatorPort);
+            AtomicLong currentIncarnation = new AtomicLong(1);
+            List<Long> primarySentIncarnations = new CopyOnWriteArrayList<>();
+            AtomicInteger coordinatorLookups = new AtomicInteger();
+            AtomicInteger leaderLookups = new AtomicInteger();
+
+            CompletableFuture<Void> coordinatorServed = serve(coordinatorSocket, request -> {
+                if (request.operation() == OPERATION_REGISTER) {
+                    return Response.success(OPERATION_REGISTER, registerBody(1));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED,
+                            clusterMetadata(coordinatorPort, leaderPort, currentLeaderPort.get()));
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    coordinatorLookups.incrementAndGet();
+                    // Coordinator lags behind and still reports the old incarnation 1.
+                    return Response.success(OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, leaderPort, 1));
+                }
+                throw new IllegalStateException("Unexpected coordinator request: " + request);
+            });
+            CompletableFuture<Void> leaderServed = serve(metadataLeaderSocket, request -> {
+                if (request.is(BIND_SESSION_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(OPERATION_NON_REPLICATED, bindBody(request));
+                }
+                if (request.is(GET_CLUSTER_METADATA_CODE, OPERATION_NON_REPLICATED)) {
+                    return Response.success(
+                            OPERATION_NON_REPLICATED,
+                            clusterMetadata(coordinatorPort, leaderPort, currentLeaderPort.get()));
+                }
+                if (request.is(GET_PARTITION_ROUTE_CODE, OPERATION_NON_REPLICATED)) {
+                    leaderLookups.incrementAndGet();
+                    return Response.success(
+                            OPERATION_NON_REPLICATED, pollRoute(request, 1, 1, leaderPort, currentIncarnation.get()));
+                }
+                if (request.operation() == OPERATION_SEND_MESSAGES) {
+                    primarySentIncarnations.add(request.incarnation());
+                    return request.incarnation() == currentIncarnation.get()
+                            ? Response.success(OPERATION_SEND_MESSAGES, Unpooled.EMPTY_BUFFER)
+                            : Response.error(OPERATION_SEND_MESSAGES, HISTORY_UNAVAILABLE);
+                }
+                throw new IllegalStateException("Unexpected metadata leader request: " + request);
+            });
+
+            AsyncIggyTcpClient client = client(coordinatorSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+
+                // First send warms the route with incarnation 1 while coordinator leads.
+                send(client).get(5, TimeUnit.SECONDS);
+                assertThat(primarySentIncarnations).containsExactly(1L);
+
+                // Metadata leadership moves to the other node, which recreates the topic at incarnation 2.
+                currentLeaderPort.set(leaderPort);
+                client.findLeaderElsewhere(client.getConnectionInfo()).get(5, TimeUnit.SECONDS);
+                currentIncarnation.set(2);
+
+                // Send without caller context hits 87 for incarnation 1, must query metadata primary and store in 2.
+                send(client).get(5, TimeUnit.SECONDS);
+                assertThat(primarySentIncarnations).containsExactly(1L, 1L, 2L);
+                assertThat(leaderLookups).hasValue(1);
+                assertThat(coordinatorLookups).hasValue(1);
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            coordinatorServed.get(5, TimeUnit.SECONDS);
+            leaderServed.get(5, TimeUnit.SECONDS);
         }
     }
 
@@ -992,16 +1074,16 @@ class AsyncIggyTcpClientPartitionContextTest {
         }
     }
 
-    @Test
-    void shouldDeleteTheReaderOffsetWithItsCapturedContext() throws Exception {
+    /** A reader deletes with the context it captured, and a checkpoint with the context of the poll it came from. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldDeleteAnOffsetWithTheContextOfItsCaller(boolean fromCheckpoint) throws Exception {
         try (OffsetCluster cluster = new OffsetCluster(1, STORED)) {
             AsyncIggyTcpClient client = client(cluster.coordinatorSocket);
             try {
                 client.connect().get(5, TimeUnit.SECONDS);
                 client.login().get(5, TimeUnit.SECONDS);
-                ((ConsumerOffsetsTcpClient) client.consumerOffsets())
-                        .deleteConsumerOffset(StreamId.of(1L), TopicId.of(1L), 0L, Consumer.of(7L), CALLER_CONTEXT)
-                        .get(5, TimeUnit.SECONDS);
+                deleteOffset(client, fromCheckpoint).get(5, TimeUnit.SECONDS);
             } finally {
                 client.close().get(5, TimeUnit.SECONDS);
             }
@@ -1013,6 +1095,42 @@ class AsyncIggyTcpClientPartitionContextTest {
                     .extracting(AsyncIggyTcpClientPartitionContextTest::stampedContext)
                     .containsExactly(CALLER_CONTEXT);
         }
+    }
+
+    @Test
+    void shouldReportTheDeleteOfAMissingOffsetAsConsumerOffsetNotFound() throws Exception {
+        try (OffsetCluster cluster = new OffsetCluster(1, CONSUMER_OFFSET_NOT_FOUND)) {
+            AsyncIggyTcpClient client = client(cluster.coordinatorSocket);
+            try {
+                client.connect().get(5, TimeUnit.SECONDS);
+                client.login().get(5, TimeUnit.SECONDS);
+                assertThatThrownBy(() -> client.consumerOffsets()
+                                .deleteConsumerOffset(StreamId.of(1L), TopicId.of(1L), Optional.of(0L), Consumer.of(7L))
+                                .get(5, TimeUnit.SECONDS))
+                        .rootCause()
+                        .isInstanceOfSatisfying(IggyServerException.class, error -> {
+                            assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.CONSUMER_OFFSET_NOT_FOUND);
+                            assertThat(error.getRawErrorCode()).isEqualTo(CONSUMER_OFFSET_NOT_FOUND);
+                        });
+            } finally {
+                client.close().get(5, TimeUnit.SECONDS);
+            }
+            cluster.awaitServed();
+            assertThat(cluster.primaryWrites).hasSize(1);
+        }
+    }
+
+    private static CompletableFuture<Void> deleteOffset(AsyncIggyTcpClient client, boolean fromCheckpoint) {
+        if (!fromCheckpoint) {
+            return ((ConsumerOffsetsTcpClient) client.consumerOffsets())
+                    .deleteConsumerOffset(StreamId.of(1L), TopicId.of(1L), 0L, Consumer.of(7L), CALLER_CONTEXT);
+        }
+        Checkpoint checkpoint = new PolledMessages(
+                        0L, BigInteger.ZERO, 1L, List.of(Message.of("polled")), CALLER_CONTEXT)
+                .checkpoint()
+                .orElseThrow();
+        return client.consumerOffsets()
+                .deleteConsumerPosition(StreamId.of(1L), TopicId.of(1L), Consumer.of(7L), checkpoint);
     }
 
     private static CompletableFuture<PolledMessages> pollPartition(

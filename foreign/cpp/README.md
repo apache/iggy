@@ -101,7 +101,7 @@ result. `operation_not_retained` does not prove noncommit, so submitting the old
 payload again can duplicate work. A `lane_blocked` ID belongs to an earlier call;
 resolve it before submitting the new request again. Polls are never replayed.
 
-A poll with `CommitPolicy::OnRead` whose reply is lost, also to a `Disconnect()` while it waits, fails with `fetch_progress_uncertain` and blocks its partition on the client: later committing polls and offset stores or deletes of that partition fail with `partition_lane_blocked` until `AbandonOperation` releases the operation that the error names. The block survives a reconnect and a new session.
+If a `CommitPolicy::OnRead` poll loses its reply, including during `Disconnect()`, it fails with `fetch_progress_uncertain`. Later committing polls and offset stores or deletes on that partition fail with `partition_lane_blocked` even across reconnects and session changes. A definitive late binary reply or `AbandonOperation()` releases the block. If the reply arrived first, `AbandonOperation()` throws `operation_not_retained`.
 
 `Disconnect()` and session reset discard retained mutations without settling
 their outcomes. Reconnecting cannot recover those discarded operations.
@@ -111,6 +111,10 @@ the same outcome without a request.
 TCP, QUIC, and WebSocket support `ResolveOperation` and `AbandonOperation`.
 HTTP reports `feature_unavailable` for `ResolveOperation`, and its
 `AbandonOperation` releases only the poll operations of `fetch_progress_uncertain`.
+
+`IggyBlockingClient::LoginWithPersonalAccessToken` signs a connected client in with a personal access token, as `Login` does with a password. It returns the identity of the owner of the token. `Builder::WithPersonalAccessToken` instead signs in with the token at each `Connect`.
+
+Over TCP, QUIC and WebSocket, a token or a password that the server rejects in `LoginWithPersonalAccessToken` or `Login` also stops the automatic login. A reconnect or another `Connect` then leaves the client signed out, also with credentials from the `Builder` or the connection string. Call `Login` or `LoginWithPersonalAccessToken` again to sign in.
 
 The blocking wrapper populates `IggyException::Code()` and `Kind()` for a Rust SDK
 error from every method that sends a request, from `PendingPoll::Wait`, and from
@@ -165,10 +169,20 @@ reader.Close();
 - `Seek` moves a partition to a `PollingStrategy`, or to a `Continuation` of that partition.
 - C++ cannot cancel `Commit` and `Seek`, so each one ends at a deadline 10 s after its start. The `Commit` and `Seek` of an `IggyConsumer` do the same.
 - A failed read throws `ReadException`, which names its partition. After a message that does not decode, its `Skip()` holds the continuation past it.
-- A lost read can commit messages that the reader cannot read again. Then the reader throws `fetch_progress_uncertain` once. `Lost()` holds the first and last offset of those messages. This error stops nothing and needs no `Seek`. A `Seek` after it drops the batch that follows the range. If the reader stopped the partition, the error that stopped it comes after that batch.
-  Earlier versions gave this error a `Skip()` after the range. Code that handles `fetch_progress_uncertain` with `AbandonOperation` and a `Seek` must now check `Lost()` first and do neither for this error.
+- After a lost poll, `fetch_progress_uncertain` can report a skipped range in `Lost()`. It includes offsets that retention or a refusal prevented the reader from recovering and may include offsets another member processed. If `Revoked()` is also true, the lost poll committed the range before a rebalance moved the partition and no member delivers it automatically. Call `Next()` without abandoning or seeking to receive any retained batch and then any error that stopped the partition.
 - Under every commit policy, two errors stop a partition until a `Seek`. The first is `history_unavailable` (87) for a position whose history is gone. The second is the sixth refusal in a row that a retry does not change, such as `unauthorized` (41), and `IsLastingRefusal()` is then true. While a lost read is still pending, such a stop throws `fetch_progress_uncertain` (14010) with an empty `Lost()` in place of its own error.
-- Under `CommitPolicy::OnRead`, the reader also stops a partition that the client holds blocked. Its error is `partition_lane_blocked` (14009) for a block that another call on the client left. Over HTTP it is `fetch_progress_uncertain` (14010) for a lost read of the reader itself. Call `AbandonOperation` with the `OperationId()` of the error, and then call `Seek`. A `Seek` of a partition that is still blocked fails with `partition_lane_blocked`.
+- If `Revoked()` is true, the unresolved read belongs to an assignment that ended. Call `Next()` again without abandoning or seeking. `FirstMissing()` gives the first potentially missing offset when known. For a stopped partition with `FirstMissing()`, after any needed `AbandonOperation`, call `Seek(partition, PollingStrategy::Offset(first_missing))` to read the range again or `Seek(partition, PollingStrategy::Next())` to skip it.
+- Under `CommitPolicy::OnRead`, the reader also stops a partition that the client holds blocked.
+  Its error is `partition_lane_blocked` (14009) for a block that another call on the client left,
+  which can name either a committing read or an offset store or delete. Calling `AbandonOperation`
+  immediately discards an unresolved offset write without proving its outcome. Over TCP, QUIC, and
+  WebSocket, call `ResolveOperation` with the `OperationId()` first to prove an offset write and
+  release the block (for a committing read it throws `fetch_progress_uncertain` without I/O). Over
+  HTTP, a lost read of the reader itself fails with `fetch_progress_uncertain` (14010) and
+  `ResolveOperation` reports `feature_unavailable`. Call `AbandonOperation` only for a committing
+  read or when you accept dropping an unresolved write, and then call `Seek`. If a late binary
+  reply or resolution released the block first, `AbandonOperation` throws `operation_not_retained`.
+  Still call `Seek`.
 - Under `CommitPolicy::OnRead`, a read from the stored offset whose reply does not decode also stops its partition until a `Seek`. Its error has no `Skip()`, because the reader does not know where that reply started.
 - `Close` stops the reader, and a second `Close` does nothing. Destroying a reader without `Close` moves no offset back and does not leave the group.
 
@@ -177,7 +191,9 @@ A consumer group reader joins its group in `Reader` and leaves it in `Close`. A 
 `IggyBlockingClient::StandaloneConsumer` and `GroupConsumer` build an `IggyConsumer`, which hands over one `ReceivedMessage` at a time through a reader, with the commit policy of the `PollOptions` of its `ConsumerOptions`. A standalone consumer reads the partitions of its options. A group consumer creates its group when it is missing, joins it, and leaves it in `Close`.
 With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists, and nothing is created. A group that the lookup before the join does not find fails with `consumer_group_name_not_found` (5003). A group that is deleted between that lookup and the join fails with `consumer_group_id_not_found` (5000). Over HTTP, which cannot join a group, a group consumer fails with `feature_unavailable` (5) whatever the option says.
 
-`IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `Close` stores as the commit policy says.
+`IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `IggyConsumer::Close()` stores as the commit policy says. Under `CommitPolicy::Auto` it throws `IggyException` if storing the final counted offsets fails or times out. The consumer still leaves its group.
+
+`IggyBlockingClient::GeoGroupConsumer` builds an `IggyGeoConsumer`, which reads a [geo topic](../../core/server/docs/GEO_TOPICS.md#consumers) and its shadow topics as one consumer. Each topic has its own group of the same name, with its own offsets. A `GeoReceivedMessage` has the accessors of a `ReceivedMessage` and an `Origin()`, and a `GeoReadException` is a `ReadException` with the `Origin()` and the `Stream()` of its topic.
 
 `IggyBlockingClient::StartPollMessages` runs the poll of `PollMessages` in the background and returns a `PendingPoll` at once. `Wait` returns its batch, or `std::nullopt` while the poll still runs, and `Cancel` drops the request, which cancels a parked deferred poll on the server. Destroying a `PendingPoll` cancels it. A parked poll holds its connection, so start it on a client that sends nothing else meanwhile.
 
@@ -229,6 +245,8 @@ Each transport reads pages through the Rust SDK, and the Rust integration tests 
 `GetStreams()`, `GetTopics()`, `GetConsumerGroups()` and `GetUsers()` return the whole list. Over TCP, QUIC and WebSocket, they read pages of 1000 in id order, so the result is not one consistent read. If the server answers a page with the cursor it was sent, they throw, because such a walk never ends. Over HTTP, the server builds the list from its pages and sends one reply.
 
 `GetStream()`, `GetTopic()` and `GetConsumerGroup()` return `std::nullopt` for a resource that does not exist, as the Rust SDK returns `None`. `GetTopic()` also returns `std::nullopt` when the stream does not exist, but `GetConsumerGroup()` throws when the stream or the topic does not exist. Over HTTP, it returns `std::nullopt` in these cases too, because the server answers a missing stream, topic or group with the same status, 404.
+
+`GetUser()` returns `std::nullopt` for a user that does not exist, and `GetClient()` for an id that no connection has. `GetConsumerOffset()` returns `std::nullopt` for a consumer or a consumer group without a stored offset in the partition, also for a group that does not exist. For a stream, topic or partition that does not exist, it throws over TCP, QUIC and WebSocket. Over HTTP, it returns `std::nullopt` for those too, because the server answers them with 404 as well.
 
 The generated bridge returns an empty vector in place of `std::nullopt`, because cxx has no `Option`.
 

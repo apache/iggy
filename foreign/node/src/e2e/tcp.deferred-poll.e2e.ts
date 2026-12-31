@@ -15,13 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { once } from 'node:events';
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { SingleClient } from '../client/client.js';
 import { singleConsumerStream } from '../stream/consumer-stream.js';
 import {
-  Consumer, PollingStrategy, Partitioning, syncGroup, type PollMessagesResponse
+  CommitPolicy, Consumer, PollingStrategy, Partitioning, syncGroup, type PollMessagesResponse, type PollOptions
 } from '../wire/index.js';
 import { generateMessages, getIggyAddress } from '../tcp.sm.utils.js';
 
@@ -45,6 +46,7 @@ describe('e2e -> deferred-poll', async () => {
   const backlogTopicId = 'e2e-deferred-poll-backlog-topic';
   const idleTopicId = 'e2e-deferred-poll-idle-topic';
   const laneTopicId = 'e2e-deferred-poll-lane-topic';
+  const cancelTopicId = 'e2e-deferred-poll-cancel-topic';
   const groupId = 'e2e-deferred-poll-group';
 
   const producer = new SingleClient(config);
@@ -57,6 +59,7 @@ describe('e2e -> deferred-poll', async () => {
   await producer.topic.create({ streamId, name: topicId, partitionCount: PARTITIONS, compressionAlgorithm: 1 });
   await producer.topic.create({ streamId, name: idleTopicId, partitionCount: 1, compressionAlgorithm: 1 });
   await producer.topic.create({ streamId, name: laneTopicId, partitionCount: 1, compressionAlgorithm: 1 });
+  await producer.topic.create({ streamId, name: cancelTopicId, partitionCount: 1, compressionAlgorithm: 1 });
   await producer.topic.create({
     streamId, name: backlogTopicId, partitionCount: backlogPartitions, compressionAlgorithm: 1
   });
@@ -111,6 +114,7 @@ describe('e2e -> deferred-poll', async () => {
 
   it('e2e -> deferred-poll::a backlog in one partition does not hide a message in another', async () => {
     const BACKLOG = 1_000;
+    const COUNT = 10;
     await waitForAssignment(backlogTopicId, backlogPartitions);
     const assigned = Array.from({ length: backlogPartitions }, (_, partitionId) => partitionId);
     const raw = await consumer.clientProvider();
@@ -122,16 +126,17 @@ describe('e2e -> deferred-poll', async () => {
     await send(backlogTopicId, latePartition);
     const reader = await consumer.message.reader({
       streamId, topicId: backlogTopicId, consumer: Consumer.Group(groupId), start: PollingStrategy.Offset(0n),
-      options: { count: 10, maxWait: 1_000 }
+      options: { count: COUNT, maxWait: 1_000 }
     });
     try {
       while (reader.partitions().length < backlogPartitions) await sleep(50);
-      // A fetch from an offset fills its count from the backlog in request order, so the first reply may hold the
-      // backlog alone. The late partition then gets a fetch of its own beside the next backlog fetch, whose replies
-      // land in either order, so it shows by the third batch, and one more backlog reply may overtake its reply.
+      // The reader looks up the stored offset of each partition on its own and then reads ahead, so many backlog
+      // batches can queue up before the first fetch of the late partition. A reader that starves the late partition
+      // delivers the whole backlog first, which takes at least this many batches.
+      const backlogBatches = BACKLOG / COUNT;
       const read: number[] = [];
-      while (read.length < 4 && !read.includes(latePartition)) read.push((await reader.next()).partitionId);
-      assert.ok(read.includes(latePartition), `read ${read.join(', ')} before ${latePartition}`);
+      while (read.length < backlogBatches && !read.includes(latePartition)) read.push((await reader.next()).partitionId);
+      assert.ok(read.includes(latePartition), `read ${read.length} batches before partition ${latePartition}`);
     } finally {
       await reader.close();
     }
@@ -175,6 +180,23 @@ describe('e2e -> deferred-poll', async () => {
     assert.ok(next.every(({ count }) => count === 0));
   });
 
+  it('e2e -> deferred-poll::a cancelled committing poll ends as aborted and stores nothing', async () => {
+    await send(cancelTopicId, 0);
+    const read = (options: Partial<PollOptions>, signal?: AbortSignal) => consumer.message.poll({
+      streamId, topicId: cancelTopicId, partitionId: 0, consumer: Consumer.Single, strategy: PollingStrategy.Next,
+      options, signal
+    });
+    const controller = new AbortController();
+    // The poll waits for a second message, so the cancel finds it parked.
+    const parked = read({ count: 10, minCount: 2, maxWait: LONG_WAIT_MS, commit: CommitPolicy.OnRead }, controller.signal);
+    await sleep(200);
+    const started = Date.now();
+    controller.abort();
+    await assert.rejects(parked, (error: unknown) => error instanceof Error && error.name === 'AbortError');
+    assert.ok(Date.now() - started < PROMPT_MS, 'the cancelled poll waited for its max wait');
+    assert.equal((await read({ count: 10 })).messages.length, 1, 'the cancelled poll stored nothing');
+  });
+
   it('e2e -> deferred-poll::a consumer stream delivers a message at once after an idle period', async () => {
     const IDLE_MS = 1_500;
     const stream = await singleConsumerStream(config)({
@@ -196,7 +218,9 @@ describe('e2e -> deferred-poll', async () => {
       assert.equal(received[0].response.count, 1);
       assert.ok(received[0].at - sentAt < PROMPT_MS / 2, `delivered after ${received[0].at - sentAt} ms`);
     } finally {
+      const closed = once(stream, 'close');
       stream.destroy();
+      await closed;
     }
   });
 });

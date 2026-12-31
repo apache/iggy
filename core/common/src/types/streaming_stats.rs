@@ -17,7 +17,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
 };
 use tracing::warn;
 
@@ -594,6 +594,7 @@ pub struct PartitionStats {
     size_bytes: AtomicU64,
     segments_count: AtomicU32,
     current_offset: AtomicU64,
+    has_producers: AtomicBool,
 }
 
 impl PartitionStats {
@@ -606,7 +607,19 @@ impl PartitionStats {
             size_bytes: AtomicU64::new(0),
             segments_count: AtomicU32::new(0),
             current_offset: AtomicU64::new(0),
+            has_producers: AtomicBool::new(false),
         }
+    }
+
+    /// Publish whether the partition retains idempotent producer history for migration admission.
+    pub fn set_has_producers(&self, present: bool) {
+        self.has_producers.store(present, Ordering::Release);
+    }
+
+    /// Whether a migration would lose producer history held on this replica.
+    #[must_use]
+    pub fn has_producers(&self) -> bool {
+        self.has_producers.load(Ordering::Acquire)
     }
 
     /// The totals of the partition's topic.

@@ -34,6 +34,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix: ${{ fromJSON(inputs.matrix) }}
+    # Examples start servers on fixed ports and need separate host networks.
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -50,7 +51,7 @@ jobs:
         if: matrix.task == 'examples-node'
         uses: ./.github/actions/utils/setup-node
         with:
-          node-version: "24"
+          node-version: "26"
           workspace: examples/node
 
       - name: Install PHP build dependencies
@@ -106,7 +107,7 @@ jobs:
 
       - name: Save Swift build directory
         if: matrix.task == 'examples-swift' && steps.setup-swift.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
+        uses: actions/cache/save@v6
         with:
           path: examples/swift/getting-started/.build
           key: ${{ steps.setup-swift.outputs.cache-key }}

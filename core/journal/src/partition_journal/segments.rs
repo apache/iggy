@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -25,14 +26,18 @@ use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::MAX_TOPIC_SEGMENT_SIZE;
+use server_common::disk_io::{BLOCK_SIZE, covering_extent};
 use server_common::iobuf::{Frozen, IOV_MAX, Owned};
 use server_common::{DISK_USAGE, DiskCharge, unreserved_bytes};
 
+use super::direct::{Tail, verify_messages};
 use super::{
-    JournalState, PartitionPrepareJournal, SegmentReference, StoredPrepare, encode_record_into,
-    invalid, segment_path,
+    JournalState, PartitionPrepareJournal, REWRITE_EXTENT_BYTES, SegmentReference, StoredPrepare,
+    encode_record_into, invalid, segment_path,
 };
-use crate::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use crate::durable_storage::{
+    DurableFile, DurableStorage, OpenMode, StorageEntry, read_direct_tail, write_padded,
+};
 use crate::write_back::WriteBackCursor;
 
 pub(super) const SEGMENT_STATE_FLAG: usize = 99;
@@ -81,6 +86,15 @@ pub struct SegmentPosition {
     pub first_timestamp: u64,
 }
 
+/// Whether the WAL checkpoint can still take another batch by size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentCheckpointExtent {
+    /// The next batch cannot extend the checkpoint's segment by size.
+    Full,
+    /// An append could still extend the checkpoint's segment by size.
+    Underfilled,
+}
+
 /// What the batches in a partition's segments are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentBodies {
@@ -119,23 +133,109 @@ pub(super) struct SegmentState {
     pub next_generation: u64,
     pub tail: SegmentCursor,
     pub checkpoint: SegmentCursor,
+    /// The segment planted at a reservation, which does not prove committed data.
+    pub reserved_generation: Option<u64>,
 }
 
 /// An open segment file and how much of it its reservation covers. Without a
 /// reservation `reserved_end` is 0, so all its writes take new space.
 pub(super) struct SegmentFile<F> {
     file: F,
+    tail: Tail,
     reserved_end: u64,
     write_back: WriteBackCursor,
+}
+
+pub(super) struct SegmentReader<F> {
+    pub(super) key: (u64, u64),
+    file: F,
+    window: Option<(u64, Owned<BLOCK_SIZE>)>,
+}
+
+impl<F: DurableFile> SegmentReader<F> {
+    pub(super) const fn new(key: (u64, u64), file: F) -> Self {
+        Self {
+            key,
+            file,
+            window: None,
+        }
+    }
+
+    pub(super) async fn read_body(
+        &mut self,
+        position: u64,
+        prepare_header: &PrepareHeader,
+    ) -> io::Result<Owned<BLOCK_SIZE>> {
+        let header = size_of::<PrepareHeader>();
+        let length = prepare_header.size as usize;
+        if self.file.is_direct() && length > REWRITE_EXTENT_BYTES {
+            let mut prepare = Owned::with_capacity(length);
+            prepare.extend_from_slice(bytemuck::bytes_of(prepare_header));
+            return read_direct_tail(&self.file, position, prepare, length).await;
+        }
+        let mut prepare = Owned::zeroed(length);
+        prepare.as_mut_slice()[..header].copy_from_slice(bytemuck::bytes_of(prepare_header));
+        let body = &mut prepare.as_mut_slice()[header..];
+        if !self.file.is_direct() {
+            return self.file.read_aligned_tail(position, prepare, header).await;
+        }
+        let (start, skip, extent) = covering_extent(position, body.len())?;
+        let (base, bytes) = match &mut self.window {
+            Some((base, bytes))
+                if *base <= position
+                    && position + body.len() as u64 <= *base + bytes.as_slice().len() as u64 =>
+            {
+                (*base, bytes)
+            }
+            _ => {
+                let bytes = self.file.read_aligned(start, extent).await?;
+                let (_, bytes) = self.window.insert((start, bytes));
+                (start, bytes)
+            }
+        };
+        let offset =
+            usize::try_from(start - base).map_err(|_| invalid("segment offset overflow"))? + skip;
+        let source = bytes
+            .as_slice()
+            .get(offset..offset + body.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        body.copy_from_slice(source);
+        Ok(prepare)
+    }
 }
 
 impl<F> SegmentFile<F> {
     fn new(file: F, reserved_end: u64) -> Self {
         Self {
             file,
+            tail: Tail::default(),
             reserved_end,
             write_back: WriteBackCursor::default(),
         }
+    }
+}
+
+pub(super) struct PublicSegmentSweep {
+    entries: Vec<StorageEntry>,
+    from: u64,
+    owned: BTreeSet<u64>,
+}
+
+impl PublicSegmentSweep {
+    fn unowned(&self) -> impl Iterator<Item = (u64, &OsStr)> {
+        self.entries.iter().filter_map(|entry| {
+            if entry.directory {
+                return None;
+            }
+            let name = entry.name.to_str()?;
+            let offset = name
+                .strip_suffix(".log")
+                .or_else(|| name.strip_suffix(".index"))?
+                .parse::<u64>()
+                .ok()?;
+            (offset >= self.from && !self.owned.contains(&offset))
+                .then_some((offset, entry.name.as_os_str()))
+        })
     }
 }
 
@@ -207,6 +307,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_age: Option<u64>,
         bodies: SegmentBodies,
     ) -> io::Result<()> {
+        self.enable_segment_storage_at(initial, max_size, max_age, bodies, false)
+            .await
+    }
+
+    /// Enable segment storage, marking the initial cursor if the caller
+    /// planted an empty segment at a reserved append point.
+    ///
+    /// # Errors
+    /// As [`Self::enable_segment_storage_of`], and if a reserved cursor is not empty.
+    pub async fn enable_segment_storage_at(
+        &mut self,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+        bodies: SegmentBodies,
+        initial_reserved: bool,
+    ) -> io::Result<()> {
         self.ensure_healthy()?;
         if let Some(segments) = self.state.segment_storage {
             if segments.max_size != max_size {
@@ -225,7 +342,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             }
             return self.widen_segment_bodies().await;
         }
-        if !valid_segment_size(max_size) || !valid_segment_age(max_age) || !initial.valid() {
+        if !valid_segment_size(max_size)
+            || !valid_segment_age(max_age)
+            || !initial.valid()
+            || (initial_reserved && initial.length != 0)
+        {
             return Err(invalid("invalid initial segment boundary"));
         }
         let initial = initial.aged_by(max_age);
@@ -251,6 +372,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .ok_or_else(|| invalid("segment generation exhausted"))?,
             tail: cursor,
             checkpoint: cursor,
+            reserved_generation: initial_reserved.then_some(generation),
         };
         let state = JournalState {
             segment_references: true,
@@ -283,6 +405,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 None,
             )
             .await?;
+            self.reserve_recovered_tail().await;
         }
         Ok(())
     }
@@ -334,7 +457,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let path = self
             .segment_directory()?
             .join(format!("{start_offset:020}.log"));
-        let file = self.storage.open(&path, OpenMode::Read).await?;
+        let file = self.storage.open_data(&path, OpenMode::Read).await?;
         let header = file.read(0, BATCH_HEADER_SIZE).await?;
         if header.len() != BATCH_HEADER_SIZE {
             return Err(invalid("segment is shorter than its first batch header"));
@@ -351,6 +474,41 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
+    /// The physical append cursor, which can be ahead of the checkpoint.
+    #[must_use]
+    pub const fn segment_tail(&self) -> Option<SegmentPosition> {
+        match self.state.segment_storage {
+            Some(segments) => Some(segments.tail.position),
+            None => None,
+        }
+    }
+
+    /// Private segment name a reanchor after replay will need, if it moves the WAL.
+    #[must_use]
+    pub fn reanchor_segment_path(&self, next_offset: u64) -> Option<PathBuf> {
+        let segments = self.state.segment_storage?;
+        (segments.tail.position.next_offset < next_offset)
+            .then(|| segment_path(&self.directory, segments.next_generation, next_offset))
+    }
+
+    /// A full checkpoint cannot receive another body even after tail rewind.
+    #[must_use]
+    pub const fn segment_checkpoint_is_full(&self) -> bool {
+        matches!(
+            self.state.segment_storage,
+            Some(segments) if segments.checkpoint.position.length >= segments.max_size
+        )
+    }
+
+    /// Whether the checkpoint is still an empty append point at a reservation.
+    #[must_use]
+    pub const fn segment_checkpoint_is_reserved(&self) -> bool {
+        matches!(self.state.segment_storage, Some(segments)
+            if segments.checkpoint.position.length == 0
+                && matches!(segments.reserved_generation, Some(generation)
+                    if generation == segments.checkpoint.generation))
+    }
+
     /// Move the physical append point over a reserved offset gap.
     /// The complete preceding chain must already be durably checkpointed.
     ///
@@ -358,7 +516,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Returns an error for an uncheckpointed tail, a regressing offset, or a failed barrier.
     pub async fn reanchor_segment_storage(&mut self, next_offset: u64) -> io::Result<()> {
         self.ensure_healthy()?;
-        let mut segments = self
+        let segments = self
             .state
             .segment_storage
             .ok_or_else(|| invalid("segment storage is not enabled"))?;
@@ -373,6 +531,488 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if next_offset == segments.tail.position.next_offset {
             return Ok(());
         }
+        self.publish_empty_segment_checkpoint(segments, next_offset, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Record that recovery proved the existing empty checkpoint is a reservation.
+    ///
+    /// # Errors
+    /// The WAL has a pending tail, its cursor differs, or publication fails.
+    pub async fn mark_reserved_checkpoint(&mut self, next_offset: u64) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let mut segments = self
+            .state
+            .segment_storage
+            .ok_or_else(|| invalid("segment storage is not enabled"))?;
+        if self.state.checkpoint != self.state.head
+            || self.durable_head != self.state.head
+            || segments.tail != segments.checkpoint
+            || segments.checkpoint.position.length != 0
+            || segments.checkpoint.position.next_offset != next_offset
+            || next_offset == 0
+        {
+            return Err(invalid(
+                "WAL does not hold the expected empty reserved checkpoint",
+            ));
+        }
+        if !self.segment_checkpoint_is_reserved() {
+            segments.reserved_generation = Some(segments.checkpoint.generation);
+            self.poisoned = true;
+            self.replace_frontier(JournalState {
+                segment_storage: Some(segments),
+                ..self.state
+            })
+            .await?;
+            self.poisoned = false;
+        }
+        Ok(())
+    }
+
+    /// Roll a verified seal without consuming retained control prepares. They
+    /// can be replayed or rewound against either physical segment boundary.
+    ///
+    /// # Errors
+    /// Returns an error if the caller's verified boundary is not the durable
+    /// tail, if the successor contains bytes, or if a barrier fails.
+    pub async fn roll_sealed_checkpoint(
+        &mut self,
+        checkpoint: SegmentPosition,
+    ) -> io::Result<SegmentPosition> {
+        self.ensure_healthy()?;
+        let segments = self
+            .state
+            .segment_storage
+            .ok_or_else(|| invalid("segment storage is not enabled"))?;
+        if checkpoint.length == 0
+            || segments.checkpoint.position != checkpoint
+            || segments.tail != segments.checkpoint
+            || self.durable_head != self.state.head
+            || self
+                .entries
+                .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+                .any(|(_, entry)| {
+                    matches!(
+                        entry.operation,
+                        Operation::SendMessages | Operation::RollSegment
+                    )
+                })
+        {
+            return Err(invalid(
+                "cannot roll a seal across a pending segment change or an undurable tail",
+            ));
+        }
+        let next_offset = checkpoint.next_offset;
+        self.check_empty_segment_successor(next_offset).await?;
+        let retained = segment_path(&self.directory, segments.next_generation, next_offset);
+        if self.storage.exists(&retained).await? {
+            return Err(io::Error::other(
+                "could not reclaim the unowned segment generation",
+            ));
+        }
+        self.publish_empty_segment_checkpoint(segments, next_offset, false)
+            .await
+    }
+
+    /// The retained, committed boundary that can move the checkpoint off a seal.
+    #[must_use]
+    pub fn committed_segment_successor(&self, through_op: u64) -> Option<SegmentPosition> {
+        self.committed_successor_cursor(through_op, None)
+            .map(|(cursor, _, _)| cursor.position)
+    }
+
+    /// Move the physical checkpoint off an underfilled segment before sealing
+    /// it, or off a pinned reservation before retiring it. The operation
+    /// checkpoint is unchanged, so replay can lose the commit witness without
+    /// ever appending to the seal.
+    ///
+    /// # Errors
+    /// An unproved successor or a failed WAL barrier.
+    pub async fn pin_seal_successor<F>(
+        &mut self,
+        segment: SegmentPosition,
+        planted_start: u64,
+        through_op: u64,
+        max_size: u64,
+        anchor_gap: impl FnOnce(SegmentPosition) -> F,
+    ) -> io::Result<()>
+    where
+        F: std::future::Future<Output = io::Result<()>>,
+    {
+        self.ensure_healthy()?;
+        let Some(segments) = self.state.segment_storage else {
+            return Ok(());
+        };
+        let checkpoint = segments.checkpoint.position;
+        if checkpoint.start_offset != segment.start_offset
+            || checkpoint.length != segment.length
+            || checkpoint.next_offset != segment.next_offset
+            || checkpoint.length >= segments.max_size.max(max_size)
+            || (checkpoint.length == 0
+                && segments.reserved_generation != Some(segments.checkpoint.generation))
+        {
+            return Ok(());
+        }
+        let plan = self
+            .committed_successor_cursor(through_op, Some(planted_start))
+            .ok_or_else(|| invalid("cannot seal a checkpoint without a committed successor"))?;
+        self.pin_successor(segments, plan, anchor_gap)
+            .await
+            .map(|_| ())
+    }
+
+    // The optional op is the first body after a gap. The last flag says the
+    // successor is an empty roll, which may not have either file name yet.
+    fn committed_successor_cursor(
+        &self,
+        through_op: u64,
+        requested_start: Option<u64>,
+    ) -> Option<(SegmentCursor, Option<u64>, bool)> {
+        let segments = self.state.segment_storage?;
+        let checkpoint = segments.checkpoint;
+        if through_op <= self.state.checkpoint
+            || (checkpoint.position.length == 0
+                && (requested_start.is_none()
+                    || segments.reserved_generation != Some(checkpoint.generation)))
+        {
+            return None;
+        }
+        let next_offset = checkpoint.position.next_offset;
+        let mut changes = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .filter(|(_, entry)| entry.reference.is_some() || entry.next_offset.is_some());
+        let (&op, first) = changes.next()?;
+        if op > through_op {
+            return None;
+        }
+        let from_body = |body_op, reference: SegmentReference, entry: &StoredPrepare| {
+            let start = reference.start_offset;
+            let gap = start > next_offset && entry.gap_start == Some(next_offset);
+            if (start != next_offset && !gap)
+                || reference.position != 0
+                || reference.generation == checkpoint.generation
+            {
+                return None;
+            }
+            Some((
+                SegmentCursor {
+                    generation: reference.generation,
+                    position: SegmentPosition {
+                        start_offset: start,
+                        next_offset: start,
+                        ..Default::default()
+                    },
+                    placed: entry.placed,
+                },
+                gap.then_some(body_op),
+                false,
+            ))
+        };
+        let plan = if let Some(reference) = first.reference {
+            from_body(op, reference, first)?
+        } else {
+            if first.operation != Operation::RollSegment || first.next_offset != Some(next_offset) {
+                return None;
+            }
+            let mut body = None;
+            for (&body_op, entry) in changes {
+                if let Some(reference) = entry.reference {
+                    body = Some(from_body(body_op, reference, entry)?);
+                    break;
+                }
+                if entry.operation != Operation::RollSegment
+                    || entry.next_offset != Some(next_offset)
+                {
+                    return None;
+                }
+            }
+            match body {
+                Some(plan @ (_, None, _)) => plan,
+                Some(plan @ (_, Some(body_op), _))
+                    if body_op <= through_op && requested_start != Some(next_offset) =>
+                {
+                    plan
+                }
+                Some(_) => {
+                    // The roll is committed, but replay must still start here.
+                    // No body names the empty generation, so allocate a new one.
+                    let mut allocation = segments;
+                    let cursor = allocation
+                        .allocate(
+                            SegmentPosition {
+                                start_offset: next_offset,
+                                next_offset,
+                                ..Default::default()
+                            },
+                            checkpoint.placed,
+                        )
+                        .ok()?;
+                    (cursor, None, true)
+                }
+                None if segments.tail.position.start_offset == next_offset
+                    && segments.tail.position.length == 0
+                    && segments.tail.generation != checkpoint.generation =>
+                {
+                    (segments.tail, None, true)
+                }
+                None => return None,
+            }
+        };
+        if requested_start.is_some_and(|start| plan.0.position.start_offset != start) {
+            return None;
+        }
+        Some(plan)
+    }
+
+    /// Pin the segment cursor at the start of the committed successor,
+    /// without advancing the applied op or removing prepares from replay.
+    ///
+    /// # Errors
+    /// Returns an error if the boundary is not durable or cannot be published.
+    pub async fn pin_committed_successor<F>(
+        &mut self,
+        through_op: u64,
+        anchor_gap: impl FnOnce(SegmentPosition) -> F,
+    ) -> io::Result<SegmentPosition>
+    where
+        F: std::future::Future<Output = io::Result<()>>,
+    {
+        self.ensure_healthy()?;
+        let segments = self
+            .state
+            .segment_storage
+            .ok_or_else(|| invalid("segment storage is not enabled"))?;
+        let plan = self
+            .committed_successor_cursor(through_op, None)
+            .filter(|_| self.durable_head == self.state.head)
+            .ok_or_else(|| invalid("no durable committed successor at the checkpoint boundary"))?;
+        self.pin_successor(segments, plan, anchor_gap).await
+    }
+
+    async fn pin_successor<F>(
+        &mut self,
+        mut segments: SegmentState,
+        (successor, gap_op, empty): (SegmentCursor, Option<u64>, bool),
+        anchor_gap: impl FnOnce(SegmentPosition) -> F,
+    ) -> io::Result<SegmentPosition>
+    where
+        F: std::future::Future<Output = io::Result<()>>,
+    {
+        let start = successor.position.start_offset;
+        let previous = segments.checkpoint.position;
+        let old_next = previous.next_offset;
+        if empty && successor.generation == segments.next_generation {
+            segments.next_generation = segments
+                .next_generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("segment generation exhausted"))?;
+        }
+        segments.checkpoint = successor;
+        // The gap advances the append point, but it does not commit offsets.
+        segments.reserved_generation = gap_op.map(|_| successor.generation);
+        if !segments.valid() {
+            return Err(invalid("invalid durable segment boundaries"));
+        }
+        let state = JournalState {
+            segment_storage: Some(segments),
+            ..self.state
+        };
+        let public = self.segment_directory()?.join(format!("{start:020}.log"));
+        let retained = successor.path(&self.directory);
+        let mismatched_links =
+            || invalid("committed segment successor has missing or mismatched links");
+        if previous.length == 0 {
+            self.check_empty_segment_successor(previous.start_offset)
+                .await?;
+        }
+        if empty {
+            self.check_empty_segment_successor(start).await?;
+            self.check_empty_public_segment(&retained).await?;
+            if self.storage.exists(&public).await?
+                && self.storage.exists(&retained).await?
+                && !self.storage.same_file(&retained, &public).await?
+            {
+                return Err(mismatched_links());
+            }
+            self.poisoned = true;
+            let reserve = (self.preallocate_segments && successor.key() == segments.tail.key())
+                .then_some(segments.max_size);
+            self.open_segment_file(successor.generation, start, 0, reserve)
+                .await?;
+            if !self.storage.exists(&public).await? {
+                self.storage.hard_link(&retained, &public).await?;
+                self.storage
+                    .sync_directory(self.segment_directory()?)
+                    .await?;
+            }
+        }
+        if !self.storage.same_file(&retained, &public).await? {
+            return Err(mismatched_links());
+        }
+        // From here an error can leave an anchor or link changed without a
+        // corresponding frontier. Reopen before attempting any other writes.
+        self.poisoned = true;
+        if gap_op.is_some() {
+            anchor_gap(successor.position).await?;
+        }
+        // A later cut can lose the commit witness but cannot reopen the seal.
+        if previous.length == 0 {
+            // The old slot can still restore this empty name from its
+            // generation. Keep its anchor until the rotation retires it.
+            let old_public = self
+                .segment_directory()?
+                .join(format!("{old_next:020}.log"));
+            self.remove_segment_name(&old_public).await?;
+            self.storage
+                .sync_directory(self.segment_directory()?)
+                .await?;
+        }
+        // A pin adds no prepare that could reconstruct it from the previous
+        // slot. Replace both atomically so even a crash before sealing cannot
+        // leave a rebooted writer with a fallback cursor behind a future seal.
+        self.replace_frontier(state).await?;
+        if let Some(op) = gap_op {
+            // Roll records store no offset. Match what an open will derive
+            // from the new checkpoint if a rewrite runs before the next open.
+            for (_, entry) in self
+                .entries
+                .range_mut((Bound::Excluded(self.state.checkpoint), Bound::Excluded(op)))
+            {
+                if entry.operation == Operation::RollSegment && entry.next_offset == Some(old_next)
+                {
+                    entry.next_offset = Some(successor.position.start_offset);
+                }
+            }
+        }
+        self.poisoned = false;
+        Ok(successor.position)
+    }
+
+    pub(super) async fn preflight_segment_sweep(
+        &self,
+        committed_frontier: u64,
+        protect_seal: &dyn Fn(SegmentPosition, SegmentCheckpointExtent) -> bool,
+    ) -> io::Result<Option<PublicSegmentSweep>> {
+        let Some(segments) = self.state.segment_storage else {
+            return Ok(None);
+        };
+        let tail = segments.tail.position;
+        let wal_is_behind = committed_frontier > tail.next_offset;
+        if wal_is_behind {
+            if tail.length == 0 {
+                self.check_empty_segment_successor(tail.start_offset)
+                    .await?;
+            } else {
+                self.check_recovered_public_tail(segments.tail).await?;
+            }
+        }
+        let checkpoint = segments.checkpoint.position;
+        let extent = if self.segment_checkpoint_is_full() {
+            SegmentCheckpointExtent::Full
+        } else {
+            SegmentCheckpointExtent::Underfilled
+        };
+        let protected = checkpoint.length > 0 && protect_seal(checkpoint, extent);
+        let gap_successor = protected
+            .then(|| self.committed_segment_successor(self.state.head))
+            .flatten()
+            .filter(|successor| successor.start_offset > checkpoint.next_offset);
+        let tail_on_seal = protected && tail.start_offset == checkpoint.start_offset;
+        // WAL recovery can truncate the sealed log itself before the segment scan sees it.
+        if !wal_is_behind
+            && (tail_on_seal
+                || gap_successor
+                    .is_some_and(|successor| successor.start_offset == tail.start_offset))
+        {
+            self.check_recovered_public_tail(segments.tail).await?;
+        }
+        let protect_all_unowned = wal_is_behind || tail_on_seal;
+        if !protect_all_unowned && gap_successor.is_none() {
+            return Ok(None);
+        }
+        // A later successor can begin above a gap. Inspect every unowned
+        // file the boot sweep would remove before unlinking any of them.
+        let parent = self.segment_directory()?;
+        let sweep = self.plan_segment_sweep(parent, segments).await?;
+        for (offset, name) in sweep.unowned() {
+            if protect_all_unowned
+                || gap_successor.is_some_and(|successor| offset < successor.start_offset)
+            {
+                self.check_empty_public_segment(&parent.join(name)).await?;
+            }
+        }
+        Ok(Some(sweep))
+    }
+
+    async fn check_recovered_public_tail(&self, cursor: SegmentCursor) -> io::Result<()> {
+        let public = self
+            .segment_directory()?
+            .join(format!("{:020}.log", cursor.position.start_offset));
+        let file = match self.storage.open_data(&public, OpenMode::Read).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let length = file.length().await?;
+        if length == 0 {
+            return Ok(());
+        }
+        // A stale WAL must not replace a nonempty inode installed over its
+        // older hard link, even if the installed log has the same size.
+        if !self
+            .storage
+            .same_file(&public, &cursor.path(&self.directory))
+            .await?
+        {
+            return Err(would_replace_segment(&public));
+        }
+        let end = cursor.position.length;
+        if length <= end {
+            return Ok(());
+        }
+        // Direct appends pad the last block. The buffered recovery pass must
+        // recognize that layout too, without discarding a newer nonzero suffix.
+        if end.checked_next_multiple_of(BLOCK_SIZE as u64) == Some(length)
+            && let Ok(padding) = usize::try_from(length - end)
+            && file.read(end, padding).await?.iter().all(|&byte| byte == 0)
+        {
+            return Ok(());
+        }
+        Err(would_replace_segment(&public))
+    }
+
+    async fn check_empty_segment_successor(&self, next_offset: u64) -> io::Result<()> {
+        let directory = self.segment_directory()?;
+        for extension in ["log", "index"] {
+            self.check_empty_public_segment(
+                &directory.join(format!("{next_offset:020}.{extension}")),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_empty_public_segment(&self, path: &Path) -> io::Result<()> {
+        match self.storage.open(path, OpenMode::Read).await {
+            Ok(file) if file.length().await? > 0 => {
+                return Err(would_replace_segment(path));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn publish_empty_segment_checkpoint(
+        &mut self,
+        mut segments: SegmentState,
+        next_offset: u64,
+        reserved: bool,
+    ) -> io::Result<SegmentPosition> {
+        let previous = segments.tail;
         segments.reset_position(
             SegmentPosition {
                 start_offset: next_offset,
@@ -382,12 +1022,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             },
             segments.tail.placed,
         )?;
+        segments.reserved_generation = reserved.then_some(segments.checkpoint.generation);
         let state = JournalState {
             segment_storage: Some(segments),
             ..self.state
         };
         self.poisoned = true;
-        self.unlink_passed_tail_name(next_offset, false).await?;
+        self.seal_direct_segment(previous.key(), previous.position.length)
+            .await?;
+        if reserved {
+            self.unlink_passed_tail_name(next_offset, false).await?;
+        }
+        // The empty file and its links must survive before a frontier can
+        // name them. An older slot still names the old segment and treats
+        // these names as unowned on restart.
         self.open_segment_file(
             segments.tail.generation,
             next_offset,
@@ -399,7 +1047,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.state = state;
         self.retain_active_segment_file();
         self.poisoned = false;
-        Ok(())
+        Ok(segments.checkpoint.position)
     }
 
     /// Where the body of the prepare `header` names lives, when the WAL holds
@@ -444,8 +1092,37 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         max_age: Option<u64>,
         bodies: SegmentBodies,
     ) -> io::Result<()> {
+        self.reset_with_segment_checkpoint_at(
+            op, checksum, prepare, initial, max_size, max_age, bodies, false,
+        )
+        .await
+    }
+
+    /// Install a checkpoint whose empty cursor may be a reserved append position.
+    ///
+    /// # Errors
+    /// As [`Self::reset_with_segment_checkpoint`], or if a reservation names data.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the checkpoint and the installed segment layout are independent inputs"
+    )]
+    pub async fn reset_with_segment_checkpoint_at(
+        &mut self,
+        op: u64,
+        checksum: Option<u128>,
+        prepare: Option<Frozen<4096>>,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+        bodies: SegmentBodies,
+        reserved: bool,
+    ) -> io::Result<()> {
         self.ensure_healthy()?;
-        if !initial.valid() || !valid_segment_size(max_size) || !valid_segment_age(max_age) {
+        if !initial.valid()
+            || (reserved && initial.length != 0)
+            || !valid_segment_size(max_size)
+            || !valid_segment_age(max_age)
+        {
             return Err(invalid("invalid installed segment boundary"));
         }
         // What a partition's segments hold changes only by widening to either
@@ -482,21 +1159,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .ok_or_else(|| invalid("segment generation exhausted"))?,
             tail: cursor,
             checkpoint: cursor,
+            reserved_generation: reserved.then_some(generation),
         };
-        let public = self
-            .segment_directory()?
-            .join(format!("{:020}.log", initial.start_offset));
-        match self.storage.open(&public, OpenMode::Read).await {
-            Ok(file) if file.length().await? != initial.length => {
-                return Err(invalid(
-                    "installed segment size differs from its checkpoint",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && initial.length == 0 => {}
-            Err(error) => return Err(error),
-        }
+        self.verify_installed_segment_file(initial).await?;
         self.poisoned = true;
+        self.truncated_tail_name = None;
         self.open_segment_file(generation, initial.start_offset, initial.length, None)
             .await?;
         let installed = self
@@ -529,7 +1196,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             } else {
                 None
             };
-            Some((prepare, reference))
+            Some((prepare, header.operation, reference))
         } else {
             None
         };
@@ -544,11 +1211,25 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .await
     }
 
+    async fn verify_installed_segment_file(&self, initial: SegmentPosition) -> io::Result<()> {
+        let path = self
+            .segment_directory()?
+            .join(format!("{:020}.log", initial.start_offset));
+        match self.storage.open_data(&path, OpenMode::Read).await {
+            Ok(file) if file.length().await? != initial.length => Err(invalid(
+                "installed segment size differs from its checkpoint",
+            )),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && initial.length == 0 => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Where the body of a message prepare installed as the checkpoint lives:
     /// at the end of the installed segment, in the reference the WAL already
     /// holds for it, or in a new retained segment file this writes and syncs.
     async fn installed_checkpoint_reference(
-        &self,
+        &mut self,
         segments: &mut SegmentState,
         prepare: &Frozen<4096>,
         header: &PrepareHeader,
@@ -608,10 +1289,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 position: 0,
                 length: body_length,
             };
-            let mut file = self
-                .storage
-                .open(&reference.path(&self.directory), OpenMode::Create)
-                .await?;
+            let path = reference.path(&self.directory);
+            self.unlink_obsolete_segment(&path).await?;
+            let mut file = self.storage.open_data(&path, OpenMode::Create).await?;
             let charge = DISK_USAGE.charge((prepare.len() - size_of::<PrepareHeader>()) as u64);
             file.write_frozen(0, prepare.slice(size_of::<PrepareHeader>()..))
                 .await?;
@@ -644,13 +1324,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             if entry.reference.is_some() {
                 continue;
             }
-            let (header, _, prepare, _) =
-                self.read_record(entry.position, self.state.length).await?;
+            let (header, _, prepare, _) = self
+                .read_record(entry.position, self.state.length, &mut None)
+                .await?;
             if header.operation == Operation::SendMessages
                 && decode_batch(prepare.as_slice())?.base_offset
                     >= segments.tail.position.next_offset
             {
-                // Validate the complete migration before rewrite can modify files.
+                // Replay trusts referenced messages. An inline record gains
+                // its first reference here, after the initial WAL scan.
+                if !is_placed(prepare.as_slice()) {
+                    verify_messages(prepare.as_slice(), self.file.is_direct()).await?;
+                }
                 let _: (Option<SegmentReference>, Option<u64>) =
                     segments.reserve(&header, prepare.as_slice())?;
                 convertible = true;
@@ -663,18 +1348,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         &mut self,
         prepares: &[Frozen<4096>],
         records: &[(u64, StoredPrepare, usize)],
+        reserved: Option<SegmentState>,
     ) -> io::Result<()> {
-        if self.state.segment_storage.is_none() {
+        let (Some(previous), Some(reserved)) = (self.state.segment_storage, reserved) else {
             return Ok(());
-        }
+        };
+        let mut key = previous.tail.key();
+        let mut length = previous.tail.position.length;
         let mut bodies = records
             .iter()
             .filter_map(|(_, record, index)| record.reference.map(|reference| (reference, *index)))
             .peekable();
-        if bodies.peek().is_none() {
-            return Ok(());
-        }
         while let Some((first, index)) = bodies.next() {
+            let next = (first.generation, first.start_offset);
+            if next != key {
+                self.seal_direct_segment(key, length).await?;
+                key = next;
+            }
             let mut buffers = Vec::with_capacity(records.len().min(IOV_MAX));
             buffers.push(prepares[index].slice(size_of::<PrepareHeader>()..));
             let mut end = first.position + first.length;
@@ -692,8 +1382,34 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 buffers.push(prepares[next_index].slice(size_of::<PrepareHeader>()..));
                 let _: Option<(SegmentReference, usize)> = bodies.next();
             }
-            let (_charge, file) = self.charged_segment_writing_file(first, end).await?;
-            file.write_frozen_vectored(first.position, buffers).await?;
+            let (_charge, segment) = self.charged_segment_writing_file(first, end).await?;
+            if segment.file.is_direct() {
+                segment
+                    .tail
+                    .append(&mut segment.file, first.position, &buffers)
+                    .await?;
+            } else {
+                segment
+                    .file
+                    .write_frozen_vectored(first.position, buffers)
+                    .await?;
+            }
+            length = end;
+        }
+        // A RollSegment record can leave the new tail empty. Its predecessor
+        // still needs an exact durable length before the WAL names that tail.
+        if key != reserved.tail.key() {
+            self.seal_direct_segment(key, length).await?;
+        }
+        Ok(())
+    }
+
+    async fn seal_direct_segment(&mut self, key: (u64, u64), length: u64) -> io::Result<()> {
+        if let Some(segment) = self.segment_files.get_mut(&key)
+            && segment.file.is_direct()
+            && length != 0
+        {
+            segment.tail.seal(&segment.file, length).await?;
         }
         Ok(())
     }
@@ -704,12 +1420,20 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         prepare: &Frozen<4096>,
     ) -> io::Result<()> {
         let end = reference.position + (prepare.len() - size_of::<PrepareHeader>()) as u64;
-        let (_charge, file) = self.charged_segment_writing_file(reference, end).await?;
-        file.write_frozen(
-            reference.position,
-            prepare.slice(size_of::<PrepareHeader>()..),
-        )
-        .await?;
+        let (_charge, segment) = self.charged_segment_writing_file(reference, end).await?;
+        segment.tail = Tail::default();
+        segment
+            .file
+            .write_frozen(
+                reference.position,
+                prepare.slice(size_of::<PrepareHeader>()..),
+            )
+            .await?;
+        // A positioned direct write trims its padding and can release
+        // preallocated blocks. Re-reserve only after the final migration write.
+        if segment.file.is_direct() && !end.is_multiple_of(BLOCK_SIZE as u64) {
+            segment.reserved_end = 0;
+        }
         Ok(())
     }
 
@@ -720,7 +1444,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         &mut self,
         reference: SegmentReference,
         end: u64,
-    ) -> io::Result<(DiskCharge<'static>, &mut S::File)> {
+    ) -> io::Result<(DiskCharge<'static>, &mut SegmentFile<S::File>)> {
         let preallocate_size = self
             .state
             .segment_storage
@@ -743,7 +1467,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             end,
             segment.reserved_end,
         ));
-        Ok((charge, &mut segment.file))
+        Ok((charge, segment))
     }
 
     /// Returns whether a write-back started.
@@ -776,7 +1500,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// barrier and clear both flags once the pair has completed.
     pub(super) async fn segment_barrier(&self) -> io::Result<()> {
         if self.segment_files_dirty {
-            for SegmentFile { file, .. } in self.segment_files.values() {
+            for SegmentFile { file, tail, .. } in self.segment_files.values() {
+                // A direct seal already synced the bytes and the exact length.
+                if tail.is_sealed() {
+                    continue;
+                }
                 // Keep the writing handle: reopening after an errseq writeback error
                 // could turn a failed body barrier into a successful acknowledgment.
                 file.sync().await?;
@@ -806,8 +1534,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// in the cache, clean and unwritten, and that sync succeeds over them. So
     /// every kept record and body is written again, the bytes this open
     /// verified at the positions it found them, and the sync covers writes of
-    /// its own. A crash on the way leaves every file as it was.
+    /// its own.
     pub(super) async fn sync_kept_tail(&mut self, published_length: u64) -> io::Result<()> {
+        let mut bodies_through = 0;
         for index in 0..self.recovered_prepares.len() {
             let prepare = &self.recovered_prepares[index];
             let Some(entry) = self
@@ -825,28 +1554,106 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 self.state.generation,
                 record.as_mut_slice(),
             )?;
-            if let Some(reference) = entry.reference {
-                let body = prepare.as_slice()[size_of::<PrepareHeader>()..].to_vec();
-                self.open_segment_file(
-                    reference.generation,
-                    reference.start_offset,
-                    reference.position + reference.length,
-                    None,
-                )
-                .await?;
-                self.segment_files
-                    .get_mut(&(reference.generation, reference.start_offset))
-                    .ok_or_else(|| invalid("kept segment handle is absent"))?
-                    .file
-                    .write(reference.position, body)
-                    .await?;
-                self.segment_files_dirty = true;
+            if index >= bodies_through
+                && let Some(reference) = entry.reference
+            {
+                bodies_through = self.rewrite_kept_bodies(index, reference).await?;
                 // The names of a segment the kept records rolled into.
                 self.segment_links_dirty = true;
             }
             self.file.write_aligned(entry.position, record).await?;
         }
+        // A crash between an aligned rewrite and its truncate leaves padding
+        // even on sealed files. The last verified reference gives each end.
+        let mut checked = None;
+        for reference in self
+            .entries
+            .values()
+            .rev()
+            .take_while(|entry| entry.position >= published_length)
+            .filter_map(|entry| entry.reference)
+        {
+            let key = (reference.generation, reference.start_offset);
+            if checked == Some(key) {
+                continue;
+            }
+            checked = Some(key);
+            let segment = self
+                .segment_files
+                .get(&key)
+                .ok_or_else(|| invalid("kept segment handle is absent"))?;
+            let end = reference.position + reference.length;
+            let length = segment.file.length().await?;
+            if length < end {
+                return Err(invalid("rewritten segment lost verified bytes"));
+            }
+            if length > end {
+                segment.file.truncate(end).await?;
+                if segment.file.is_direct() {
+                    // Direct truncation includes the durability barrier.
+                    continue;
+                }
+            }
+            segment.file.sync().await?;
+        }
         self.sync().await
+    }
+
+    async fn rewrite_kept_bodies(
+        &mut self,
+        first: usize,
+        reference: SegmentReference,
+    ) -> io::Result<usize> {
+        let key = (reference.generation, reference.start_offset);
+        let mut position = reference.position;
+        self.open_segment_file(key.0, key.1, position + reference.length, None)
+            .await?;
+        let segment = self
+            .segment_files
+            .get_mut(&key)
+            .ok_or_else(|| invalid("kept segment handle is absent"))?;
+        let mut extent = Vec::new();
+        let mut next = first;
+        for (index, prepare) in self.recovered_prepares.iter().enumerate().skip(first) {
+            let Some(body) = self
+                .entries
+                .get(&prepare.header().op)
+                .and_then(|entry| entry.reference)
+            else {
+                continue;
+            };
+            if (body.generation, body.start_offset) != key
+                || body.position != position + extent.len() as u64
+            {
+                break;
+            }
+            next = index + 1;
+            let mut bytes = &prepare.as_slice()[size_of::<PrepareHeader>()..];
+            while !bytes.is_empty() {
+                // End intermediate writes at a block boundary. Only the last
+                // extent can pad the file past EOF and require a trim.
+                let prefix = usize::try_from(position % BLOCK_SIZE as u64)
+                    .map_err(|_| invalid("segment offset overflow"))?;
+                let room = REWRITE_EXTENT_BYTES - prefix - extent.len();
+                let (piece, rest) = bytes.split_at(bytes.len().min(room));
+                extent.extend_from_slice(piece);
+                bytes = rest;
+                if piece.len() == room {
+                    let length = extent.len();
+                    segment
+                        .file
+                        .write(position, std::mem::take(&mut extent))
+                        .await?;
+                    position += length as u64;
+                }
+            }
+        }
+        if !extent.is_empty() && segment.file.is_direct() {
+            let _: Option<u64> = write_padded(&mut segment.file, position, &extent).await?;
+        } else if !extent.is_empty() {
+            segment.file.write(position, extent).await?;
+        }
+        Ok(next)
     }
 
     pub(super) fn retain_active_segment_file(&mut self) {
@@ -873,6 +1680,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         paths
     }
 
+    /// A roll without a body or tail at its offset names a fresh generation.
+    /// The rewrite must reserve it and make both names durable before publication.
     pub(super) fn segment_boundary(&self, through_op: u64) -> Option<SegmentCursor> {
         let segments = self.state.segment_storage?;
         self.entries
@@ -896,7 +1705,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         placed: entry.placed,
                     });
                 }
-                if entry.reference.is_none()
+                if entry.operation == Operation::RollSegment
                     && let Some(next_offset) = entry.next_offset
                     && next_offset >= segments.checkpoint.position.next_offset
                 {
@@ -907,53 +1716,89 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                                 next.reference
                                     .filter(|reference| reference.start_offset == next_offset)
                             });
-                    if let Some(reference) = next_segment {
-                        return Some(SegmentCursor {
-                            generation: reference.generation,
-                            position: SegmentPosition {
-                                start_offset: next_offset,
-                                length: 0,
-                                next_offset,
-                                first_timestamp: 0,
-                            },
-                            placed: segments.bodies == SegmentBodies::Placed,
-                        });
-                    }
-                    if segments.tail.position.start_offset == next_offset {
-                        return Some(SegmentCursor {
-                            generation: segments.tail.generation,
-                            position: SegmentPosition {
-                                start_offset: next_offset,
-                                length: 0,
-                                next_offset,
-                                first_timestamp: 0,
-                            },
-                            placed: segments.bodies == SegmentBodies::Placed,
-                        });
-                    }
+                    let generation = if let Some(reference) = next_segment {
+                        reference.generation
+                    } else if segments.tail.position.start_offset == next_offset {
+                        segments.tail.generation
+                    } else if segments.checkpoint.position.start_offset == next_offset {
+                        return Some(segments.checkpoint);
+                    } else {
+                        // A speculative gap can skip this empty roll. Its
+                        // prepare still defines the boundary, but neither
+                        // the prepare nor a body names an inode for it.
+                        segments.next_generation
+                    };
+                    return Some(SegmentCursor {
+                        generation,
+                        position: SegmentPosition {
+                            start_offset: next_offset,
+                            length: 0,
+                            next_offset,
+                            first_timestamp: 0,
+                        },
+                        placed: segments.bodies == SegmentBodies::Placed,
+                    });
                 }
                 None
             })
             .or(Some(segments.checkpoint))
     }
 
-    pub(super) async fn recover_segment_files(&mut self) -> io::Result<()> {
+    pub(super) async fn retain_empty_roll_checkpoint(
+        &mut self,
+        cursor: SegmentCursor,
+    ) -> io::Result<()> {
+        let start = cursor.position.start_offset;
+        let public = self.segment_directory()?.join(format!("{start:020}.log"));
+        let retained = cursor.path(&self.directory);
+        self.check_empty_segment_successor(start).await?;
+        self.unlink_obsolete_segment(&retained).await?;
+        let has_retained = self.storage.exists(&retained).await?;
+        if has_retained && !self.storage.exists(&public).await? {
+            self.check_empty_public_segment(&retained).await?;
+            self.storage.hard_link(&retained, &public).await?;
+        }
+        let file = self
+            .storage
+            .open_data(&public, OpenMode::CreateOrOpen)
+            .await?;
+        if file.length().await? != 0 {
+            return Err(would_replace_segment(&public));
+        }
+        if !has_retained {
+            self.storage.hard_link(&public, &retained).await?;
+        }
+        if !self.storage.same_file(&retained, &public).await? {
+            return Err(invalid(
+                "empty roll checkpoint has mismatched segment links",
+            ));
+        }
+        file.sync().await?;
+        // A prior attempt may have made the names visible without syncing them.
+        self.segment_links_dirty = true;
+        Ok(())
+    }
+
+    pub(super) async fn recover_segment_files(
+        &mut self,
+        preflight: Option<PublicSegmentSweep>,
+        kept_from: Option<u64>,
+    ) -> io::Result<()> {
         let Some(segments) = self.state.segment_storage else {
             return Ok(());
         };
         self.poisoned = true;
         let parent = self.segment_directory()?.to_path_buf();
+        let checkpoint = segments.checkpoint.position;
         let cursor = segments.tail;
+
         let public = parent.join(format!("{:020}.log", cursor.position.start_offset));
         // Retention may remove a fully checkpointed sealed segment. Its private
         // checkpoint prepare remains available without restoring polled data.
         let restore = cursor.position.length < segments.max_size
-            || cursor.position.next_offset > segments.checkpoint.position.next_offset
+            || cursor.position.next_offset > checkpoint.next_offset
             || self.storage.exists(&public).await?;
         if restore {
-            // Reserve after the truncation below, not here: cutting the file
-            // back to its durable length frees every block past it, reserved
-            // ones included.
             self.open_segment_file(
                 cursor.generation,
                 cursor.position.start_offset,
@@ -980,22 +1825,36 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 ));
             }
             if length > cursor.position.length {
-                tracing::warn!(
-                    group = self.state.group,
-                    incarnation = self.state.incarnation,
-                    start_offset = cursor.position.start_offset,
-                    durable_bytes = cursor.position.length,
-                    discarded_bytes = length - cursor.position.length,
-                    "discarding unpublished segment bytes beyond the durable WAL frontier"
-                );
-                segment.file.truncate(cursor.position.length).await?;
-                self.segment_files_dirty = true;
-            }
-            if self.preallocate_segments {
-                segment.reserved_end = segment
-                    .file
-                    .preallocate(&cursor.path(&self.directory), segments.max_size)
-                    .await;
+                if segment.file.is_direct()
+                    && length - cursor.position.length < super::PARTITION_WAL_BLOCK_SIZE as u64
+                {
+                    tracing::debug!(
+                        group = self.state.group,
+                        discarded_bytes = length - cursor.position.length,
+                        "cutting segment tail padding"
+                    );
+                } else {
+                    tracing::warn!(
+                        group = self.state.group,
+                        incarnation = self.state.incarnation,
+                        start_offset = cursor.position.start_offset,
+                        durable_bytes = cursor.position.length,
+                        discarded_bytes = length - cursor.position.length,
+                        "discarding unpublished segment bytes beyond the durable WAL frontier"
+                    );
+                }
+                let rewriting_tail = kept_from.is_some_and(|published| {
+                    self.entries
+                        .values()
+                        .rev()
+                        .take_while(|entry| entry.position >= published)
+                        .find_map(|entry| entry.reference)
+                        .is_some_and(|body| (body.generation, body.start_offset) == cursor.key())
+                });
+                if !rewriting_tail {
+                    segment.file.truncate(cursor.position.length).await?;
+                    self.segment_files_dirty = !segment.file.is_direct();
+                }
             }
             self.sync_segment_files().await?;
             // Keep the public name present across recovery crashes. Its absence
@@ -1009,30 +1868,143 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Renaming two links to the same inode leaves both names intact.
             self.remove_segment_name(&temporary).await?;
         }
-        for entry in self.storage.entries(&parent).await? {
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let offset = name
-                .strip_suffix(".log")
-                .or_else(|| name.strip_suffix(".index"))
-                .and_then(|offset| offset.parse::<u64>().ok());
-            if !entry.directory
-                && offset.is_some_and(|offset| {
-                    offset > cursor.position.start_offset && offset >= cursor.position.next_offset
-                })
-            {
-                self.storage.remove_file(&parent.join(entry.name)).await?;
-            }
-        }
+        self.restore_empty_checkpoint_before_gap(&parent, segments)
+            .await?;
+        let sweep = match preflight {
+            Some(sweep) => sweep,
+            None => self.plan_segment_sweep(&parent, segments).await?,
+        };
+        self.remove_unowned_segment_files(&parent, cursor, &sweep)
+            .await?;
         self.storage.sync_directory(&parent).await?;
         self.retain_active_segment_file();
         self.poisoned = false;
         Ok(())
     }
 
+    // Both rollback and the final trim of a rewritten body free reserved blocks.
+    pub(super) async fn reserve_recovered_tail(&mut self) {
+        if self.preallocate_segments
+            && let Some(segments) = self.state.segment_storage
+            && let Some(segment) = self.segment_files.get_mut(&segments.tail.key())
+        {
+            segment.reserved_end = segment
+                .file
+                .preallocate(&segments.tail.path(&self.directory), segments.max_size)
+                .await;
+        }
+    }
+
+    /// A linked gap retires the empty local tail before the WAL checkpoints
+    /// the new segment. Restore the old name so the partition loader has a local
+    /// active segment from which to replay that gap.
+    async fn restore_empty_checkpoint_before_gap(
+        &self,
+        parent: &Path,
+        segments: SegmentState,
+    ) -> io::Result<()> {
+        let checkpoint = segments.checkpoint;
+        let start = checkpoint.position.start_offset;
+        if checkpoint.position.length != 0 || segments.tail.position.start_offset <= start {
+            return Ok(());
+        }
+        let first = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .find_map(|(_, entry)| {
+                entry
+                    .reference
+                    .map(|reference| (reference, entry.gap_start))
+            });
+        let Some((reference, Some(gap_start))) = first else {
+            return Ok(());
+        };
+        if reference.start_offset <= start || reference.position != 0 {
+            return Ok(());
+        }
+        if gap_start != start {
+            return Ok(());
+        }
+        let public = parent.join(format!("{start:020}.log"));
+        if self.storage.exists(&public).await? {
+            return Ok(());
+        }
+        let retained = checkpoint.path(&self.directory);
+        match self.storage.open(&retained, OpenMode::Read).await {
+            Ok(file) => {
+                if file.length().await? == 0 {
+                    self.storage.hard_link(&retained, &public).await?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A normal roll can publish the empty cursor without ever
+                // writing a body to it or creating a private WAL link.
+                self.storage
+                    .open(&public, OpenMode::CreateOrOpen)
+                    .await?
+                    .sync()
+                    .await?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn plan_segment_sweep(
+        &self,
+        parent: &Path,
+        segments: SegmentState,
+    ) -> io::Result<PublicSegmentSweep> {
+        let checkpoint = segments.checkpoint.position;
+        let mut owned: BTreeSet<u64> = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .filter_map(|(_, entry)| entry.reference.map(|reference| reference.start_offset))
+            .collect();
+        let _: bool = owned.insert(checkpoint.start_offset);
+        let _: bool = owned.insert(segments.tail.position.start_offset);
+        Ok(PublicSegmentSweep {
+            entries: self.storage.entries(parent).await?,
+            from: checkpoint.next_offset,
+            owned,
+        })
+    }
+
+    async fn remove_unowned_segment_files(
+        &self,
+        parent: &Path,
+        cursor: SegmentCursor,
+        sweep: &PublicSegmentSweep,
+    ) -> io::Result<()> {
+        for (offset, name) in sweep.unowned() {
+            let path = parent.join(name);
+            if offset < cursor.position.next_offset {
+                let file_length = async {
+                    self.storage
+                        .open(&path, OpenMode::Read)
+                        .await?
+                        .length()
+                        .await
+                }
+                .await;
+                tracing::warn!(
+                    group = self.state.group,
+                    incarnation = self.state.incarnation,
+                    start_offset = offset,
+                    path = %path.display(),
+                    length = file_length.as_ref().ok(),
+                    length_error = file_length.as_ref().err().map(tracing::field::display),
+                    "removing unowned segment file inside the WAL tail"
+                );
+            }
+            self.remove_segment_name(&path).await?;
+        }
+        Ok(())
+    }
+
     /// Roll the physical tail back to the published cursor and unlink the
-    /// public names of the `dropped_segments` the truncated suffix rolled into.
+    /// public names of the `dropped_segments` that the truncated suffix
+    /// rolled into, including `RollSegment` boundaries.
     pub(super) async fn truncate_segment_tail(
         &mut self,
         dropped_segments: &BTreeSet<u64>,
@@ -1072,7 +2044,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let key = (cursor.generation, cursor.position.start_offset);
         if !self.segment_files.contains_key(&key) {
             let path = cursor.path(&self.directory);
-            match self.storage.open(&path, OpenMode::ReadWrite).await {
+            match self.storage.open_data(&path, OpenMode::ReadWrite).await {
                 Ok(file) => {
                     let _: Option<SegmentFile<S::File>> =
                         self.segment_files.insert(key, SegmentFile::new(file, 0));
@@ -1094,6 +2066,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("segment lost durably published bytes"));
         }
         segment.file.truncate(cursor.position.length).await?;
+        segment.tail = Tail::default();
         segment.write_back.truncate(cursor.position.length);
         // Truncating frees the reservation past the new length, reserved
         // blocks included, so what it covered no longer holds.
@@ -1120,8 +2093,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Ok(());
         }
         let retained = segment_path(&self.directory, generation, start_offset);
+        self.unlink_obsolete_segment(&retained).await?;
         if self.storage.exists(&retained).await? {
-            let file = self.storage.open(&retained, OpenMode::ReadWrite).await?;
+            let file = self
+                .storage
+                .open_data(&retained, OpenMode::ReadWrite)
+                .await?;
             // Nothing recorded survives a reopen, and only the file can tell.
             let reserved_end = match preallocate_size {
                 Some(size) => file.preallocate(&retained, size).await,
@@ -1138,7 +2115,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             && self.storage.exists(&public).await?
             && self
                 .storage
-                .open(&public, OpenMode::Read)
+                .open_data(&public, OpenMode::Read)
                 .await?
                 .length()
                 .await?
@@ -1155,7 +2132,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         } else {
             OpenMode::ReadWrite
         };
-        let file = self.storage.open(&public, mode).await?;
+        let file = self.storage.open_data(&public, mode).await?;
         self.storage.hard_link(&public, &retained).await?;
         // A tail opened with bytes already in it, as `enable_segment_storage`
         // opens one, is reserved too, so its writes are not charged again.
@@ -1232,6 +2209,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .ok_or_else(|| invalid("WAL has no segment directory"))
     }
 
+    // A failed install or migration can leave an orphan in a generation
+    // we reuse. A later cleanup must never unlink the replacement.
+    async fn unlink_obsolete_segment(&mut self, path: &Path) -> io::Result<()> {
+        if self.obsolete.iter().any(|queued| queued == path) {
+            self.remove_segment_name(path).await?;
+            self.obsolete.retain(|queued| queued != path);
+        }
+        Ok(())
+    }
+
     async fn remove_segment_name(&self, path: &Path) -> io::Result<()> {
         match self.storage.remove_file(path).await {
             Ok(()) => Ok(()),
@@ -1288,6 +2275,9 @@ impl SegmentState {
             && valid_segment_age(self.max_age)
             && self.tail.generation < self.next_generation
             && self.checkpoint.generation < self.next_generation
+            && self
+                .reserved_generation
+                .is_none_or(|generation| generation < self.next_generation)
             && self.tail.position.valid()
             && self.checkpoint.position.valid()
             && self.tail.position.next_offset >= self.checkpoint.position.next_offset
@@ -1515,6 +2505,7 @@ impl SegmentState {
         }
         self.tail = self.allocate(position, placed)?;
         self.checkpoint = self.tail;
+        self.reserved_generation = None;
         Ok(())
     }
 
@@ -1602,6 +2593,7 @@ impl SegmentState {
         age: Option<&[u8]>,
         bodies: SegmentBodies,
         shapes: &[u8],
+        reserved_generation: Option<u64>,
     ) -> io::Result<Self> {
         let mut values = [0; SEGMENT_STATE_BYTES / size_of::<u64>()];
         for (value, field) in values
@@ -1652,6 +2644,7 @@ impl SegmentState {
             max_size,
             max_age,
             next_generation,
+            reserved_generation,
             tail: SegmentCursor {
                 generation: tail_generation,
                 position: SegmentPosition {
@@ -1684,6 +2677,16 @@ impl SegmentState {
 /// refuses a bound that would roll every batch into a segment of its own.
 const fn valid_segment_age(max_age: Option<u64>) -> bool {
     !matches!(max_age, Some(0))
+}
+
+fn would_replace_segment(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "segment recovery would replace a nonempty file: {}",
+            path.display()
+        ),
+    )
 }
 
 fn valid_segment_size(max_size: u64) -> bool {
@@ -1724,10 +2727,17 @@ pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
 /// Whether the batch of a message prepare is marked to continue the log
 /// above a gap, see [`linked`].
 pub(super) fn starts_after_gap(prepare: &[u8]) -> bool {
+    prepare_gap_start(prepare).is_some()
+}
+
+pub(super) fn prepare_gap_start(prepare: &[u8]) -> Option<u64> {
+    prepare_linked_start(prepare).and_then(LinkedStart::gap_start)
+}
+
+fn prepare_linked_start(prepare: &[u8]) -> Option<LinkedStart> {
     prepare
         .get(size_of::<PrepareHeader>()..)
         .and_then(linked::linked_start)
-        .is_some_and(LinkedStart::is_after_gap)
 }
 
 /// Whether a message prepare carries a placed batch.
@@ -1759,6 +2769,24 @@ mod tests {
     const MAX_SIZE: u64 = 1024 * 1024;
     const BODY_BYTES: u64 = 64 * 1024;
     const SEGMENT: (u64, u64) = (1, 0);
+
+    #[compio::test]
+    async fn given_a_queued_orphan_when_reusing_its_generation_should_relink_the_public_file() {
+        let (directory, mut journal) = journal().await;
+        let retained = segment_path(&journal.directory, SEGMENT.0, SEGMENT.1);
+        let public = directory.path().join(format!("{:020}.log", SEGMENT.1));
+        std::fs::write(&retained, b"abandoned migration").unwrap();
+        journal.obsolete.push_back(retained.clone());
+        journal
+            .open_segment_file(SEGMENT.0, SEGMENT.1, 0, None)
+            .await
+            .unwrap();
+        journal.cleanup_obsolete().await;
+        assert!(journal.obsolete.is_empty());
+        assert_eq!(std::fs::metadata(&public).unwrap().len(), 0);
+        std::fs::write(&public, b"recovered").unwrap();
+        assert_eq!(std::fs::read(&retained).unwrap(), b"recovered");
+    }
 
     #[compio::test]
     async fn given_a_segment_when_opening_and_reopening_should_record_what_its_reservation_covers()
@@ -1837,7 +2865,7 @@ mod tests {
             &directory.path().join("prepares-7"),
             42,
             7,
-            DiskStorage,
+            DiskStorage::default(),
             WalOpenOptions {
                 capacity: PARTITION_WAL_BYTES_MAX,
                 preallocate_segments: true,

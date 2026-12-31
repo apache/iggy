@@ -283,6 +283,7 @@ mod tests {
     use iggy_binary_protocol::WireDecode;
     use iggy_binary_protocol::WireEncode;
     use iggy_common::delete_consumer_offset::DeleteConsumerOffset;
+    use iggy_common::wire_conversions::user_headers_to_wire;
     use iggy_common::{
         IggyMessagesBatch, IggyTimestamp, Partitioning, PartitioningKind, PolledMessages,
         PollingKind, PollingStrategy, Validatable,
@@ -692,6 +693,52 @@ mod tests {
         let mut fragments = PollFragments::new();
         fragments.push(Fragment::whole(buffer.into()));
         fragments
+    }
+
+    #[test]
+    fn streamed_poll_json_matches_serde_and_rejects_a_truncated_batch_before_streaming() {
+        const HEADER_COUNT: u16 = 7_000;
+        let headers = (0..HEADER_COUNT)
+            .map(|key| (key.into(), 1u8.into()))
+            .collect();
+        let mut messages = IggyMessages::with_capacity(4);
+        for (payload, user_headers) in [
+            (Bytes::from_static(b"first"), None),
+            (
+                Bytes::from(vec![0xff; 1_000_001]),
+                Some(user_headers_to_wire(&headers).into_bytes()),
+            ),
+            (Bytes::new(), Some(Bytes::from(vec![0xff; 99_999]))),
+            (
+                Bytes::from_static(b"last"),
+                Some(Bytes::from_static(b"raw-header-bytes")),
+            ),
+        ] {
+            messages.push(IggyMessage {
+                header: IggyMessageHeader::default(),
+                payload,
+                user_headers,
+            });
+        }
+        let namespace = server_common::sharding::IggyNamespace::new(0, 0, 3);
+        let stored = SendMessagesOwned::from_messages(namespace, &messages).unwrap();
+        let body = build_polled_messages_body(
+            3,
+            3,
+            iggy_common::PartitionContext::default(),
+            fragment_from_stored_batch(&stored.header, &stored.blob),
+            None,
+        )
+        .unwrap();
+        assert!(PolledMessages::json_chunks_from_bytes(body.slice(..body.len() - 1)).is_err());
+        let reply = PolledMessages::from_bytes(body.clone(), &PollingStrategy::first()).unwrap();
+        let mut actual = Vec::new();
+        for chunk in PolledMessages::json_chunks_from_bytes(body).unwrap() {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() < 128 * 1024, "chunk length {}", chunk.len());
+            actual.extend(chunk);
+        }
+        assert_eq!(actual, serde_json::to_vec(&reply).unwrap());
     }
 
     /// Round-trip the poll route's encode/decode seam: the store's own batch

@@ -21,5 +21,13 @@ package org.apache.iggy.system;
 
 import java.util.Optional;
 
+/**
+ * A connected client.
+ *
+ * @param userId the signed-in user, 0 for the root user, or empty for a client that has not signed in
+ * @param transport over TCP {@code Tcp}, {@code Quic}, {@code WebSocket}, {@code Ipc} or {@code Unknown}, and over
+ *     HTTP the text of the server: {@code TCP}, {@code QUIC}, {@code HTTP}, {@code WebSocket}, {@code IPC} or
+ *     {@code Unknown}
+ */
 public record ClientInfo(
         Long clientId, Optional<Long> userId, String address, String transport, Long consumerGroupsCount) {}

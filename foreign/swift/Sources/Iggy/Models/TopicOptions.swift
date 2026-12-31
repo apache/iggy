@@ -95,8 +95,7 @@ public enum GeoMode: String, Sendable, Hashable, CaseIterable {
     case geo
     /// A batch is replicated first, and its sealed segment is uploaded later.
     case geoTiered = "geo_tiered"
-    /// A batch is replicated first, and its sealed segment is tiered into the
-    /// cluster's own object store later. The other datacenters pull the
+    /// A batch is replicated first, and the other datacenters pull the
     /// committed messages over a link between the clusters.
     case geoLink = "geo_link"
 }
@@ -165,17 +164,16 @@ public struct TopicCreateOptions: Sendable, Hashable {
     /// one is not ready, the server refuses ``TopicType/geo`` with
     /// ``IggyErrorCode/featureUnavailable``. A geo topic refuses an encrypted
     /// stream, keeps its name and options, and can add partitions but never
-    /// delete one. Its ``GeoMode`` fixes `tieredStorage`.
+    /// delete one. With ``GeoMode/geoLink`` only `tieredStorage` needs a store.
     public var topicType: TopicType?
     /// Nil gives a geo topic ``GeoMode/geo``. A topic update switches a geo
     /// topic between ``GeoMode/geo`` and ``GeoMode/geoTiered``. The server
     /// refuses any mode on a normal topic with
     /// ``IggyErrorCode/invalidOptionValue``.
     ///
-    /// ``GeoMode/geoLink`` needs a cluster that sets `[geo] origin`. It fixes
-    /// `tieredStorage` to `true`, and ``GeoMode/geo`` and
-    /// ``GeoMode/geoTiered`` fix it to `false`: the server refuses the other
-    /// value with ``IggyErrorCode/invalidOptionValue``. Every mode also fixes
+    /// ``GeoMode/geoLink`` needs a cluster that sets `[geo] origin`. It
+    /// alone takes `tieredStorage`: the server refuses `true` in the other
+    /// modes with ``IggyErrorCode/invalidOptionValue``. Every mode also fixes
     /// `durability` and `consumerOffsetDurability` to
     /// ``Durability/persisted``, and the server ignores the ones a create
     /// sends.

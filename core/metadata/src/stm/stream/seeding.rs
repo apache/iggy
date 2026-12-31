@@ -37,7 +37,7 @@ use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
 use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
-use iggy_common::IggyTimestamp;
+use iggy_common::{IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR};
 
 use server_common::sharding::IggyNamespace;
 
@@ -127,6 +127,7 @@ impl Streams {
                         },
                         derived_options: WireOptions::empty(),
                         partitions,
+                        initial_segments_count: MATERIALIZED_SEGMENTS_FLOOR,
                     },
                     IggyTimestamp::from(1),
                     ApplyContext::default(),
@@ -294,16 +295,13 @@ impl Streams {
         };
         let mut op = first_op;
         for slot in (0..CLUSTER_NODE_SLOTS).filter(|slot| static_roster & (1 << slot) != 0) {
-            self.inner
-                .try_apply(StreamsCommand::ReportClusterTransition(
-                    ReportClusterTransitionRequest::BindStaticDisk {
-                        slot,
-                        incarnation: 0x10 + u128::from(slot),
-                    },
-                    IggyTimestamp::from(1),
-                    server(op),
-                ))
-                .expect("sim disk seed applies on the metadata writer");
+            self.seed_cluster_report(
+                ReportClusterTransitionRequest::BindStaticDisk {
+                    slot,
+                    incarnation: 0x10 + u128::from(slot),
+                },
+                op,
+            );
             op += 1;
         }
         let movement = ManageClusterResolvedRequest {
@@ -332,5 +330,25 @@ impl Streams {
             self.requires_epoch_routes(namespace),
             "metadata refused the seeded move"
         );
+    }
+
+    /// Apply `report` as the committed `ReportClusterTransition` at metadata
+    /// op `metadata_op`. Metadata can refuse the report, so the caller reads
+    /// the state that it expects.
+    ///
+    /// # Panics
+    /// As [`Self::seed_namespace`].
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn seed_cluster_report(&self, report: ReportClusterTransitionRequest, metadata_op: u64) {
+        self.inner
+            .try_apply(StreamsCommand::ReportClusterTransition(
+                report,
+                IggyTimestamp::from(1),
+                ApplyContext {
+                    metadata_op,
+                    ..ApplyContext::default()
+                },
+            ))
+            .expect("sim cluster report applies on the metadata writer");
     }
 }

@@ -116,13 +116,8 @@ async fn given_a_geo_link_topic_when_created_should_report_a_tiered_persisted_to
             Durability::Persisted,
             "{transport}"
         );
-        // `TopicCreateOptions` sends `replicated` and no `tiered_storage`,
-        // so the mode stored all three.
-        for key in [
-            OptionKey::TieredStorage,
-            OptionKey::Durability,
-            OptionKey::ConsumerOffsetDurability,
-        ] {
+        // `TopicCreateOptions` sends `replicated`, so the mode stored both.
+        for key in [OptionKey::Durability, OptionKey::ConsumerOffsetDurability] {
             let stored = details
                 .options
                 .get(&HeaderKey::from(key))
@@ -136,31 +131,19 @@ async fn given_a_geo_link_topic_when_created_should_report_a_tiered_persisted_to
             &stream,
             "untiered",
             &TopicCreateOptions {
-                tiered_storage: Some(false),
+                tiered_storage: None,
                 ..geo_link_options()
             },
         )
         .await
-        .expect_err("a geo_link topic without tiered storage was created");
-    assert!(
-        matches!(untiered, IggyError::InvalidOptionValue(_)),
-        "{untiered}"
-    );
-    tcp.create_topic(
-        &stream,
-        "tiered-by-name",
-        &TopicCreateOptions {
-            tiered_storage: Some(true),
-            ..geo_link_options()
-        },
-    )
-    .await
-    .expect("a geo_link topic that names the tiered storage it has anyway");
+        .expect("a geo_link topic that does not tier");
+    assert!(!untiered.resolved_options().tiered_storage);
     tcp.create_topic(
         &stream,
         "geo-tiered",
         &TopicCreateOptions {
             geo_mode: Some(GeoMode::GeoTiered),
+            tiered_storage: None,
             ..geo_link_options()
         },
     )
@@ -406,6 +389,7 @@ fn geo_link_options() -> TopicCreateOptions {
         partitions_count: Some(1),
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoLink),
+        tiered_storage: Some(true),
         ..TopicCreateOptions::default()
     }
 }

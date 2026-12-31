@@ -35,10 +35,6 @@ private func signedInClient(
     return client
 }
 
-private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [FakeVSRServer.Request] {
-    await server.requests.filter { $0.code == code.rawValue }
-}
-
 /// The partition a poll names: `[kind:1][consumer:6][stream:6][topic:6][flag:1][partition:4]`
 /// with numeric ids.
 private func polledPartition(_ request: FakeVSRServer.Request) -> UInt32 {
@@ -767,6 +763,48 @@ struct DeferredRequestTests {
         await client.shutdown()
     }
 
+    @Test(arguments: [false, true])
+    func aLateCommittingFetchOnlyBlocksPartitionsThatCouldHaveAdvanced(stored: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let release = AsyncSemaphore(permits: 0)
+        defer {
+            release.release(1)
+            Task { await server.stop() }
+        }
+        await server.respond { request in
+            guard request.code == CommandCode.fetchMessages.rawValue else {
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+            _ = try? await release.acquire(1, deadline: .now + .seconds(10))
+            return .ok(
+                FakeVSRServer.fetchedBody([
+                    .init(partitionID: 1, status: IggyErrorCode.notPrimary.rawValue),
+                    .init(partitionID: 2, offsets: stored ? [0] : []),
+                    .init(partitionID: 3, status: IggyErrorCode.historyUnavailable.rawValue),
+                ]))
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let fetching = Task {
+            try await client.fetchMessages(
+                streamID: 1, topicID: 2, targets: [(1, .next), (2, .next), (3, .next)], count: 10, autoCommit: true, options: Self.parkingOptions)
+        }
+        try #require(await eventually { release.hasWaiters })
+        _ = try await client.login(username: "iggy", password: "iggy")
+        release.release(1)
+        let failure = try await reportedError { _ = try await fetching.value }
+        #expect(failure.code == (stored ? .fetchProgressUncertain : .unauthenticated))
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 1, offset: 1)
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 3, offset: 1)
+        if stored {
+            await expectCode(.partitionLaneBlocked) {
+                try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 1)
+            }
+        } else {
+            try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 1)
+        }
+    }
+
     /// A logout makes the server drop the reads that it holds on the
     /// connection. It answers only a committing one, as not accepted, so the
     /// client ends the others. Each ends as any call made before the logout.
@@ -1163,8 +1201,8 @@ struct DeferredRequestTests {
     /// disconnect until another request on it has its reply. The disconnect
     /// cancels the read on the server at once, so the read cannot store an
     /// offset after the disconnect returns.
-    @Test(arguments: [false, true])
-    func aDisconnectCancelsTheReadsThatTheServerHoldsBeforeTheirConnectionEnds(clustered: Bool) async throws {
+    @Test(arguments: [(false, false), (true, false), (true, true)])
+    func aDisconnectCancelsTheReadsThatTheServerHoldsBeforeTheirConnectionEnds(clustered: Bool, retired: Bool) async throws {
         let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
         defer { Task { await cluster.stop() } }
         let primary = cluster.primaries.first ?? cluster.coordinator
@@ -1191,6 +1229,10 @@ struct DeferredRequestTests {
         let reading = Task { _ = try await client.getConsumerOffset(streamID: 1, topicID: 2, partitionID: 2) }
         #expect(await eventually { await requests(primary, .getConsumerOffset).count == 1 })
 
+        if retired {
+            let roster = FakeVSRServer.rosterBody([cluster.coordinator.address])
+            client.core.pollRouter.learnRoster(try Responses.clusterMetadata(roster[...]))
+        }
         let disconnecting = Task { await client.disconnect() }
 
         let poll = try #require(await requests(primary, .pollMessagesDeferred).first)
@@ -1282,9 +1324,11 @@ struct DeferredRequestTests {
         let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
         defer { Task { await cluster.stop() } }
         let primary = cluster.primaries.first ?? cluster.coordinator
+        let refusedStore = Locked(false)
         await cluster.respond(on: primary) { request in
             switch request.code.flatMap(CommandCode.init(rawValue:)) {
             case .pollMessagesDeferred: .stall
+            case .storeConsumerOffset where !clustered && refusedStore.exchange(true): .stall
             case .storeConsumerOffset: .status(IggyErrorCode.transientNotAccepted.rawValue)
             default: FakeVSRServer.defaultReply(request, address: primary.address)
             }
@@ -1296,15 +1340,15 @@ struct DeferredRequestTests {
         }
         let reading = Task { try await poll(false) }
         let committing = Task { try await poll(true) }
-        let storing = Task { try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 4) }
         #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 2 })
-        #expect(await eventually { await !requests(primary, .storeConsumerOffset).isEmpty })
+        let storing = Task { try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 4) }
+        #expect(await eventually { await requests(primary, .storeConsumerOffset).count >= 2 })
 
         await client.shutdown()
 
         await expectPromptEnd(of: reading, .clientShutdown)
         await expectPromptEnd(of: committing, .fetchProgressUncertain)
-        await expectPromptEnd(of: storing, .clientShutdown)
+        await expectPromptEnd(of: storing, clustered ? .clientShutdown : .transientNotCommitted)
         #expect(await eventually { await primary.openConnectionCount == 0 })
     }
 

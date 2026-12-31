@@ -333,6 +333,7 @@ async fn given_decrypt_failure_when_building_poll_reply_should_return_rejected_e
             reply
                 .try_send(PartitionReadReply::Poll {
                     context: PartitionContext::default(),
+                    empty_permit: None,
                     fragments: PollFragments::from_iter([Fragment::whole(record)]),
                     current_offset: 1,
                     encryptor: Some(Arc::clone(&encryptor)),

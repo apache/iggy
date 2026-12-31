@@ -90,20 +90,67 @@ where
             .held_through(self.consensus.commit_min())
     }
 
+    /// Whether this replica holds every op that it knows is committed.
+    #[must_use]
+    pub fn holds_known_commits(&self) -> bool {
+        let commit_max = self.consensus.commit_max();
+        self.log
+            .journal()
+            .inner
+            .held_through_until(self.consensus.commit_min(), commit_max)
+            >= commit_max
+    }
+
+    /// Learners confirm only the applied history they can recover after a crash.
+    #[must_use]
+    pub fn durable_applied_op(&self) -> Option<u64> {
+        if self.requires_state_transfer()
+            || !self.can_report_progress()
+            || !self.wal_keeps_log_view()
+        {
+            return None;
+        }
+        let applied = self.consensus.commit_min();
+        let Some(wal) = &self.persistence else {
+            return Some(applied);
+        };
+        let durable = applied.min(wal.durable_op());
+        ((applied == 0 || durable > 0) && wal.is_durable_through(durable)).then_some(durable)
+    }
+
+    fn can_report_progress(&self) -> bool {
+        self.consensus.is_normal()
+            && !self.consensus.is_transferring()
+            && !self.consensus.has_untrusted_log()
+            && !self.view_fenced()
+            && !self.read_history_is_changing()
+    }
+
     /// The held prefix finds replication gaps. The received prefix inside it
-    /// follows the same per-operation durability contract as prepare acks.
+    /// follows the same per-operation durability contract as prepare acks,
+    /// also below the commit point: a backup applies a committed op its WAL
+    /// has not synced, and a primary that counted it would keep a copy that
+    /// cannot persist in sync.
     #[must_use]
     pub fn replication_progress(&self) -> Option<consensus::BackupPrefix> {
-        if !self.consensus.is_normal()
-            || self.consensus.is_transferring()
-            || self.consensus.has_untrusted_log()
-            || self.view_fenced()
-            || self.read_history_is_changing()
-        {
+        if self.consensus.needs_superblock_persist() || !self.can_report_progress() {
             return None;
         }
         let held_through = self.held_through();
         let mut held = self.consensus.commit_min();
+        // Busy also stops retransmits. Only pause a full backup when the
+        // committed prefix it already holds can drain without another ack.
+        let committed = held_through
+            .min(self.consensus.commit_max())
+            .min(self.consensus.sequencer().current_sequence());
+        if self
+            .persistence
+            .as_ref()
+            .is_some_and(|wal| (held..committed).contains(&wal.head()))
+            && !self.repair_fetch_ready()
+        {
+            return None;
+        }
         let mut received = None;
         while held < held_through {
             let next = held + 1;
@@ -118,9 +165,12 @@ where
             }
             held = next;
         }
+        let received = received.unwrap_or(held);
         Some(consensus::BackupPrefix {
             held_op: held,
-            received_op: received.unwrap_or(held),
+            received_op: self
+                .synced_required_through()
+                .map_or(received, |synced| received.min(synced)),
         })
     }
 
@@ -185,6 +235,14 @@ where
         self.view_fence
             .as_ref()
             .is_some_and(|fence| fence.through > self.consensus.commit_min())
+    }
+
+    /// Whether `op` lies in the fenced window, which nothing commits or
+    /// acknowledges until the view's log proves it.
+    pub(super) fn view_fence_covers(&self, op: u64) -> bool {
+        self.view_fence
+            .as_ref()
+            .is_some_and(|fence| op > self.fence_floor() && op <= fence.through)
     }
 
     /// Whether the fence is still waiting for its anchor.
@@ -327,7 +385,7 @@ where
         Some(verdict)
     }
 
-    async fn drop_unproven_from(&mut self, op: u64) {
+    pub(super) async fn drop_unproven_from(&mut self, op: u64) {
         // The evicted ring holds only the applied prefix, so a broken entry above
         // `commit_min` is always resident.
         debug_assert!(self.log.journal().inner.holds_op(op));
@@ -521,7 +579,7 @@ where
                 self.recovered_durable_offset
                     .map_or(0, |offset| offset.saturating_add(1)),
             )
-            .max(self.installed_frontier.unwrap_or(0));
+            .max(self.installed_frontier.map_or(0, u64::from));
         let restored_position = active_size
             .checked_add(retained_info.size.as_bytes_u64())
             .ok_or(IggyError::CannotAppendMessage)?;

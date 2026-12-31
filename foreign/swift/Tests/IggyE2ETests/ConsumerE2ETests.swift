@@ -103,4 +103,21 @@ struct ConsumerE2ETests {
                 })
         }
     }
+
+    /// The server of the suite has no geo peer, so this covers only the
+    /// refusal of a topic that is not a geo topic.
+    @Test func aGeoConsumerRefusesAnOrdinaryTopic() async throws {
+        try await E2EEnvironment.withSession { session in
+            let scratch = try await session.scratchTopic(partitions: 1)
+            let consumer = try session.client.geoConsumerGroup(
+                name: E2EEnvironment.uniqueName("swift-e2e-geo"), streamID: scratch.stream, topicID: scratch.topic)
+            var refusal: IggyError?
+            do {
+                try await consumer.initialize()
+            } catch let error as IggyError {
+                refusal = error
+            }
+            #expect(refusal?.code == .invalidConfiguration)
+        }
+    }
 }

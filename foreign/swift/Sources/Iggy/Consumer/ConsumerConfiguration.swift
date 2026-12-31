@@ -43,8 +43,9 @@ public struct ConsumerConfiguration: Sendable {
     /// rebalance. Off, a message at or below the last one handed over from
     /// the same partition history is skipped, unless a seek moved back.
     public var allowReplay: Bool
-    /// How long ``IggyConsumer/shutdown()`` waits for the reader to store
-    /// its offsets and leave the group before it cancels the close. The
+    /// How long ``IggyConsumer/shutdown()`` waits for running handlers and
+    /// then for the reader to store offsets and leave the group. When this
+    /// shared deadline expires, shutdown cancels the reader close. The
     /// close then still sends once each offset write and lookup that it did
     /// not send yet, and the leave. So after this timeout, the shutdown can
     /// wait up to 30 seconds for each offset write and lookup in flight or
@@ -87,7 +88,7 @@ public struct ConsumerConfiguration: Sendable {
             autoJoinConsumerGroup: autoJoinConsumerGroup, createConsumerGroupIfNotExists: createConsumerGroupIfNotExists)
     }
 
-    private static func validatePositive(_ duration: Duration, named name: String) throws {
+    static func validatePositive(_ duration: Duration, named name: String) throws {
         guard duration > .zero else {
             throw IggyError(.invalidConfiguration, context: "\(name) must be positive, got \(duration)")
         }

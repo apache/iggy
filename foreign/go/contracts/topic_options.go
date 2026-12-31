@@ -305,9 +305,10 @@ const (
 
 // TopicTypeOption fixes the type at create. A geo topic needs an object store
 // on every node of the cluster: while one is not ready, the server refuses
-// TopicTypeGeo with FeatureUnavailable. A geo topic refuses an encrypted
+// TopicTypeGeo with FeatureUnavailable. In the GeoModeGeoLink mode only
+// TieredStorage needs one, see GeoModeOption. A geo topic refuses an encrypted
 // stream, keeps its name and options, and can add partitions but never delete
-// one. Its mode fixes tiered storage, see GeoModeOption.
+// one.
 func TopicTypeOption(value TopicType) HeaderEntry {
 	return stringOption(TopicOptionTopicType, string(value))
 }
@@ -321,9 +322,9 @@ const (
 	// GeoModeGeoTiered replicates a batch first and uploads sealed segments
 	// later.
 	GeoModeGeoTiered GeoMode = "geo_tiered"
-	// GeoModeGeoLink replicates a batch first and tiers sealed segments into
-	// the cluster's own object store later. The other datacenters pull the
-	// committed messages over a link between the clusters.
+	// GeoModeGeoLink replicates a batch first. The other datacenters pull the
+	// committed messages over a link between the clusters. With TieredStorage
+	// it tiers sealed segments into the cluster's own object store later.
 	GeoModeGeoLink GeoMode = "geo_link"
 )
 
@@ -332,9 +333,8 @@ const (
 // sets a geo origin. A normal topic takes no mode, so the server refuses one
 // there with InvalidOptionValue.
 //
-// The mode fixes tiered storage: true for GeoModeGeoLink, false for the other
-// modes. The server refuses a TieredStorage that says otherwise with
-// InvalidOptionValue. Every mode fixes Durability and ConsumerOffsetDurability
+// Only GeoModeGeoLink takes TieredStorage, which is off by default. The server
+// refuses it in the other modes with InvalidOptionValue. Every mode fixes Durability and ConsumerOffsetDurability
 // to DurabilityPersisted, and the server ignores what the create names for
 // them.
 func GeoModeOption(value GeoMode) HeaderEntry {

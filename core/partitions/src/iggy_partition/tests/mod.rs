@@ -34,18 +34,17 @@ use crate::poll_plan::DiskReadPlan;
 use crate::poll_plan::DiskSegment;
 use crate::poll_plan::PartitionDirResolution;
 use crate::poll_plan::PollContext;
-
 use crate::poll_plan::PollReadResult;
 use crate::poll_plan::PollTier;
 use crate::poll_plan::{DiskFault, DiskReadOutcome, SealedSegmentHandle, SegmentSource};
 use crate::producer_state::ProducerAdmission;
 use crate::producer_state::StampedBatch;
-
 use crate::state_transfer::PartitionTransferUnavailable;
 use crate::types::COMMIT_WALK_OPS_MAX;
 use crate::types::RepairConclusion;
 use crate::view_fence::ViewWindowVerdict;
 use crate::{IggyIndexWriter, MessagesWriter};
+use crate::{IggyPartition, PartitionsConfig};
 use bytes::{Bytes, BytesMut};
 use compio::io::AsyncWriteAtExt;
 use consensus::AutoCommitRequestContext;
@@ -61,7 +60,6 @@ use iggy_binary_protocol::AckLevel;
 use iggy_binary_protocol::PrepareOkHeader;
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
-
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
@@ -72,7 +70,6 @@ use iggy_binary_protocol::{
 use iggy_common::Aes256GcmEncryptor;
 use iggy_common::ConsumerGroupId;
 use iggy_common::Durability::{Persisted, Replicated};
-
 use journal::DurableAppend;
 use journal::Journal as _;
 use journal::durable_storage::{DiskStorage, DurableStorage, OpenMode, RegularFiles, StorageEntry};
@@ -82,7 +79,6 @@ use server_common::MESSAGE_ALIGN;
 use server_common::SegmentStorage;
 use server_common::iobuf::Owned;
 use server_common::send_messages::BatchHeader;
-
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
     decode_batch_slice,
@@ -90,14 +86,11 @@ use server_common::send_messages::{
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
-
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
-
-use crate::{IggyPartition, PartitionsConfig};
 
 const TEST_CLUSTER: u128 = 1;
 
@@ -106,7 +99,7 @@ const MESSAGE_LESS_GROUP_ID: u64 = 7;
 const MESSAGE_LESS_EXTERNAL_GROUP_ID: u32 = 5;
 const MESSAGE_LESS_EXTERNAL_OFFSET: u64 = 9;
 
-pub(super) fn checksummed_segment_prepare(
+pub fn checksummed_segment_prepare(
     op: u64,
     parent: u128,
     offset: u64,
@@ -257,6 +250,7 @@ pub fn repair_config() -> PartitionsConfig {
     PartitionsConfig {
         messages_required_to_save: 1,
         size_of_messages_required_to_save: IggyByteSize::from(1024 * 1024),
+        disk_io: server_common::disk_io::DiskIo::Buffered,
         validate_checksum: true,
         segment_size: IggyByteSize::from(1024 * 1024),
         preallocate_segments: false,
@@ -514,7 +508,7 @@ fn partition_control_request<B: MessageBus>(
 /// Constructs a result awaiting owner acceptance, without reading messages or
 /// updating progress. `Some` adds a placeholder fragment so completion takes
 /// the nonempty path; these bytes are never decoded. `None` models an empty read.
-fn poll_read_result<B: MessageBus>(
+pub fn poll_read_result<B: MessageBus>(
     partition: &IggyPartition<B>,
     consumer: PollingConsumer,
     auto_commit: bool,
@@ -540,11 +534,14 @@ fn poll_read_result<B: MessageBus>(
             peer_segments: None,
         },
         fragments,
+        empty_permit: None,
         commit_offset: partition.offsets().commit_offset,
         last_matching_offset,
         message_count: u32::from(last_matching_offset.is_some()),
         truncated: false,
         read_error: None,
+        first_batch_over_limit: false,
+        missing_remote_segment: None,
     }
 }
 
@@ -694,7 +691,7 @@ async fn settle_partition_io<B: MessageBus, SB: SuperblockStore>(
 ) {
     const STEPS_MAX: usize = 64;
     for _ in 0..STEPS_MAX {
-        match partition.resume_io(config).await {
+        match Box::pin(partition.resume_io(config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, config, plan).await;
             }
@@ -720,7 +717,7 @@ async fn execute_partition_io_plan<B: MessageBus, SB: SuperblockStore>(
     plan: crate::PartitionIoPlan,
 ) {
     let captured = partition.capture_io(plan, config).unwrap().unwrap();
-    let result = captured.job.execute().await;
+    let result = Box::pin(captured.job.execute()).await;
     partition.accept_io(captured.identity, result).unwrap();
     if let Some(gate) = captured.gate {
         gate.release();
@@ -759,6 +756,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
+        origin: crate::PrimaryTransferOrigin::Coordinator,
     }
 }
 
@@ -1066,7 +1064,7 @@ async fn replica_with_prepare_history_in(
     // Boot loads the offset directories that partition creation made.
     set_offset_dirs_under(&mut partition, std::path::Path::new(&partition_dir));
     crate::partition_storage::recover_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut partition,
         &config,
         namespace,
@@ -1315,8 +1313,8 @@ pub(super) fn recording_partition_at(
 
 /// The offer `partition` serves once the store answered its check and the I/O
 /// turn pinned its plan.
-async fn serve_offer(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn serve_offer<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
 ) -> Rc<crate::state_transfer::PartitionStateTransferOffer> {
     let config = repair_config();
     let first = after_store_check(partition, &config).await;
@@ -1325,12 +1323,12 @@ async fn serve_offer(
         "{first:?}"
     );
     settle_partition_io(partition, &config).await;
-    partition.state_transfer_offer(&config).await.unwrap()
+    after_store_check(partition, &config).await.unwrap()
 }
 
 /// The first offer round of `partition` that does not wait for the store.
-async fn after_store_check(
-    partition: &mut IggyPartition<IggyMessageBus>,
+async fn after_store_check<SB: SuperblockStore>(
+    partition: &mut IggyPartition<IggyMessageBus, SB>,
     config: &PartitionsConfig,
 ) -> Result<Rc<crate::state_transfer::PartitionStateTransferOffer>, PartitionTransferUnavailable> {
     const ROUNDS_MAX: usize = 100;
@@ -1416,8 +1414,8 @@ fn log_inode(directory: &Path, start_offset: u64) -> u64 {
 
 /// Runs a reuse scan the way a session does: in a detached task, and then
 /// accepted on the pump. Returns what the pump accepted.
-async fn reuse_scan(
-    receiver: &mut IggyPartition<IggyMessageBus>,
+async fn reuse_scan<B: MessageBus>(
+    receiver: &mut IggyPartition<B>,
     manifest: &[consensus::StateArtifact],
 ) -> Vec<(u32, crate::state_transfer::StagedSegmentMeta)> {
     let scan = receiver.begin_reuse_scan(manifest);
@@ -1657,6 +1655,21 @@ async fn partition_with_committed_send(
     PartitionsConfig,
     u128,
 ) {
+    partition_with_committed_send_at(root, durability, replica_count, 0).await
+}
+
+/// [`partition_with_committed_send`] whose primary stamped op 1 at `timestamp`.
+async fn partition_with_committed_send_at(
+    root: &std::path::Path,
+    durability: iggy_common::Durability,
+    replica_count: u8,
+    timestamp: u64,
+) -> (
+    IggyPartition<RecordingBus>,
+    SentFrames,
+    PartitionsConfig,
+    u128,
+) {
     let mut config = repair_config();
     config.path_layout.streams_root = root.to_string_lossy().into_owned();
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
@@ -1666,11 +1679,14 @@ async fn partition_with_committed_send(
     set_offset_dirs_under(&mut partition, &directory);
     partition.runtime_options.durability = durability;
     partition.runtime_options.consumer_offset_durability = durability;
+    // The WAL keeps the segment size it opens with, which a reboot checks.
+    let segment_size = partition.effective_segment_size();
+    partition.log.active_segment_mut().max_size = segment_size;
     partition.open_persistence().await.unwrap();
     partition.log.retire_front().unwrap();
     partition.install_empty_segment(&config, 0).await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
-    let prepare = checksummed_segment_prepare(1, 0, 0, b"first");
+    let prepare = stamped_segment_prepare(1, 0, 0, b"first", timestamp);
     let header = *prepare.header();
     persistence
         .append(prepare.clone().into_frozen(), durability.is_persisted())
@@ -1772,6 +1788,26 @@ fn store_offset_request(
         header.group = IggyNamespace::new(1, 1, 0).inner();
         header.size = u32::try_from(total).expect("request size fits u32");
     })
+}
+
+/// The prepare of `op` after `parent` that the primary of `partition` builds
+/// from an offset request, with the owner generation that a replay strips.
+fn offset_prepare<B: MessageBus>(
+    partition: &IggyPartition<B>,
+    request: Message<RoutedRequestHeader>,
+    op: u64,
+    parent: u128,
+) -> Message<PrepareHeader> {
+    let consensus = partition.consensus();
+    consensus.sequencer().set_sequence(op - 1);
+    consensus.set_last_prepare_checksum(parent);
+    let prepare = consensus::seal_prepare_capacity(
+        request.project(consensus),
+        consensus::PARTITION_DEDUP_CLIENTS_MAX,
+    );
+    consensus.sequencer().set_sequence(op);
+    consensus.set_last_prepare_checksum(prepare.header().checksum);
+    prepare
 }
 
 pub(super) async fn install_test_owner<B: MessageBus>(
@@ -1889,8 +1925,8 @@ fn file_len(path: &std::path::Path) -> u64 {
 }
 
 /// Runs the tick's superblock step between install steps, as the shard does.
-async fn finish_install_io<SB: SuperblockStore>(
-    partition: &mut IggyPartition<IggyMessageBus, SB>,
+async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
+    partition: &mut IggyPartition<B, SB>,
 ) -> Result<
     crate::state_transfer::PartitionInstallOutcome,
     crate::state_transfer::PartitionInstallError,
@@ -1899,7 +1935,7 @@ async fn finish_install_io<SB: SuperblockStore>(
     let config = repair_config();
     for _ in 0..STEPS_MAX {
         let _ = partition.persist_superblock_if_needed().await;
-        match partition.resume_io(&config).await {
+        match Box::pin(partition.resume_io(&config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, &config, plan).await;
             }
@@ -1910,9 +1946,9 @@ async fn finish_install_io<SB: SuperblockStore>(
                         .drain_with_timeout(compio::runtime::time::sleep)
                         .await
                         .unwrap();
-                } else {
-                    compio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
+                // The WAL can already be drained while the store check is pending.
+                compio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
             crate::PartitionIoStep::WireActions(_)
@@ -1926,8 +1962,8 @@ async fn finish_install_io<SB: SuperblockStore>(
     panic!("install did not finish in {STEPS_MAX} steps");
 }
 
-/// [`DiskStorage`] whose read-only opens and link-following existence
-/// checks of one path fail with `EIO`.
+/// [`DiskStorage`] whose read-only opens, directory syncs and link-following
+/// existence checks of one path fail with `EIO`.
 struct FailingPathStorage(std::path::PathBuf);
 
 impl FailingPathStorage {
@@ -1948,15 +1984,16 @@ impl DurableStorage for FailingPathStorage {
         if mode == OpenMode::Read {
             self.check(path)?;
         }
-        DiskStorage.open(path, mode).await
+        DiskStorage::default().open(path, mode).await
     }
 
     async fn create_directories(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.create_directories(path).await
+        DiskStorage::default().create_directories(path).await
     }
 
     async fn sync_directory(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.sync_directory(path).await
+        self.check(path)?;
+        DiskStorage::default().sync_directory(path).await
     }
 
     async fn rename(
@@ -1964,11 +2001,11 @@ impl DurableStorage for FailingPathStorage {
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> std::io::Result<()> {
-        DiskStorage.rename(source, target).await
+        DiskStorage::default().rename(source, target).await
     }
 
     async fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.remove_file(path).await
+        DiskStorage::default().remove_file(path).await
     }
 
     async fn hard_link(
@@ -1976,28 +2013,28 @@ impl DurableStorage for FailingPathStorage {
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> std::io::Result<()> {
-        DiskStorage.hard_link(source, target).await
+        DiskStorage::default().hard_link(source, target).await
     }
 
     async fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
-        DiskStorage.exists(path).await
+        DiskStorage::default().exists(path).await
     }
 
     async fn exists_following_links(&self, path: &std::path::Path) -> std::io::Result<bool> {
         self.check(path)?;
-        DiskStorage.exists_following_links(path).await
+        DiskStorage::default().exists_following_links(path).await
     }
 
     async fn entries(&self, path: &std::path::Path) -> std::io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
+        DiskStorage::default().entries(path).await
     }
 
     async fn regular_files(&self, path: &std::path::Path) -> std::io::Result<RegularFiles> {
-        DiskStorage.regular_files(path).await
+        DiskStorage::default().regular_files(path).await
     }
 
     async fn remove_tree(&self, path: &std::path::Path) -> std::io::Result<()> {
-        DiskStorage.remove_tree(path).await
+        DiskStorage::default().remove_tree(path).await
     }
 }
 
@@ -2171,13 +2208,17 @@ mod chain_transfer;
 mod checkpoint_policy;
 mod consensus_tests;
 mod consumer_group_ownership;
+mod direct_window;
 mod disk_poll;
 mod empty_offsets;
 mod eviction;
 mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
+mod geo_position_races;
+mod geo_position_room;
 mod geo_positions;
+mod handover_recovery;
 mod history;
 mod journal_budget;
 mod link_hold;
@@ -2194,6 +2235,7 @@ mod manifest_publish;
 mod materialization;
 mod materialization_io;
 mod materialization_tail;
+mod migration_import;
 mod object_delete;
 mod offset_barriers;
 mod offset_lifecycle;
@@ -2226,6 +2268,7 @@ mod state_transfer_offer;
 mod state_transfer_segments;
 mod superblock;
 mod tiering;
+mod timestamp_floor;
 mod topic_object;
 mod total_retention;
 mod transfer_ownership;

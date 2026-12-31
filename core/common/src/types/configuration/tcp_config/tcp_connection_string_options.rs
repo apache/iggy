@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::types::configuration::auth_config::connection_string_options::parse_client_rack;
 use crate::{
     ConnectionStringOptions, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     TcpClientReconnectionConfig,
@@ -24,6 +25,11 @@ use std::str::FromStr;
 /// The options of a TCP connection string. Each key sets the setting of the
 /// same name in `TcpClientConfig`, a key that is not set keeps its default.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a public struct of a published crate, each bool is one key of the connection \
+              string"
+)]
 pub struct TcpConnectionStringOptions {
     pending_operations: PendingOperationsConfig,
     tls_enabled: bool,
@@ -33,6 +39,8 @@ pub struct TcpConnectionStringOptions {
     reconnection: TcpClientReconnectionConfig,
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
+    ipc_enabled: bool,
+    client_rack: Option<String>,
 }
 
 impl TcpConnectionStringOptions {
@@ -79,6 +87,18 @@ impl TcpConnectionStringOptions {
     pub const fn nodelay(&self) -> bool {
         self.nodelay
     }
+
+    /// Whether the string asks for the shared memory link, with `ipc=true`.
+    #[must_use]
+    pub const fn ipc_enabled(&self) -> bool {
+        self.ipc_enabled
+    }
+
+    /// The rack of the client, key `client_rack`, `None` when not set.
+    #[must_use]
+    pub fn client_rack(&self) -> Option<&str> {
+        self.client_rack.as_deref()
+    }
 }
 
 impl ConnectionStringOptions for TcpConnectionStringOptions {
@@ -124,6 +144,8 @@ impl TcpConnectionStringOptions {
             reconnection,
             heartbeat_interval,
             nodelay,
+            ipc_enabled: false,
+            client_rack: None,
         }
     }
 
@@ -187,12 +209,18 @@ impl TcpConnectionStringOptions {
                 self.reconnection.reestablish_after = IggyDuration::from_str(value)
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
+            "client_rack" => self.client_rack = Some(parse_client_rack(value)?),
             "heartbeat_interval" => {
                 self.heartbeat_interval = NonZeroIggyDuration::from_str(value)
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
             "nodelay" => {
                 self.nodelay = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "ipc" => {
+                self.ipc_enabled = value
                     .parse::<bool>()
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
@@ -216,6 +244,8 @@ impl Default for TcpConnectionStringOptions {
             reconnection: TcpClientReconnectionConfig::default(),
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
+            ipc_enabled: false,
+            client_rack: None,
         }
     }
 }
@@ -471,5 +501,61 @@ mod tests {
                 Err(IggyError::InvalidConnectionString)
             ));
         }
+    }
+
+    #[test]
+    fn should_leave_ipc_off_by_default() {
+        assert!(!TcpConnectionStringOptions::default().ipc_enabled());
+        assert!(!TcpClientConfig::default().ipc_enabled);
+        for options in ["", "nodelay=true"] {
+            let config = client_config(options).unwrap();
+            assert!(!config.ipc_enabled, "{options}");
+        }
+    }
+
+    #[test]
+    fn should_propagate_ipc_to_tcp_client_config() {
+        assert!(client_config("ipc=true").unwrap().ipc_enabled);
+        assert!(!client_config("ipc=true&ipc=false").unwrap().ipc_enabled);
+    }
+
+    #[test]
+    fn should_reject_invalid_ipc_values() {
+        for value in ["1", "TRUE", "", "yes", " true"] {
+            for suffix in ["", "&ipc=true"] {
+                let options = format!("ipc={value}{suffix}");
+                assert!(
+                    matches!(
+                        client_config(&options),
+                        Err(IggyError::InvalidConnectionString)
+                    ),
+                    "{options}"
+                );
+            }
+        }
+        assert!(client_config("ipc_enabled=true").is_err());
+    }
+
+    #[test]
+    fn given_a_client_rack_when_parsing_should_propagate_it_and_refuse_an_empty_one() {
+        assert_eq!(TcpClientConfig::default().client_rack, None);
+        assert_eq!(client_config("").unwrap().client_rack, None);
+        assert_eq!(
+            client_config("client_rack=zone-a")
+                .unwrap()
+                .client_rack
+                .as_deref(),
+            Some("zone-a")
+        );
+        assert!(matches!(
+            client_config("client_rack="),
+            Err(IggyError::InvalidConnectionString)
+        ));
+        // The server refuses a blank node rack, so a blank rack could match no
+        // node.
+        assert!(matches!(
+            client_config("client_rack=   "),
+            Err(IggyError::InvalidConnectionString)
+        ));
     }
 }

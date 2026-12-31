@@ -52,7 +52,7 @@ use message_bus::replica::auth::{
 use message_bus::replica::handshake::{MAX_COMPATIBLE_RELEASES, ReplicaTlsCtx};
 use message_bus::replica::join::{
     DirectoryMember, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAcceptance, JoinAuthority, JoinDecision,
-    JoinHello, JoinRefusal, JoinRequest, encode_endpoint,
+    JoinHello, JoinRefusal, JoinRequest,
 };
 use message_bus::replica::join_handshake::{JoinRequestError, JoinerCtx, join_seed};
 use message_bus::replica::listener::{MessageHandler, bind, run};
@@ -307,7 +307,7 @@ async fn given_full_join_cap_when_one_more_joiner_dials_should_close_it_and_stil
     start_connector(
         &dialer,
         0,
-        vec![(SEED_ID, addr)],
+        vec![(SEED_ID, addr.try_into().unwrap())],
         install_dialed_replicas_locally(dialer.clone(), Rc::new(|_, _| {})),
         Duration::from_secs(30),
     )
@@ -589,7 +589,7 @@ impl JoinAuthority for FakeAuthority {
                 JoinDecision::Accepted(JoinAcceptance {
                     configuration: None,
                     slot: SLOT,
-                    endpoint: request.endpoint,
+                    endpoint: request.endpoint.clone(),
                     directory_revision: 9,
                     members: members(),
                 })
@@ -618,7 +618,9 @@ fn members() -> Vec<DirectoryMember> {
         .map(|slot| DirectoryMember {
             slot,
             storage_incarnation: StorageIncarnation::UNBOUND,
-            endpoint: SocketAddr::from(([127, 0, 0, 1], 18070 + u16::from(slot))),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 18070 + u16::from(slot)))
+                .try_into()
+                .unwrap(),
         })
         .collect()
 }
@@ -643,7 +645,7 @@ async fn join(
     ctx: &JoinerCtx,
     request: &JoinRequest,
 ) -> Result<JoinDecision, JoinRequestError> {
-    join_seed(addr, ctx, request, JOIN_TIMEOUT).await
+    join_seed(&addr.try_into().unwrap(), ctx, request, JOIN_TIMEOUT).await
 }
 
 async fn spawn_seed(auth: Option<ReplicaAuth>, tls: Option<Rc<ReplicaTlsCtx>>) -> Seed {
@@ -724,7 +726,7 @@ fn bind_request_frame(transcript: &Transcript) -> Vec<u8> {
     let request = request(INCARNATION);
     let mut body = request.secret.expose_bytes().to_vec();
     body.push(request.slot);
-    body.extend_from_slice(&encode_endpoint(request.endpoint));
+    server_common::replica_endpoint::encode_endpoint(&mut body, &request.endpoint);
     let mac = cluster_auth().join_frame_mac(transcript, JoinFrameSender::Joiner, &body);
     let mut frame = u32::try_from(body.len())
         .expect("body length")

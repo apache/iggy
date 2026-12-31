@@ -17,6 +17,7 @@
 
 //! Delete passes on a shard that hosts a tiered primary on disk.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use super::segment_uploads::{
@@ -34,6 +35,8 @@ use partitions::{
     ObjectDeleteOutcome, ObjectDeleteWork, ObjectDeleter, RETIRED_OBJECT_GRACE, RootListOutcome,
     SweptObjects,
 };
+
+mod retired_turns;
 
 /// The last offset the fixture's truncation removes. Every segment holds one
 /// message, so the segments at 0 and 1 go and the one at 2 stays.
@@ -129,7 +132,7 @@ pub(super) async fn truncated_owner(
         super::segment_uploads::seal_segments(&owner).await;
         owner.request_upload_segments(namespace());
         until(&owner, |owner| floor(owner) == Some(SEALED_SEGMENTS - 1)).await;
-        owner.request_truncate_partition(namespace(), TRUNCATED_UP_TO);
+        owner.request_truncate_partition(namespace(), staged_revision(&owner), TRUNCATED_UP_TO);
         until(&owner, |owner| {
             let partition = owner.plane.partitions().get_by_ns(&namespace()).unwrap();
             partition.log.segments()[0].start_offset == TRUNCATED_UP_TO + 1
@@ -177,7 +180,12 @@ async fn finished_delete(owner: &IoTestShard) -> FinishedObjectDelete {
 
 /// Run one pass at `now` and settle the job it started.
 async fn settled_pass(owner: &IoTestShard, now: IggyTimestamp) {
-    owner.on_delete_objects(namespace(), staged_revision(owner), now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(
+        namespace(),
+        staged_revision(owner),
+        now,
+        Some(TRUNCATED_UP_TO),
+    );
     let finished = finished_delete(owner).await;
     owner.on_object_delete_finished(finished);
 }
@@ -207,6 +215,8 @@ pub(super) fn sweep() -> ObjectDeleteWork {
 fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
     ObjectDeleteWork::Delete {
         start_offsets: start_offsets.to_vec(),
+        retry_etags: BTreeMap::new(),
+        bound: TRUNCATED_UP_TO,
     }
 }
 
@@ -228,7 +238,7 @@ async fn given_uploaded_segments_a_truncation_removed_when_delete_passes_run_sho
         namespace(),
         staged_revision(&owner),
         inside,
-        TRUNCATED_UP_TO,
+        Some(TRUNCATED_UP_TO),
     );
     assert_started(&owner, &deleter, 1).await;
     assert_eq!(store.len(), UPLOADED_OBJECTS);
@@ -239,7 +249,12 @@ async fn given_uploaded_segments_a_truncation_removed_when_delete_passes_run_sho
     assert_eq!(store.keys(), keys_of(&owner, 2));
 
     // Nothing is queued any more, so a pass starts no job.
-    owner.on_delete_objects(namespace(), staged_revision(&owner), later, TRUNCATED_UP_TO);
+    owner.on_delete_objects(
+        namespace(),
+        staged_revision(&owner),
+        later,
+        Some(TRUNCATED_UP_TO),
+    );
     assert_started(&owner, &deleter, 2).await;
     assert_eq!(store.keys(), keys_of(&owner, 2));
 }
@@ -254,7 +269,7 @@ async fn given_no_deleter_when_a_delete_pass_runs_should_start_no_job() {
         namespace(),
         staged_revision(&owner),
         IggyTimestamp::now(),
-        TRUNCATED_UP_TO,
+        Some(TRUNCATED_UP_TO),
     );
 
     assert_started(&owner, &deleter, 0).await;
@@ -280,10 +295,10 @@ async fn given_a_delete_pass_of_another_incarnation_when_it_runs_should_start_no
         .set_created_revision(stale_revision + 1);
     let now = IggyTimestamp::now();
 
-    owner.on_delete_objects(namespace(), stale_revision, now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(namespace(), stale_revision, now, Some(TRUNCATED_UP_TO));
     assert_started(&owner, &deleter, 0).await;
 
-    owner.on_delete_objects(namespace(), stale_revision + 1, now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(namespace(), stale_revision + 1, now, Some(TRUNCATED_UP_TO));
     until(&owner, |_| deleter.started() == [sweep()]).await;
 }
 
@@ -295,7 +310,12 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
     let (owner, _executor, deleter) = Box::pin(truncated_owner(directory.path())).await;
     deleter.hangs.set(true);
     let now = IggyTimestamp::now();
-    owner.on_delete_objects(namespace(), staged_revision(&owner), now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(
+        namespace(),
+        staged_revision(&owner),
+        now,
+        Some(TRUNCATED_UP_TO),
+    );
     until(&owner, |_| deleter.started() == [sweep()]).await;
     let created_revision = owner
         .plane
@@ -315,7 +335,7 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
         namespace(),
         staged_revision(&owner),
         after(now, 2),
-        TRUNCATED_UP_TO,
+        Some(TRUNCATED_UP_TO),
     );
     // The job is still in flight.
     assert_started(&owner, &deleter, 1).await;
@@ -325,7 +345,7 @@ async fn given_a_result_of_another_incarnation_when_it_arrives_should_not_settle
         namespace(),
         staged_revision(&owner),
         after(now, 2),
-        TRUNCATED_UP_TO,
+        Some(TRUNCATED_UP_TO),
     );
     until(&owner, |_| deleter.started().len() == 2).await;
     assert_eq!(deleter.started()[1], delete_of(&[0, 1]));
@@ -343,7 +363,12 @@ async fn given_a_full_inbox_when_a_job_finishes_should_settle_it_on_the_next_pas
     {}
     let now = IggyTimestamp::now();
 
-    owner.on_delete_objects(namespace(), staged_revision(&owner), now, TRUNCATED_UP_TO);
+    owner.on_delete_objects(
+        namespace(),
+        staged_revision(&owner),
+        now,
+        Some(TRUNCATED_UP_TO),
+    );
     until(&owner, |owner| {
         !owner.undelivered_object_deletes.borrow().is_empty()
     })
@@ -354,7 +379,7 @@ async fn given_a_full_inbox_when_a_job_finishes_should_settle_it_on_the_next_pas
         namespace(),
         staged_revision(&owner),
         after(now, 2),
-        TRUNCATED_UP_TO,
+        Some(TRUNCATED_UP_TO),
     );
     assert!(owner.undelivered_object_deletes.borrow().is_empty());
     until(&owner, |owner| {
@@ -369,7 +394,7 @@ async fn given_a_full_inbox_when_a_job_finishes_should_settle_it_on_the_next_pas
         namespace(),
         staged_revision(&owner),
         after(now, 2),
-        TRUNCATED_UP_TO,
+        Some(TRUNCATED_UP_TO),
     );
     assert!(owner.undelivered_object_deletes.borrow().is_empty());
     compio::time::sleep(TASK_POLL_INTERVAL * 10).await;

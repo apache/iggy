@@ -51,3 +51,14 @@ pub struct CopiedObject {
     /// the store reports none.
     pub crc32c: Option<u32>,
 }
+
+/// One object of this store that a compose joins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeSource {
+    /// The key of the object in this store.
+    pub key: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The CRC32C of its bytes.
+    pub crc32c: u32,
+}

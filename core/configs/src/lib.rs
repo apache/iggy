@@ -39,6 +39,6 @@ pub use configs_impl::{
     print_env_var_names,
 };
 pub use server_config::{
-    cluster, external_auth, geo, geo_link, message_bus, metadata, partition, quic, server,
+    cluster, external_auth, geo, geo_link, ipc, message_bus, metadata, partition, quic, server,
     sharding, tcp, tiered_storage, websocket,
 };

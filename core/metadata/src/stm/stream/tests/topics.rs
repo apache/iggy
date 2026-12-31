@@ -24,28 +24,47 @@ fn truncate_partition_request_round_trips() {
         topic_id: WireIdentifier::numeric(3),
         partition_id: 5,
         up_to_offset: 1234,
+        delete_first_offset: false,
         expected_history: Some(42),
     };
-    let bytes = request.to_bytes();
-    let (decoded, consumed) = TruncatePartitionRequest::decode(&bytes).expect("decode");
-    assert_eq!(consumed, bytes.len());
-    assert_eq!(decoded.stream_id, request.stream_id);
-    assert_eq!(decoded.topic_id, request.topic_id);
-    assert_eq!(decoded.partition_id, request.partition_id);
-    assert_eq!(decoded.up_to_offset, request.up_to_offset);
-    assert_eq!(decoded.expected_history, request.expected_history);
-    let unguarded = TruncatePartitionRequest {
+    let base = TruncatePartitionRequest {
         expected_history: None,
-        ..request
-    };
-    let unguarded_bytes = unguarded.to_bytes();
-    let (decoded, consumed) =
-        TruncatePartitionRequest::decode(&unguarded_bytes).expect("unguarded decode");
-    assert_eq!(consumed, unguarded_bytes.len());
-    assert_eq!(decoded.expected_history, None);
-    assert_eq!(bytes.len(), unguarded_bytes.len() + size_of::<u64>());
-    for truncated_len in unguarded_bytes.len() + 1..bytes.len() {
-        assert!(TruncatePartitionRequest::decode(&bytes[..truncated_len]).is_err());
+        ..request.clone()
+    }
+    .to_bytes();
+    for up_to_offset in [0, 1234] {
+        for (expected_history, delete_first_offset, suffix) in [
+            (None, false, vec![]),
+            (None, true, vec![1]),
+            (Some(42), false, 42_u64.to_le_bytes().to_vec()),
+            (
+                Some(42),
+                true,
+                [42_u64.to_le_bytes().as_slice(), &[1]].concat(),
+            ),
+        ] {
+            let original = TruncatePartitionRequest {
+                up_to_offset,
+                delete_first_offset,
+                expected_history,
+                ..request.clone()
+            };
+            let bytes = original.to_bytes();
+            let (decoded, consumed) = TruncatePartitionRequest::decode(&bytes).expect("decode");
+            assert_eq!(consumed, original.encoded_size());
+            assert_eq!(&bytes[base.len()..], suffix);
+            assert_eq!(decoded.stream_id, original.stream_id);
+            assert_eq!(decoded.topic_id, original.topic_id);
+            assert_eq!(decoded.partition_id, original.partition_id);
+            assert_eq!(decoded.up_to_offset, up_to_offset);
+            assert_eq!(decoded.expected_history, expected_history);
+            assert_eq!(decoded.delete_first_offset, delete_first_offset);
+        }
+    }
+    for len in [1, 2, 3, 4, 5, 6, 7, 9, 10] {
+        let mut malformed = base.to_vec();
+        malformed.resize(base.len() + len, 42);
+        assert!(TruncatePartitionRequest::decode_from(&malformed).is_err());
     }
 }
 
@@ -81,6 +100,7 @@ fn create_topic_stores_merged_options_and_typed_fields() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::from(1));
     assert_eq!(reply.code, 0, "create must succeed");
@@ -155,6 +175,7 @@ fn given_committed_assignments_when_replaying_should_preserve_each_initial_view_
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let create_topic =
         CreateTopicWithAssignmentsRequest::decode_from(&create_topic.to_bytes()).unwrap();
@@ -271,6 +292,7 @@ fn create_topic_replaces_a_client_sent_sentinel_with_the_resolved_default() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert!(explicit.max_topic_size.is_some(), "sentinel was sent");
 
@@ -563,6 +585,7 @@ fn given_topic_with_retention_when_restoring_snapshot_should_rebuild_resolved_vi
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&create, &mut inner, IggyTimestamp::from(1)).code,
@@ -657,6 +680,7 @@ fn given_internal_or_unservable_topic_options_when_creating_should_not_echo_them
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         };
 
         let apply = StateHandler::apply(&create, &mut inner, IggyTimestamp::now());
@@ -781,6 +805,7 @@ fn given_partitions_of_two_creates_when_listing_those_of_one_op_should_keep_what
                 },
                 derived_options: WireOptions::empty(),
                 partitions: vec![assignment(0, 1, [0, 1]), assignment(1, 2, [1, 2])],
+                initial_segments_count: 1,
             },
             timestamp,
             at(TOPIC_OP),
@@ -855,6 +880,7 @@ fn given_three_partitions_when_routing_sends_should_rotate_balanced_and_hash_key
                 },
                 derived_options: WireOptions::empty(),
                 partitions: (0..3).map(assignment).collect(),
+                initial_segments_count: 1,
             },
             timestamp,
             ApplyContext::default(),
@@ -907,6 +933,7 @@ fn given_rename_only_patch_when_applying_should_preserve_options_and_provenance(
             initial_view: 0,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&create, &mut inner, IggyTimestamp::from(1)).code,

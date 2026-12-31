@@ -99,7 +99,14 @@ func certPath(name string) string {
 func connect(t *testing.T, options ...tcp.Option) iggcon.Client {
 	t.Helper()
 
-	connected := newClient(t, options...)
+	return connectWith(t, nil, options...)
+}
+
+// connectWith is connect with the client options clientOptions.
+func connectWith(t *testing.T, clientOptions []client.Option, options ...tcp.Option) iggcon.Client {
+	t.Helper()
+
+	connected := newClientWith(t, clientOptions, options...)
 	_, err := connected.LoginUser(context.Background(), rootUsername, rootPassword)
 	require.NoError(t, err)
 	return connected
@@ -107,6 +114,13 @@ func connect(t *testing.T, options ...tcp.Option) iggcon.Client {
 
 // newClient builds a connected client without signing it in.
 func newClient(t *testing.T, options ...tcp.Option) iggcon.Client {
+	t.Helper()
+
+	return newClientWith(t, nil, options...)
+}
+
+// newClientWith is newClient with the client options clientOptions.
+func newClientWith(t *testing.T, clientOptions []client.Option, options ...tcp.Option) iggcon.Client {
 	t.Helper()
 
 	address := serverAddress(t)
@@ -118,7 +132,7 @@ func newClient(t *testing.T, options ...tcp.Option) iggcon.Client {
 		))
 	}
 
-	built, err := client.NewIggyClient(client.WithTcp(all...))
+	built, err := client.NewIggyClient(append([]client.Option{client.WithTcp(all...)}, clientOptions...)...)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -172,6 +186,7 @@ func waitForGroupAssignment(
 	for {
 		group, err := connected.GetConsumerGroup(context.Background(), streamId, topicId, groupId)
 		require.NoError(t, err)
+		require.NotNil(t, group, "the group no longer exists")
 		if len(group.Members) == 1 && group.Members[0].PartitionsCount == group.PartitionsCount {
 			return
 		}

@@ -15,7 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::peer_log::ORIGIN_ROOT;
+use super::segment_chain::PREFIX;
 use super::*;
+use crate::PeerLogError;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+
+mod learner_handoffs;
+mod shadow_installs;
 
 /// An offer whose frontier sits below this replica's own offset counter is
 /// refused: installing it would rewind the counter, and the next replicated
@@ -46,6 +54,7 @@ async fn given_offer_below_local_counter_when_installed_should_refuse_rewind() {
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 50,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -103,6 +112,7 @@ async fn given_an_empty_chain_installed_at_a_frontier_when_a_stale_offer_arrives
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 1_000,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -325,7 +335,7 @@ async fn given_waiting_backup_of_two_when_it_holds_a_stored_consumer_offset_shou
     backup.set_partition_dir(partition_dir);
     // The order of boot: recover the offsets, open the WAL, then clamp.
     crate::partition_storage::recover_consumer_offsets_with_storage(
-        &DiskStorage,
+        &DiskStorage::default(),
         &mut backup,
         &config,
         namespace,
@@ -360,6 +370,51 @@ async fn given_waiting_backup_of_two_when_it_holds_a_stored_consumer_offset_shou
         std::path::Path::new(&offset_file).exists(),
         "boot removed the offset file of a replica that waits for a transfer"
     );
+}
+
+#[compio::test]
+async fn given_only_offsets_above_the_checkpoint_when_recovering_a_shadow_should_keep_the_fence() {
+    let (primary, _) = recording_partition_at(0, 2);
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
+    let prepare = offset_prepare(&primary, request, 1, 0);
+    let checksum = prepare.header().checksum;
+    let (_directory, mut backup) = Box::pin(waiting_backup_with_wal(vec![prepare])).await;
+
+    backup
+        .recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX)
+        .unwrap();
+
+    assert!(backup.peer_log().is_some());
+    assert!(backup.requires_state_transfer());
+    assert_eq!(
+        backup.consensus().state_transfer_stage(),
+        consensus::StateTransferStage::AwaitingTarget
+    );
+    assert_eq!(
+        backup.persistence.as_ref().unwrap().checksum(1),
+        Some(checksum)
+    );
+}
+
+#[compio::test]
+async fn given_sends_above_the_checkpoint_when_recovering_a_waiting_shadow_should_refuse() {
+    let (_directory, mut backup) = Box::pin(waiting_backup_with_wal(wal_sends(0))).await;
+    let wal = backup.persistence.as_ref().unwrap();
+    assert!(wal.head() > wal.checkpoint_op());
+    assert_eq!(backup.log.journal().inner.resident_messages(), 0);
+    assert!(
+        backup
+            .log
+            .segments()
+            .iter()
+            .all(|segment| segment.size.as_bytes_u64() == 0)
+    );
+
+    assert_eq!(
+        backup.recover_peer_log(ORIGIN_ROOT.to_owned(), PREFIX),
+        Err(PeerLogError::HoldsMessages)
+    );
+    assert!(backup.peer_log().is_none());
 }
 
 /// Nothing in the WAL proves that the group committed a prepare above its
@@ -614,6 +669,9 @@ fn primary_of_two() -> (tempfile::TempDir, IggyPartition<RecordingBus>) {
     let (mut primary, _) = recording_partition_at(0, 2);
     primary.consensus.set_view(GROUP_OF_TWO_VIEW);
     primary.consensus.set_log_view(GROUP_OF_TWO_VIEW);
+    primary
+        .consensus
+        .mark_superblock_durable(GROUP_OF_TWO_VIEW, GROUP_OF_TWO_VIEW);
     primary.set_partition_dir(directory.path().to_string_lossy().into_owned());
     set_offset_dirs_under(&mut primary, directory.path());
     (directory, primary)
@@ -987,8 +1045,10 @@ async fn given_an_unsyncable_messages_writer_when_installing_should_refuse_the_b
     let directory = tempfile::tempdir().unwrap();
     let wal = directory.path().join("wal");
     let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let pipe_path = format!("/proc/self/fd/{}", writer.as_raw_fd());
     let messages_writer =
-        MessagesWriter::new("/dev/null", Rc::new(AtomicU64::new(0)), false, false, None)
+        MessagesWriter::new(&pipe_path, Rc::new(AtomicU64::new(0)), false, false, None)
             .await
             .unwrap();
     let index_path = directory.path().join("segment.index");

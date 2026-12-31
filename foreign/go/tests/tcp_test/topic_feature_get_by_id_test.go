@@ -21,7 +21,6 @@ import (
 	"context"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
-	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/onsi/ginkgo/v2"
 )
 
@@ -46,9 +45,7 @@ var _ = ginkgo.Describe("GET TOPIC BY ID:", func() {
 			client := createAuthorizedConnection()
 			defer closeClient(client)
 
-			_, err := client.GetTopic(context.Background(), randomU32Identifier(), randomU32Identifier())
-
-			itShouldReturnSpecificError(err, ierror.ErrTopicIdNotFound)
+			itShouldNotFindTopic(nonExistingStreamIdentifier(client), randomU32Identifier(), client)
 		})
 
 		ginkgo.Context("and tries to get non-existing topic", func() {
@@ -58,9 +55,7 @@ var _ = ginkgo.Describe("GET TOPIC BY ID:", func() {
 			defer deleteStreamAfterTests(streamId, client)
 			streamIdentifier, _ := iggcon.NewIdentifier(streamId)
 
-			_, err := client.GetTopic(context.Background(), streamIdentifier, randomU32Identifier())
-
-			itShouldReturnSpecificError(err, ierror.ErrTopicIdNotFound)
+			itShouldNotFindTopic(streamIdentifier, randomU32Identifier(), client)
 		})
 	})
 

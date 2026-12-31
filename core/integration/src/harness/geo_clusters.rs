@@ -207,6 +207,8 @@ pub struct GeoClusterPairBuilder {
     access: [PeerAccess; 2],
     /// Where the link of each cluster leads, by side.
     link_targets: [LinkTarget; 2],
+    /// Whether each cluster runs without a store of its own, by side.
+    storeless: [bool; 2],
     /// The user and password that the link of each cluster signs in with,
     /// by side.
     link_credentials: [(String, String); 2],
@@ -240,6 +242,7 @@ impl Default for GeoClusterPairBuilder {
             mirrored: None,
             access: [PeerAccess::Store; 2],
             link_targets: [LinkTarget::Peer; 2],
+            storeless: [false; 2],
             link_credentials: [0, 1].map(|_| {
                 (
                     DEFAULT_ROOT_USERNAME.to_owned(),
@@ -341,6 +344,14 @@ impl GeoClusterPairBuilder {
     pub const fn link_only(self) -> Self {
         self.peer_access(GeoSide::A, PeerAccess::Link)
             .peer_access(GeoSide::B, PeerAccess::Link)
+    }
+
+    /// Run cluster `side` without an object store of its own. It tiers
+    /// nothing and has no geo topic but `geo_link` ones.
+    #[must_use]
+    pub const fn without_store(mut self, side: GeoSide) -> Self {
+        self.storeless[side.index()] = true;
+        self
     }
 
     /// Where the link of cluster `side` leads, [`LinkTarget::Peer`] by
@@ -445,7 +456,12 @@ impl GeoClusterPairBuilder {
             "IGGY_GEO_TOMBSTONE_GRACE".to_owned(),
             self.tombstone_grace.clone(),
         );
-        envs.insert("IGGY_TIERED_STORAGE_BACKEND".to_owned(), "fs".to_owned());
+        let has_store = !self.storeless[side.index()];
+        let own_backend = if has_store { "fs" } else { "none" };
+        envs.insert(
+            "IGGY_TIERED_STORAGE_BACKEND".to_owned(),
+            own_backend.to_owned(),
+        );
         envs.insert(
             "IGGY_GEO_PEERS_0_ORIGIN".to_owned(),
             self.origins[side.peer().index()].clone(),
@@ -463,6 +479,7 @@ impl GeoClusterPairBuilder {
             origin: origin.clone(),
             peer_origin: self.origins[side.peer().index()].clone(),
             geo_mode: self.geo_mode,
+            has_store,
             access,
             bucket,
             peer_mirror: None,
@@ -576,6 +593,7 @@ pub struct GeoCluster {
     origin: String,
     peer_origin: String,
     geo_mode: GeoMode,
+    has_store: bool,
     access: PeerAccess,
     bucket: Bucket,
     peer_mirror: Option<BucketMirror>,
@@ -714,6 +732,7 @@ impl GeoCluster {
             partitions_count: Some(partitions),
             topic_type: Some(TopicType::Geo),
             geo_mode: Some(self.geo_mode),
+            tiered_storage: (self.geo_mode == GeoMode::GeoLink && self.has_store).then_some(true),
             ..TopicCreateOptions::default()
         };
         let deadline = Instant::now() + GEO_READY_TIMEOUT;

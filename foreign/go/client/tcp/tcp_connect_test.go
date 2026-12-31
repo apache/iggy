@@ -390,15 +390,19 @@ func TestExchange_ResumesBeforeReplayingANonReplicatedRequest(t *testing.T) {
 
 	assert.Equal(t, 2, server.connections())
 	recorded := server.recorded()
-	require.Len(t, recorded, 5)
-
+	require.GreaterOrEqual(t, len(recorded), 5)
 	assert.Equal(t, uint32(command.PingCode), recorded[2].code(), "the dropped attempt")
 	assert.Equal(t, uint32(command.BindSessionCode), recorded[3].code(),
 		"the replay resumes before it repeats the request")
-	assert.Equal(t, uint32(command.PingCode), recorded[4].code())
-
-	assert.Equal(t, recorded[2].header, recorded[4].header)
-	assert.Equal(t, recorded[2].clientID(), recorded[4].clientID(),
+	afterBind := recorded[4:]
+	if afterBind[0].code() == uint32(command.GetClusterMetadataCode) {
+		afterBind = afterBind[1:]
+	}
+	require.Len(t, afterBind, 1)
+	replay := afterBind[0]
+	assert.Equal(t, uint32(command.PingCode), replay.code())
+	assert.Equal(t, recorded[2].header, replay.header)
+	assert.Equal(t, recorded[2].clientID(), replay.clientID(),
 		"a replacement connection preserves the client identity")
 	assert.Equal(t, uint64(128), client.session.SessionID())
 }
@@ -627,6 +631,60 @@ func TestCreateTLSConfig_ExtractsAnIPv6ServerName(t *testing.T) {
 	config, err := client.createTLSConfig("[::1]:8090")
 	require.NoError(t, err)
 	assert.Equal(t, "::1", config.ServerName)
+}
+
+func TestLoginUser_RejectedBindDiscardsTheTentativeSession(t *testing.T) {
+	var server *testListener
+	var refused atomic.Bool
+	answer := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		if read.operation() == vsr.OperationRegister {
+			return registerReplyFrameAt(7, uint64(100+conn), vsr.PlacementStatusProtocol)
+		}
+		if read.code() == uint32(command.BindSessionCode) && !refused.Swap(true) {
+			return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+		}
+		return answer(conn, index, read)
+	})
+	client := newDialingClient(t, server.address())
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	_, err := client.LoginUser(ctx, "first", "secret")
+	require.Equal(t, ierror.ErrUnauthenticated, err)
+	require.False(t, sessionBound(client))
+	require.Nil(t, client.links.any())
+
+	_, err = client.LoginUser(ctx, "second", "secret")
+	require.NoError(t, err)
+	require.NoError(t, client.Ping(ctx))
+	registers := registerRequests(server)
+	require.Len(t, registers, 2)
+	require.Equal(t, "second", registerUsername(registers[1].payload))
+	require.Equal(t, 2, server.connections())
+}
+
+func TestConnect_RefusedReplacementLinkForcesAFreshRegistration(t *testing.T) {
+	var server *testListener
+	answer := singleNodeHandler(t, func() string { return server.address() })
+	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
+		if read.code() == uint32(command.BindSessionCode) {
+			return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+		}
+		return answer(conn, index, read)
+	})
+	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "secret")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	// Keep the session but stop the background dialer so Connect owns the replacement link.
+	client.links.detach()(true)
+
+	require.ErrorIs(t, client.Connect(ctx), ierror.ErrUnauthenticated)
+	require.False(t, sessionBound(client))
+	require.NoError(t, client.Connect(ctx))
+	require.NoError(t, client.Ping(ctx))
+	require.Len(t, registerRequests(server), 2)
+	require.Equal(t, 1, requestCount(server.recorded(), command.BindSessionCode))
 }
 
 func TestLoginUserCanRetryRejectedCredentialsOnTheSameClient(t *testing.T) {
@@ -1020,6 +1078,66 @@ func TestExplicitSignInFailureRequiresAnotherExplicitSignIn(t *testing.T) {
 	}
 }
 
+func TestConnect_WaitingBehindFailedExplicitLoginDialsFreshLink(t *testing.T) {
+	for _, cancelLogin := range []bool{false, true} {
+		name := "roster_refused"
+		if cancelLogin {
+			name = "roster_cancelled"
+		}
+		t.Run(name, func(t *testing.T) {
+			reached, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var holdRoster atomic.Bool
+			var server *testListener
+			server = listenVSR(t, nil, func(_, _ int, read request) []byte {
+				if read.code() == uint32(command.GetClusterMetadataCode) && holdRoster.CompareAndSwap(true, false) {
+					close(reached)
+					<-release
+					return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+				}
+				return singleNodeHandler(t, func() string { return server.address() })(0, 0, read)
+			})
+			client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials(signInUsername, signInPassword)))
+			ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+			defer cancel()
+			require.NoError(t, client.Connect(ctx))
+
+			holdRoster.Store(true)
+			loginCtx, cancelLoginCtx := context.WithCancel(ctx)
+			defer cancelLoginCtx()
+			loginDone := make(chan error, 1)
+			go func() {
+				_, err := client.LoginUser(loginCtx, "other", signInPassword)
+				loginDone <- err
+			}()
+			select {
+			case <-reached:
+			case <-ctx.Done():
+				t.Fatal("LoginUser did not reach GetClusterMetadata")
+			}
+
+			connectDone := make(chan error, 1)
+			go func() { connectDone <- client.Connect(ctx) }()
+			// Wait until Connect has entered its attempt and is waiting on registerGate.
+			require.Eventually(t, func() bool {
+				client.connectMu.Lock()
+				waiting := client.connectionAttempt != nil
+				client.connectMu.Unlock()
+				return waiting
+			}, managedLinkTestBudget, managedLinkPoll)
+
+			if cancelLogin {
+				cancelLoginCtx()
+			}
+			unblock()
+			require.Error(t, <-loginDone)
+			require.NoError(t, <-connectDone)
+			require.NoError(t, client.Ping(ctx), "Connect returning nil must leave a live link for Ping")
+		})
+	}
+}
+
 func TestExplicitSignInSupersedesInitialAutomaticConnect(t *testing.T) {
 	for _, token := range []bool{false, true} {
 		t.Run(fmt.Sprintf("token_%t", token), func(t *testing.T) {
@@ -1059,6 +1177,49 @@ func TestExplicitSignInSupersedesInitialAutomaticConnect(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExplicitSignInSucceedsDuringInitialConnectRetryPause(t *testing.T) {
+	// Reserve an address that refuses connections for Connect's first dial.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := probe.Addr().String()
+	require.NoError(t, probe.Close())
+
+	paused := make(chan struct{})
+	var pauseOnce sync.Once
+	client := newDialingClient(t, address, WithAutoLogin(NewUsernamePasswordCredentials(signInUsername, signInPassword)))
+	client.config.reconnection.maxRetries = 0
+	joined := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(joined) })
+	defer unblock()
+	client.testHookWaitForConnect = unblock
+	client.testHookPause = func(drawn time.Duration) time.Duration {
+		pauseOnce.Do(func() { close(paused) })
+		<-joined
+		return 10 * time.Second
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	connectDone := make(chan error, 1)
+	go func() { connectDone <- client.Connect(ctx) }()
+
+	select {
+	case <-paused:
+	case <-ctx.Done():
+		t.Fatal("Connect did not reach its retry pause")
+	}
+
+	listenVSRAt(t, address, nil, singleNodeHandler(t, func() string { return address }))
+
+	_, err = client.LoginUser(ctx, "caller", signInPassword)
+	require.NoError(t, err, "LoginUser must not inherit the canceled Connect attempt")
+	require.Error(t, <-connectDone)
+	require.NoError(t, client.Ping(ctx))
+	credentials, enabled := client.signInCredentials()
+	require.True(t, enabled)
+	require.Equal(t, "caller", credentials.username)
 }
 
 func TestInvalidExplicitSignInSupersedesAnOlderAttemptBeforeItsGate(t *testing.T) {
@@ -1168,4 +1329,118 @@ func TestDisconnectCompletionCannotForgetANewerExplicitSignIn(t *testing.T) {
 	require.True(t, enabled)
 	assert.Equal(t, "newer", credentials.username, "old Disconnect cleanup must not forget the later sign-in")
 	requireSignInAgain(t, client, server, evict, "newer", signInPassword)
+}
+
+func TestDisconnect_ForgetsLoginAndDetachesLinksInOneCriticalSection(t *testing.T) {
+	var server *testListener
+	server = listenVSR(t, nil, singleNodeHandler(t, func() string { return server.address() }))
+	client := newDialingClient(t, server.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials(signInUsername, signInPassword)))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	_, err := client.LoginUser(ctx, "forgotten", signInPassword)
+	require.NoError(t, err)
+
+	afterReset, releaseReset := make(chan struct{}), make(chan struct{})
+	var hookOnce sync.Once
+	client.testHookDisconnectReset = func() {
+		hookOnce.Do(func() {
+			close(afterReset)
+			<-releaseReset
+		})
+	}
+	ended := client.SessionDone(ctx)
+	disconnected := make(chan error, 1)
+	go func() { disconnected <- client.Disconnect() }()
+	receive(t, afterReset, "Disconnect to finish resetSessionLocked")
+	receive(t, ended, "the old session to end")
+
+	// If Disconnect released c.mtx between reset and detach, TryLock would
+	// succeed here while rememberedLogin and replica links are still live.
+	lockedBetween := client.mtx.TryLock()
+	if lockedBetween {
+		client.mtx.Unlock()
+	}
+	require.False(t, lockedBetween, "Disconnect must keep c.mtx held from reset through credential clear and link detach")
+
+	observed := make(chan struct {
+		remembered bool
+		link       *tcpLink
+	}, 1)
+	go func() {
+		client.mtx.Lock()
+		observed <- struct {
+			remembered bool
+			link       *tcpLink
+		}{
+			remembered: client.rememberedLogin.enabled,
+			link:       client.links.any(),
+		}
+		client.mtx.Unlock()
+	}()
+	close(releaseReset)
+	got := receive(t, observed, "observer to acquire c.mtx after Disconnect")
+	require.NoError(t, <-disconnected)
+	assert.False(t, got.remembered, "Disconnect must forget rememberedLogin before releasing c.mtx")
+	assert.Nil(t, got.link, "Disconnect must detach links before releasing c.mtx")
+	assert.False(t, sessionBound(client))
+}
+
+func TestDisconnect_RacingLoginUserRebuildsAllReplicaSlots(t *testing.T) {
+	bindStarted, releaseBind := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblockBind := func() { releaseOnce.Do(func() { close(releaseBind) }) }
+	defer unblockBind()
+
+	var node0, node1 *testListener
+	var holdNode1Bind atomic.Bool
+	holdNode1Bind.Store(true)
+	var sessions atomic.Uint64
+	handler := func(replica int) func(int, int, request) []byte {
+		return func(_, _ int, read request) []byte {
+			switch {
+			case read.operation() == vsr.OperationRegister:
+				return registerReplyFrame(signedInUserID, managedLinkSession+sessions.Add(1))
+			case read.code() == uint32(command.BindSessionCode):
+				if replica == 1 && holdNode1Bind.CompareAndSwap(true, false) {
+					close(bindStarted)
+					<-releaseBind
+					return statusReplyFrame(read.operation(), uint32(ierror.UnauthenticatedCode), nil)
+				}
+				return bindReplyFrame(signedInUserID, read.sessionID())
+			case read.code() == uint32(command.GetClusterMetadataCode):
+				return clusterMetadataFrame(t, 0, node0.address(), node1.address())
+			default:
+				return replyFrame(read.operation(), nil)
+			}
+		}
+	}
+	node0 = listenVSR(t, nil, handler(0))
+	node1 = listenVSR(t, nil, handler(1))
+
+	client := newDialingClient(t, node0.address(),
+		WithAutoLogin(NewUsernamePasswordCredentials(signInUsername, signInPassword)))
+	ctx, cancel := context.WithTimeout(context.Background(), managedLinkTestBudget)
+	defer cancel()
+	require.NoError(t, client.Connect(ctx))
+	select {
+	case <-bindStarted:
+	case <-ctx.Done():
+		t.Fatal("replica 1 did not start binding")
+	}
+
+	ended := client.SessionDone(ctx)
+	disconnected := make(chan error, 1)
+	go func() { disconnected <- client.Disconnect() }()
+	receive(t, ended, "the old session to end")
+	_, err := client.LoginUser(ctx, "newer", signInPassword)
+	require.NoError(t, err)
+	require.NoError(t, <-disconnected)
+	unblockBind()
+	require.Eventually(t, func() bool {
+		return client.links.replica(0) != nil && client.links.replica(1) != nil
+	}, managedLinkTestBudget, managedLinkPoll, "client must connect to both replicas after LoginUser races Disconnect")
+	_, err = client.SendBinaryRequestToReplica(ctx, uint32(command.PingCode), nil, 1)
+	require.NoError(t, err)
 }

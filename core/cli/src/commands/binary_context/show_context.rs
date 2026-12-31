@@ -95,6 +95,21 @@ impl ShowContextCmd {
         Self::add_masked(&mut table, "Password", config.password.as_deref());
         Self::add_masked(&mut table, "Token", config.token.as_deref());
         Self::add_opt_str(&mut table, "Token Name", config.token_name.as_deref());
+        Self::add_opt_str(
+            &mut table,
+            "Connectors API URL",
+            config.connectors_api_url.as_deref(),
+        );
+        Self::add_masked(
+            &mut table,
+            "Connectors API Key",
+            config.connectors_api_key.as_deref(),
+        );
+        Self::add_opt_str(
+            &mut table,
+            "Connectors TLS CA File",
+            config.connectors_tls_ca_file.as_deref(),
+        );
 
         for (key, value) in &config.extra {
             let _: &mut Table = table.add_row(vec![key.as_str(), &value.to_string()]);

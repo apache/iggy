@@ -118,6 +118,12 @@ pub enum ObjectStoreError {
     /// as a body without a field it needs or a file without a valid header.
     #[error("malformed store response: {0}")]
     Malformed(String),
+    /// A sparse index entry contradicts the batch boundaries or headers of its log.
+    #[error("{key:?}: index does not describe its log")]
+    IndexMismatch {
+        /// The key of the index checked against the log.
+        key: String,
+    },
     /// A read whose range starts at or past the end of the object. An empty
     /// object has no range that can be read.
     #[error("range {start}..{end} starts at or past the end of {key:?}")]
@@ -148,12 +154,12 @@ pub enum ObjectStoreError {
     /// or a put mode that the provider does not know.
     #[error("the store does not support {0}")]
     Unsupported(String),
-    /// A put or a delete reached a store that only reads, such as the store
+    /// A call that writes reached a store that only reads, such as the store
     /// of another cluster, see [`crate::ReadOnlyStore`]. No provider got the
     /// call.
     #[error("the store is read-only, so it refused the {operation} of {key:?}")]
     ReadOnly {
-        /// The refused call: `PUT`, `DELETE` or `COPY`.
+        /// The refused call: `PUT`, `DELETE`, `COPY` or `COMPOSE`.
         operation: &'static str,
         /// The key of the call, the first key of a delete, or empty for a
         /// delete without keys.
@@ -186,6 +192,7 @@ impl ObjectStoreError {
             | Self::BucketNotFound(_)
             | Self::Archived { .. }
             | Self::Malformed(_)
+            | Self::IndexMismatch { .. }
             | Self::InvalidRange { .. }
             | Self::InvalidKey { .. }
             | Self::InvalidRequest(_)
@@ -265,6 +272,10 @@ mod tests {
             ),
             (
                 ObjectStoreError::Malformed("xml".to_owned()),
+                ErrorClass::Permanent,
+            ),
+            (
+                ObjectStoreError::IndexMismatch { key: key() },
                 ErrorClass::Permanent,
             ),
             (

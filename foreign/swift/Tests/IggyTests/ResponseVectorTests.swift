@@ -250,6 +250,12 @@ struct ResponseVectorTests {
         let clients = try Responses.clients(body("response.get_clients"))
         #expect(clients.map(\.clientID) == [1, 2])
         #expect(clients.map(\.transport) == ["TCP", "QUIC"])
+
+        let transportOffset = 8
+        var overIPC = golden.bytes("response.client_details")
+        overIPC[transportOffset] = 5
+        let ipcClient = try Responses.clientDetails(overIPC[...])
+        #expect(ipcClient.transport == "IPC")
     }
 
     @Test func users() throws {
@@ -345,6 +351,15 @@ struct ResponseVectorTests {
         #expect(metadata.nodes[1].status == .unreachable)
         #expect(metadata.nodes[1].tcpAddress == "[fd00::2]:8091")
         #expect(metadata.nodes[1].endpoints.quic == 0)
+    }
+
+    @Test func clusterMetadataWithoutFreshPeerEvidence() throws {
+        var bytes = Array(body("response.cluster_metadata"))
+        bytes[bytes.count - 1] = 5
+        let metadata = try Responses.clusterMetadata(bytes[...])
+        #expect(metadata.nodes[1].status == .unknown)
+        bytes[bytes.count - 1] = 6
+        #expect(throws: IggyError.self) { try Responses.clusterMetadata(bytes[...]) }
     }
 
     @Test func clusterIdentity() throws {

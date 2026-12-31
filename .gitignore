@@ -20,6 +20,7 @@ test_logs/
 /**/bin
 !/foreign/python/src/bin
 !/core/simulator/src/bin
+!/core/upgrade/src/bin
 *.iml
 foreign/cpp/build
 /foreign/csharp/TestResults/
@@ -28,16 +29,9 @@ foreign/java/**/out
 foreign/node/**/dist
 foreign/swift/.build
 foreign/swift/.swiftpm
-# The root manifest publishes the Swift SDK. Consumers resolve their own pins.
-/.build
-/.swiftpm
-/Package.resolved
 examples/swift/.build
 examples/swift/**/.build
 examples/swift/**/.swiftpm
-bdd/swift/.build
-bdd/swift/**/.build
-bdd/swift/**/.swiftpm
 # A standalone dev tool with path dependencies on the workspace crates.
 foreign/swift/Tools/golden-vectors/Cargo.lock
 foreign/node/npm-debug.log*

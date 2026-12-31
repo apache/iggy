@@ -123,9 +123,7 @@ stay too. If a scan fails, the groups of the last scan that found them stay the 
 first scan runs, both APIs answer 14 as above. If every scan so far failed, both APIs report only
 the groups in the map.
 
-A negative commit, or `OffsetDelete`, deletes an offset but not the Iggy group. So a group whose
-offsets were all deleted that way still shows as `Empty`, until `DeleteGroups` deletes it. Without
-a bridge, no group holds offsets, and both APIs report only the groups in the map.
+A negative `OffsetCommit` or `OffsetDelete` removes an offset. On a geo or shadow topic, it can create the local Iggy group to reset an adopted offset. After the last offset is deleted the group still appears as `Empty` until `DeleteGroups` removes it. Without a bridge, both APIs report only groups in the map.
 
 ## Deleting groups and offsets
 
@@ -144,37 +142,50 @@ a bridge, no group holds offsets, and both APIs report only the groups in the ma
 `DeleteGroups` deletes the Iggy group `kafka.cg.<group>` on every Kafka topic, and Iggy deletes its
 offsets with it. It first lists the Kafka topics and the Iggy groups of each topic. It lists them on
 the client of the scan, so the listing does not wait behind `OffsetFetch`. That costs one call per
-topic, and at least two per deletion. In a cluster, that client can read a replica that missed a
+topic, and at least three per deletion. In a cluster, that client can read a replica that missed a
 recent commit. So `DeleteGroups` also deletes on each topic that a recent commit through this
 gateway stored offsets of the group to. A commit is recent for a minute after it ends. When the
 commit created the Iggy group, the gateway keeps the numeric id that the create returned, and
 deletes by that id. No read can miss such a group. It answers a repeated group id once. A group that
 only has ids that wait to join loses those ids only after its offsets are gone. So a deletion that
-fails changes nothing, as in Kafka.
+fails keeps them.
+
+With the coordinator log, both APIs delete in the log first, and in Iggy only once the log holds the
+deletion. So a gateway that lost the group to another one deletes nothing, also while it does not
+know that yet ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)). When the log refuses
+an `OffsetDelete`, the whole group gets its code, and the admin client asks the new coordinator.
 
 The gateway deletes an Iggy group by its numeric id, so a delete that lands late cannot hit a newer
 group of the same name. Iggy never gives an id to a second group of the same topic. A topic that is
-deleted and created again numbers its groups from the start, though. So before the gateway deletes
-by an id that it kept, it reads the group with that id. When that group has another name, the kept
-group went with the older topic, and the gateway looks the group up by name instead. Iggy answers
-the delete of a group once every partition of the topic dropped the group, and it deletes the
-offsets after that. In a cluster, another replica can still list the group for a short time. So the
-gateway then looks up the id on the topic every 5 to 100 milliseconds. It looks on the client that
-deleted the group, which reads what it wrote. When the id is gone, or names another group, the
-gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs no longer find it.
+deleted and created again numbers its groups from the start, though. So right before the gateway
+deletes by an id, it reads the group with that id. When that group has another name, the group to
+delete went with the older topic, and the gateway looks it up by name instead. When the read finds
+no group with that id, the gateway still sends the delete, because the node that it reads can be
+behind. The read also finds none when the topic is gone, or when the new topic has no group with
+that id yet. So a topic that is created again before or after the read can still lose the group that
+takes the id, until the deletion ends. Only a check in Iggy, in one step with the delete, can
+prevent that. Iggy answers the delete of a group once every partition of the topic dropped the
+group, and it deletes the offsets after that. In a cluster, another replica can still list the group
+for a short time. So the gateway then looks up the id on the topic every 5 to 100 milliseconds. It
+looks on the client that deleted the group, which reads what it wrote. When the id is gone, or names
+another group, the gateway answers. Then `OffsetFetch` returns -1 for the group, and the admin APIs
+no longer find it.
 
-`OffsetDelete` first finds out whether a group with no members here holds offsets. When the change
-log, or the last scan, shows the group, that answers. Otherwise the gateway asks each requested
-topic, which also finds a group that another gateway committed for a moment ago. Only a group that
-no requested topic holds then takes the groups of the change log, or waits for a scan. They tell
-whether the group holds offsets on another topic.
+`OffsetDelete` checks the change log or the last scan for a group without local members. If the group is missing, the gateway checks the requested topics and partitions. An adopted offset on a geo or shadow partition is enough for the gateway to create the local group and reset the offset. Otherwise a listing or scan checks whether the group has offsets on another topic.
 
-While a deletion runs, the group takes no join and no commit. `JoinGroup` and `OffsetCommit` answer
-`COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. The deletion waits for each commit that
-passed its check before the deletion began. So a commit lands whole before the deletion or whole
-after it. Also, no member subscribes to a topic between the check of `OffsetDelete` and its
-deletions. If one of those commits still runs at the deadline of the deletion, the deletion
-answers 14.
+While a deletion runs, the group takes no commit, and no join that can add a topic. `JoinGroup` and
+`OffsetCommit` answer `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. Each `JoinGroup` that a
+member retries keeps its session, because the Java consumer sends no heartbeat while it joins. A
+member that joins again with the subscription it has gets in, because an open rebalance removes the
+members that do not join by its deadline. The deletion waits for each commit that passed its check
+before the deletion began. So a commit lands whole before the deletion or whole after it. Also, no
+member subscribes to a topic between the check of `OffsetDelete` and its deletions. If one of those
+commits still runs at the deadline of the deletion, the deletion answers 14.
+
+Only the gateway that deletes a group knows of the deletion, and it forgets it when it restarts. So
+Iggy also refuses each offset of a group that it still deletes. Another gateway, and one that
+restarted, then answers such a commit with 14 too. A retry after the deletion creates the Iggy group
+again and stores the offset.
 
 `DeleteGroups` and `OffsetDelete` give up at 25 seconds on a connection where no member heartbeats,
 as on an admin client's. A deletion can list every topic, which takes longer than the offset
@@ -186,20 +197,37 @@ ends in doubt, and Iggy can still run it. So the gateway sends it again until Ig
 did. When the SDK lost such a delete, the gateway deletes the group again, by numeric id, until Iggy
 answers. Each call holds its lane for at most 45 seconds. A later write on the same client first
 waits up to 45 seconds for the write in doubt to settle. A delete that still waits then is not sent,
-and its deletion answers 14. While Iggy deletes a group, an offset stored there is deleted with the
-group. That happens even after the gateway acknowledged the commit.
+and its deletion answers 14.
+
+Iggy deletes the offsets of a group with the group. An acknowledged commit goes with them in three
+cases:
+
+- A partition took the commit before the deletion reached that partition.
+- `DeleteGroups` answered 14 with its delete in doubt, and Iggy ran the delete after the commit.
+- The Iggy server is older, and does not refuse the offsets of a group that it deletes.
+
+When Iggy ends the session of the gateway, the SDK loses the commits in doubt of that session, and
+they no longer count. A partition that took such a commit before still stores it. That does no harm,
+because a partition runs its requests in order. An offset deletion of the next session waits there
+for each commit of the group that is not done yet, so it lands after them. A partition that still
+owes the retirement of ended sessions takes no request of any session until it retired them. And
+Iggy gives the id of a group to no other group of the topic, so after `DeleteGroups` nothing reads
+that offset.
 
 A deletion that does not end by its deadline answers 14. The group then takes no join and no commit
 until no Iggy call of the deletion can land. Some topics can then hold no offsets of the group while
 others still do. A consumer that joins before the admin retries reads the former from
 `auto.offset.reset` and the latter from their old offsets. A retry deletes the rest. When the
 deletion ends before the retry, the retry finds no offsets of the group. Within a minute it still
-answers 0, once, as Kafka answers the deletion that the client asked for. A later request answers
-`GROUP_ID_NOT_FOUND` (69).
+answers 0, once, as Kafka answers the deletion that the client asked for. A retry that comes before
+the deletion ended on each topic answers 14 again, because records for `__consumer_offsets` can
+still follow. A later request answers `GROUP_ID_NOT_FOUND` (69).
 
-A gateway does not see the members on another gateway. Through a gateway where a group has no
-members, `DeleteGroups` deletes the group. `OffsetDelete` there also deletes offsets of the topics
-that those members subscribe to. Point admin tools at the gateway that the group's consumers use
+Only the coordinator of a group knows its members, so every other gateway that
+`IGGY_KAFKA_BROKERS` lists answers `NOT_COORDINATOR` (16). Kafka's admin clients ask
+`FindCoordinator` first. Gateways that do not list each other cannot do that. Through one where a
+group has no members, `DeleteGroups` deletes the group. `OffsetDelete` there also deletes offsets of
+the topics that those members subscribe to
 ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
 
 `OffsetDelete` reads the topics that the members subscribe to from their metadata for the selected
@@ -226,6 +254,22 @@ and Iggy has no group permission. Without it, `DeleteGroups` answers `GROUP_AUTH
 connection that proved no identity is `ANONYMOUS` and holds nothing, also on a `PLAINTEXT` listener
 beside such a listener. When no listener names principals, any client that reaches the gateway can
 delete groups and offsets.
+
+The requests of a group member need a permission too: `JoinGroup`, `SyncGroup`, `Heartbeat` and
+`LeaveGroup`. Kafka asks for `READ` on the group. Iggy has no permission for a single group, so a
+principal needs what a commit needs, on at least one topic: a read or manage permission on topics or
+streams, on a stream, or on a topic. With it, the principal can use every group. Without it, the
+request answers `GROUP_AUTHORIZATION_FAILED` (30), and the group does not change. `poll_messages`
+alone is not enough. For the same principal, `DescribeGroups` answers 30 for each group, and
+`ListGroups` answers an empty list. Both answer in full for a principal with `read_servers`.
+`OffsetCommit` asks for the same before it looks at the group, and then for a permission on each
+topic ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md)). `ANONYMOUS` can use every group, as it can commit.
+
+If the gateway did not read the permissions at the login, these requests answer
+`COORDINATOR_LOAD_IN_PROGRESS` (14), and the client tries again. The change log shows the
+permissions within about a second. `SyncGroup` answers `REBALANCE_IN_PROGRESS` (27) instead, and the
+member joins again. If the gateway does not follow the change log, the requests answer 30.
+`ListGroups` then answers an empty list with code 0.
 
 ## Assignment is the client's job
 
@@ -265,25 +309,72 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   appends a claim, numbered above every claim before it, and reads on to the claim. The first
   claim with the highest number owns the partition. The owner restores the groups of the
   partition and announces itself on the topic `coordinator_owners`. Every gateway reads the
-  announcements to answer `FindCoordinator` and to name partition leaders.
+  announcements to answer `FindCoordinator` and to name the controller, the owner of partition 0.
+  A gateway that starts reads all of them before it serves its first client.
+- Two gateways that add partitions to one topic at the same time can add them twice. So before the
+  controller changes a topic, it reads whether another gateway announced partition 0 since. To add
+  partitions, it reads that again after it read the partition count, right before it writes. A
+  gateway that knows no controller changes no topic, and names controller -1.
+- A new controller adds no partitions for its first 25 seconds, and answers `NOT_CONTROLLER` (41).
+  By then the writes of the controller before it ended, so the partition count that the new one
+  reads has them. The Kafka admin client retries that code for a minute by default. The new
+  controller creates and deletes topics from the start.
+- An owner repeats its announcements every 10 minutes. When its last one is more than 15 minutes
+  older than the last one of all gateways, the owner is gone. That is at most 25 minutes after it
+  stopped. The other gateways then drop it from Metadata, and `FindCoordinator` answers
+  `COORDINATOR_NOT_AVAILABLE` (15) for its groups. An owner that crashed is replaced long before,
+  except on a partition that no other gateway can load. While no gateway can announce itself, each
+  owner stays.
+- When the owner of partition 0 is gone, the owner with the lowest node id is the controller, until
+  a gateway announces partition 0.
+- The claim counts as soon as it is in the log. The new owner reads it back while the append still
+  waits for its reply, which can be late on a slow link. So the groups keep a coordinator also
+  then.
 - The owner stores the state of each completed generation when the leader's `SyncGroup` arrives:
   members, subscriptions in the selected protocol, assignments and static instance ids. The group
   stays `CompletingRebalance` until the record is read back, so no member learns its assignment
   before it is stored. Kafka does the same. A static member that takes its instance id over in
   `Stable` is stored too, before it learns its new member id, as in Kafka. A failed store puts the
-  old member back. Other joins and leaves between generations are not stored, as in Kafka. A
-  group whose members are all gone leaves the log within 5 s.
+  old member back, except when a rebalance opened during the store. Then the new id stays, because
+  the leader can already assign to it, and the member takes that id over with its next join. Other
+  joins and leaves between generations are not stored, as in Kafka.
+- A group whose members are all gone leaves the log within 5 s. The owner looks for its members in
+  the step that queues the removal. So a group that forms again meanwhile stores its state after
+  the removal, and a takeover finds it.
 - Every write is checked. The owner reads each record it appends. When a newer claim comes before
   the record, the record does not count, and the owner answers `NOT_COORDINATOR` (16) and stops
   serving the partition. A load skips each record of an older claim that comes after a newer
   claim. So a gateway that lost a partition can still append, but nothing it appends then counts.
-  The owner also follows its partitions with a waiting read (#4629), so another gateway's claim
-  ends its coordination at once, also for heartbeats and offset reads, which write nothing.
-- The owner stops serving a partition in three cases: another gateway claims it, its reads or
-  appends fail, or it cannot read its share for 10 s.
+  The owner also follows its partitions with a waiting read (#4629). So another gateway's claim
+  ends its coordination when it reads the claim, also for heartbeats, which write nothing.
+- An offset read writes nothing either, and on a slow link the owner reads a claim late. So before
+  it answers `OffsetFetch`, it asks Iggy where the partition ends, and reads up to there. It answers
+  `NOT_COORDINATOR` (16) when it finds a newer claim, or when it cannot do that in the request's
+  time. The requests that wait at the same time share one question.
+- The reads of the log can hang while the other calls of a gateway work. The gateway then does not
+  see the claim of another one. So once the last read to the end of the partition started over 2 s
+  ago, a heartbeat asks Iggy the same question, and waits up to half a second for the answer.
+  Without an answer, the heartbeat gets `NOT_COORDINATOR` (16) when that read started over half the
+  member's session ago, or over half its rebalance timeout, whichever is shorter. The new owner
+  starts each session again, and a rebalance there waits for the member that long. So the member has
+  the other half to find it. Some clients rebalance on that code, so a shorter limit would turn a
+  short failover of Iggy into a rebalance.
+- A leave writes nothing either, and the new owner would keep the member and its partitions. So each
+  `LeaveGroup` asks Iggy first. Without an answer within 3 s, it gets `NOT_COORDINATOR` (16), and the
+  member stays.
+- The owner stops serving a partition when another gateway claims it or an append fails. It also
+  stops when it cannot make sure for 10 s that its copy of the partition is complete, or when it
+  cannot read its share for 10 s.
+- While the owner loads a partition, the calls for its groups answer
+  `COORDINATOR_LOAD_IN_PROGRESS` (14), and clients retry. `SyncGroup` answers
+  `REBALANCE_IN_PROGRESS` (27) instead, as in Kafka, and the member joins again. The Java consumer
+  throws an exception when `SyncGroup` answers 14.
 - A new owner restores each group `Stable` in its stored generation, and starts each member's
   session again. A member that heartbeats within its session timeout keeps its assignment, with
-  no rebalance.
+  no rebalance. The log does not say which members sent `SyncGroup`, because the leader's
+  `SyncGroup` stores the generation before the other members get their assignments. So the new
+  owner sets no sync deadline, as in Kafka. A member that died before its `SyncGroup` keeps its
+  partitions until its session ends.
 - The owner writes a checkpoint: every live group and offset again, between a begin and an end
   record. It writes one after 10,000 records, or after as many records as there are live
   entries when that is more, and when the last one is a day old, also across a change of owner.
@@ -295,12 +386,18 @@ a warning. A gateway with `IGGY_KAFKA_COORDINATOR_LOG=true` does not start. The 
   That age is an hour, or a quarter of the offsets retention, whichever is less.
 - The owner deletes the offsets of a group without members 7 days after its last commit or after
   its last member left, whichever is later (`IGGY_KAFKA_OFFSETS_RETENTION_MINUTES`, Kafka's
-  `offsets.retention.minutes`). It deletes them in Iggy first, then in the log
+  `offsets.retention.minutes`). It deletes them in the log first, then in Iggy
   ([`OFFSET_STORAGE.md`](OFFSET_STORAGE.md#more-than-one-gateway)).
+- A new owner deletes no expired offsets for its first 30 minutes, the longest session, however
+  short the retention is. The log can lack the state of a live group, for example a state that no
+  longer fits Iggy's message size. Each live member of such a group gets `UNKNOWN_MEMBER_ID` (25)
+  with its next request and joins again. A group with members keeps its offsets.
 - Every record starts with a format version, a kind, its claim and the last checkpoint, and a
   claim's body starts with its node id, in every version. So an older gateway still sees a newer
   gateway's claim during a rolling upgrade. Any other record of a newer format stops the load, as
-  in Kafka: the older gateway does not serve that partition. An announcement reads in any version.
+  in Kafka: the older gateway does not serve that partition. When the newer gateway is gone, the
+  groups of the partition wait for one of that version. If it is partition 0, another gateway
+  becomes the controller as above. An announcement reads in any version.
 - The log topic is `persisted`: a claim that a crash of a quorum loses would let two gateways
   own one partition. So each commit and each stored generation also waits for a stable-storage
   write on a quorum. The owner topic is `replicated`. A gateway refuses a log topic that is not
@@ -328,7 +425,8 @@ the new primary starts the timeout again.
 With `IGGY_KAFKA_COORDINATOR_LOG=false`, group membership is process memory alone. With
 `IGGY_KAFKA_BROKERS`, every gateway's `FindCoordinator` then names the gateway with the lowest node
 id, so the members of a group meet on that one gateway. The other gateways answer `ListGroups`
-with no groups. While the coordinating gateway is down, the groups wait for it.
+with no groups, and every other group and offset request with `NOT_COORDINATOR` (16). While the
+coordinating gateway is down, the groups wait for it, and no gateway deletes a group.
 
 Without `IGGY_KAFKA_BROKERS`, each gateway names itself as the coordinator. A client that can
 reach two such gateways ends up in two independent groups under one name:
@@ -347,24 +445,30 @@ their own. A member id the coordinator does not know is answered with `UNKNOWN_M
 makes the Java and librdkafka clients discard it and join from scratch. Committed offsets are not
 lost, because they live in Iggy.
 
-## Timeouts without a background task
+## Timeouts
 
-There is no timer thread. Every request that touches a group first expires whatever is overdue in
-it (sessions, unclaimed member ids, an elapsed join or sync window), and a parked `JoinGroup` or
-`SyncGroup` handler sleeps until that group's next deadline. The coroutine waiting on a barrier is
-therefore also the timer that fires it.
+Every request that touches a group first expires whatever is overdue in it (sessions, unclaimed
+member ids, an elapsed join or sync window), and a parked `JoinGroup` or `SyncGroup` handler sleeps
+until that group's next deadline. The coroutine waiting on a barrier is therefore also the timer
+that fires it. With the coordinator log, a sweep also does this for every group each `SWEEP_EVERY`
+(5 s). Without the log, no background task does it.
 
-Expiry is judged against the recorded deadline, not against when the sweep happens to run, so a
+Expiry is judged against the recorded deadline, not against when the expiry happens to run, so a
 heartbeat that arrives after its own member's deadline finds the member already gone. A broker
 whose timer thread has not fired yet would still accept it. This is stricter, and deterministic.
 
-What this does not do is evict a member of a group **nobody is talking to**. If the surviving
-members are heartbeating, a dead member is evicted at most one heartbeat interval after its
-deadline, and that same heartbeat returns `REBALANCE_IN_PROGRESS`, so the rebalance starts in the
-same round trip. If *every* member is dead, nobody is evicted until the next request for that
-group, at which point the joiner clears the stale ids and completes immediately. No consumer can
-observe the difference, because there is no consumer. The only cost is stale memory, bounded by
-the caps below.
+A member does not expire while its `JoinGroup` or `SyncGroup` waits for an answer, as in Kafka. Its
+connection serves one request at a time, so it cannot send a heartbeat then. That includes the time
+that the coordinator log takes to store a generation or a static member's new id.
+
+If the surviving members are heartbeating, a dead member is evicted at most one heartbeat interval
+after its deadline, and that same heartbeat returns `REBALANCE_IN_PROGRESS`, so the rebalance starts
+in the same round trip. If *every* member is dead, no request names the group. With the coordinator
+log, the sweep then drops the group within 5 s of its last deadline, and removes its stored
+generation from the log. Without the log, nobody is evicted until the next request for that group,
+at which point the joiner clears the stale ids and completes immediately. No consumer can observe
+the difference, because there is no consumer. The only cost is stale memory, bounded by the caps
+below.
 
 ## Generations
 
@@ -386,8 +490,9 @@ client is told `UNKNOWN_MEMBER_ID` before its generation is ever compared.
 A dynamic consumer that closes cleanly sends `LeaveGroup`, and the survivors rebalance on their
 next heartbeat instead of after `session.timeout.ms`. A survivor already parked in `JoinGroup` is
 answered as soon as the leave completes the barrier. One parked in `SyncGroup` is answered
-`REBALANCE_IN_PROGRESS` and rejoins. A request left parked by the leaver itself on another
-connection is answered `UNKNOWN_MEMBER_ID`.
+`REBALANCE_IN_PROGRESS` and rejoins, if the leader did not sync yet. After the leader's
+`SyncGroup`, the parked survivor gets its assignment first, and rejoins after its next heartbeat. A
+request left parked by the leaver itself on another connection is answered `UNKNOWN_MEMBER_ID`.
 
 | Client | Dynamic member on close | Static member on close |
 | --- | --- | --- |
@@ -452,7 +557,8 @@ dynamic member that does not rejoin is removed. When the sync deadline passes, e
 that generation that has not synced is removed and the group rebalances, an absent static member
 included, as in Kafka. The deadline still applies after the leader syncs and the group is
 `Stable`. A member that syncs late, or a static member that returns to its assignment, no longer
-owes a sync.
+owes a sync. The deadline does not survive a change of the owner ([More than one
+gateway](#more-than-one-gateway)).
 
 The session still bounds a static member. If it does not come back within `session.timeout.ms`,
 it is evicted and the group rebalances, as for a dynamic member.
@@ -463,25 +569,45 @@ short `session.timeout.ms`, or Java 4.1+ `CloseOptions.LEAVE_GROUP`.
 
 ## Capacity caps
 
-`GroupCoordinatorConfig` (`GatewayConfig.group`; only `initial_rebalance_delay` has an environment variable so far):
+`GroupCoordinatorConfig` (`GatewayConfig.group`). The gateway binary sets each cap from the
+variable after its name, and `initial_rebalance_delay` from
+`IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS`. No variable sets the session timeouts.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `min_session_timeout` / `max_session_timeout` | 6s / 30min | Kafka's `group.min/max.session.timeout.ms`; outside the range is `INVALID_SESSION_TIMEOUT` (26) |
 | `initial_rebalance_delay` | 3s | Kafka's `group.initial.rebalance.delay.ms`; a new group waits this out so consumers starting together land in one generation. `IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` sets it in milliseconds, `0` included |
-| `max_groups` | 1000 | Beyond it, a new group is `COORDINATOR_NOT_AVAILABLE` (15, retriable) |
-| `max_members_per_group` | 1000 | Kafka's `group.max.size`; beyond it, `GROUP_MAX_SIZE_REACHED` (81) |
-| `max_total_members` | 10000 | Across every group, checked before a member id is minted; `COORDINATOR_NOT_AVAILABLE` (15) |
-| `max_member_blob_bytes` | 64 KiB | One JoinGroup's total protocol metadata, and one SyncGroup assignment blob; beyond it, `INVALID_REQUEST` (42) |
-| `max_group_roster_bytes` | 4 MiB | Member ids, instance ids and largest protocol metadata summed across one group, which bounds the leader's JoinGroup response; beyond it, `GROUP_MAX_SIZE_REACHED` (81) |
+| `max_groups`, `IGGY_KAFKA_MAX_GROUPS` | 1000 | A new group past the cap gets `COORDINATOR_NOT_AVAILABLE` (15, retriable) |
+| `max_members_per_group`, `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | 1000 | Kafka's `group.max.size`, at most 4096, because the SyncGroup of the leader holds one assignment per member. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
+| `max_total_members`, `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | 10000 | Members of all groups, counted before a member id is minted. A member past the cap gets `COORDINATOR_NOT_AVAILABLE` (15) |
+| `max_member_blob_bytes`, `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | 64 KiB | One JoinGroup: the metadata of every protocol it lists, the protocol names, the protocol type and the instance id. Also each assignment of a SyncGroup. A larger one gets `INVALID_REQUEST` (42) |
+| `max_group_roster_bytes`, `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | 4 MiB | The member ids, instance ids and largest protocol metadata of one group, which bound the JoinGroup response of the leader. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
 
 The frame-level bounds guard (`core/kafka_wire/src/bounds_guard.rs`) bounds one request. These bound what
 is *retained*: a member's subscription and assignment outlive the connection that sent them, up to
-`max_session_timeout`. Worst case at the defaults is roughly 1.3 GiB of opaque bytes.
+`max_session_timeout`. A member keeps at most 2 x `max_member_blob_bytes`, and with the
+coordinator log the stored generation adds a copy, so 4 x. At the defaults the worst case is
+about 1.2 GiB of opaque bytes without the log, and about 2.4 GiB with it.
 
-A group id is capped at 246 bytes, not Kafka's 249: the Iggy offset key is `kafka.cg.<group>` and
-an Iggy name caps at 255. A longer id is `INVALID_GROUP_ID` (24) here rather than a failure later
-at commit time.
+This bound counts the groups that the coordinator holds. A group that empties frees its member
+slots at once. The log keeps its stored generation until the sweep appends its removal, every
+`SWEEP_EVERY` (5 s). While the append fails, each later sweep tries again. Until then, each member
+of that group still adds up to 2 x `max_member_blob_bytes`, and a new member can already hold its
+slot.
+
+The caps are admission limits: the coordinator checks them as a group or a member joins and as
+the leader syncs. `restore_groups` restores the groups of a coordinator log with every member.
+So a gateway that takes over groups can go past its caps and past this bound. It warns for each
+restored group over a cap. If the groups take it past `max_groups` or `max_total_members`, it
+also warns. Past `max_members_per_group`, a restored group admits no new member, but its members
+can rejoin. Past `max_member_blob_bytes` or `max_group_roster_bytes`, the coordinator refuses a
+rejoin or a sync that is still over the cap. So the next rebalance of the group can fail, and
+every gateway needs the same caps.
+
+A group id is capped at 246 bytes. Kafka checks only that a group id is not empty, so the
+protocol string limit of 32,767 bytes applies there. The Iggy offset key is `kafka.cg.<group>`,
+and an Iggy name caps at 255 bytes. A longer id is `INVALID_GROUP_ID` (24) here rather than a
+failure later at commit time.
 
 A JoinGroup may list at most `MAX_PROTOCOLS_PER_MEMBER` (16) protocols; more is `INVALID_REQUEST`
 (42). The byte cap above does not bound the count, protocol selection runs under the coordinator

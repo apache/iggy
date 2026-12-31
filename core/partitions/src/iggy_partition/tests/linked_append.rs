@@ -24,6 +24,7 @@ use crate::{LinkedAppendError, LinkedGap, linked_request};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_common::PollingStrategy;
+use server_common::disk_io::{ByteBudget, DiskIo};
 
 /// The other cluster stamped its batches long before this one proposes them.
 const ORIGIN_TIMESTAMP: u64 = 1_700_000_000_000_000;
@@ -85,9 +86,7 @@ pub(super) async fn hand_over<B: MessageBus>(
     partition.on_linked_request(request, gap, None).await
 }
 
-/// Hand over and commit every batch of `batches`, which continue the log.
-/// The committed batches stay in the journal, where a poll reads them: a
-/// partition without files has nowhere else to read them from.
+/// Keep committed batches in the journal until the test explicitly flushes.
 async fn append_committed(partition: &mut IggyPartition<IggyMessageBus>, batches: &[Vec<u8>]) {
     for batch in batches {
         assert_eq!(hand_over(partition, batch, LinkedGap::Refuse).await, Ok(()));
@@ -204,7 +203,8 @@ async fn given_a_batch_above_the_next_offset_when_no_gap_is_allowed_should_refus
 
 #[compio::test]
 async fn given_an_empty_log_when_a_batch_continues_it_above_zero_should_start_the_log_there() {
-    let mut partition = linked_partition();
+    let (_directory, mut partition) = disk_poll_partition(&repair_config()).await;
+    partition.set_linked(true);
     let batches = [origin_batch(100, 2), origin_batch(102, 1)];
 
     assert_eq!(
@@ -229,7 +229,8 @@ async fn given_an_empty_log_when_a_batch_continues_it_above_zero_should_start_th
 #[compio::test]
 async fn given_a_log_with_messages_when_a_batch_continues_it_after_a_gap_should_open_a_segment_at_its_base()
  {
-    let mut partition = linked_partition();
+    let (_directory, mut partition) = disk_poll_partition(&repair_config()).await;
+    partition.set_linked(true);
     let batches = [origin_batch(0, 2), origin_batch(50, 2), origin_batch(52, 1)];
     append_committed(&mut partition, &batches[..1]).await;
 
@@ -289,6 +290,32 @@ async fn given_a_partition_no_link_feeds_when_a_linked_batch_arrives_should_refu
 }
 
 #[compio::test]
+async fn given_a_linked_request_when_the_client_is_external_should_refuse_it_before_projection() {
+    let mut partition = linked_partition();
+    let request = linked_request(
+        partition.namespace(),
+        partition.created_revision(),
+        0,
+        &origin_batch(0, 1),
+    )
+    .unwrap()
+    .transmute_header(|original, header: &mut RoutedRequestHeader| {
+        *header = RoutedRequestHeader {
+            client: 1,
+            ..original
+        };
+    });
+
+    assert_eq!(
+        partition
+            .on_linked_request(request, LinkedGap::Refuse, None)
+            .await,
+        Err(LinkedAppendError::NotLinkedBatch)
+    );
+    assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
+}
+
+#[compio::test]
 async fn given_a_linked_partition_when_a_client_sends_should_refuse_the_send() {
     let mut partition = linked_partition();
     append_committed(&mut partition, &[origin_batch(0, 2)]).await;
@@ -316,8 +343,46 @@ async fn given_a_linked_partition_when_a_client_sends_should_refuse_the_send() {
 }
 
 #[compio::test]
-async fn given_linked_batches_when_polling_by_timestamp_should_read_by_the_origin_timestamps() {
+async fn direct_linked_polls_charge_replacement_headers_and_continue_from_a_short_last_reply() {
     let mut partition = linked_partition();
+    partition.set_disk_io(DiskIo::Direct);
+    let batches = [origin_batch(0, 1), origin_batch(1, 1), origin_batch(2, 1)];
+    append_committed(&mut partition, &batches).await;
+    let consumer = PollingConsumer::Consumer(1, 0);
+    let bytes = MESSAGE_ALIGN * 4;
+    let budget = ByteBudget::new(bytes as u64);
+    for (offset, batch) in batches.iter().enumerate() {
+        let strategy = if offset == 0 {
+            PollingStrategy::last()
+        } else {
+            PollingStrategy::offset(offset as u64)
+        };
+        let args = PollingArgs::new(strategy, 3, false);
+        let result = partition
+            .build_poll_plan_within(consumer, &args, true, bytes)
+            .execute_resident();
+        assert_eq!(result.message_count(), 1);
+        assert_eq!(result.last_matching_offset(), Some(offset as u64));
+        assert_eq!(result.truncated(), offset + 1 < batches.len());
+        assert!(result.retained_bytes() <= bytes);
+        let reply = result
+            .reserve_reply(budget.try_acquire(0).unwrap())
+            .unwrap()
+            .finish()
+            .await;
+        let bytes: Vec<_> = reply
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.as_slice().iter().copied())
+            .collect();
+        assert_eq!(&bytes, batch);
+    }
+}
+
+#[compio::test]
+async fn given_linked_batches_when_polling_by_timestamp_should_read_by_the_origin_timestamps() {
+    let (_directory, mut partition) = disk_poll_partition(&repair_config()).await;
+    partition.set_linked(true);
     let batches = [origin_batch(0, 2), origin_batch(2, 2), origin_batch(4, 2)];
     append_committed(&mut partition, &batches).await;
     // The prepares were stamped by this cluster, long after the origin.

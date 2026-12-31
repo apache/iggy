@@ -43,11 +43,11 @@ use tracing_subscriber::filter::LevelFilter;
 use crate::auth::{
     AuthError, AuthenticatedPrincipal, FailedLoginThrottle, PrincipalResolver, SaslAuthenticator,
 };
-use crate::bridge::{IggyBridge, PermissionBoard, UserAccess};
+use crate::bridge::IggyBridge;
 use crate::cluster_id::ClusterId;
 use crate::coordinator::{Coordination, CoordinationConfig};
 use crate::error::{KafkaProtocolError, Result};
-use crate::group::{GroupCoordinator, GroupCoordinatorConfig};
+use crate::group::{AnotherGateway, GroupCoordinator, GroupCoordinatorConfig};
 use crate::listener::{
     BROKERS_BY_CLIENT_CIDR, BrokerEntry, ClientNetworkBroker, ListenerConfig, NetworkEndpoints,
     SecurityProtocol, check_brokers, check_brokers_by_client_cidr, endpoints_by_network, peers_of,
@@ -57,6 +57,7 @@ use crate::observability::{
     Census, CensusSource, CloseCause, Disconnect, FrameTimeout, ListenerCensus, Observability,
     Pool, PoolCensus,
 };
+use crate::permission_follow::PermissionFollow;
 use crate::protocol::api::{
     API_KEY_DESCRIBE_ACLS, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE, BrokerAdvertise,
     Brokers, ConnectionState, DEFAULT_KAFKA_PORT, DEFAULT_NODE_ID, ERROR_ILLEGAL_SASL_STATE,
@@ -67,8 +68,9 @@ use crate::protocol::api::{
     respond_describe_acls_error, sasl_authenticate_outcome, sasl_handshake_outcome,
 };
 use crate::protocol::auto_topic_creation::{self, AutoTopicCreationConfig};
-use crate::protocol::bounds_guard::MAX_SASL_AUTH_BYTES;
+use crate::protocol::bounds_guard::{MAX_REQUEST_ELEMENTS, MAX_SASL_AUTH_BYTES};
 use crate::protocol::handlers::api_versions::Advertisement;
+use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::header::{request_header_version, response_header_version};
 use crate::protocol::sasl::{
     RAW_TOKEN_ACCEPTED, SASL_AUTHENTICATE_MAX_VERSION, SASL_HANDSHAKE_VERSION, SaslAction,
@@ -156,8 +158,12 @@ pub struct GatewayConfig {
     /// hold shutdown open past typical orchestrator grace periods (e.g. Kubernetes' default
     /// 30s `terminationGracePeriodSeconds`).
     pub shutdown_drain_timeout: Duration,
-    /// Consumer-group timeouts and capacity caps.
+    /// Consumer-group timeouts and capacity caps. The `IGGY_KAFKA_MAX_*` group variables set the
+    /// caps.
     pub group: GroupCoordinatorConfig,
+    /// Topics one admin request can name (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`), as
+    /// [`GatewayState::max_topics_per_admin_request`] describes.
+    pub max_topics_per_admin_request: usize,
     /// This gateway's number among the gateways fronting one Iggy cluster
     /// (`IGGY_KAFKA_INSTANCE_ID`). It is the high half of every producer id handed out by
     /// `InitProducerId`, which Kafka requires to be cluster-unique; two gateways left on the
@@ -227,6 +233,7 @@ impl Default for GatewayConfig {
             write_timeout: Duration::from_secs(10),
             shutdown_drain_timeout: Duration::from_secs(25),
             group: GroupCoordinatorConfig::default(),
+            max_topics_per_admin_request: DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST,
             instance_id: 0,
             pre_auth_timeout: Duration::from_secs(15),
             max_concurrent_authentications: 4,
@@ -290,6 +297,65 @@ impl GatewayConfig {
                 .listeners
                 .iter()
                 .any(|listener| listener.protocol.authenticates_by_certificate())
+    }
+
+    /// Refuses a consumer group cap or an admin topic cap that serves no client. A cap of 0
+    /// refuses every group, member or admin request. The bounds guard refuses a request with more
+    /// than [`MAX_REQUEST_ELEMENTS`] array elements before any cap applies, so a member or topic
+    /// cap above that number promises groups and requests that the guard refuses. `main.rs` and
+    /// [`KafkaGateway::run`] both check the configuration here.
+    ///
+    /// # Errors
+    ///
+    /// [`KafkaProtocolError::InvalidConfig`] that names the variable of the first cap out of
+    /// range.
+    pub fn check_limits(&self) -> Result<()> {
+        let caps = [
+            ("IGGY_KAFKA_MAX_GROUPS", self.group.max_groups),
+            (
+                "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+                self.group.max_members_per_group,
+            ),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", self.group.max_total_members),
+            (
+                "IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES",
+                self.group.max_member_blob_bytes,
+            ),
+            (
+                "IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES",
+                self.group.max_group_roster_bytes,
+            ),
+            (
+                "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+                self.max_topics_per_admin_request,
+            ),
+        ];
+        if let Some((variable, _)) = caps.iter().find(|(_, cap)| *cap == 0) {
+            return Err(KafkaProtocolError::InvalidConfig(format!(
+                "{variable} must be greater than 0"
+            )));
+        }
+        let element_bound = [
+            (
+                "IGGY_KAFKA_MAX_MEMBERS_PER_GROUP",
+                self.group.max_members_per_group,
+                "the SyncGroup request of a group leader holds one assignment per member",
+            ),
+            (
+                "IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST",
+                self.max_topics_per_admin_request,
+                "an admin request holds at least one array element per topic",
+            ),
+        ];
+        for (variable, cap, why) in element_bound {
+            if cap > MAX_REQUEST_ELEMENTS {
+                return Err(KafkaProtocolError::InvalidConfig(format!(
+                    "{variable} {cap} exceeds {MAX_REQUEST_ELEMENTS}, the most array elements \
+                     that one request can carry, and {why}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -537,6 +603,7 @@ impl KafkaGateway {
         listeners: Vec<BoundListener>,
         mut shutdown: broadcast::Receiver<()>,
     ) -> Result<()> {
+        self.config.check_limits()?;
         self.check_sasl_wiring(&listeners)?;
         let tls = self.check_tls_wiring(&listeners)?;
         if listeners.is_empty() {
@@ -705,7 +772,8 @@ impl KafkaGateway {
     }
 
     /// The state every connection of [`Self::run`] shares. The group coordinator stops with
-    /// `cancel`. With the coordinator log, the groups are shared with the other gateways.
+    /// `cancel`. With the coordinator log, the groups are shared with the other gateways. Without
+    /// it, the listed gateway with the lowest node id coordinates every group.
     async fn shared_state(
         &self,
         cluster_id: ClusterId,
@@ -719,9 +787,13 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
+        .with_max_topics_per_admin_request(self.config.max_topics_per_admin_request)
         .with_auto_topic_creation(self.config.auto_topic_creation);
+        let own = self.config.node_id;
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);
+        } else if self.config.brokers.iter().any(|entry| entry.node_id < own) {
+            state.groups.set_home(Arc::new(AnotherGateway));
         }
         Ok(state)
     }
@@ -1532,11 +1604,13 @@ where
         peer: &peer,
         cancel: &cancel,
     };
-    let mut permissions =
-        PermissionFollow::new(state.bridge.as_deref(), certificate_name.is_some());
+    let mut permissions = PermissionFollow::new(state.bridge.as_deref());
     let mut principal = if let Some(username) = certificate_name {
         match resolve_certificate_principal(&ctx, &username).await {
-            Ok(resolved) => Some(resolved),
+            Ok(resolved) => {
+                permissions.looked_up();
+                Some(resolved)
+            }
             Err(disconnect) => return disconnect,
         }
     } else if listener.anonymous_without_principal {
@@ -1666,91 +1740,6 @@ fn decode_request(
     Ok((req, resp_hdr_ver, body))
 }
 
-/// One connection's place on the bridge's [`PermissionBoard`], which the change log keeps.
-struct PermissionFollow<'a> {
-    board: Option<&'a PermissionBoard>,
-    /// The board's revision that the principal's permissions are as new as.
-    seen: u64,
-    /// Whether the principal is an Iggy user. `ANONYMOUS` names none, so no change applies to it.
-    follows: bool,
-}
-
-impl<'a> PermissionFollow<'a> {
-    fn new(bridge: Option<&'a IggyBridge>, follows: bool) -> Self {
-        let board: Option<&PermissionBoard> =
-            bridge.map(|bridge| bridge.permission_board().as_ref());
-        Self {
-            board,
-            seen: board.map_or(0, PermissionBoard::revision),
-            follows,
-        }
-    }
-
-    /// Applies to `principal` what the change log said of its Iggy user since the last call. The
-    /// board's revision from before that. `Err` when the user was deleted or is no longer
-    /// active: the connection then closes, as Iggy ends the sessions of such a user. `Err` too
-    /// when the credential cache admitted the connection, and the board does not follow the log
-    /// or can have missed a change since that login.
-    fn apply(
-        &mut self,
-        principal: Option<&mut AuthenticatedPrincipal>,
-    ) -> std::result::Result<u64, Disconnect> {
-        let Some(board) = self.board else {
-            return Ok(0);
-        };
-        let revision = board.revision();
-        let Some(principal) = principal.filter(|_| self.follows) else {
-            return Ok(revision);
-        };
-        // The cache matched the password against an earlier login. A password change since then
-        // can wait unread in the log while the board does not follow it, or hide in a gap, so the
-        // client signs in again. Asked at each request and apart from `seen`, so that no read of
-        // the board can move past a gap unseen.
-        if principal
-            .cached_login
-            .is_some_and(|login| !board.follows() || board.missed_changes_since(login))
-        {
-            return Err(Disconnect::with_detail(
-                CloseCause::ReauthenticationRequired,
-                format!("user {}", principal.username),
-            ));
-        }
-        match board.changed_since(principal.user, &principal.username, &mut self.seen) {
-            Some(UserAccess::Active(grants)) => {
-                principal.permissions = grants.permissions;
-                principal.topic_reads = grants.topic_reads;
-                principal.permissions_known = true;
-            }
-            Some(UserAccess::Revoked) => {
-                return Err(Disconnect::with_detail(
-                    CloseCause::UserRevoked,
-                    format!("user {}", principal.username),
-                ));
-            }
-            None => {}
-        }
-        // The read at login failed. No revoke of a user of that name came since, so the newest
-        // active one is the user that signed in.
-        if principal.user.is_none()
-            && !principal.permissions_known
-            && let Some((user, grants)) = board.active_user(&principal.username)
-        {
-            principal.user = Some(user);
-            principal.permissions = grants.permissions;
-            principal.topic_reads = grants.topic_reads;
-            principal.permissions_known = true;
-        }
-        Ok(revision)
-    }
-
-    /// A login set the principal. Changes after `revision`, from before the login, apply to it,
-    /// so a change while the login ran does too.
-    const fn signed_in(&mut self, revision: u64) {
-        self.follows = true;
-        self.seen = revision;
-    }
-}
-
 /// Looks up the Iggy user a client certificate named, within the pre-authentication budget.
 ///
 /// `Err` closes the connection. Unlike a SASL refusal there is no response to shape: the client
@@ -1793,6 +1782,7 @@ async fn resolve_certificate_principal(
             ));
         }
         Ok(Err(AuthError::Unavailable)) => Unchecked::IggyUnreachable,
+        Ok(Err(AuthError::Unconfirmed)) => Unchecked::Unconfirmed,
         Err(unchecked) => unchecked,
     };
     Err(Disconnect::with_detail(
@@ -1849,7 +1839,7 @@ enum TokenCheck {
     Accepted(AuthenticatedPrincipal),
     /// The token is malformed, or Iggy rejected its credentials.
     Rejected,
-    /// Nothing says that the credentials are wrong.
+    /// Nothing proves that the credentials are wrong.
     Dropped(Unchecked),
 }
 
@@ -1862,6 +1852,8 @@ enum Unchecked {
     NoSlot,
     /// The check did not end within `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS`.
     TimedOut,
+    /// One node rejected the credentials, and no second node confirmed it.
+    Unconfirmed,
     IggyUnreachable,
     Shutdown,
 }
@@ -1875,6 +1867,9 @@ impl Unchecked {
                  IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS"
             }
             Self::TimedOut => "the check did not end within IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS",
+            Self::Unconfirmed => {
+                "one Iggy node rejected the credentials, and no second node confirmed it"
+            }
             Self::IggyUnreachable => "Iggy is unreachable",
             Self::Shutdown => "the gateway shuts down",
         }
@@ -1887,7 +1882,11 @@ impl Unchecked {
                 cause: CloseCause::Shutdown,
                 reason: None,
             },
-            Self::Throttled | Self::NoSlot | Self::TimedOut | Self::IggyUnreachable => Closing {
+            Self::Throttled
+            | Self::NoSlot
+            | Self::TimedOut
+            | Self::Unconfirmed
+            | Self::IggyUnreachable => Closing {
                 cause: CloseCause::AuthenticationDropped,
                 reason: Some(self.reason()),
             },
@@ -1941,6 +1940,11 @@ async fn verify_plain(ctx: &ConnectionContext<'_>, auth_bytes: &[u8]) -> TokenCh
             debug!(%peer, "SASL authentication rejected");
             ctx.failed_logins.record_rejection(peer.ip());
             TokenCheck::Rejected
+        }
+        Err(AuthError::Unconfirmed) => {
+            debug!(%peer, "one Iggy node rejected SASL authentication, and no other confirmed it");
+            ctx.failed_logins.record_rejection(peer.ip());
+            TokenCheck::Dropped(Unchecked::Unconfirmed)
         }
         Err(AuthError::Unavailable) => TokenCheck::Dropped(Unchecked::IggyUnreachable),
     }
@@ -2370,17 +2374,22 @@ pub fn init_tracing() -> WorkerGuard {
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
-    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::time::advance;
+    use async_trait::async_trait;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::sync::CancellationToken;
 
     use super::{
-        AuthenticatedPrincipal, CloseCause, Closing, Disconnect, PermissionBoard, PermissionFollow,
-        Unchecked, UserAccess, sdk_quieted_filter,
+        AuthError, AuthenticatedPrincipal, BrokerAdvertise, CloseCause, Closing, Connection,
+        Disconnect, GatewayConfig, GatewayState, GroupCoordinator, GroupCoordinatorConfig,
+        IggyBridge, Listener, Observability, PrincipalResolver, SecurityProtocol, SharedAuth,
+        Unchecked, handle_connection, sdk_quieted_filter,
     };
-    use crate::auth::{Grants, UserKey};
+    use crate::auth::UserKey;
+    use crate::bridge::UserAccess;
     use crate::protocol::acl::PrincipalPermissions;
 
     const ALICE: UserKey = UserKey {
@@ -2388,143 +2397,81 @@ mod tests {
         created_at: 1_000,
     };
 
-    /// Longer than any test runs.
-    const TEST_RUN: Duration = Duration::from_hours(1);
+    /// Answers each lookup of a certificate's user as a node does that is behind the change log.
+    #[derive(Debug)]
+    struct NodeBehind;
 
-    fn alice(cached_login: Option<u64>) -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal {
-            username: "alice".to_owned(),
-            user: Some(ALICE),
-            permissions: PrincipalPermissions::default(),
-            topic_reads: Arc::default(),
-            permissions_known: true,
-            cached_login,
+    #[async_trait]
+    impl PrincipalResolver for NodeBehind {
+        async fn resolve(
+            &self,
+            username: &str,
+        ) -> std::result::Result<AuthenticatedPrincipal, AuthError> {
+            Ok(AuthenticatedPrincipal {
+                username: username.to_owned(),
+                user: Some(ALICE),
+                permissions: PrincipalPermissions::default(),
+                topic_reads: Arc::default(),
+                permissions_known: true,
+                cached_login: None,
+            })
         }
     }
 
-    /// The place on `board` of a connection whose principal signed in, as of revision `seen`.
-    fn follow(board: &PermissionBoard, seen: u64) -> PermissionFollow<'_> {
-        PermissionFollow {
-            board: Some(board),
-            seen,
-            follows: true,
+    /// A connection to an `SSL` listener that reads the user of each certificate from
+    /// [`NodeBehind`], and follows the board of `bridge`.
+    fn certificate_connection(bridge: IggyBridge) -> Connection {
+        let groups =
+            GroupCoordinator::new(GroupCoordinatorConfig::default(), CancellationToken::new());
+        Connection {
+            peer: (Ipv4Addr::LOCALHOST, 50_000).into(),
+            listener: Arc::new(Listener {
+                protocol: SecurityProtocol::Ssl,
+                broker: BrokerAdvertise::default(),
+                brokers: Arc::default(),
+                networks: Vec::new(),
+                acls_enabled: true,
+                anonymous_without_principal: false,
+            }),
+            config: Arc::new(GatewayConfig::default()),
+            state: Arc::new(GatewayState::new(
+                Some(Arc::new(bridge)),
+                1024 * 1024,
+                0,
+                groups,
+            )),
+            auth: Arc::new(SharedAuth::new(None, Some(Arc::new(NodeBehind)), 1)),
+            cancel: CancellationToken::new(),
+            tls: None,
+            observability: Arc::new(Observability::new()),
         }
     }
 
-    /// A board that holds `alice` and follows the change log for `period` from now.
-    fn board_following_for(period: Duration) -> PermissionBoard {
-        let board = PermissionBoard::default();
-        board.show_user(ALICE, "alice", UserAccess::Active(Grants::default()));
-        board.show_following_for(period);
-        board
-    }
-
-    /// A gap in the change log can hide a password change. A connection that the credential cache
-    /// admitted signs in again. One whose password Iggy checked stays, as before.
-    #[test]
-    fn given_a_gap_in_the_log_should_close_only_the_connections_that_the_cache_admitted() {
-        let board = board_following_for(TEST_RUN);
-        let login = board.revision();
-        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
-        let (mut cached_follow, mut checked_follow) =
-            (follow(&board, login), follow(&board, login));
-        let before_the_gap = cached_follow.apply(Some(&mut cached));
-
-        board.show_current_state(HashMap::from([(
-            ALICE,
-            ("alice".to_owned(), UserAccess::Active(Grants::default())),
-        )]));
-        let after_the_gap = cached_follow.apply(Some(&mut cached));
-
-        assert!(before_the_gap.is_ok());
-        assert_eq!(
-            after_the_gap.map_err(|disconnect| disconnect.cause()).err(),
-            Some(CloseCause::ReauthenticationRequired)
-        );
-        assert!(
-            checked_follow.apply(Some(&mut checked)).is_ok(),
-            "Iggy checked its password"
-        );
-    }
-
-    /// The board can find a gap between two reads of one request. The place of the connection on
-    /// the board then moves past the gap, and the connection still signs in again at its next
-    /// request.
-    #[test]
-    fn given_a_connection_that_looked_past_a_gap_should_still_close_it() {
-        let board = board_following_for(TEST_RUN);
-        let login = board.revision();
-        let mut cached = alice(Some(login));
-        board.show_current_state(HashMap::from([(
-            ALICE,
-            ("alice".to_owned(), UserAccess::Active(Grants::default())),
-        )]));
-        let mut past_the_gap = follow(&board, board.revision());
-
-        let next_request = past_the_gap.apply(Some(&mut cached));
-
-        assert_eq!(
-            next_request.map_err(|disconnect| disconnect.cause()).err(),
-            Some(CloseCause::ReauthenticationRequired)
-        );
-    }
-
-    /// A read of the current state that fails, or a bridge that stops reading the log, leaves
-    /// the board without the changes from then on. The connections that the cache admitted do
-    /// not wait for a read that may never come.
-    #[test]
-    fn given_a_board_that_lost_the_log_should_close_the_connections_that_the_cache_admitted() {
-        let board = board_following_for(TEST_RUN);
-        let login = board.revision();
-        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
-        let (mut cached_follow, mut checked_follow) =
-            (follow(&board, login), follow(&board, login));
-
-        board.show_lost_log();
-
-        assert_eq!(
-            cached_follow
-                .apply(Some(&mut cached))
-                .map_err(|disconnect| disconnect.cause())
-                .err(),
-            Some(CloseCause::ReauthenticationRequired)
-        );
-        assert!(
-            checked_follow.apply(Some(&mut checked)).is_ok(),
-            "Iggy checked its password"
-        );
-    }
-
-    /// The follower's node answers behind its position, or its reads time out. No read reaches
-    /// the end of the log, and the board stops following without a gap. A password change can
-    /// wait unread in the log meanwhile, so a connection that the cache admitted signs in again
-    /// at its next request. One whose password Iggy checked stays, as before.
-    #[tokio::test(start_paused = true)]
-    async fn given_a_board_whose_last_read_to_the_end_is_old_should_close_the_connections_that_the_cache_admitted()
+    /// The change log showed the deletion before the certificate came, and the node that answers
+    /// the lookup did not read that far. The first request already closes the connection.
+    #[tokio::test]
+    async fn given_a_certificate_of_a_deleted_user_when_a_node_behind_the_log_shows_it_should_close()
      {
-        let board = board_following_for(Duration::from_secs(2));
-        let login = board.revision();
-        let (mut cached, mut checked) = (alice(Some(login)), alice(None));
-        let (mut cached_follow, mut checked_follow) =
-            (follow(&board, login), follow(&board, login));
-        let while_following = cached_follow.apply(Some(&mut cached));
+        // The size, then ApiVersions v0 with correlation id 1 and no client id.
+        const API_VERSIONS: [u8; 14] = [0, 0, 0, 10, 0, 18, 0, 0, 0, 0, 0, 1, 0xff, 0xff];
+        let bridge = IggyBridge::offline();
+        let board = bridge.permission_board();
+        board.show_user(ALICE, "alice", UserAccess::Revoked);
+        board.show_following_for(Duration::from_hours(1));
+        let (mut client, stream) = tokio::io::duplex(1024);
+        client
+            .write_all(&API_VERSIONS)
+            .await
+            .expect("the gateway reads the request");
 
-        advance(Duration::from_secs(3)).await;
-        let once_old = cached_follow.apply(Some(&mut cached));
+        let closed = handle_connection(
+            stream,
+            certificate_connection(bridge),
+            Some("alice".to_owned()),
+        )
+        .await;
 
-        assert!(while_following.is_ok());
-        assert!(
-            !board.missed_changes_since(login),
-            "no gap, only no read to the end"
-        );
-        assert_eq!(
-            once_old.map_err(|disconnect| disconnect.cause()).err(),
-            Some(CloseCause::ReauthenticationRequired)
-        );
-        assert!(
-            checked_follow.apply(Some(&mut checked)).is_ok(),
-            "Iggy checked its password"
-        );
+        assert_eq!(closed.cause(), CloseCause::UserRevoked, "{closed:?}");
     }
 
     /// The log line of an unchecked login says why. A shutdown is not a fault, so it counts and
@@ -2535,6 +2482,7 @@ mod tests {
             Unchecked::Throttled,
             Unchecked::NoSlot,
             Unchecked::TimedOut,
+            Unchecked::Unconfirmed,
             Unchecked::IggyUnreachable,
         ] {
             let disconnect = Disconnect::from(unchecked.closing());
@@ -2626,9 +2574,13 @@ mod tests {
         );
     }
 
+    use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
+    use kafka_protocol::messages::{GroupId, SyncGroupRequest};
+    use kafka_protocol::protocol::{Encodable, StrBytes};
     use serial_test::serial;
 
     use super::*;
+    use crate::protocol::bounds_guard::validate_sync_group_shape;
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3046,5 +2998,111 @@ mod tests {
     fn init_tracing_is_idempotent() {
         let _first_guard = init_tracing();
         let _second_guard = init_tracing();
+    }
+
+    #[test]
+    fn given_a_cap_of_zero_should_refuse_the_config_and_name_the_variable() {
+        type ZeroCap = fn(&mut GatewayConfig);
+        let zeroed: [(&str, ZeroCap); 6] = [
+            ("IGGY_KAFKA_MAX_GROUPS", |config| {
+                config.group.max_groups = 0;
+            }),
+            ("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP", |config| {
+                config.group.max_members_per_group = 0;
+            }),
+            ("IGGY_KAFKA_MAX_TOTAL_MEMBERS", |config| {
+                config.group.max_total_members = 0;
+            }),
+            ("IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES", |config| {
+                config.group.max_member_blob_bytes = 0;
+            }),
+            ("IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES", |config| {
+                config.group.max_group_roster_bytes = 0;
+            }),
+            ("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST", |config| {
+                config.max_topics_per_admin_request = 0;
+            }),
+        ];
+        GatewayConfig::default()
+            .check_limits()
+            .expect("the defaults are in range");
+        for (variable, zero) in zeroed {
+            let mut config = GatewayConfig::default();
+            zero(&mut config);
+            let error = config.check_limits().expect_err("0 is refused").to_string();
+            assert!(error.contains(variable), "{error}");
+        }
+    }
+
+    /// The largest member cap is the most assignments that the `SyncGroup` of a group leader
+    /// carries past the bounds guard, one for each member.
+    #[test]
+    fn given_the_largest_member_cap_should_pass_the_sync_group_of_a_full_group() {
+        let sync_group = |members: usize| {
+            let assignments = (0..members)
+                .map(|member| {
+                    SyncGroupRequestAssignment::default()
+                        .with_member_id(StrBytes::from(format!("member-{member}")))
+                        .with_assignment(Bytes::from_static(b"assignment"))
+                })
+                .collect();
+            let request = SyncGroupRequest::default()
+                .with_group_id(GroupId(StrBytes::from_static_str("group")))
+                .with_generation_id(1)
+                .with_member_id(StrBytes::from_static_str("member-0"))
+                .with_assignments(assignments);
+            let mut body = BytesMut::new();
+            request.encode(&mut body, 5).expect("the request encodes");
+            body.freeze()
+        };
+        let with_members = |max_members_per_group| GatewayConfig {
+            group: GroupCoordinatorConfig {
+                max_members_per_group,
+                ..GroupCoordinatorConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let largest = with_members(MAX_REQUEST_ELEMENTS);
+        largest.check_limits().expect("the largest cap is accepted");
+        validate_sync_group_shape(5, &sync_group(MAX_REQUEST_ELEMENTS), largest.max_frame_size)
+            .expect("the guard passes one assignment for each member of a full group");
+
+        let error = with_members(MAX_REQUEST_ELEMENTS + 1)
+            .check_limits()
+            .expect_err("one more member is refused")
+            .to_string();
+        assert!(
+            error.contains("IGGY_KAFKA_MAX_MEMBERS_PER_GROUP"),
+            "{error}"
+        );
+        assert!(
+            validate_sync_group_shape(
+                5,
+                &sync_group(MAX_REQUEST_ELEMENTS + 1),
+                largest.max_frame_size
+            )
+            .is_err(),
+            "the guard refuses one more assignment"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_topic_cap_of_zero_the_gateway_should_refuse_to_start() {
+        let config = GatewayConfig {
+            max_topics_per_admin_request: 0,
+            ..GatewayConfig::default()
+        };
+        let (listener, _) = ephemeral_plaintext().await;
+        let (_shutdown, receiver) = broadcast::channel(1);
+        let run = KafkaGateway::new(config).run(vec![listener], receiver);
+        let error = timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the gateway refuses at startup instead of serving")
+            .expect_err("the gateway refuses a cap that refuses every admin request")
+            .to_string();
+        assert!(
+            error.contains("IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST"),
+            "{error}"
+        );
     }
 }

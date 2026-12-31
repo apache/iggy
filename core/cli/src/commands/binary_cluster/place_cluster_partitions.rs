@@ -277,7 +277,7 @@ impl CliCommand for PlaceClusterPartitionsCmd {
     }
 }
 
-fn print_mutation(committed: &ClusterMutation) {
+pub(super) fn print_mutation(committed: &ClusterMutation) {
     event!(target: PRINT_TARGET, Level::INFO,
         "Cluster operation {} started for node {} at revision {}{}",
         committed.operation_id,

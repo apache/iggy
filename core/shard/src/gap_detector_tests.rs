@@ -34,6 +34,7 @@ use super::{
     GapArm, GapProbe, REPAIR_GAP_DEBOUNCE_TICKS_MIN, drive_group_gap_debounce,
     group_is_gap_stopped, group_is_walk_stalled,
 };
+use crate::ticks::delivers_in_order;
 
 const DEBOUNCE: u32 = 100;
 
@@ -318,4 +319,19 @@ fn given_a_debounce_shorter_than_the_floor_when_driven_should_hold_until_the_flo
         drive_group_gap_debounce(&probe, &mut gap_ticks, 1, true),
         GapArm::Arm
     );
+}
+
+#[test]
+fn given_a_gap_stopped_group_when_the_journal_head_grows_in_order_should_restart_the_debounce() {
+    assert!(delivers_in_order(Some(4), Some(5), 5));
+    assert!(
+        !delivers_in_order(Some(5), Some(5), 5),
+        "a stopped head lets the debounce run out"
+    );
+    assert!(
+        !delivers_in_order(Some(5), Some(8), 5),
+        "a hole below the head needs repair"
+    );
+    assert!(!delivers_in_order(None, Some(5), 5));
+    assert!(!delivers_in_order(Some(5), None, 5));
 }

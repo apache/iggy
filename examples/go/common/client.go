@@ -40,9 +40,10 @@ const (
 )
 
 // ServerOptions parses the --tcp-server-address flag the examples share and
-// returns the address together with the TCP options it implies.
-func ServerOptions() (string, []tcp.Option) {
-	tcpServerAddr := flag.String("tcp-server-address", "127.0.0.1:8090", "TCP server address")
+// returns the address together with the TCP options it implies. The flag
+// falls back to defaultAddress when it is not given.
+func ServerOptions(defaultAddress string) (string, []tcp.Option) {
+	tcpServerAddr := flag.String("tcp-server-address", defaultAddress, "TCP server address")
 	flag.Parse()
 
 	if _, err := net.ResolveTCPAddr("tcp", *tcpServerAddr); err != nil {
@@ -54,7 +55,7 @@ func ServerOptions() (string, []tcp.Option) {
 
 // GetTcpOptions parses the server address and TLS flags into tcp.Options.
 func GetTcpOptions() (string, []tcp.Option) {
-	tcpServerAddr := flag.String("tcp-server-address", "127.0.0.1:8090", "TCP server address")
+	tcpServerAddr := flag.String("tcp-server-address", DefaultServerAddress, "TCP server address")
 	tlsEnabled := flag.Bool("tls", false, "Enable TLS")
 	tlsCAFile := flag.String("tls-ca-file", "", "Path to CA certificate file for TLS")
 	tlsDomain := flag.String("tls-domain", "", "TLS server domain name for SNI")

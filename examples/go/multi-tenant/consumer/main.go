@@ -45,7 +45,7 @@ const (
 )
 
 func main() {
-	serverAddr, tcpOptions := common.ServerOptions()
+	serverAddr, tcpOptions := common.ServerOptions(common.DefaultServerAddress)
 	tenantsCount := common.TenantsFromEnv()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -156,6 +156,9 @@ func existingStream(ctx context.Context, cli iggcon.Client, name string) (*iggco
 	if err != nil {
 		return nil, fmt.Errorf("stream %q is not available (%v): run the multi-tenant producer first", name, err)
 	}
+	if stream == nil {
+		return nil, fmt.Errorf("stream %q does not exist: run the multi-tenant producer first", name)
+	}
 	return stream, nil
 }
 
@@ -169,9 +172,13 @@ func existingTopic(ctx context.Context, cli iggcon.Client, streamID uint32, name
 	if err != nil {
 		return err
 	}
-	if _, err := cli.GetTopic(ctx, streamIdentifier, topicIdentifier); err != nil {
+	topic, err := cli.GetTopic(ctx, streamIdentifier, topicIdentifier)
+	if err != nil {
 		return fmt.Errorf("topic %q of stream %d is not available (%v): run the multi-tenant producer first",
 			name, streamID, err)
+	}
+	if topic == nil {
+		return fmt.Errorf("topic %q of stream %d does not exist: run the multi-tenant producer first", name, streamID)
 	}
 	return nil
 }

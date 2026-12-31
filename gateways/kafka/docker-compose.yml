@@ -54,8 +54,7 @@ services:
       # config.toml's own defaults are all 127.0.0.1 - fine for a single binary on the host,
       # not reachable from a sibling container. The gateway dials iggy-server:8090 over this
       # compose network, so TCP at minimum has to bind the wildcard address; the other three
-      # are overridden too since this file also publishes them to the host (see bdd's own
-      # docker-compose.server.yml for the same pattern against the same image).
+      # are overridden too since this file also publishes them to the host.
       - IGGY_TCP_ADDRESS=0.0.0.0:8090
       - IGGY_HTTP_ADDRESS=0.0.0.0:3000
       - IGGY_QUIC_ADDRESS=0.0.0.0:8080

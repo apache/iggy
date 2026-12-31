@@ -18,6 +18,7 @@
 //! The S3 provider, for AWS S3 and the stores with its API, such as Ceph RGW
 //! and R2.
 
+mod compose;
 mod copy;
 pub mod credentials;
 mod partition;
@@ -34,7 +35,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::StreamExt;
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
+use http::header::{CONTENT_LENGTH, DATE, ETAG, LAST_MODIFIED};
 use http::{HeaderMap, Method, StatusCode};
 use url::Url;
 
@@ -43,9 +44,11 @@ pub use credentials::SharedCredentials;
 pub use partition::AwsPartition;
 pub use sigv4::Credentials;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
-use crate::http::{streamed, transport, within};
+use crate::http::{
+    MAX_RANGE_OFFSET, range_error_body, ranged_response, streamed, transport, within,
+};
 use crate::layout::KeyLayout;
 use crate::store::{
     DeleteFailure, DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
@@ -71,9 +74,6 @@ const MAX_PARTS: u32 = 10_000;
 /// The most uploads that one page of a sweep lists and aborts, so that a page
 /// takes about as long as any other call.
 const SWEEP_PAGE_LEN: usize = 100;
-/// The largest offset that a `Range` header carries: S3 reads offsets as
-/// signed 64-bit numbers. No object is that large.
-const MAX_RANGE_OFFSET: u64 = i64::MAX.unsigned_abs();
 /// A clock correction smaller than this is the rounding of the store's
 /// `Date` header, not a skew that a new signature fixes.
 const MIN_CLOCK_CORRECTION: TimeDelta = TimeDelta::seconds(2);
@@ -467,16 +467,15 @@ impl ObjectStore for S3Store {
     ) -> Result<ObjectRange, ObjectStoreError> {
         validate_key(key)?;
         validate_range(&range)?;
-        let invalid_range = || ObjectStoreError::InvalidRange {
-            key: key.to_owned(),
-            start: range.start,
-            end: range.end,
-        };
         if range.start > MAX_RANGE_OFFSET {
             // Past the end of any object, but a missing key is still
             // `NotFound`.
             let _: ObjectMeta = self.head(key).await?;
-            return Err(invalid_range());
+            return Err(ObjectStoreError::InvalidRange {
+                key: key.to_owned(),
+                start: range.start,
+                end: range.end,
+            });
         }
         let last = (range.end - 1).min(MAX_RANGE_OFFSET);
         let request = S3Request {
@@ -489,45 +488,17 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::empty()).await?;
         let status = response.status();
         if !status.is_success() {
-            let (failure_status, date, error) = read_failure(response).await;
-            let subject = Subject::Range {
-                key,
-                range: range.clone(),
-            };
-            return Err(self.failure(failure_status, date, &error, &subject));
+            let date = response_date(response.headers());
+            let body = range_error_body(response).await;
+            return Err(self.failure(
+                status,
+                date,
+                &xml::parse_error(&body),
+                &Subject::Range { key, range },
+            ));
         }
         let etag = etag(response.headers())?;
-        let size = match status {
-            StatusCode::PARTIAL_CONTENT => content_range_size(response.headers())?,
-            // A store that ignores the range sends the whole object.
-            StatusCode::OK => header_number(response.headers(), &CONTENT_LENGTH)?,
-            status => {
-                return Err(ObjectStoreError::Malformed(format!(
-                    "a ranged GET answered {status}"
-                )));
-            }
-        };
-        if range.start >= size {
-            return Err(invalid_range());
-        }
-        let expected = range.end.min(size) - range.start;
-        let bytes = response.bytes().await.map_err(transport)?;
-        let bytes = if status == StatusCode::OK {
-            let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-            let end = usize::try_from(range.end.min(size)).unwrap_or(usize::MAX);
-            bytes.slice(start.min(bytes.len())..end.min(bytes.len()))
-        } else {
-            bytes
-        };
-        if bytes.len() as u64 != expected {
-            return Err(ObjectStoreError::Malformed(format!(
-                "a ranged GET of {}..{} answered {} bytes of a {size}-byte object",
-                range.start,
-                range.end,
-                bytes.len()
-            )));
-        }
-        Ok(ObjectRange { bytes, etag, size })
+        ranged_response(response, key, range, etag).await
     }
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
@@ -549,9 +520,32 @@ impl ObjectStore for S3Store {
             size: header_number(headers, &CONTENT_LENGTH)?,
             etag: etag(headers)?,
             last_modified: header_time(headers)?,
+            filesystem_revision: None,
             metadata: user_metadata(headers),
             crc32c: header_crc32c(headers)?,
         })
+    }
+
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        validate_key(key)?;
+        let request = S3Request {
+            method: Method::DELETE,
+            path: self.object_path(key),
+            query: Vec::new(),
+            headers: vec![if_match(etag)?],
+            payload_sha256: EMPTY_PAYLOAD_SHA256,
+        };
+        let response = self.send(request, &[], cyper::Body::empty()).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let (status, date, error) = read_failure(response).await;
+        let failure = self.failure(status, date, &error, &Subject::Object(key));
+        if matches!(failure, ObjectStoreError::NotFound { .. }) {
+            Ok(())
+        } else {
+            Err(failure)
+        }
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -727,7 +721,8 @@ impl ObjectStore for S3Store {
     /// and a body that holds neither is [`ObjectStoreError::Unavailable`].
     /// Both can follow a completion that created the object. A
     /// `ConditionalRequestConflict` ends the upload for S3, which asks for a
-    /// new one, so it is [`ObjectStoreError::UploadConflict`].
+    /// new one, so it is [`ObjectStoreError::UploadConflict`]. A store that
+    /// does not implement the completion is [`ObjectStoreError::Unsupported`].
     async fn complete_parts(
         &self,
         upload: &PartsUpload,
@@ -759,26 +754,20 @@ impl ObjectStore for S3Store {
         let response = self.send(request, &[], cyper::Body::from(body)).await?;
         if !response.status().is_success() {
             let (status, date, error) = read_failure(response).await;
-            if error.code == CONDITIONAL_CONFLICT {
-                return Err(ObjectStoreError::UploadConflict {
-                    key: key.to_owned(),
-                });
-            }
-            return Err(self.failure(status, date, &error, &Subject::Object(key)));
+            return Err(refused_completion(status, &error, key)
+                .unwrap_or_else(|| self.failure(status, date, &error, &Subject::Object(key))));
         }
         let answer = response.bytes().await.map_err(transport)?;
         match xml::parse_complete(&answer) {
             Ok(xml::Completion::Created) => Ok(()),
-            Ok(xml::Completion::Failed(error)) if error.code == CONDITIONAL_CONFLICT => {
-                Err(ObjectStoreError::UploadConflict {
-                    key: key.to_owned(),
-                })
+            Ok(xml::Completion::Failed(error)) => {
+                Err(
+                    refused_completion(StatusCode::OK, &error, key).unwrap_or_else(|| {
+                        let status = embedded_status(&error.code);
+                        classify(status, &error, &Subject::Object(key), &self.bucket)
+                    }),
+                )
             }
-            Ok(xml::Completion::Failed(error)) => Err(embedded_failure(
-                &error,
-                &Subject::Object(key),
-                &self.bucket,
-            )),
             Err(unread) => Err(ObjectStoreError::Unavailable(format!(
                 "a 200 answer to the completion of {key:?} holds neither its result nor an \
                  error: {unread}"
@@ -871,6 +860,32 @@ impl ObjectStore for S3Store {
     ) -> Result<CopiedObject, ObjectStoreError> {
         self.copy(source, from, to, size).await
     }
+
+    /// One part for each source.
+    fn compose_parts<'a>(
+        &self,
+        sources: &'a [ComposeSource],
+    ) -> Result<Vec<&'a [ComposeSource]>, ObjectStoreError> {
+        compose::parts_allowed(sources)?;
+        Ok(sources.chunks(1).collect())
+    }
+
+    /// `UploadPartCopy` of the one source of the part.
+    async fn copy_part(
+        &self,
+        upload: &PartsUpload,
+        number: u32,
+        sources: &[ComposeSource],
+    ) -> Result<StoredPart, ObjectStoreError> {
+        let [source] = sources else {
+            return Err(ObjectStoreError::InvalidRequest(format!(
+                "part {number} of {:?} copies {} objects, and S3 takes one",
+                upload.key,
+                sources.len()
+            )));
+        };
+        self.copy_into_part(upload, number, source).await
+    }
 }
 
 impl Subject<'_> {
@@ -887,14 +902,17 @@ async fn read_failure(
     response: cyper::Response,
 ) -> (StatusCode, Option<DateTime<Utc>>, xml::ErrorBody) {
     let status = response.status();
-    let date = response
-        .headers()
+    let date = response_date(response.headers());
+    let body = response.bytes().await.unwrap_or_default();
+    (status, date, xml::parse_error(&body))
+}
+
+fn response_date(headers: &HeaderMap) -> Option<DateTime<Utc>> {
+    headers
         .get(DATE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| DateTime::parse_from_rfc2822(value).ok())
-        .map(|date| date.with_timezone(&Utc));
-    let body = response.bytes().await.unwrap_or_default();
-    (status, date, xml::parse_error(&body))
+        .map(|date| date.with_timezone(&Utc))
 }
 
 /// The error that `status` and the error body mean for a call about
@@ -958,30 +976,59 @@ fn classify(
 /// take multipart uploads, or not with a full object CRC32C, rather than that
 /// something about this call is wrong.
 fn refuses_multipart(status: StatusCode, error: &xml::ErrorBody) -> bool {
-    matches!(
-        (status.as_u16(), error.code.as_str()),
-        (501, _) | (_, "NotImplemented") | (400, "InvalidArgument" | "InvalidRequest")
-    )
+    not_implemented(status, error)
+        || matches!(
+            (status.as_u16(), error.code.as_str()),
+            (400, "InvalidArgument" | "InvalidRequest")
+        )
 }
 
-/// The error that the body of a 200 answer to `CompleteMultipartUpload`
-/// holds. The status was sent before the failure, so the code alone decides,
-/// as a server-side failure where it names nothing else.
-fn embedded_failure(
+/// Whether the store refused a call that it does not implement.
+fn not_implemented(status: StatusCode, error: &xml::ErrorBody) -> bool {
+    status == StatusCode::NOT_IMPLEMENTED || error.code == "NotImplemented"
+}
+
+/// The error of a completion of the upload of `key` that ends the upload,
+/// also in the body of a 200, `None` for any other failure.
+fn refused_completion(
+    status: StatusCode,
     error: &xml::ErrorBody,
-    subject: &Subject<'_>,
-    bucket: &str,
-) -> ObjectStoreError {
-    let status = match error.code.as_str() {
+    key: &str,
+) -> Option<ObjectStoreError> {
+    if error.code == CONDITIONAL_CONFLICT {
+        return Some(ObjectStoreError::UploadConflict {
+            key: key.to_owned(),
+        });
+    }
+    not_implemented(status, error).then(|| {
+        ObjectStoreError::Unsupported(format!(
+            "completions of multipart uploads: {}",
+            detail(status, error)
+        ))
+    })
+}
+
+/// The status that the code of an error in the body of a 200 answer stands
+/// for. The store sent its own status before the failure, so the code alone
+/// decides, as a server-side failure where it names nothing else.
+fn embedded_status(code: &str) -> StatusCode {
+    match code {
+        "AccessDenied" => StatusCode::FORBIDDEN,
+        "NotImplemented" => StatusCode::NOT_IMPLEMENTED,
         "PreconditionFailed" => StatusCode::PRECONDITION_FAILED,
         "NoSuchUpload" | "NoSuchKey" | "NoSuchBucket" => StatusCode::NOT_FOUND,
         "ConditionalRequestConflict" | "OperationAborted" => StatusCode::CONFLICT,
-        "BadDigest" | "InvalidPart" | "InvalidPartOrder" | "EntityTooSmall" | "InvalidRequest" => {
-            StatusCode::BAD_REQUEST
-        }
+        "SlowDown" => StatusCode::SERVICE_UNAVAILABLE,
+        "BadDigest"
+        | "XAmzContentChecksumMismatch"
+        | "InvalidPart"
+        | "InvalidPartOrder"
+        | "EntityTooSmall"
+        | "EntityTooLarge"
+        | "InvalidArgument"
+        | "InvalidRequest" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    classify(status, error, subject, bucket)
+    }
 }
 
 /// The CRC32C of the S3 headers and bodies: the big-endian value in base64.
@@ -1018,20 +1065,22 @@ fn put_condition(mode: &PutMode) -> Result<Option<(String, String)>, ObjectStore
     Ok(match mode {
         PutMode::Overwrite => None,
         PutMode::IfAbsent => Some(("if-none-match".to_owned(), "*".to_owned())),
-        PutMode::IfMatch(tag) => {
-            let tag = xml::unquote_etag(tag);
-            if tag.is_empty()
-                || !tag
-                    .bytes()
-                    .all(|byte| byte.is_ascii_graphic() && byte != b'"')
-            {
-                return Err(ObjectStoreError::Malformed(
-                    "invalid S3 object etag".to_owned(),
-                ));
-            }
-            Some(("if-match".to_owned(), format!("\"{tag}\"")))
-        }
+        PutMode::IfMatch(tag) => Some(if_match(tag)?),
     })
+}
+
+fn if_match(tag: &str) -> Result<(String, String), ObjectStoreError> {
+    let tag = xml::unquote_etag(tag);
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+    {
+        return Err(ObjectStoreError::Malformed(
+            "invalid S3 object etag".to_owned(),
+        ));
+    }
+    Ok(("if-match".to_owned(), format!("\"{tag}\"")))
 }
 
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
@@ -1053,14 +1102,6 @@ fn header_number(headers: &HeaderMap, name: &http::HeaderName) -> Result<u64, Ob
     let text = header_text(headers, name)?;
     text.parse()
         .map_err(|_| ObjectStoreError::Malformed(format!("{name} {text:?} is not a number")))
-}
-
-/// The size of the whole object from `Content-Range: bytes a-b/size`.
-fn content_range_size(headers: &HeaderMap) -> Result<u64, ObjectStoreError> {
-    let text = header_text(headers, &CONTENT_RANGE)?;
-    text.rsplit_once('/')
-        .and_then(|(_, size)| size.parse().ok())
-        .ok_or_else(|| ObjectStoreError::Malformed(format!("Content-Range {text:?}")))
 }
 
 fn header_time(headers: &HeaderMap) -> Result<SystemTime, ObjectStoreError> {
@@ -1115,7 +1156,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorClass;
-    use crate::http::test_endpoints::{Answer, Recorded, Recorder};
+    use crate::http::test_endpoints::{Answer, Recorded, Recorder, run};
     use crate::store::PUT_ID_METADATA;
 
     /// Whether an error is the one that a case expects.
@@ -1253,7 +1294,7 @@ mod tests {
     #[test]
     fn given_answer_headers_when_reading_should_parse_sizes_times_and_checksums() {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 250-255/256"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("256"));
         headers.insert(ETAG, HeaderValue::from_static("\"abc\""));
         headers.insert(
             LAST_MODIFIED,
@@ -1266,7 +1307,7 @@ mod tests {
         headers.insert("x-amz-meta-start-offset", HeaderValue::from_static("0"));
         headers.insert("x-amz-request-id", HeaderValue::from_static("id"));
 
-        assert_eq!(content_range_size(&headers).unwrap(), 256);
+        assert_eq!(header_number(&headers, &CONTENT_LENGTH).unwrap(), 256);
         assert_eq!(etag(&headers).unwrap(), "abc");
         assert_eq!(
             header_time(&headers).unwrap(),
@@ -1278,10 +1319,6 @@ mod tests {
             UserMetadata::from([("start-offset".to_owned(), "0".to_owned())])
         );
         assert_eq!(header_crc32c(&HeaderMap::new()).unwrap(), None);
-        assert!(matches!(
-            content_range_size(&HeaderMap::new()),
-            Err(ObjectStoreError::Malformed(_))
-        ));
     }
 
     /// A store whose refresher has fetched nothing yet fails each call as
@@ -1297,7 +1334,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = crate::contract::shard_runtime().block_on(store.head("a/b"));
+        let result = run(store.head("a/b"));
 
         assert!(
             matches!(&result, Err(ObjectStoreError::Unavailable(reason)) if reason.contains("no credentials")),
@@ -1357,6 +1394,20 @@ mod tests {
     }
 
     #[test]
+    fn given_a_stale_etag_when_deleting_if_match_should_send_the_condition_and_report_the_refusal()
+    {
+        let fake = Recorder::start(|_| error_answer(412, "PreconditionFailed"));
+        let store = static_store(&fake.endpoint);
+        assert!(matches!(
+            run(store.delete_if_match("a/b", "old")),
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        let [request] = fake.requests().try_into().unwrap();
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.headers["if-match"], "\"old\"");
+    }
+
+    #[test]
     fn given_a_stale_etag_when_putting_should_send_if_match_and_report_the_refusal() {
         let fake = Recorder::start(|_| {
             (
@@ -1383,11 +1434,7 @@ mod tests {
             mode: PutMode::IfAbsent,
             ..PutOptions::default()
         };
-        crate::contract::shard_runtime().block_on(store.put(
-            "a/b",
-            PutBody::from_bytes("segment bytes"),
-            &options,
-        ))
+        run(store.put("a/b", PutBody::from_bytes("segment bytes"), &options))
     }
 
     #[test]
@@ -1399,9 +1446,7 @@ mod tests {
             ..PutOptions::default()
         };
 
-        crate::contract::shard_runtime()
-            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
-            .unwrap();
+        run(store.put("a/b", PutBody::from_bytes("bytes"), &options)).unwrap();
 
         let [request] = fake.requests().try_into().unwrap();
         assert_eq!(request.method, "PUT");
@@ -1429,6 +1474,17 @@ mod tests {
 
         assert_eq!(stored.unwrap(), PutOutcome::with_etag("abc"));
         assert_eq!(without_etag.unwrap(), PutOutcome { etag: None });
+    }
+
+    #[test]
+    fn given_an_oversized_error_when_reading_a_range_should_keep_the_status_error() {
+        let endpoint = crate::http::test_endpoints::replying(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 1048576\r\n\r\n".to_owned(),
+        );
+        let store = static_store(&endpoint);
+        assert!(
+            matches!(run(store.get_range("a/b", 2..5)), Err(ObjectStoreError::InvalidRange { key, start: 2, end: 5 }) if key == "a/b")
+        );
     }
 
     #[test]
@@ -1502,7 +1558,7 @@ mod tests {
     fn closes_when_dropped(silent: &crate::http::test_endpoints::Silent, body: PutBody) -> bool {
         let store = static_store(&silent.endpoint);
         let options = PutOptions::default();
-        crate::contract::shard_runtime().block_on(async {
+        run(async {
             let put = Box::pin(store.put("a/b", body, &options));
             let wait = std::pin::pin!(compio::time::sleep(Duration::from_millis(200)));
             let raced = futures::future::select(put, wait).await;
@@ -1510,8 +1566,8 @@ mod tests {
                 panic!("the store answered a put it never answers");
             };
             drop(put);
-            // The connection task runs on this runtime, so it must close the
-            // connection before the runtime goes.
+            // The connection task runs only while this block does, so it must
+            // close the connection here.
             compio::time::sleep(Duration::from_millis(200)).await;
             silent.client_closed(Duration::from_secs(2)).await
         })
@@ -1547,10 +1603,6 @@ mod tests {
             key: key.to_owned(),
             id: UPLOAD.to_owned(),
         }
-    }
-
-    fn run<T>(call: impl std::future::Future<Output = T>) -> T {
-        crate::contract::shard_runtime().block_on(call)
     }
 
     fn error_answer(status: u16, code: &str) -> Answer {
@@ -1732,7 +1784,27 @@ mod tests {
 
     #[test]
     fn given_answers_to_a_completion_when_classifying_should_map_each_and_read_errors_in_a_200() {
-        let cases: [(Answers, Expected); 8] = [
+        let cases: [(Answers, Expected); 13] = [
+            (
+                |_| error_answer(200, "AccessDenied"),
+                |error| matches!(error, ObjectStoreError::Auth(_)),
+            ),
+            (
+                |_| error_answer(200, "InvalidArgument"),
+                |error| matches!(error, ObjectStoreError::InvalidRequest(_)),
+            ),
+            (
+                |_| error_answer(200, "XAmzContentChecksumMismatch"),
+                |error| matches!(error, ObjectStoreError::ChecksumMismatch { .. }),
+            ),
+            (
+                |_| error_answer(501, ""),
+                |error| matches!(error, ObjectStoreError::Unsupported(_)),
+            ),
+            (
+                |_| error_answer(200, "NotImplemented"),
+                |error| matches!(error, ObjectStoreError::Unsupported(_)),
+            ),
             (
                 |_| error_answer(412, "PreconditionFailed"),
                 |error| matches!(error, ObjectStoreError::PreconditionFailed { key } if key == "a/b"),

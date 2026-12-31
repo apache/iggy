@@ -22,9 +22,9 @@ use super::{
 use crate::stm::StateMachine;
 use consensus::{
     Canceled, CommitLogEvent, Consensus, EvictionContext, Pipeline, Plane, PlaneKind,
-    RESERVED_CLIENT_ID, ReplicaLogContext, Sequencer, SimEventKind, VsrConsensus,
-    build_eviction_message, build_reply_message_with, build_result_rejection_reply, emit_sim_event,
-    is_caught_up_primary, peek_committable_head, request_preflight, send_eviction_to_client,
+    ReplicaLogContext, Sequencer, SimEventKind, VsrConsensus, build_eviction_message,
+    build_reply_message_with, build_result_rejection_reply, emit_sim_event, is_caught_up_primary,
+    peek_committable_head, request_preflight, send_eviction_to_client,
 };
 use iggy_binary_protocol::{
     Command, GenericHeader, Operation, PrepareHeader, PrepareOkHeader, ReplyHeader,
@@ -33,7 +33,7 @@ use iggy_binary_protocol::{
 use iggy_common::IggyError;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
-use message_bus::MessageBus;
+use message_bus::{ClientKind, MessageBus};
 use server_common::Message;
 use tracing::{debug, warn};
 
@@ -236,9 +236,12 @@ where
         let receiver = consensus.pipeline_message_with_subscriber(PlaneKind::Metadata, &prepare);
         // Register and expired-session Logout require the catch-up gate for
         // their epoch checks. Both check-to-dispatch sections are synchronous.
-        // Other submits can pipeline behind the in-flight batch.
+        // Other submits can pipeline behind the in-flight batch. The quorum
+        // window is left out: it can end between the check and this line.
         debug_assert!(
-            prepare.header().operation != Operation::Register || is_caught_up_primary(consensus),
+            prepare.header().operation != Operation::Register
+                || (consensus.commit_min() == consensus.commit_max()
+                    && consensus.commit_max() >= consensus.recovery_barrier()),
             "dispatch_prepare_and_await: register dispatched with the catch-up gate closed"
         );
         // `on_replicate` awaits: a sibling in-process submit may commit
@@ -492,6 +495,7 @@ where
             // client that holds this reply may re-home onto any shard and read,
             // and the read gate admits it only once the frontier covers the op.
             self.advance_applied_frontier(prepare_header.op);
+            self.refresh_applied_settled_primary_hint();
             emit_sim_event(SimEventKind::OperationCommitted, &event);
 
             // Fire subscriber BEFORE wire send. Slot already updated
@@ -511,26 +515,23 @@ where
             } else {
                 reply
             };
-            let had_in_process_subscriber = entry.has_reply_sender();
             if let Some(sender) = entry.take_reply_sender() {
-                let _: Option<()> = sender.send(reply.clone()).ok();
+                let _: Option<()> = sender.send(reply).ok();
+                // Skip wire send when an in-process subscriber consumed the
+                // reply: the caller (e.g. `complete_login_register`,
+                // `handle_logout_request`) ships its own full-body reply on
+                // the same socket. Sending both desyncs the SDK -- it reads
+                // the first frame, fails to decode the typed body, and
+                // leaves the second frame stuck in the socket buffer.
+                continue;
             }
 
-            // Skip wire send when an in-process subscriber consumed the
-            // reply: the caller (e.g. `complete_login_register`,
-            // `handle_logout_request`) ships its own full-body reply on
-            // the same socket. Sending both desyncs the SDK -- it reads
-            // the first frame, fails to decode the typed body, and
-            // leaves the second frame stuck in the socket buffer.
-            //
             // A server-originated op has no socket either. Its entry loses the
             // in-process sender after a view change or a boot re-pipeline, and
             // a send to the reserved id only fails with a false error.
-            if !had_in_process_subscriber
-                && prepare_header.client != RESERVED_CLIENT_ID
-                && !message_bus::is_server_internal_client(prepare_header.client)
-            {
-                wire_replies.push((event, reply));
+            match ClientKind::of(prepare_header.client) {
+                ClientKind::External => wire_replies.push((event, reply)),
+                ClientKind::Reserved | ClientKind::Completion | ClientKind::Shared => {}
             }
         }
 
@@ -582,10 +583,10 @@ where
     /// re-runs the same commit path; a still-parked sibling driver loses
     /// the head revalidation and exits clean.
     ///
-    /// Ordering note: register promotion requires the catch-up gate open
-    /// (`register_preflight` drops the entry otherwise), and the gate can
-    /// only be closed here while stranded commits exist — which the commit
-    /// loop applies, reopening the gate, before promotion runs.
+    /// Ordering note: promotion requires the catch-up gate open. Stranded
+    /// commits close it until the commit loop applies them. A lost quorum
+    /// window or an observed newer view closes it too, and the queued requests
+    /// then wait until the gate opens again or a view change cancels them.
     pub async fn resume_stranded_commits(&self) {
         let Some(consensus) = self.consensus.as_ref() else {
             return;
@@ -594,8 +595,10 @@ where
             return;
         }
         let stranded_commits = consensus.commit_min() < consensus.commit_max();
-        let promotable_requests = consensus
-            .with_pipeline(|pipeline| !pipeline.request_queue_is_empty() && !pipeline.is_full());
+        let promotable_requests = is_caught_up_primary(consensus)
+            && consensus.with_pipeline(|pipeline| {
+                !pipeline.request_queue_is_empty() && !pipeline.is_full()
+            });
         if !stranded_commits && !promotable_requests {
             return;
         }
@@ -627,9 +630,12 @@ where
             // and the tick promotes the rest once the trim ended. A request
             // that passes its preflight reaches the gate acquire in
             // `on_replicate` without an await after this test.
+            // A closed catch-up gate ends it too: the preflight would drop the
+            // request instead of keeping it queued.
             if consensus.pipeline_is_full()
                 || self.checkpoint_trim_pending()
                 || self.metadata_cut_seal(consensus).is_some()
+                || !is_caught_up_primary(consensus)
             {
                 break;
             }

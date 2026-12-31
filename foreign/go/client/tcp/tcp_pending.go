@@ -18,8 +18,10 @@
 package tcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -98,7 +100,15 @@ type operationRegistry struct {
 	fetchRetained     map[uint64]*fetchRecovery
 	fetchBlocked      map[laneKey]*fetchRecovery
 	fetchBytes        int
+	// Freelists protected by mu eliminate per-RPC heap allocations on the
+	// uncontended fast path.
+	freeLanes        []*mutationLane
+	freeTickets      []*laneTicket
+	freeReservations []*frameReservation
+	freeOps          []*pendingOperation
 }
+
+const maxRegistryFreelist = 256
 
 type fetchRecovery struct {
 	id   uint64
@@ -117,48 +127,134 @@ type frameReservation struct {
 	owner        *operationRegistry
 	size         int
 	slotReleased bool
+	recyclable   bool
+}
+
+// framePools reuses the bytes of the frames that operations own. Pool k holds
+// bytes of capacity 2^k and serves the frames of a length in (2^(k-1), 2^k],
+// so a frame holds less than twice the bytes that the registry counts for it.
+// One shared pool would hand the megabytes of a batch to the next small
+// frame, which a retained operation or a parked poll then keeps.
+var framePools = make([]sync.Pool, frameSizeClass(maxPooledBufSize)+1)
+
+// frameSizeClass is the index of the pool that serves a frame of size bytes.
+func frameSizeClass(size int) int { return bits.Len(uint(max(size, 1) - 1)) }
+
+var opFramePool = sync.Pool{
+	New: func() any { return &operationFrame{} },
 }
 
 type operationFrame struct {
 	data        []byte
+	pooled      *[]byte // pooled is the framePools entry that holds data, nil otherwise
+	requestBuf  *[]byte // requestBuf is the requestBufPool entry transferred zero-copy, nil otherwise
 	refs        atomic.Int32
 	reservation *frameReservation
 	// uncancellable keeps the link from cancelling the request when its
 	// caller stops waiting: a fetch with auto-commit, because a cancel after
 	// its read drops what it stored.
 	uncancellable bool
+	// probe marks the ping of the heartbeat, which takes the probe slot of its
+	// link and none of the slots that requests share.
+	probe bool
 }
 
 func newOperationFrame(data []byte, reservation *frameReservation) *operationFrame {
-	frame := &operationFrame{data: data, reservation: reservation}
+	frame := opFramePool.Get().(*operationFrame)
+	frame.data = data
+	frame.pooled = nil
+	frame.requestBuf = nil
+	frame.reservation = reservation
+	frame.uncancellable = false
+	frame.probe = false
 	frame.refs.Store(1)
 	return frame
 }
 
 func (f *operationFrame) acquire() *operationFrame { f.refs.Add(1); return f }
 
+// takeOwnedFrame wraps data in an operationFrame without copying when *bp is a
+// pooled request buffer whose capacity fits the <2x memory bound (or <=4 KiB).
+// On transfer it clears *bp so the caller does not return the buffer early.
+func takeOwnedFrame(data []byte, bp **[]byte) *operationFrame {
+	if bp != nil && *bp != nil {
+		buf := *bp
+		if cap(data) <= 4096 || cap(data) < 2*len(data) {
+			*buf = data
+			*bp = nil
+			frame := newOperationFrame(data, nil)
+			frame.requestBuf = buf
+			return frame
+		}
+	}
+	return copyFrame(data)
+}
+
+// copyFrame returns a frame that owns a copy of data. The copy takes pooled
+// bytes and hands them back when its last holder releases the frame. A frame
+// past maxPooledBufSize owns plain bytes.
+func copyFrame(data []byte) *operationFrame {
+	if len(data) > maxPooledBufSize {
+		return newOperationFrame(append([]byte(nil), data...), nil)
+	}
+	class := frameSizeClass(len(data))
+	pooled, _ := framePools[class].Get().(*[]byte)
+	if pooled == nil {
+		// New bytes take the ceiling of their class. Bytes of the length of
+		// this frame would fall short of the next longer frame of the class,
+		// which would then allocate again.
+		ceiling := make([]byte, 0, 1<<class)
+		pooled = &ceiling
+	}
+	*pooled = append((*pooled)[:0], data...)
+	frame := newOperationFrame(*pooled, nil)
+	frame.pooled = pooled
+	return frame
+}
+
+// recycle hands pooled bytes back once no holder is left.
+func (f *operationFrame) recycle() {
+	if f.pooled != nil {
+		framePools[frameSizeClass(cap(*f.pooled))].Put(f.pooled)
+		f.pooled = nil
+	}
+	if f.requestBuf != nil {
+		releaseRequestBuf(f.requestBuf)
+		f.requestBuf = nil
+	}
+}
+
 func (f *operationFrame) release() {
 	if f.refs.Add(-1) != 0 {
 		return
 	}
+	f.recycle()
 	f.data = nil
-	if reservation := f.reservation; reservation != nil {
+	reservation := f.reservation
+	f.reservation = nil
+	f.uncancellable = false
+	f.probe = false
+	opFramePool.Put(f)
+	if reservation != nil {
 		owner := reservation.owner
 		owner.mu.Lock()
 		owner.releaseSlotLocked(reservation)
 		owner.bytes -= reservation.size
+		owner.recycleReservationLocked(reservation)
 		owner.grantBudgetLocked()
 		owner.mu.Unlock()
 	}
 }
 
 type pendingOperation struct {
-	id    uint64
-	code  command.Code
-	query []byte
-	key   laneKey
-	fence uint64
-	frame *operationFrame
+	replyProtocol  *uint32
+	replyCommitted *bool
+	id             uint64
+	code           command.Code
+	query          []byte
+	key            laneKey
+	fence          uint64
+	frame          *operationFrame
 	// replica is the replica the caller chose, nil when the client routes the request.
 	replica *uint8
 	// budget is the budget of a deferred poll or a fetch, nil for
@@ -179,10 +275,11 @@ type laneTicket struct {
 	outcome      error
 	fetch        *fetchRecovery
 	fetchUnknown []laneKey
-	// held are the other lanes of the call: the progress lane of an offset
-	// store or delete, which also takes the mutation lane, or the progress
-	// lanes of the other partitions of a fetch.
-	held []*laneTicket
+	// heldOne stores a single extra held lane (such as enterProgress) inline
+	// without allocating a slice; held holds additional lanes for multi-target
+	// fetches.
+	heldOne *laneTicket
+	held    []*laneTicket
 }
 
 func newOperationRegistry(maxOperations, maxBytes int) *operationRegistry {
@@ -219,7 +316,7 @@ func (r *operationRegistry) enterLane(ctx context.Context, key laneKey, inspect 
 				lane.waiters = lane.waiters[1:]
 			}
 			lane.active = true
-			return &laneTicket{owner: r, key: key, lane: lane, fence: r.fence}, nil
+			return r.allocTicketLocked(key, lane, r.fence), nil
 		}
 		if waiter == nil {
 			waiter = newRegistryWaiter()
@@ -242,7 +339,7 @@ func (r *operationRegistry) enterProgress(ctx context.Context, key laneKey, muta
 		progress.finish(false)
 		return nil, err
 	}
-	ticket.held = []*laneTicket{progress}
+	ticket.heldOne = progress
 	return ticket, nil
 }
 
@@ -278,7 +375,13 @@ func (r *operationRegistry) enterLanes(ctx context.Context, keys []laneKey) (*la
 func (r *operationRegistry) laneLocked(key laneKey) *mutationLane {
 	lane := r.lanes[key]
 	if lane == nil {
-		lane = &mutationLane{}
+		if n := len(r.freeLanes); n > 0 {
+			lane = r.freeLanes[n-1]
+			r.freeLanes[n-1] = nil
+			r.freeLanes = r.freeLanes[:n-1]
+		} else {
+			lane = &mutationLane{}
+		}
 		r.lanes[key] = lane
 	}
 	return lane
@@ -349,6 +452,77 @@ func (r *operationRegistry) wakeResumersLocked(id uint64) {
 func (r *operationRegistry) cleanLaneLocked(key laneKey, lane *mutationLane) {
 	if !lane.active && lane.retained == nil && len(lane.waiters) == 0 && r.lanes[key] == lane {
 		delete(r.lanes, key)
+		if len(r.freeLanes) < maxRegistryFreelist {
+			lane.waiters = lane.waiters[:0]
+			r.freeLanes = append(r.freeLanes, lane)
+		}
+	}
+}
+
+func (r *operationRegistry) recycleReservationLocked(reservation *frameReservation) {
+	if reservation != nil && reservation.recyclable && len(r.freeReservations) < maxRegistryFreelist {
+		*reservation = frameReservation{}
+		r.freeReservations = append(r.freeReservations, reservation)
+	}
+}
+
+func (r *operationRegistry) allocTicketLocked(key laneKey, lane *mutationLane, fence uint64) *laneTicket {
+	var ticket *laneTicket
+	if n := len(r.freeTickets); n > 0 {
+		ticket = r.freeTickets[n-1]
+		r.freeTickets[n-1] = nil
+		r.freeTickets = r.freeTickets[:n-1]
+	} else {
+		ticket = &laneTicket{}
+	}
+	ticket.owner = r
+	ticket.key = key
+	ticket.lane = lane
+	ticket.fence = fence
+	return ticket
+}
+
+func (r *operationRegistry) recycleTicketLocked(ticket *laneTicket) {
+	if ticket != nil && len(r.freeTickets) < maxRegistryFreelist {
+		*ticket = laneTicket{}
+		r.freeTickets = append(r.freeTickets, ticket)
+	}
+}
+
+// recycle returns a finished ticket and any held sub-tickets to the registry
+// freelist. Only call once no further reference to ticket exists.
+func (t *laneTicket) recycle() {
+	r := t.owner
+	if r == nil {
+		return
+	}
+	heldOne := t.heldOne
+	held := t.held
+	r.mu.Lock()
+	if heldOne != nil {
+		r.recycleTicketLocked(heldOne)
+	}
+	for _, sub := range held {
+		r.recycleTicketLocked(sub)
+	}
+	r.recycleTicketLocked(t)
+	r.mu.Unlock()
+}
+
+func (r *operationRegistry) allocOpLocked() *pendingOperation {
+	if n := len(r.freeOps); n > 0 {
+		op := r.freeOps[n-1]
+		r.freeOps[n-1] = nil
+		r.freeOps = r.freeOps[:n-1]
+		return op
+	}
+	return &pendingOperation{}
+}
+
+func (r *operationRegistry) recycleOpLocked(op *pendingOperation) {
+	if op != nil && len(r.freeOps) < maxRegistryFreelist {
+		*op = pendingOperation{}
+		r.freeOps = append(r.freeOps, op)
 	}
 }
 
@@ -392,7 +566,18 @@ func (r *operationRegistry) fitsLocked(size int) bool {
 }
 
 func (r *operationRegistry) reserveLocked(size int) *frameReservation {
-	reservation := &frameReservation{owner: r, size: size}
+	var reservation *frameReservation
+	if n := len(r.freeReservations); n > 0 {
+		reservation = r.freeReservations[n-1]
+		r.freeReservations[n-1] = nil
+		r.freeReservations = r.freeReservations[:n-1]
+		reservation.owner = r
+		reservation.size = size
+		reservation.slotReleased = false
+		reservation.recyclable = true
+	} else {
+		reservation = &frameReservation{owner: r, size: size, recyclable: true}
+	}
 	r.reservations[reservation] = struct{}{}
 	r.bytes += size
 	return reservation
@@ -436,8 +621,18 @@ func (r *operationRegistry) releaseSlotLocked(reservation *frameReservation) {
 	delete(r.reservations, reservation)
 }
 
-func (t *laneTicket) freeze(code command.Code, query []byte, frame []byte) *pendingOperation {
-	operation := &pendingOperation{id: vsr.StampedRequestID(frame), code: code, query: append([]byte(nil), query...), key: t.key, fence: t.fence, frame: newOperationFrame(frame, t.reservation)}
+func (t *laneTicket) freeze(code command.Code, query []byte, frame *operationFrame) *pendingOperation {
+	frame.reservation = t.reservation
+	r := t.owner
+	r.mu.Lock()
+	operation := r.allocOpLocked()
+	r.mu.Unlock()
+	operation.id = vsr.StampedRequestID(frame.data)
+	operation.code = code
+	operation.query = query
+	operation.key = t.key
+	operation.fence = t.fence
+	operation.frame = frame
 	t.operation = operation
 	if t.fetch != nil {
 		t.fetch.id = operation.id
@@ -457,12 +652,19 @@ func (t *laneTicket) reserveFetch() error {
 	if t.fetch != nil {
 		return nil
 	}
-	size := recoveryHeaderBytes + recoveryKeyBytes*(1+len(t.held))
+	extra := len(t.held)
+	if t.heldOne != nil {
+		extra++
+	}
+	size := recoveryHeaderBytes + recoveryKeyBytes*(1+extra)
 	if len(r.fetchReservations) >= r.maxOperations || size > r.maxBytes-r.fetchBytes {
 		return ierror.ErrTransientNotAccepted
 	}
-	keys := make([]laneKey, 0, 1+len(t.held))
+	keys := make([]laneKey, 0, 1+extra)
 	keys = append(keys, t.key)
+	if t.heldOne != nil {
+		keys = append(keys, t.heldOne.key)
+	}
 	for _, held := range t.held {
 		keys = append(keys, held.key)
 	}
@@ -537,9 +739,15 @@ func (t *laneTicket) finish(retain bool) {
 	// no other can replay.
 	t.lane.active = false
 	current := t.fence == r.fence && (!t.resumed || t.lane.retained == operation)
-	if current && retain && operation != nil {
+	retained := current && retain && operation != nil
+	if retained {
 		if !t.resumed {
 			operation.frame.acquire()
+			// Clone query before retaining so callers may pass stack-backed
+			// query slices on the uncontended fast path.
+			if len(operation.query) > 0 {
+				operation.query = bytes.Clone(operation.query)
+			}
 		}
 		r.retained[operation.id] = operation
 		t.lane.retained = operation
@@ -556,6 +764,11 @@ func (t *laneTicket) finish(retain bool) {
 	// Released after the retention above and under the same lock, so a
 	// progress waiter sees the store that now blocks it, and a resolver finds
 	// both lanes free.
+	if held := t.heldOne; held != nil {
+		held.lane.active = false
+		r.cleanLaneLocked(held.key, held.lane)
+		r.wakeLaneLocked(held.lane)
+	}
 	for _, held := range t.held {
 		held.lane.active = false
 		r.cleanLaneLocked(held.key, held.lane)
@@ -569,7 +782,13 @@ func (t *laneTicket) finish(retain bool) {
 	r.grantBudgetLocked()
 	r.mu.Unlock()
 	if operation != nil {
-		operation.frame.release()
+		frame := operation.frame
+		frame.release()
+		if !retained && !t.resumed {
+			r.mu.Lock()
+			r.recycleOpLocked(operation)
+			r.mu.Unlock()
+		}
 	}
 }
 
@@ -585,9 +804,18 @@ func (t *laneTicket) prove(outcome error) {
 // and callers use release(), so the last reference returns bytes exactly once.
 func (f *operationFrame) releaseRegistryLocked(r *operationRegistry) {
 	if f.refs.Add(-1) == 0 {
+		f.recycle()
 		f.data = nil
-		r.releaseSlotLocked(f.reservation)
-		r.bytes -= f.reservation.size
+		reservation := f.reservation
+		f.reservation = nil
+		f.uncancellable = false
+		f.probe = false
+		opFramePool.Put(f)
+		if reservation != nil {
+			r.releaseSlotLocked(reservation)
+			r.bytes -= reservation.size
+			r.recycleReservationLocked(reservation)
+		}
 	}
 }
 
@@ -747,7 +975,7 @@ func (t *laneTicket) renew() bool {
 	r := t.owner
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if t.reservation != nil && t.reservation.slotReleased {
+	if t.finished || t.reservation != nil && t.reservation.slotReleased {
 		return false
 	}
 	t.fence = r.fence

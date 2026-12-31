@@ -21,12 +21,13 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
-use crate::copy::{CopiedObject, CopySource};
+use crate::copy::{ComposeSource, CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode,
-    PutOptions, PutOutcome,
+    PutOptions, PutOutcome, VerificationProgress,
 };
 
 /// One call that reached a [`RecordingStore`].
@@ -68,16 +69,23 @@ pub enum StoreCall {
         /// The key of the new object.
         to: String,
     },
+    /// A compose of objects of the store into one.
+    Compose {
+        /// The keys of the sources, in order.
+        sources: Vec<String>,
+        /// The key of the new object.
+        to: String,
+    },
 }
 
 impl StoreCall {
     /// Whether the call can change the store: a put, conditional or not, a
-    /// delete or a copy.
+    /// delete, a copy or a compose.
     #[must_use]
     pub const fn mutates(&self) -> bool {
         matches!(
             self,
-            Self::Put { .. } | Self::Delete { .. } | Self::Copy { .. }
+            Self::Put { .. } | Self::Delete { .. } | Self::Copy { .. } | Self::Compose { .. }
         )
     }
 }
@@ -171,6 +179,43 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         self.inner.head(key).await
     }
 
+    async fn head_verified(&self, key: &str, size: u64) -> Result<ObjectMeta, ObjectStoreError> {
+        self.calls.push(StoreCall::Head {
+            key: key.to_owned(),
+        });
+        self.inner.head_verified(key, size).await
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.inner.verification_read_budget(size)
+    }
+
+    async fn head_verified_indexed(
+        &self,
+        log: &str,
+        index: &str,
+        size: u64,
+        check: &dyn crate::store::IndexedLogCheck,
+        progress: &VerificationProgress,
+    ) -> Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError> {
+        self.calls.push(StoreCall::Head {
+            key: log.to_owned(),
+        });
+        self.calls.push(StoreCall::Head {
+            key: index.to_owned(),
+        });
+        self.inner
+            .head_verified_indexed(log, index, size, check, progress)
+            .await
+    }
+
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        self.calls.push(StoreCall::Delete {
+            keys: vec![key.to_owned()],
+        });
+        self.inner.delete_if_match(key, etag).await
+    }
+
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
         self.calls.push(StoreCall::Delete {
             keys: keys.to_vec(),
@@ -215,6 +260,21 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
             .copy_from_admitted(source, from, to, size, admits)
             .await
     }
+
+    async fn compose(
+        &self,
+        sources: &[ComposeSource],
+        to: &str,
+        len: u64,
+        crc32c: u32,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<(), ObjectStoreError> {
+        self.calls.push(StoreCall::Compose {
+            sources: sources.iter().map(|source| source.key.clone()).collect(),
+            to: to.to_owned(),
+        });
+        self.inner.compose(sources, to, len, crc32c, admits).await
+    }
 }
 
 #[cfg(test)]
@@ -227,7 +287,53 @@ mod tests {
     use futures::executor::block_on;
 
     use super::*;
+    use crate::contract::shard_runtime;
+    use crate::fs::FsStore;
     use crate::memory::MemoryStore;
+
+    #[test]
+    fn given_a_recorded_fs_store_when_verifying_should_detect_body_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = "a/object";
+        let body = b"body";
+        let size = body.len() as u64;
+        let inner = FsStore::new(directory.path());
+        let budget = inner.verification_read_budget(size);
+        shard_runtime().block_on(async {
+            inner
+                .put(
+                    key,
+                    PutBody::from_bytes(body.as_slice()),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+            let store = RecordingStore::new(inner);
+            assert_eq!(
+                store.head_verified(key, size).await.unwrap().crc32c,
+                Some(crc32c::crc32c(body))
+            );
+
+            let path = directory.path().join(key);
+            let mut bytes = std::fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(path, bytes).unwrap();
+            assert!(matches!(
+                store.head_verified(key, size).await,
+                Err(ObjectStoreError::Malformed(_))
+            ));
+            assert_eq!(store.verification_read_budget(size), budget);
+            assert_eq!(
+                store.calls().all(),
+                vec![
+                    StoreCall::Head {
+                        key: key.to_owned()
+                    };
+                    2
+                ]
+            );
+        });
+    }
 
     #[test]
     fn given_calls_when_recording_should_keep_each_in_order_and_pass_it_on() {

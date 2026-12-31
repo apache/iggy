@@ -33,7 +33,13 @@
 //! uploads of fresh objects are a class apart from them, because producers
 //! wait for those and a segment upload can take minutes. Deletes
 //! have their own quota and never wait either, so deletion keeps pace with
-//! uploads.
+//! uploads. The copies of geo peers' segments are a class apart as well: a
+//! copy inside the store holds no byte of the node and takes as long as the
+//! store does, so a burst of them neither waits behind the uploads nor holds
+//! them or housekeeping back. The small reads that decide what of them a
+//! partition serves, the reads of their removal markers, their listings, and
+//! the small writes of their manifests have slots apart from the copies and from each other, see
+//! [`PEER_COPY_CONTROLS`].
 //!
 //! Jobs reach the store through [`TierStore`], which retries the calls that
 //! are safe to repeat, puts whose body is held in memory included, fails a
@@ -53,6 +59,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
@@ -67,6 +74,17 @@ pub use store::{
 };
 
 const MIB: u64 = 1024 * 1024;
+
+/// The caps of each class of the small requests of peer copies.
+///
+/// They are [`TierJobClass::PeerCopyControl`],
+/// [`TierJobClass::PeerCopyVersion`], [`TierJobClass::PeerCopyListing`] and
+/// [`TierJobClass::PeerCopyMarker`]. A few slots serve every partition of the
+/// shard.
+pub const PEER_COPY_CONTROLS: ClassLimits = ClassLimits {
+    jobs: 8,
+    bytes: None,
+};
 
 /// How many jobs of one class run at once, and how many bytes they hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,10 +111,13 @@ pub struct TierServiceConfig {
     /// The caps of [`TierJobClass::SpeculativeFetch`], readahead and chunk
     /// hydration.
     pub speculative_fetch: ClassLimits,
-    /// The caps of [`TierJobClass::Delete`], object deletes.
+    /// The caps of [`TierJobClass::Delete`], object deletes and eviction checks.
     pub delete: ClassLimits,
     /// The caps of [`TierJobClass::Housekeeping`] jobs.
     pub housekeeping: ClassLimits,
+    /// The caps of [`TierJobClass::PeerCopy`], the copies of geo peers'
+    /// segments.
+    pub peer_copy: ClassLimits,
     /// How the store of the service times, retries and splits its calls.
     pub calls: StoreCallPolicy,
 }
@@ -109,8 +130,18 @@ impl TierServiceConfig {
             TierJobClass::Upload => self.upload,
             TierJobClass::FreshUpload => self.fresh_upload,
             TierJobClass::SpeculativeFetch => self.speculative_fetch,
-            TierJobClass::Delete => self.delete,
+            // Bound scans like deletes, with separate slots for each.
+            TierJobClass::Delete | TierJobClass::SegmentVerification => self.delete,
+            TierJobClass::SegmentVersion => ClassLimits {
+                jobs: 4,
+                bytes: None,
+            },
             TierJobClass::Housekeeping => self.housekeeping,
+            TierJobClass::PeerCopy => self.peer_copy,
+            TierJobClass::PeerCopyControl
+            | TierJobClass::PeerCopyVersion
+            | TierJobClass::PeerCopyListing
+            | TierJobClass::PeerCopyMarker => PEER_COPY_CONTROLS,
         }
     }
 }
@@ -144,6 +175,10 @@ impl Default for TierServiceConfig {
             },
             housekeeping: ClassLimits {
                 jobs: 1,
+                bytes: None,
+            },
+            peer_copy: ClassLimits {
+                jobs: 8,
                 bytes: None,
             },
             calls: StoreCallPolicy::default(),
@@ -240,6 +275,14 @@ where
 {
     type Store = TierStore<S, B>;
 
+    fn job_capacity(&self, class: TierJobClass) -> usize {
+        self.inner.classes.borrow()[slot(class)].limits.jobs
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.store().verification_read_budget(size)
+    }
+
     fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
     where
         T: 'static,
@@ -326,8 +369,19 @@ impl ClassState {
             })
     }
 
-    fn waits(&self) -> bool {
+    /// Whether a live job waits. The front of the queue is live, see
+    /// [`Self::drop_cancelled`].
+    const fn waits(&self) -> bool {
         !self.queue.is_empty()
+    }
+
+    /// Move the cancelled jobs at the front of the queue to `cancelled`. The
+    /// ones behind a live job wait for it as a live job would, so that
+    /// admission never walks the queue.
+    fn drop_cancelled(&mut self, cancelled: &mut Vec<QueuedJob>) {
+        while let Some(job) = self.queue.pop_front_if(|job| job.scope.is_cancelled()) {
+            cancelled.push(job);
+        }
     }
 }
 
@@ -335,7 +389,7 @@ struct Inner<S, B> {
     bus: B,
     store: Rc<TierStore<S, B>>,
     /// Indexed by [`slot`].
-    classes: RefCell<[ClassState; 6]>,
+    classes: RefCell<[ClassState; TierJobClass::ALL.len()]>,
 }
 
 impl<S, B> Inner<S, B> {
@@ -358,22 +412,15 @@ where
     }
 
     /// Start every queued job that its class and the waiting classes allow,
-    /// after dropping the queued jobs of cancelled scopes.
+    /// and drop the jobs of cancelled scopes that reach the front of their
+    /// queue.
     fn admit(self: &Rc<Self>) {
         let mut cancelled = Vec::new();
         let mut started = Vec::new();
         {
             let mut classes = self.classes.borrow_mut();
             for state in classes.iter_mut() {
-                if !state.queue.iter().any(|job| job.scope.is_cancelled()) {
-                    continue;
-                }
-                let (live, dead): (VecDeque<_>, VecDeque<_>) = state
-                    .queue
-                    .drain(..)
-                    .partition(|job| !job.scope.is_cancelled());
-                state.queue = live;
-                cancelled.extend(dead);
+                state.drop_cancelled(&mut cancelled);
             }
             for class in TierJobClass::ALL {
                 while may_start(&classes, class) {
@@ -389,6 +436,7 @@ where
                     };
                     state.running += 1;
                     state.running_bytes = state.running_bytes.saturating_add(bytes);
+                    state.drop_cancelled(&mut cancelled);
                     started.push((class, job));
                 }
             }
@@ -436,13 +484,20 @@ impl<S, B> Drop for HeldSlot<S, B> {
 
 /// Whether the queue of `class` may start a job while the other classes wait
 /// as they do.
-fn may_start(classes: &[ClassState; 6], class: TierJobClass) -> bool {
+fn may_start(classes: &[ClassState; TierJobClass::ALL.len()], class: TierJobClass) -> bool {
     let waits = |other| classes[slot(other)].waits();
     match class {
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
-        | TierJobClass::Delete => true,
+        | TierJobClass::Delete
+        | TierJobClass::SegmentVerification
+        | TierJobClass::SegmentVersion
+        | TierJobClass::PeerCopy
+        | TierJobClass::PeerCopyControl
+        | TierJobClass::PeerCopyVersion
+        | TierJobClass::PeerCopyListing
+        | TierJobClass::PeerCopyMarker => true,
         TierJobClass::SpeculativeFetch => !waits(TierJobClass::DemandFetch),
         TierJobClass::Housekeeping => {
             !waits(TierJobClass::DemandFetch)
@@ -461,5 +516,12 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::SpeculativeFetch => 3,
         TierJobClass::Delete => 4,
         TierJobClass::Housekeeping => 5,
+        TierJobClass::PeerCopy => 6,
+        TierJobClass::PeerCopyControl => 7,
+        TierJobClass::PeerCopyVersion => 8,
+        TierJobClass::PeerCopyListing => 9,
+        TierJobClass::PeerCopyMarker => 10,
+        TierJobClass::SegmentVerification => 11,
+        TierJobClass::SegmentVersion => 12,
     }
 }

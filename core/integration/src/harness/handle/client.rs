@@ -19,8 +19,8 @@ use crate::harness::config::ClientConfig;
 use crate::harness::error::TestBinaryError;
 use iggy::http::http_client::HttpClient;
 use iggy::prelude::{
-    Client, ClientWrapper, HttpClientConfig, QuicClientConfig, TcpClient, TcpClientConfig,
-    UserClient, WebSocketClientConfig,
+    Client, ClientWrapper, HttpClientConfig, QuicClientConfig, TcpClient, UserClient,
+    WebSocketClientConfig,
 };
 use iggy::quic::quic_client::QuicClient;
 use iggy::websocket::websocket_client::WebSocketClient;
@@ -136,19 +136,7 @@ impl ClientHandle {
     }
 
     async fn create_tcp_client(&self) -> Result<ClientWrapper, TestBinaryError> {
-        let config = TcpClientConfig {
-            server_address: self.address.to_string(),
-            nodelay: self.config.tcp_nodelay,
-            tls_enabled: self.config.tls_enabled,
-            tls_domain: self.config.tls_domain.clone().unwrap_or_default(),
-            tls_ca_file: self
-                .config
-                .tls_ca_file
-                .as_ref()
-                .map(|p| p.display().to_string()),
-            tls_validate_certificate: self.config.tls_validate_certificate,
-            ..TcpClientConfig::default()
-        };
+        let config = self.config.tcp_client_config(self.address);
 
         let client =
             TcpClient::create(Arc::new(config)).map_err(|e| TestBinaryError::ClientCreation {

@@ -131,6 +131,7 @@ fn config_env_listing_includes_vector_index_templates() {
     let names = list_config_env_vars("iggy-server");
     let names: HashSet<_> = names.iter().map(String::as_str).collect();
 
+    assert!(names.contains("IGGY_CLUSTER_NODES_<N>_HOSTNAME"));
     assert!(
         names
             .iter()
@@ -166,6 +167,7 @@ fn config_env_listing_excludes_other_processes_variables() {
         "IGGY_CI_BUILD",
         "IGGY_HOME",
         "IGGY_PASSWORD",
+        "IGGY_REQUIRE_DIRECT_IO",
         "IGGY_TEST_CLEANUP_DISABLED",
         "IGGY_TEST_CLUSTER_NODES",
         "IGGY_TEST_LOGS_DIR",

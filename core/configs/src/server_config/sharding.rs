@@ -138,9 +138,11 @@ pub struct ShardingConfig {
     /// hold. An HTTP request without a binary session counts against its user.
     pub deferred_poll_max_pending_per_session: usize,
     /// The most disk bytes that one deferred poll reserves for its read: three
-    /// times its `max_bytes`, and at least three times the largest disk chunk
-    /// (1 MiB), up to this value. Its reply carries no more than this value, unless the
-    /// first message alone is wider.
+    /// times its `max_bytes`, or what its count selects when that is less, one
+    /// message completes it and it does not start at a timestamp, and at
+    /// least three times the largest disk chunk (1 MiB), up to this value.
+    /// Its reply carries no more than this value, unless the first message
+    /// alone is wider.
     #[config_env(leaf)]
     pub deferred_poll_max_read_bytes: IggyByteSize,
     /// Disk bytes that the deferred reads of one shard reserve together. A

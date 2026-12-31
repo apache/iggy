@@ -39,6 +39,15 @@ public interface PartitionsClient {
 
     void deletePartitions(StreamId streamId, TopicId topicId, Long partitionsCount);
 
+    /**
+     * Deletes the oldest {@code segmentsCount} sealed segments of a partition. The active segment and its messages stay.
+     *
+     * <p>Over HTTP, a stream or topic name that the server would read as a numeric id is refused before sending. A
+     * delete whose answer is lost or times out on the server is not resent, because the resend would delete the next
+     * sealed segments. It fails with error 57 (transient not committed), and the delete can still take effect later.
+     */
+    void deleteSegments(StreamId streamId, TopicId topicId, Long partitionId, Long segmentsCount);
+
     /** Gets one page of partitions. A query that breaks the page rules fails with an invalid command error. */
     Page<Partition> getPartitionsPage(StreamId streamId, TopicId topicId, PageQuery query);
 }

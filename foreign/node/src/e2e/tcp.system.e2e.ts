@@ -25,7 +25,7 @@ describe('e2e -> system', async () => {
   const c = getTestClient();
 
   it('e2e -> system::ping', async () => {
-    assert.ok(await c.system.ping());
+    assert.equal(await c.system.ping(), true);
   });
 
   it('e2e -> system::login', async () => {

@@ -195,7 +195,7 @@ pub async fn start_on_shard_zero(
     wss_listen_addr: Option<SocketAddr>,
     wss_credentials: Option<TlsServerCredentials>,
     self_id: u8,
-    peers: Vec<(u8, SocketAddr)>,
+    peers: Vec<(u8, iggy_common::ReplicaEndpoint)>,
     on_accepted_replica: AcceptedReplicaFn,
     on_dialed_replica: DialedReplicaFn,
     on_accepted_client: AcceptedClientFn,
@@ -364,6 +364,10 @@ fn start_tcp_tls_listener(
         on_accepted_tcp_tls_client,
     ) {
         (Some(addr), Some(creds), Some(on_accepted_tls)) => {
+            // Plain `bind` asks for no client certificate. The server takes
+            // this path only when `tcp.tls` is disabled, and binds the
+            // TCP-TLS listener itself, with `bind_with_client_auth`, when it
+            // is on. This call must never be made to serve client auth.
             let (listener, server_config, tls_bound) = client_listener::tcp_tls::bind(addr, creds)?;
             let token_for_tls = bus.token();
             let tls_handle = compio::runtime::spawn(async move {

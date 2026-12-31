@@ -240,6 +240,9 @@ class IggyErrorCodeTest {
         "4024, EMPTY_MESSAGE_PAYLOAD",
         "4027, INVALID_MESSAGE_CHECKSUM",
 
+        // Storage errors
+        "4109, FREE_SPACE_RESERVE_REACHED",
+
         // Consumer group errors
         "5000, CONSUMER_GROUP_ID_NOT_FOUND",
         "5002, INVALID_CONSUMER_GROUP_ID",
@@ -268,6 +271,14 @@ class IggyErrorCodeTest {
         "15054, CLUSTER_ACTIVATION_LEVEL_MISMATCH",
         "15055, CLUSTER_ACTIVATION_CANCELLATION_CLOSED",
         "15056, CLUSTER_STORE_AUTHORITY_UNKNOWN",
+        "15057, CLUSTER_MIGRATED",
+        "15058, CLUSTER_IMPORT_CLOSED",
+        "15059, CLUSTER_MIGRATION_PRODUCER_STATE",
+        "15060, CLUSTER_ATTESTATION_MISMATCH",
+        "15061, CLUSTER_MIGRATION_UNSUPPORTED_PROFILE",
+        "15062, CLUSTER_IMPORT_NOT_EMPTY",
+        "15063, CLUSTER_MIGRATION_RECEIPT_MISMATCH",
+        "15064, CLUSTER_IMPORT_SIGNATURE_INVALID",
     })
     void fromCodeReturnsExpectedIggyErrorCodeWhenCodeIsValid(int code, IggyErrorCode expected) {
         var iggyErrorCode = IggyErrorCode.fromCode(code);

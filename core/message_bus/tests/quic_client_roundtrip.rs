@@ -40,7 +40,8 @@ use async_channel::bounded;
 use common::{header_only, install_quic_clients_locally, loopback};
 use compio::BufResult;
 use compio::io::AsyncWriteExt;
-use compio_quic::{ClientBuilder, Endpoint};
+use compio::net::UdpSocket;
+use compio_quic::{ClientConfig, Endpoint, EndpointConfig};
 use iggy_binary_protocol::Command;
 use message_bus::IggyMessageBus;
 use message_bus::QuicTuning;
@@ -48,14 +49,11 @@ use message_bus::client_listener::RequestHandler;
 use message_bus::client_listener::quic::{bind, run};
 use message_bus::framing;
 use message_bus::transports::quic::server_config_with_cert;
+use message_bus::transports::tls::install_default_crypto_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
-
-fn install_crypto_provider() {
-    // Idempotent across same-process retries.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
 
 fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
@@ -66,16 +64,16 @@ fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 }
 
 async fn client_endpoint(server_cert: CertificateDer<'static>) -> Endpoint {
-    let builder = ClientBuilder::new_with_empty_roots()
-        .with_custom_certificate(server_cert)
-        .expect("trust cert")
-        .with_no_crls();
-    builder.bind("127.0.0.1:0").await.expect("client bind")
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(server_cert).expect("trust cert");
+    let config = ClientConfig::with_root_certificates(Arc::new(roots)).expect("client config");
+    let socket = UdpSocket::bind(loopback()).await.expect("client bind");
+    Endpoint::new(socket, EndpointConfig::default(), None, Some(config)).expect("client endpoint")
 }
 
 #[compio::test]
 async fn request_reply_round_trip() {
-    install_crypto_provider();
+    install_default_crypto_provider();
 
     let bus = Rc::new(IggyMessageBus::new(7));
 
@@ -146,7 +144,7 @@ async fn request_reply_round_trip() {
 /// a fast peer's request from being processed.
 #[compio::test]
 async fn slow_handshake_does_not_block_subsequent_accept() {
-    install_crypto_provider();
+    install_default_crypto_provider();
 
     let bus = Rc::new(IggyMessageBus::new(7));
 

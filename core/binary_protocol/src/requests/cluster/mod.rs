@@ -17,6 +17,8 @@
 
 /// Link-local release activation readiness challenges and replies.
 pub mod activation_readiness;
+/// `AttestMigration`, code 703: the receiving node attests an applied export decision.
+pub mod attest_migration;
 /// `BindClusterNode`, operation 78: binds the disk of a joining node to its admission. Only
 /// the seed that verified the node's grant proposes it.
 pub mod bind_cluster_node;
@@ -24,6 +26,10 @@ pub mod bind_cluster_node;
 pub mod get_cluster_members;
 /// `GetClusterOperation`, code 701: one cluster operation with a page of its group progress.
 pub mod get_cluster_operation;
+/// One step of the catalog a migration import installs at the source's ids.
+pub mod import_catalog;
+/// `ImportPartition`, code 704: one step of a migration import for one partition.
+pub mod import_partition;
 /// `ManageCluster`, code 702 and operation 152: admit a node or cancel an admission.
 pub mod manage_cluster;
 /// `ManageClusterResolved`, operation 77: a `ManageCluster` request with the static roster
@@ -32,13 +38,23 @@ pub mod manage_cluster_resolved;
 /// Replica reports used to advance a cluster operation.
 pub mod report_cluster_transition;
 
+pub use crate::primitives::cluster::MIGRATION_DIGEST_SIZE;
 pub use activation_readiness::WireActivationReadiness;
+pub use attest_migration::AttestMigrationRequest;
 pub use bind_cluster_node::BindClusterNodeRequest;
 pub use get_cluster_members::GetClusterMembersRequest;
 pub use get_cluster_operation::{GetClusterOperationRequest, WireClusterOperationSelector};
+pub use import_catalog::{
+    WireImportCatalog, WireImportConsumerGroup, WireImportConsumerGroups, WireImportStep,
+    WireImportStream, WireImportTopic, WireImportUser, WireImportUsers,
+};
+pub use import_partition::{
+    ImportPartitionRequest, ImportPartitionResponse, WireImportPartitionStep, WireImportedBatches,
+    WireImportedMessage, WireStoredOffset, WireStoredOffsets,
+};
 pub use manage_cluster::{
-    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireMovePartition,
-    WirePromoteMetadataVoters,
+    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireMigrationDecision,
+    WireMovePartition, WirePromoteMetadataVoters,
 };
 pub use manage_cluster_resolved::ManageClusterResolvedRequest;
 pub use report_cluster_transition::{

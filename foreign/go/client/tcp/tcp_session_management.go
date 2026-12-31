@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 	ierror "github.com/apache/iggy/foreign/go/errors"
@@ -98,36 +99,43 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 		stopped(false)
 	}
 	callerCtx := ctx
+	hasGate := false
+	var signInLink *tcpLink
 	defer func() {
-		if err == nil {
-			return
+		if err != nil {
+			if ended := epoch.err(); ended != nil {
+				err = ended
+			} else if callerCtx != nil && callerCtx.Err() != nil && unanswered(err) {
+				err = callerCtx.Err()
+			} else if callerCtx != nil && callerCtx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(err, ierror.ErrTransientNotCommitted) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+				err = ierror.ErrTransientNotAccepted
+			}
+			if signInLink != nil && !epoch.over() && !errors.Is(err, context.Canceled) && !credentialRefused(err) {
+				c.links.markSignInFailed(signInLink.endpoint)
+			}
+			c.mtx.Lock()
+			var stopped func(bool)
+			if c.epoch.Load() == epoch {
+				c.session.Reset()
+				c.invalidateSessionLocked()
+				c.rememberedLogin = AutoLogin{}
+				c.loggedOut = true
+				stopped = c.links.detach()
+			}
+			c.mtx.Unlock()
+			if stopped != nil {
+				stopped(false)
+			}
 		}
-		if ended := epoch.err(); ended != nil {
-			err = ended
-		} else if callerCtx != nil && callerCtx.Err() != nil && unanswered(err) {
-			err = callerCtx.Err()
-		} else if callerCtx != nil && callerCtx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) ||
-			errors.Is(err, ierror.ErrTransientNotCommitted) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
-			err = ierror.ErrTransientNotAccepted
-		}
-		c.mtx.Lock()
-		var stopped func(bool)
-		if c.epoch.Load() == epoch {
-			c.session.Reset()
-			c.invalidateSessionLocked()
-			c.rememberedLogin = AutoLogin{}
-			c.loggedOut = true
-			stopped = c.links.detach()
-		}
-		c.mtx.Unlock()
-		if stopped != nil {
-			stopped(false)
+		if hasGate {
+			<-c.registerGate
 		}
 	}()
 	if ctx == nil {
 		return nil, ierror.ErrNilContext
 	}
-	ctx, cancel := signInContext(ctx, epoch)
+	ctx, cancel := c.signInContext(ctx, epoch)
 	defer cancel()
 	if err = ctx.Err(); err != nil {
 		return nil, err
@@ -145,7 +153,7 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 	if err = c.acquireSignIn(ctx); err != nil {
 		return nil, err
 	}
-	defer func() { <-c.registerGate }()
+	hasGate = true
 	if err = epoch.err(); err != nil {
 		return nil, err
 	}
@@ -160,7 +168,13 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 	bound := c.session.Bound()
 	c.mtx.Unlock()
 	if bound {
-		_, _ = c.readOnLink(ctx, link, command.LogoutUserCode, nil, nil)
+		logoutTimeout := failoverDialTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			if half := time.Until(deadline) / 2; half < logoutTimeout {
+				logoutTimeout = max(half, 10*time.Millisecond)
+			}
+		}
+		c.logoutBoundSession(ctx, link, logoutTimeout)
 		c.mtx.Lock()
 		if err = epoch.err(); err == nil {
 			err = ctx.Err()
@@ -183,11 +197,15 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 			return nil, err
 		}
 	}
+	signInLink = link
 	identity, err = c.signIn(ctx, link, uint32(code), body, secret, credentials, false)
 	if err != nil {
 		var refusal *signInRefusal
+		var postBind *postBindFailure
 		if errors.As(err, &refusal) {
 			err = refusal.err
+		} else if errors.As(err, &postBind) {
+			err = postBind.err
 		}
 		return nil, err
 	}
@@ -208,15 +226,16 @@ func (c *IggyTcpClient) register(ctx context.Context, code command.Code, credent
 		return nil, err
 	}
 	c.autoLoginBlocked = false
+	c.links.clearSignInFailed()
 	c.links.startHeartbeat()
 	return identity, nil
 }
 
 // Registration waits follow their caller owner, including an initial Connect.
-func signInContext(ctx context.Context, epoch *signInEpoch) (context.Context, context.CancelFunc) {
+func (c *IggyTcpClient) signInContext(ctx context.Context, epoch *signInEpoch) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithTimeout(ctx, responseReadTimeout)
 	stop := context.AfterFunc(epoch.ctx, cancel)
-	return context.WithValue(ctx, operationScope{}, epoch), func() { stop(); cancel() }
+	return context.WithValue(ctx, operationScope{c}, epoch), func() { stop(); cancel() }
 }
 
 func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, body []byte, secret [vsr.BindSecretBytes]byte, credentials Credentials, automatic bool) (*iggcon.IdentityInfo, error) {
@@ -287,6 +306,7 @@ func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, 
 		if err == nil {
 			c.session.SetBindSecret(secret)
 			c.sessionUserID = registered.UserID
+			c.sessionProtocol = vsr.ServerProtocol(registered.ServerProtocolVersion)
 			c.rememberedLogin = NewAutoLogin(credentials)
 			c.loggedOut = false
 			c.observeMetadata(&reply.header)
@@ -295,7 +315,13 @@ func (c *IggyTcpClient) signIn(ctx context.Context, link *tcpLink, code uint32, 
 		if err != nil {
 			return nil, err
 		}
-		link.markBound(fence)
+		if registered.ServerProtocolVersion >= vsr.PlacementStatusProtocol {
+			if err := c.bindLink(ctx, link); err != nil {
+				return nil, c.resetPostBind(epoch, fence, link, err)
+			}
+		} else {
+			link.bindProtocol(fence, vsr.ProtocolVersionMin)
+		}
 		return &iggcon.IdentityInfo{UserId: registered.UserID}, nil
 	}
 }
@@ -313,14 +339,23 @@ func (c *IggyTcpClient) establishSession(ctx context.Context, link *tcpLink) err
 	}
 	bound := c.session.Bound()
 	fence := c.sessionFence
-	blocked := c.loggedOut || c.autoLoginBlocked
+	blocked := c.loggedOut || c.autoLoginBlocked || c.logoutInFlight > 0
+	recovering := c.recovery != nil && c.recovery.Err() == nil
 	c.mtx.Unlock()
+	if !linkReady(link) {
+		return ierror.ErrNotConnected
+	}
 	if blocked {
 		return nil
 	}
+	newlyBound := false
+	boundFence := fence
 	if bound {
 		if !link.isBound(fence) {
 			if err := c.bindLink(ctx, link); err != nil {
+				if isSessionError(err) {
+					return c.resetPostBind(epoch, fence, link, err)
+				}
 				return err
 			}
 		}
@@ -344,7 +379,15 @@ func (c *IggyTcpClient) establishSession(ctx context.Context, link *tcpLink) err
 				return err
 			}
 			if _, err = c.signIn(ctx, link, uint32(code), body, secret, credentials, true); err == nil {
+				newlyBound = true
+				c.mtx.Lock()
+				boundFence = c.sessionFence
+				c.mtx.Unlock()
 				break
+			}
+			var postBind *postBindFailure
+			if errors.As(err, &postBind) {
+				return err
 			}
 			var refusal *signInRefusal
 			if errors.As(err, &refusal) {
@@ -369,6 +412,9 @@ func (c *IggyTcpClient) establishSession(ctx context.Context, link *tcpLink) err
 		}
 	}
 	if err := c.refreshRoster(ctx, link); err != nil {
+		if newlyBound && (recovering || isSessionError(err) || unanswered(err) || !linkReady(link) || ctx.Err() != nil) {
+			return c.resetPostBind(epoch, boundFence, link, err)
+		}
 		return err
 	}
 	c.mtx.Lock()
@@ -381,6 +427,9 @@ func (c *IggyTcpClient) establishSession(ctx context.Context, link *tcpLink) err
 }
 
 func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
+	if fence := c.sessionFenceAtomic.Load(); fence != 0 && link.boundFenceAtomic.Load() == fence && c.session.Bound() {
+		return nil
+	}
 	select {
 	case link.bindGate <- struct{}{}:
 	case <-ctx.Done():
@@ -397,17 +446,32 @@ func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
 	identity := consumerSession{client: c.session.ClientID(), session: c.session.SessionID(), watermark: c.metadataWatermark.Load()}
 	secret := c.session.BindSecret()
 	fence := c.sessionFence
+	protocol := max(c.sessionProtocol, vsr.ProtocolVersionMin)
 	c.mtx.Unlock()
 	if link.isBound(fence) {
 		return nil
 	}
-	body, err := vsr.SerializeBindSession(identity.bytes(), iggcon.Version, secret)
-	if err != nil {
-		return err
-	}
+	var refused uint32
+	probe := true
 	for {
+		body, err := vsr.SerializeBindSessionAt(identity.bytes(), iggcon.Version, secret, protocol)
+		if err != nil {
+			return err
+		}
 		response, err := c.readOnLink(ctx, link, command.BindSessionCode, body, nil)
+		if errors.Is(err, ierror.ErrIncompatibleProtocolVersion) && protocol != vsr.ProtocolVersionMin && refused == 0 {
+			refused = protocol
+			protocol = vsr.ProtocolVersionMin
+			probe = true
+			if !linkReady(link) {
+				return ierror.ErrTransientNotAccepted
+			}
+			continue
+		}
 		if errors.Is(err, ierror.ErrTransientNotAccepted) || errors.Is(err, ierror.ErrNotPrimary) {
+			if !linkReady(link) {
+				return err
+			}
 			if err = c.pause(ctx, reconnectDelay(replayInterval, 0)); err != nil {
 				return err
 			}
@@ -432,7 +496,13 @@ func (c *IggyTcpClient) bindLink(ctx context.Context, link *tcpLink) error {
 		if !valid {
 			return ierror.ErrSessionMismatch
 		}
-		link.markBound(fence)
+		negotiated := vsr.ServerProtocol(bound.ServerProtocolVersion)
+		if probe && negotiated != protocol && negotiated != refused {
+			probe = false
+			protocol = negotiated
+			continue
+		}
+		link.bindProtocol(fence, protocol)
 		return nil
 	}
 }
@@ -459,6 +529,8 @@ func (c *IggyTcpClient) resetSessionLocked(forget bool) {
 
 func (c *IggyTcpClient) invalidateSessionLocked() {
 	c.sessionFence++
+	c.sessionFenceAtomic.Store(c.sessionFence)
+	c.sessionProtocol = vsr.ProtocolVersionMin
 	c.operations.reset()
 	c.polls.reset()
 	c.groups.clear()
@@ -487,6 +559,7 @@ func (e *signInEpoch) err() error { return context.Cause(e.ctx) }
 
 // endSignInEpochLocked also cancels registration waits of the old owner.
 func (c *IggyTcpClient) endSignInEpochLocked(cause error) {
+	c.logoutInFlight = 0
 	epoch := c.epoch.Swap(newSignInEpoch())
 	var failure error = ierror.ErrUnauthenticated
 	if cause != nil {
@@ -509,15 +582,20 @@ func (c *IggyTcpClient) recoverSession(expected uint64) {
 		c.mtx.Unlock()
 		return
 	}
-	if c.recoveryCancel != nil {
-		c.recoveryCancel()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	c.recovery, c.recoveryCancel = ctx, cancel
 	c.session.Reset()
 	c.invalidateSessionLocked()
+	stopped := c.links.detach()
+	if c.logoutInFlight == 0 {
+		c.startRecoveryLocked()
+	}
 	c.mtx.Unlock()
-	c.links.disconnect(false)
+	stopped(false)
+}
+
+func (c *IggyTcpClient) startRecoveryLocked() {
+	c.endRecoveryLocked()
+	ctx, cancel := context.WithCancel(context.Background())
+	c.recovery, c.recoveryCancel = ctx, cancel
 	go func() {
 		defer cancel()
 		c.connectMu.Lock()
@@ -540,13 +618,48 @@ func (c *IggyTcpClient) recoverSession(expected uint64) {
 			err := c.connect(signInCtx)
 			endSignIn()
 			var refusal *signInRefusal
-			owed := unanswered(err) || errors.As(err, &refusal) && !credentialRefused(refusal.err)
+			var postBind *postBindFailure
+			owed := unanswered(err) ||
+				errors.As(err, &refusal) && !credentialRefused(refusal.err) ||
+				errors.As(err, &postBind) && (unanswered(postBind.err) || isSessionError(postBind.err))
 			if err == nil || !c.config.reconnection.enabled || !owed ||
 				c.pause(ctx, reconnectDelay(c.config.reconnection.interval, retry)) != nil {
 				return
 			}
 		}
 	}()
+}
+
+// postBindFailure wraps an error from bindLink or refreshRoster after
+// session.Bind succeeded. The tentative session has already been reset so
+// automatic recovery keeps the session owed while Connect returns the cause.
+type postBindFailure struct{ err error }
+
+func (e *postBindFailure) Error() string { return e.err.Error() }
+func (e *postBindFailure) Unwrap() error { return e.err }
+
+func (c *IggyTcpClient) resetPostBind(epoch *signInEpoch, fence uint64, link *tcpLink, err error) error {
+	c.mtx.Lock()
+	sameOwner := c.epoch.Load() == epoch && c.sessionFence == fence
+	var stopped func(bool)
+	if sameOwner {
+		c.session.Reset()
+		c.invalidateSessionLocked()
+		stopped = c.links.detach()
+	}
+	c.mtx.Unlock()
+	if stopped != nil {
+		stopped(false)
+	} else if link != nil {
+		link.close(err)
+	}
+	if !sameOwner {
+		if ended := epoch.err(); ended != nil {
+			return ended
+		}
+		return err
+	}
+	return &postBindFailure{err: err}
 }
 
 // signInRefusal wraps the refusal of a sign-in by the server, an eviction or a
@@ -596,17 +709,130 @@ func unanswered(err error) bool {
 	return retryBeforeAdmission(err) || errors.Is(err, ierror.ErrCannotEstablishConnection) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// logoutBoundSession attempts to log out the currently bound session before a
+// re-login replaces it. It tries the metadata primary first and then other
+// ready links within budget so a view change or silent node does not leave the
+// old session alive unnecessarily.
+func (c *IggyTcpClient) logoutBoundSession(ctx context.Context, preferred *tcpLink, budget time.Duration) {
+	candidates := make([]*tcpLink, 0, 4)
+	addCandidate := func(candidate *tcpLink) {
+		if candidate == nil {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == candidate {
+				return
+			}
+		}
+		candidates = append(candidates, candidate)
+	}
+	addCandidate(c.links.metadata())
+	addCandidate(preferred)
+	for _, peer := range c.links.rosterCandidates(nil) {
+		addCandidate(peer)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	deadline := time.Now().Add(budget)
+	for idx, candidate := range candidates {
+		remaining := time.Until(deadline)
+		if remaining <= 0 || ctx.Err() != nil {
+			return
+		}
+		share := remaining / time.Duration(len(candidates)-idx)
+		if share < 10*time.Millisecond {
+			share = remaining
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, share)
+		if candidate != preferred {
+			if bindErr := c.bindLink(attemptCtx, candidate); bindErr != nil {
+				timedOut := ctx.Err() == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+				cancelAttempt()
+				if timedOut {
+					c.links.markSignInFailed(candidate.endpoint)
+				}
+				if errors.Is(bindErr, ierror.ErrUnauthenticated) {
+					return
+				}
+				continue
+			}
+		}
+		_, logoutErr := c.readOnLink(attemptCtx, candidate, command.LogoutUserCode, nil, nil)
+		timedOut := logoutErr != nil && ctx.Err() == nil && errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+		cancelAttempt()
+		if timedOut {
+			c.links.markSignInFailed(candidate.endpoint)
+		}
+		if logoutErr == nil || errors.Is(logoutErr, ierror.ErrUnauthenticated) || !retryBeforeAdmission(logoutErr) {
+			return
+		}
+	}
+}
+
 func (c *IggyTcpClient) LogoutUser(ctx context.Context) error {
 	if ctx == nil {
 		return ierror.ErrNilContext
 	}
 	ctx, cancel := c.operationContext(ctx)
 	defer cancel()
-	if _, err := c.do(ctx, &command.LogoutUser{}); err != nil {
+	epoch := c.callEpoch(ctx)
+	c.mtx.Lock()
+	if err := epoch.err(); err != nil {
+		c.mtx.Unlock()
 		return err
 	}
-	c.finishLogout(c.callEpoch(ctx))
-	return nil
+	if err := ctx.Err(); err != nil {
+		c.mtx.Unlock()
+		return err
+	}
+	marked := false
+	if c.epoch.Load() == epoch && (c.session.Bound() || c.recovery != nil || c.logoutInFlight > 0) {
+		c.logoutInFlight++
+		c.endRecoveryLocked()
+		marked = true
+	}
+	c.mtx.Unlock()
+	_, committed, err := c.doWithOutcome(ctx, &command.LogoutUser{})
+	if err == nil {
+		c.finishLogout(epoch)
+		return nil
+	}
+	// ErrUnauthenticated arrives here either from a committed server reply or
+	// as a local stamp refusal when LogoutUser ended automatic recovery on an
+	// already-unbound session. In both cases no server session remains bound.
+	if errors.Is(err, ierror.ErrUnauthenticated) {
+		if marked {
+			c.mtx.Lock()
+			sameEpoch := c.epoch.Load() == epoch
+			c.mtx.Unlock()
+			if sameEpoch {
+				c.finishLogout(epoch)
+				return nil
+			}
+		}
+		return err
+	}
+	var uncertain ierror.OperationUncertain
+	if committed || errors.Is(err, ierror.ErrTransientNotCommitted) || errors.As(err, &uncertain) {
+		c.finishLogout(epoch)
+		return err
+	}
+	// The logout never committed and is not uncertain (for example
+	// ErrTransientNotAccepted, ErrLifecycleBusy, ErrFreeSpaceReserveReached,
+	// ErrNotConnected, ErrClientShutdown, LaneBlocked, or a context error),
+	// so keep the sign-in and restore automatic recovery if needed.
+	if marked {
+		c.mtx.Lock()
+		if c.epoch.Load() == epoch && c.logoutInFlight > 0 {
+			c.logoutInFlight--
+			if c.logoutInFlight == 0 && !c.session.Bound() && !c.loggedOut && c.closeCtx.Err() == nil {
+				c.startRecoveryLocked()
+			}
+		}
+		c.mtx.Unlock()
+	}
+	return err
 }
 
 func (c *IggyTcpClient) finishLogout(epoch *signInEpoch) {

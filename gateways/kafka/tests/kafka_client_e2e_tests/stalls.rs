@@ -122,13 +122,13 @@ async fn given_lost_produce_responses_when_an_idempotent_producer_retries_should
     gateway.stop().await;
 }
 
-/// A gateway started with only the Iggy address and password keeps the order of a default Java
+/// A gateway with the default producer settings keeps the order of a default Java
 /// producer while its sends to Iggy stall past the Produce deadline. The gateway answers 7 for the
 /// stalled batch and for the batches behind it, so the producer sends its requests in flight again
 /// while the first send still runs. That send lands late. The defaults turn on the bridge and
 /// idempotent producers, so each batch lands once, in its place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_only_the_iggy_address_and_password_when_sends_to_iggy_stall_should_keep_a_default_java_producer_in_order()
+async fn given_default_producer_settings_when_sends_to_iggy_stall_should_keep_a_default_java_producer_in_order()
  {
     let Some(server) = ready_server() else {
         return;
@@ -146,6 +146,8 @@ async fn given_only_the_iggy_address_and_password_when_sends_to_iggy_stall_shoul
     let _gateway = GatewayProcess::start(
         &[
             ("IGGY_KAFKA_IGGY_ADDR", &relay.address),
+            // A local shared memory link would bypass the stall relay.
+            ("IGGY_KAFKA_IGGY_IPC_ENABLED", "false"),
             ("IGGY_KAFKA_IGGY_PASSWORD", ROOT_PASSWORD),
             ("IGGY_KAFKA_BIND_ADDR", &gateway_addr.to_string()),
         ],

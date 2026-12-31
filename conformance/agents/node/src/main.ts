@@ -24,7 +24,8 @@ import { fields, optional, text } from './args.js';
 import { call } from './calls.js';
 import { Failure, answerFor, type Answer, type Timed } from './canonical.js';
 import {
-  Client, SDK_VERSION, type ClientConfig, type ConsumerMessage, type IggyConsumer, type PartitionReader
+  Client, SDK_VERSION, type Checkpoint, type ClientConfig, type ConsumerMessage, type IggyConsumer,
+  type PartitionReader, type PolledBatch
 } from './iggy.js';
 
 declare global {
@@ -38,8 +39,8 @@ const PROTOCOL_VERSION = 1;
 
 const CAPABILITIES = [
   'reader', 'consumer', 'resolve_operation', 'abandon_operation', 'raw_command',
-  'raw_command_replica', 'describe_options', 'metadata_changes', 'connection_info', 'cluster_metadata',
-  'wire_operation_ids'
+  'raw_command_replica', 'describe_options', 'metadata_changes', 'connection_info', 'cluster_metadata', 'cluster_scaling',
+  'wire_operation_ids', 'client_rack'
 ];
 
 const NULL_RESULT: Answer = { result: null };
@@ -55,7 +56,10 @@ type Request = {
   task?: string
 };
 
-type Task = { cancel: AbortController, answer: Promise<Timed> };
+type Task = { cancel: AbortController, answer: Promise<Timed>, polls: Polled[] };
+
+/** The batch that a `poll_messages` call of a client read. */
+export type Polled = { client: Client, batch: PolledBatch };
 
 /** A consumer and its message stream. */
 class ConsumerEntity {
@@ -99,6 +103,11 @@ export class Agent {
   readonly clients = new Map<string, Client>();
   readonly readers = new Map<string, Exclusive<PartitionReader>>();
   readonly consumers = new Map<string, Exclusive<ConsumerEntity>>();
+  /**
+   * The last `poll_messages` answer of each client that the orchestrator took, whose checkpoints the position methods
+   * take. It belongs to the client, so the poll of a closed client never reaches a new client of the same name.
+   */
+  private readonly polls = new WeakMap<Client, PolledBatch>();
   private readonly tasks = new Map<string, Task>();
 
   /** Answers a request. A reset aborts `signal`, the scope of every call that runs before it. */
@@ -118,6 +127,11 @@ export class Agent {
     await this.keep(this.consumers, entity, new Exclusive(new ConsumerEntity(consumer)), () => consumer.shutdown(), signal);
   }
 
+  /** The checkpoint of message `message` of the last poll of `client`. */
+  checkpoint(client: Client, message: number): Checkpoint | undefined {
+    return this.polls.get(client)?.checkpointAt(message);
+  }
+
   /** Cancels every task and closes every entity, the readers and consumers before the clients under them. */
   async reset(): Promise<void> {
     for (const task of this.tasks.values()) task.cancel.abort();
@@ -131,8 +145,14 @@ export class Agent {
       case 'create':
         if (request.kind !== 'client') return { unsupported: `creating a ${request.kind} with create` };
         return this.createClient(text(request.entity), request.args, signal);
-      case 'call':
-        return call(this, text(request.entity), text(request.method), request.args, signal, request.save_as);
+      case 'call': {
+        const polls: Polled[] = [];
+        const answer = await call(
+          this, text(request.entity), text(request.method), request.args, signal, polls, request.save_as
+        );
+        this.keepPolls(polls);
+        return answer;
+      }
       case 'start': {
         const name = text(request.task);
         // A cancelled read of a consumer would still take the next message,
@@ -142,15 +162,20 @@ export class Agent {
         this.tasks.get(name)?.cancel.abort();
         const cancel = new AbortController();
         const started = performance.now();
+        const polls: Polled[] = [];
         const answer = call(
-          this, text(request.entity), text(request.method), request.args, AbortSignal.any([signal, cancel.signal])
+          this, text(request.entity), text(request.method), request.args, AbortSignal.any([signal, cancel.signal]),
+          polls
         ).then((answer) => ({ ...answer, elapsed_ms: Math.floor(performance.now() - started) }));
-        this.tasks.set(name, { cancel, answer });
+        this.tasks.set(name, { cancel, answer, polls });
         return NULL_RESULT;
       }
       case 'await': {
         const task = this.take(text(request.task));
-        return task === undefined ? { failure: `no task ${request.task}` } : await task.answer;
+        if (task === undefined) return { failure: `no task ${request.task}` };
+        const answer = await task.answer;
+        this.keepPolls(task.polls);
+        return answer;
       }
       case 'cancel': {
         const task = this.take(text(request.task));
@@ -170,15 +195,16 @@ export class Agent {
   }
 
   private async createClient(entity: string, args: unknown, signal: AbortSignal): Promise<Answer> {
-    const { transport, address, login } = fields(args, ['transport', 'address', 'login']);
+    const { transport, address, login, rack } = fields(args, ['transport', 'address', 'login', 'rack']);
     if (transport !== 'tcp') return { unsupported: `the ${String(transport)} transport` };
     const credentials = optional(login, (value) => {
       const { username, password } = fields(value, ['username', 'password']);
       return { username: text(username), password: text(password) };
     });
+    const clientRack = optional(rack, text);
     // Without configured credentials the client signs in only when the test
     // signs it in, so a client without login stays signed out.
-    const client = new Client({ transport: 'TCP', options: endpoint(text(address)) } as ClientConfig);
+    const client = new Client({ transport: 'TCP', options: endpoint(text(address)), clientRack } as ClientConfig);
     // The sign-in takes no signal, so the end of its client ends it.
     const abort = () => { void client.destroy(); };
     signal.addEventListener('abort', abort, { once: true });
@@ -207,6 +233,14 @@ export class Agent {
       throw new Failure('a reset ended the call');
     }
     entities.set(entity, made);
+  }
+
+  /**
+   * Keeps the polls of a call when the orchestrator takes its answer: at once for a call, and at the await for a
+   * started call. A cancel takes the task away, so a cancelled poll keeps nothing.
+   */
+  private keepPolls(polls: readonly Polled[]): void {
+    for (const { client, batch } of polls) this.polls.set(client, batch);
   }
 
   private take(name: string): Task | undefined {

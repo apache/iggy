@@ -88,14 +88,17 @@ func TestCreateStream_RejectsAnInvalidKeyWithoutWriting(t *testing.T) {
 	})
 }
 
-func TestGetStream_ReportsAMissingStreamAsATypedError(t *testing.T) {
+// The server answers a missing stream with an empty reply, and the Rust SDK
+// returns None for it.
+func TestGetStream_ReturnsNoStreamAndNoErrorForAMissingStream(t *testing.T) {
 	client, serverConn := newPipeClient(t)
 	serve(serverConn, func(_ int, _ request) []byte {
 		return replyFrame(vsr.OperationNonReplicated, nil)
 	})
 
-	_, err := client.GetStream(context.Background(), numericIdentifier(t, 42))
-	assert.ErrorIs(t, err, ierror.ErrStreamIdNotFound)
+	stream, err := client.GetStream(context.Background(), numericIdentifier(t, 42))
+	require.NoError(t, err)
+	assert.Nil(t, stream)
 }
 
 // pageBody builds a list reply: [next_len u8][next][count u32][items]. A nil
@@ -253,13 +256,13 @@ func TestCreatePartitions_InvalidatesTheCachedPartitionCount(t *testing.T) {
 	streamId := numericIdentifier(t, 1)
 	topicId := numericIdentifier(t, 2)
 	key := newTopicKey(streamId, topicId)
-	client.topics.setPartitionsCount(key, 3)
+	client.topics.setPartitionsCount(key, 3, 0)
 
 	require.NoError(t, client.CreatePartitions(context.Background(), streamId, topicId, 2))
 	_, cached := client.topics.partitionsCount(key)
 	assert.False(t, cached, "a partition change must force a metadata reread")
 
-	client.topics.setPartitionsCount(key, 5)
+	client.topics.setPartitionsCount(key, 5, 0)
 	require.NoError(t, client.DeletePartitions(context.Background(), streamId, topicId, 2))
 	_, cached = client.topics.partitionsCount(key)
 	assert.False(t, cached)
@@ -274,7 +277,7 @@ func TestDeleteTopic_DropsTheTopicCacheEntry(t *testing.T) {
 	streamId := numericIdentifier(t, 1)
 	topicId := numericIdentifier(t, 2)
 	key := newTopicKey(streamId, topicId)
-	client.topics.setPartitionsCount(key, 3)
+	client.topics.setPartitionsCount(key, 3, 0)
 	client.topics.nextBalanced(key, 3)
 
 	require.NoError(t, client.DeleteTopic(context.Background(), streamId, topicId))

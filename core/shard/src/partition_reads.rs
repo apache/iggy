@@ -38,6 +38,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// The targets of a readiness wait and the partitions that it watches, by the
@@ -75,6 +76,34 @@ where
         count
     }
 
+    /// Only the owner encoded in the transport id can hold this connection.
+    /// The flag is false if the owner could not answer.
+    pub async fn bound_tcp_address(
+        &self,
+        connection_id: u128,
+        client_id: u128,
+    ) -> (Option<(SocketAddr, u16)>, bool) {
+        let owner = message_bus::client_id_owning_shard(connection_id);
+        let Some(sender) = self.senders.get(usize::from(owner)) else {
+            return (None, true);
+        };
+        let (reply, answer) = channel(1);
+        let frame = ShardFrame::lifecycle(LifecycleFrame::ListClients {
+            reply: ListClientsReply::BoundTcpAddress {
+                connection_id,
+                client_id,
+                reply,
+            },
+        });
+        if sender.try_send(frame).is_err() {
+            return (None, false);
+        }
+        match bus_timeout(&self.bus, LIST_CLIENTS_GATHER_TIMEOUT, answer.recv()).await {
+            Some(Ok(address)) => (address.map(|peer| (peer, owner)), true),
+            Some(Err(_)) | None => (None, false),
+        }
+    }
+
     /// Gather administrative client details with completeness information.
     pub async fn gather_clients(&self) -> GatheredClients {
         self.gather_client_info(ListClientsReply::Clients).await
@@ -97,7 +126,7 @@ where
     /// reply into `gathered`. The flag is false if a shard did not answer.
     async fn gather_replies<Reply: Send + 'static, Gathered>(
         &self,
-        reply: fn(Sender<Reply>) -> ListClientsReply,
+        reply: impl Fn(Sender<Reply>) -> ListClientsReply,
         mut gathered: Gathered,
         mut fold: impl FnMut(&mut Gathered, Reply),
     ) -> (Gathered, bool) {

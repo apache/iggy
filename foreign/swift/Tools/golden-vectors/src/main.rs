@@ -79,8 +79,8 @@ use iggy_binary_protocol::responses::consumer_groups::{
 use iggy_binary_protocol::responses::consumer_offsets::ConsumerOffsetResponse;
 use iggy_binary_protocol::responses::messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
-    PartitionRouteResponse, PollMessagesResponseHeader, SendMessagesConfirmationResponse,
-    SendMessagesResponse,
+    PartitionEpochRouteResponse, PartitionRouteResponse, PollMessagesResponseHeader,
+    SendMessagesConfirmationResponse, SendMessagesResponse,
 };
 use iggy_binary_protocol::responses::personal_access_tokens::{
     GetPersonalAccessTokensResponse, PersonalAccessTokenResponse, RawPersonalAccessTokenResponse,
@@ -95,7 +95,6 @@ use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionRespons
 use iggy_binary_protocol::responses::users::{
     IdentityResponse, LoginRegisterResponse, UserDetailsResponse, UserResponse,
 };
-use iggy_binary_protocol::version::PLACEMENT_STATUS_PROTOCOL;
 use iggy_binary_protocol::{
     AckLevel, ClientVersionInfo, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN, WireConsumer,
     WireIdentifier, WireName, WirePartitioning, WirePollingStrategy,
@@ -216,7 +215,7 @@ fn update_resource(target: ResourceTarget, patch: OptionsPatch) -> UpdateResourc
 
 fn version_info() -> ClientVersionInfo {
     ClientVersionInfo {
-        protocol_version: PLACEMENT_STATUS_PROTOCOL,
+        protocol_version: IGGY_PROTOCOL_VERSION_MIN,
         sdk_name: name("swift-sdk"),
         sdk_version: name(swift_sdk_version()),
     }
@@ -1931,6 +1930,35 @@ fn main() {
         },
     );
 
+    add(
+        &mut vectors,
+        "response.partition_epoch_route",
+        &PartitionEpochRouteResponse {
+            incarnation: 7,
+            configuration_epoch: u64::MAX,
+            metadata_op: 10,
+            view: 0,
+            partitions_count: 4,
+            primary_replica: 2,
+        },
+    );
+    add(
+        &mut vectors,
+        "request.bind_session_by_epoch",
+        &BindSessionRequest {
+            version_info: ClientVersionInfo {
+                protocol_version: IGGY_PROTOCOL_VERSION | iggy_binary_protocol::ROUTES_BY_EPOCH,
+                ..version_info()
+            },
+            identity: SessionIdentity {
+                client_id: 1,
+                session: 100,
+                metadata_watermark: 120,
+            },
+            bind_secret: BindSecret::new(Box::new([0x5a; 32])),
+        },
+    );
+
     // Domain option blocks. The zero duration of a geo topic and the zero
     // readahead are values, sent rather than dropped as a default.
     let geo_durations = GeoTopicDurations {
@@ -2023,6 +2051,33 @@ fn main() {
         "stream_key.fingerprint".to_owned(),
         stream_key_fingerprint(&sample_key()).expect("32-byte key"),
     );
+
+    let scaling: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../core/common/fixtures/cluster_scaling.json"
+    ))
+    .expect("cluster scaling fixture");
+    for (section, values) in [
+        ("members", &scaling["members"]),
+        ("selectors", &scaling["operations"]["selectors"]),
+        ("operations", &scaling["operations"]),
+        ("mutations", &scaling["mutations"]),
+    ] {
+        for (key, value) in values.as_object().expect("scaling vectors") {
+            if let Some(label) = key.strip_suffix("_hex") {
+                vectors.insert(
+                    format!("cluster.{section}.{label}"),
+                    value.as_str().expect("hex body").to_owned(),
+                );
+            }
+        }
+    }
+    for case in scaling["join_grant"]["cases"].as_array().expect("grants") {
+        let id = case["cluster_id_hex"].as_str().expect("cluster id");
+        vectors.insert(
+            format!("cluster.verifier.{id}"),
+            case["verifier_hex"].as_str().expect("verifier").to_owned(),
+        );
+    }
 
     let golden = Golden {
         protocol_version: IGGY_PROTOCOL_VERSION,

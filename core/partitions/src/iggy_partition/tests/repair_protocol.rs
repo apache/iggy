@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use crate::RepairIngest;
+use consensus::{ConsensusClock, GroupConfiguration, Learner, LearnerSet, ReplicaSet};
+use iggy_common::StorageIncarnation;
 
 #[compio::test]
 async fn given_an_old_views_entry_under_the_anchor_when_proving_without_a_dispatcher_should_drop_it_and_stay_fenced()
@@ -108,6 +111,30 @@ async fn given_a_fenced_window_when_its_hole_fills_should_report_it_held() {
     journal_sealed(&partition, 3, second.checksum, 3).await;
     assert_eq!(partition.held_through(), 3);
     assert!(partition.view_fence_held());
+}
+
+#[compio::test]
+async fn given_a_hole_in_the_log_when_it_is_at_or_below_the_commit_point_should_miss_known_commits()
+{
+    assert!(test_partition().holds_known_commits(), "no commit is known");
+
+    for (commit_min, commit_max, held) in [(0, 2, true), (2, 2, true), (0, 3, false), (2, 4, false)]
+    {
+        let partition = test_partition();
+        let first = journal_sealed(&partition, 1, 0, 1).await;
+        let second = journal_sealed(&partition, 2, first.checksum, 2).await;
+        journal_sealed(&partition, 4, second.checksum, 4).await;
+
+        partition
+            .consensus
+            .restore_commit_state(commit_min, commit_max);
+
+        assert_eq!(
+            partition.holds_known_commits(),
+            held,
+            "{commit_min}..={commit_max}"
+        );
+    }
 }
 
 #[compio::test]
@@ -374,7 +401,9 @@ async fn given_busy_history_when_an_anchor_breaks_the_window_should_not_append_i
     partition.consensus().set_log_view(view);
     partition.consensus().restore_commit_state(0, 1);
     partition.fence_view_window(1, None);
-    partition.maintenance.flush_through = Some(1);
+    // A flush through the applied point can own history on the next turn;
+    // one waiting on apply cannot hold the repair it needs.
+    partition.maintenance.flush_through = Some(partition.consensus.commit_min());
     assert!(partition.history_is_busy());
     let canonical = checksummed_segment_prepare(1, 0, 7, b"canonical");
     let anchor = checksummed_segment_prepare(2, canonical.header().checksum, 0, b"anchor")
@@ -717,6 +746,97 @@ fn pipeline_prepare(op: u64, operation: Operation) -> Message<PrepareHeader> {
         header.retry_capacity = u32::try_from(consensus::PARTITION_DEDUP_CLIENTS_MAX).unwrap();
         header.size = u32::try_from(size).expect("prepare header size fits in u32");
     })
+}
+
+/// A frame that the view's primary stamped is the view's prepare at its op, so
+/// an unproven entry held there that differs from it is not. In the fenced
+/// window, which holds nothing acknowledged, the entry is dropped as a broken
+/// proof drops it, and the view's frame lands once the cut does.
+#[compio::test]
+async fn given_a_held_unproven_entry_when_a_proven_frame_differs_should_drop_it_in_the_fenced_window()
+ {
+    const STEPS_MAX: usize = 64;
+    let (_directory, mut partition, stale) = partition_with_pending_durable_ack().await;
+    let persistence = partition.persistence.as_ref().unwrap().clone();
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    let view = partition.consensus().view() + 1;
+    partition.consensus.set_view(view);
+    partition.consensus().set_log_view(view);
+    partition.consensus().restore_commit_state(0, 1);
+    partition.set_repair(Some(RepairSession {
+        view,
+        ..armed_session(1, 0)
+    }));
+    partition.consensus().fence_view_log(1, u64::MAX);
+    let canonical = checksummed_segment_prepare(1, 0, 0, b"canonical").transmute_header(
+        |mut header, next: &mut PrepareHeader| {
+            header.view = view;
+            *next = header;
+        },
+    );
+    assert_ne!(canonical.header().checksum, stale.checksum);
+    let held = |partition: &IggyPartition<RecordingBus>| {
+        partition
+            .log
+            .journal()
+            .inner
+            .repair_header(1)
+            .map(|header| header.checksum)
+    };
+
+    partition.apply_repaired_prepare(canonical.clone()).await;
+    assert_eq!(partition.unproven_drop_from, None);
+    assert_eq!(held(&partition), Some(stale.checksum));
+
+    partition.fence_view_window(1, None);
+    // A frame of an earlier view proves nothing against the held entry.
+    partition
+        .apply_repaired_prepare(checksummed_segment_prepare(1, 0, 0, b"earlier"))
+        .await;
+    assert_eq!(partition.unproven_drop_from, None);
+    assert_eq!(held(&partition), Some(stale.checksum));
+    partition.apply_repaired_prepare(canonical.clone()).await;
+    assert_eq!(
+        partition.unproven_drop_from,
+        Some(1),
+        "the held entry that the view's frame contradicts stayed"
+    );
+
+    let config = repair_config();
+    for _ in 0..STEPS_MAX {
+        if partition.unproven_drop_from.is_none() {
+            break;
+        }
+        match partition.resume_io(&config).await {
+            crate::PartitionIoStep::Ready(plan) => {
+                execute_partition_io_plan(&mut partition, &config, plan).await;
+            }
+            crate::PartitionIoStep::Pending => {
+                persistence
+                    .drain_with_timeout(compio::runtime::time::sleep)
+                    .await
+                    .unwrap();
+            }
+            crate::PartitionIoStep::Progress | crate::PartitionIoStep::ViewApplied { .. } => {}
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady
+            | crate::PartitionIoStep::InstallFinished { .. } => {
+                panic!("unexpected partition I/O continuation")
+            }
+        }
+    }
+    assert_eq!(
+        partition.unproven_drop_from, None,
+        "the cut did not land in {STEPS_MAX} I/O steps"
+    );
+    partition.apply_repaired_prepare(canonical.clone()).await;
+    assert_eq!(held(&partition), Some(canonical.header().checksum));
 }
 
 #[compio::test]
@@ -1084,6 +1204,262 @@ async fn given_gap_closure_when_applying_repaired_prepare_should_adopt_new_head_
     );
 }
 
+const LEARNER_APPEND_OFFSET: u64 = 64;
+const SOURCE_APPEND_OFFSET: u64 = 128;
+
+async fn repairing_singleton_learner(
+    append_offset: u64,
+) -> (tempfile::TempDir, IggyPartition<RecordingBus>) {
+    let root = tempfile::tempdir().unwrap();
+    let config = repair_config();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let members = ReplicaSet::all(1);
+    let learner = Learner {
+        node: 1,
+        incarnation: StorageIncarnation::from(1_u128),
+    };
+    let consensus = VsrConsensus::learner(
+        TEST_CLUSTER,
+        learner.node,
+        GroupConfiguration::derived(members),
+        LearnerSet::new(&members, &[learner]).unwrap(),
+        namespace.inner(),
+        RecordingBus::default(),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    consensus.init();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        config.segment_size,
+    );
+    partition.set_partition_dir(root.path().to_string_lossy().into_owned());
+    partition.log.retire_front().unwrap();
+    partition
+        .install_empty_segment(&config, append_offset)
+        .await
+        .unwrap();
+    partition.durable_offset_reserved.set(append_offset);
+    partition.restore_reserved_append_position(append_offset);
+    partition.open_persistence().await.unwrap();
+    partition.consensus().advance_commit_max(2);
+    partition.set_repair(Some(floorless_session(2, 2)));
+    assert!(partition.consensus().is_learner());
+    assert!(partition.consensus().is_normal_backup());
+    assert_eq!(partition.durable_applied_op(), Some(0));
+    assert_eq!(
+        partition.handover_append_reservation(),
+        (append_offset > 0).then_some(append_offset)
+    );
+    (root, partition)
+}
+
+fn learner_repair_control() -> Message<PrepareHeader> {
+    sealed_prepare(1, 0, 1).transmute_header(|old, header: &mut PrepareHeader| {
+        *header = old;
+        header.operation = Operation::RollSegment;
+        header.cluster = TEST_CLUSTER;
+        header.group = IggyNamespace::new(1, 1, 0).inner();
+        header.checksum = header.identity_checksum();
+    })
+}
+
+fn learner_repair_gap(parent: u128) -> Message<PrepareHeader> {
+    checksummed_segment_prepare(2, parent, SOURCE_APPEND_OFFSET, b"after reservation")
+}
+
+fn assert_learner_gap_not_journaled(
+    learner: &IggyPartition<RecordingBus>,
+    accepted_op: u64,
+    parent: u128,
+) {
+    assert!(!learner.log.journal().inner.holds_op(2));
+    assert_eq!(learner.wal_checksum(2), None);
+    // The repair advances its accepted prefix before the next WAL pass.
+    assert_eq!(learner.persistence.as_ref().unwrap().head(), 0);
+    assert_eq!(
+        learner.consensus().sequencer().current_sequence(),
+        accepted_op
+    );
+    assert_eq!(learner.consensus().last_prepare_checksum(), parent);
+    assert_eq!(learner.consensus().commit_min(), 0);
+    assert_eq!(learner.offset_frontier(), 0);
+    assert_eq!(learner.mint_frontier(), LEARNER_APPEND_OFFSET);
+}
+
+async fn learner_with_populated_tail() -> (tempfile::TempDir, IggyPartition<RecordingBus>, u128) {
+    let (root, mut learner) = repairing_singleton_learner(0).await;
+    let first = checksummed_segment_prepare(1, 0, 0, b"first");
+    let parent = first.header().checksum;
+    assert_eq!(
+        learner.apply_repaired_prepare(first).await,
+        RepairIngest::Handled
+    );
+    learner.persist_repaired_prefix();
+    let wal = learner.persistence.as_ref().unwrap();
+    wal.drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert!(wal.is_durable_through(1));
+    learner.commit_journal(&repair_config()).await;
+    let tail = learner.log.active_segment();
+    assert!(tail.size.as_bytes_u64() > 0);
+    assert_eq!(tail.end_offset, 0);
+    assert_eq!(learner.consensus().commit_min(), 1);
+    assert_eq!(learner.mint_frontier(), 1);
+    (root, learner, parent)
+}
+
+#[compio::test]
+async fn given_a_populated_learner_when_the_next_prepare_proves_a_gap_should_request_a_snapshot() {
+    let (_root, mut learner, parent) = Box::pin(learner_with_populated_tail()).await;
+    let gap = checksummed_segment_prepare(2, parent, 100, b"after reservation");
+    let bad_seal = gap
+        .clone()
+        .transmute_header(|mut old, header: &mut PrepareHeader| {
+            old.checksum ^= 1;
+            *header = old;
+        });
+    assert_eq!(
+        learner.apply_repaired_prepare(bad_seal).await,
+        RepairIngest::Unvouched
+    );
+    assert!(learner.repair().is_some());
+    assert_eq!(
+        learner.apply_repaired_prepare(gap).await,
+        RepairIngest::NeedsSnapshot { peer: 0 }
+    );
+    assert!(learner.repair().is_none());
+    assert!(!learner.log.journal().inner.holds_op(2));
+    assert_eq!(learner.persistence.as_ref().unwrap().head(), 1);
+    assert_eq!(learner.consensus().sequencer().current_sequence(), 1);
+    assert_eq!(learner.consensus().last_prepare_checksum(), parent);
+    assert_eq!(learner.offset_frontier(), 1);
+    assert_eq!(learner.mint_frontier(), 1);
+    assert!(learner.fatal.is_none());
+}
+
+#[compio::test]
+async fn given_a_populated_learner_when_a_missing_batch_fills_the_gap_should_continue_repair() {
+    let (_root, mut learner, parent) = Box::pin(learner_with_populated_tail()).await;
+    learner.consensus().advance_commit_max(3);
+    learner.set_repair(Some(floorless_session(3, 3)));
+    let second = checksummed_segment_prepare(2, parent, 1, b"second");
+    let third = checksummed_segment_prepare(3, second.header().checksum, 2, b"third");
+    assert_eq!(
+        learner.apply_repaired_prepare(third.clone()).await,
+        RepairIngest::Handled
+    );
+    assert!(!learner.log.journal().inner.holds_op(3));
+    assert!(learner.repair().is_some());
+
+    assert_eq!(
+        learner.apply_repaired_prepare(second).await,
+        RepairIngest::Handled
+    );
+    assert_eq!(
+        learner.apply_repaired_prepare(third).await,
+        RepairIngest::Handled
+    );
+    learner.persist_repaired_prefix();
+    learner
+        .persistence
+        .as_ref()
+        .unwrap()
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    assert_eq!(
+        learner.complete_repair(&repair_config()).await,
+        RepairConclusion::Done
+    );
+    assert_eq!(learner.consensus().commit_min(), 3);
+    assert_eq!(learner.offset_frontier(), 3);
+    assert!(learner.fatal.is_none());
+}
+
+#[compio::test]
+async fn given_a_learner_repair_gap_when_the_control_prefix_arrives_should_request_a_snapshot() {
+    let (_root, mut learner) = repairing_singleton_learner(LEARNER_APPEND_OFFSET).await;
+    let control = learner_repair_control();
+    let parent = control.header().checksum;
+
+    assert!(!matches!(
+        learner
+            .apply_repaired_prepare(learner_repair_gap(parent))
+            .await,
+        RepairIngest::NeedsSnapshot { .. }
+    ));
+    assert_learner_gap_not_journaled(&learner, 0, 0);
+    assert!(learner.repair().is_some());
+
+    assert_eq!(
+        learner.apply_repaired_prepare(control).await,
+        RepairIngest::Handled
+    );
+    assert!(learner.log.journal().inner.holds_op(1));
+    assert_eq!(learner.wal_checksum(1), None);
+    assert_learner_gap_not_journaled(&learner, 1, parent);
+
+    assert_eq!(
+        learner
+            .apply_repaired_prepare(learner_repair_gap(parent))
+            .await,
+        RepairIngest::NeedsSnapshot { peer: 0 }
+    );
+    assert_learner_gap_not_journaled(&learner, 1, parent);
+    assert!(learner.repair().is_none());
+}
+
+#[compio::test]
+async fn given_a_bad_seal_when_repairing_a_learner_gap_should_not_append_or_request_a_snapshot() {
+    let (_root, mut learner) = repairing_singleton_learner(LEARNER_APPEND_OFFSET).await;
+    let control = learner_repair_control();
+    let parent = control.header().checksum;
+    assert_eq!(
+        learner.apply_repaired_prepare(control).await,
+        RepairIngest::Handled
+    );
+    let checksum = learner_repair_gap(parent).header().checksum;
+    for bad_checksum in [0, checksum ^ (1_u128 << 127)] {
+        learner.set_repair(Some(floorless_session(2, 2)));
+        let gap = learner_repair_gap(parent).transmute_header(|old, header: &mut PrepareHeader| {
+            *header = old;
+            header.checksum = bad_checksum;
+        });
+        assert!(!matches!(
+            learner.apply_repaired_prepare(gap).await,
+            RepairIngest::NeedsSnapshot { .. }
+        ));
+        assert_learner_gap_not_journaled(&learner, 1, parent);
+    }
+}
+
+#[compio::test]
+async fn given_a_pending_transfer_rearm_when_repairing_a_learner_gap_should_not_append_or_request_again()
+ {
+    let (_root, mut learner) = repairing_singleton_learner(LEARNER_APPEND_OFFSET).await;
+    let control = learner_repair_control();
+    let parent = control.header().checksum;
+    assert_eq!(
+        learner.apply_repaired_prepare(control).await,
+        RepairIngest::Handled
+    );
+    learner.schedule_transfer_rearm(0, 10);
+    assert!(learner.repair().is_some());
+
+    assert!(!matches!(
+        learner
+            .apply_repaired_prepare(learner_repair_gap(parent))
+            .await,
+        RepairIngest::NeedsSnapshot { .. }
+    ));
+    assert_learner_gap_not_journaled(&learner, 1, parent);
+    assert!(learner.transfer_rearm.is_some());
+}
+
 #[compio::test]
 async fn given_prior_view_repair_when_a_new_view_started_should_discard_it() {
     let mut partition = test_partition();
@@ -1117,6 +1493,7 @@ async fn given_session_remint_when_attempts_burned_should_survive_on_partition()
             commit_op: 0,
             artifacts: Vec::new(),
             target_accepted: false,
+            hash_seals: false,
             idle_ticks: 0,
             spill: None,
             scan: None,

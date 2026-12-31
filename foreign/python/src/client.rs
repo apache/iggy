@@ -17,21 +17,21 @@
 
 use bytes::Bytes;
 use iggy::prelude::{
-    Client, ClientWrapper, ClusterClient, Consumer as RustConsumer, ConsumerGroupClient,
-    ConsumerOffsetClient, GeoMode as RustGeoMode, HttpClient, Identifier,
-    IggyClient as RustIggyClient, IggyConsumerBuilder, IggyError, IggyExpiry as RustIggyExpiry,
-    IggyMessage as RustMessage, MaxTopicSize as RustMaxTopicSize, MessageClient,
-    OptionKey as RustOptionKey, PartitionClient, Partitioning as RustPartitioning,
+    Client, ClientWrapper, ClusterClient, ClusterMutation, Consumer as RustConsumer,
+    ConsumerGroupClient, ConsumerOffsetClient, GeoMode as RustGeoMode,
+    GeoReadError as RustGeoReadError, HttpClient, Identifier, IggyClient as RustIggyClient,
+    IggyConsumerBuilder, IggyError, IggyExpiry as RustIggyExpiry, MaxTopicSize as RustMaxTopicSize,
+    MessageClient, OptionKey as RustOptionKey, PartitionClient, Partitioning as RustPartitioning,
     PersonalAccessTokenClient, PollOptions as RustPollOptions,
     PollingStrategy as RustPollingStrategy, QuicClient, ReadError as RustReadError, SegmentClient,
     SnapshotCompression, StreamClient, StreamUpdateOptions, SystemClient, SystemSnapshotType,
     TcpClient, TcpClientConfig, TcpClientConfigBuilder, TopicClient, TopicUpdateOptions,
     UserClient, UserStatus, UserUpdateOptions, WebSocketClient,
 };
+use pyo3::PyErrArguments;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDelta, PyList, PyType};
-use pyo3::{PyErrArguments, PyRef};
 use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use serde::Deserialize;
@@ -42,13 +42,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::client_info::{ClientInfo as PyClientInfo, ClientInfoDetails as PyClientInfoDetails};
+use crate::cluster::{
+    ClusterIdentity as PyClusterIdentity, ClusterMembers as PyClusterMembers,
+    ClusterMetadata as PyClusterMetadata, ClusterMutation as PyClusterMutation,
+    ClusterNodeEndpoint as PyClusterNodeEndpoint, ClusterOperation as PyClusterOperation,
+    JoinGrantVerifier, build_activate_release, build_admit_cluster_node,
+    build_cancel_cluster_operation, build_evacuate_cluster_node, build_maintain_cluster_node,
+    build_move_cluster_partition, build_promote_metadata_voters, build_redistribute_cluster_nodes,
+    build_remove_metadata_voter, build_replace_cluster_node, resolve_operation_selector,
+};
 use crate::config::PyClientConfig;
 use crate::consumer::{
     Consumer as PyConsumer, ConsumerGroup as PyConsumerGroup,
-    ConsumerGroupDetails as PyConsumerGroupDetails, ConsumerOffsetInfo, IggyConsumer,
+    ConsumerGroupDetails as PyConsumerGroupDetails, ConsumerOffsetInfo, opened_consumer,
 };
 use crate::duration::{py_delta_to_iggy_duration, reject_zero};
-use crate::event_loop::{attach_unless_exiting, future_into_py, on_event_loop};
+use crate::event_loop::{attach_unless_exiting, future_into_py, on_event_loop, send_into_py};
+use crate::geo_consumer::{GeoOrigin, GeoSources, opened_geo_consumer};
 use crate::identifier::PyIdentifier;
 use crate::metadata_changes::{
     MetadataChangeGroup, MetadataChangeStart, MetadataChanges, validated_query,
@@ -62,13 +72,14 @@ use crate::partitioning::PyPartitioning;
 use crate::permissions::Permissions as PyPermissions;
 use crate::poll_options::PollOptions;
 use crate::producer::{IggyProducer, ProducerMode, u32_param as producer_u32_param};
-use crate::reader::PartitionReader;
+use crate::reader::opened_reader;
 use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 use crate::resource_options::{
     GeoMode, OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations,
     topic_read_cache,
 };
-use crate::send_message::{SendMessage, SendMessagesResponse as PySendMessagesResponse};
+use crate::send_message::{SendMessagesResponse as PySendMessagesResponse, extract_messages};
+use crate::shutdown::{GroupOpen, GroupOpens};
 use crate::snapshot::{
     SnapshotCompression as PySnapshotCompression, SystemSnapshotType as PySystemSnapshotType,
 };
@@ -79,7 +90,6 @@ use crate::user::{
     IdentityInfo as PyIdentityInfo, PersonalAccessTokenInfo as PyPersonalAccessTokenInfo,
     UserInfo as PyUserInfo, UserInfoDetails as PyUserInfoDetails, UserStatus as PyUserStatus,
 };
-use tokio::sync::{Mutex, watch};
 
 const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -89,6 +99,7 @@ const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 #[pyclass]
 pub struct IggyClient {
     inner: Arc<RustIggyClient>,
+    groups: GroupOpens,
 }
 
 /// The transport and server address reported by the client at the time of the call.
@@ -148,27 +159,33 @@ pub struct OptionError {
 /// A failed read of a `PartitionReader` or an `IggyConsumer`. The reader stays usable after
 /// it and retries by itself. `code` is the code of `error`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends=PyIggyError)]
+#[pyclass(frozen, subclass, extends=PyIggyError)]
 pub struct ReadError {
     /// The partition of the error, or `None` for an error of the whole reader.
     #[pyo3(get)]
     partition_id: Option<u32>,
     error: Py<PyAny>,
     skip: Option<RustPollingStrategy>,
+    /// For a message that does not decode: its offset, when its frame decoded and a later step
+    /// failed. `None` when decoding stopped before the offset or for any other error.
     #[pyo3(get)]
     offset: Option<u64>,
+    /// For an unresolved `OnRead` read whose partition left or stopped before a later read could
+    /// bound the gap: the first offset that may be missing. `None` when unknown or for any other
+    /// error.
+    #[pyo3(get)]
+    first_missing: Option<u64>,
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption without
+    /// abandoning or seeking, even if the partition has returned.
+    #[pyo3(get)]
+    revoked: bool,
     record: Option<Bytes>,
     /// Whether the reader stopped the partition after six refusals in a row that a retry does
     /// not change, such as `Unauthorized` (41), or after one `TieredReadFailed` (96). A `seek()`
     /// of the partition reads it again.
     #[pyo3(get)]
     is_lasting_refusal: bool,
-    /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as `(first, last)`. The error is then `FetchProgressUncertain`
-    /// (14010). `None` for every other error. This error stops nothing and needs no `seek()`.
-    /// A batch that the reader holds after the range comes next, and a `seek()` before the
-    /// application takes it drops it. If the reader stopped the partition, the error that
-    /// stopped it comes after that batch.
+    /// The inclusive range `(first, last)` skipped by this reader after a lost poll, or `None` for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
     #[pyo3(get)]
     lost: Option<(u64, u64)>,
 }
@@ -200,6 +217,21 @@ impl ReadError {
     }
 }
 
+/// An error of one topic of an `IggyGeoConsumer`, or of its search for shadow topics. The consumer
+/// stays usable after it and the other topics read on.
+#[gen_stub_pyclass]
+#[pyclass(frozen, extends=ReadError)]
+pub struct GeoReadError {
+    /// The origin of the topic of the error, to pass to `IggyGeoConsumer.seek()`. `None` for an
+    /// error of the consumer itself, such as a listing of the streams that failed.
+    #[pyo3(get)]
+    origin: Option<GeoOrigin>,
+    /// The stream of the topic: the stream of the consumer or a shadow stream. `None` when
+    /// `origin` is `None`.
+    #[pyo3(get)]
+    stream: Option<String>,
+}
+
 /// The JSON error body the HTTP API returns.
 #[derive(Deserialize)]
 struct HttpErrorBody {
@@ -229,29 +261,49 @@ impl PyErrArguments for RuntimeErrorArguments {
     }
 }
 
+/// Raises an error of a geo consumer as [`to_read_error`] does, with its origin and stream.
+pub(crate) fn to_geo_read_error(error: RustGeoReadError) -> PyErr {
+    PyErr::new::<GeoReadError, _>(GeoReadErrorArguments(error))
+}
+
 struct ReadErrorArguments(RustReadError);
 
 impl PyErrArguments for ReadErrorArguments {
     fn arguments(self, py: Python<'_>) -> Py<PyAny> {
-        let error = self.0;
-        let message = error.to_string();
-        let coded = PyIggyError::from(&error.error);
-        let is_lasting_refusal = error.is_lasting_refusal();
-        let read_error = ReadError {
-            partition_id: error.partition_id,
-            error: runtime_error_value(py, &error.error),
-            skip: error.skip,
-            offset: error.offset,
-            record: error.record,
-            is_lasting_refusal,
-            lost: error.lost.map(RangeInclusive::into_inner),
-        };
-        exception_value(
-            py,
-            Bound::new(py, PyClassInitializer::from(coded).add_subclass(read_error)),
-            message,
-        )
+        let message = self.0.to_string();
+        exception_value(py, Bound::new(py, read_error_value(py, self.0)), message)
     }
+}
+
+struct GeoReadErrorArguments(RustGeoReadError);
+
+impl PyErrArguments for GeoReadErrorArguments {
+    fn arguments(self, py: Python<'_>) -> Py<PyAny> {
+        let message = self.0.to_string();
+        let geo_read_error = GeoReadError {
+            origin: self.0.origin.map(|inner| GeoOrigin { inner }),
+            stream: self.0.stream,
+        };
+        let instance = read_error_value(py, self.0.error).add_subclass(geo_read_error);
+        exception_value(py, Bound::new(py, instance), message)
+    }
+}
+
+fn read_error_value(py: Python<'_>, error: RustReadError) -> PyClassInitializer<ReadError> {
+    let coded = PyIggyError::from(&error.error);
+    let is_lasting_refusal = error.is_lasting_refusal();
+    let read_error = ReadError {
+        partition_id: error.partition_id,
+        error: runtime_error_value(py, &error.error),
+        skip: error.skip,
+        offset: error.offset,
+        first_missing: error.first_missing,
+        revoked: error.revoked,
+        record: error.record,
+        is_lasting_refusal,
+        lost: error.lost.map(RangeInclusive::into_inner),
+    };
+    PyClassInitializer::from(coded).add_subclass(read_error)
 }
 
 /// The exception instance of an SDK error: an `OptionError`, a `PendingOperationError` or an
@@ -356,6 +408,18 @@ fn to_value_error<E: Display>(error: E) -> PyErr {
     PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
 }
 
+fn cluster_mutation(
+    py: Python<'_>,
+    mutation: impl Future<Output = Result<ClusterMutation, IggyError>> + Send + 'static,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        mutation
+            .await
+            .map(PyClusterMutation::from)
+            .map_err(to_runtime_error)
+    })
+}
+
 fn reset_keys(reset: Option<Vec<OptionKey>>) -> BTreeSet<RustOptionKey> {
     reset
         .into_iter()
@@ -422,6 +486,7 @@ impl IggyClient {
         };
         Ok(Self {
             inner: Arc::new(RustIggyClient::new(wrapper)),
+            groups: GroupOpens::default(),
         })
     }
 
@@ -436,6 +501,7 @@ impl IggyClient {
             RustIggyClient::from_connection_string(connection_string).map_err(to_runtime_error)?;
         Ok(Self {
             inner: Arc::new(client),
+            groups: GroupOpens::default(),
         })
     }
 
@@ -623,9 +689,7 @@ impl IggyClient {
                 .snapshot(compression, parsed_types)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(Python::attach(|gil| {
-                PyBytes::new(gil, &snapshot.0).unbind()
-            }))
+            attach_unless_exiting(|gil| Ok(PyBytes::new(gil, &snapshot.0).unbind()))
         })
     }
 
@@ -657,6 +721,537 @@ impl IggyClient {
                 .await
                 .map_err(to_runtime_error)
         })
+    }
+
+    /// Get cluster metadata including node replica ids, endpoints, roles, and statuses.
+    ///
+    /// Requires authentication.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMetadata`.
+    ///
+    /// Raises:
+    ///     `IggyError`: If the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMetadata]", imports=("collections.abc")))]
+    fn get_cluster_metadata<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let metadata = inner
+                .get_cluster_metadata()
+                .await
+                .map_err(to_runtime_error)?;
+            PyClusterMetadata::try_from(metadata)
+        })
+    }
+
+    /// Get the stable identity of the cluster: its name, geo origin, and `cluster_uid`.
+    ///
+    /// Requires authentication, and no special permission.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterIdentity`.
+    ///
+    /// Raises:
+    ///     `IggyError`: If the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterIdentity]", imports=("collections.abc")))]
+    fn get_cluster_identity<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let identity = inner
+                .get_cluster_identity()
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(PyClusterIdentity::from(identity))
+        })
+    }
+
+    /// Read one page of cluster members in node id order with observer evidence.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     order: Order by node ID.
+    ///     descending: Walk in descending node ID order when `True`.
+    ///     limit: Maximum members per page, or `None` for the server default.
+    ///     cursor: The previous page's `next` value, or `None` for the first page.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMembers`.
+    ///
+    /// Raises:
+    ///     `IggyError`: If the query is invalid or the request fails.
+    #[pyo3(signature = (*, order=None, descending=false, limit=None, cursor=None))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMembers]", imports=("collections.abc")))]
+    fn get_cluster_members_page<'a>(
+        &self,
+        py: Python<'a>,
+        #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
+        descending: bool,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let query = validated_page_query(order, descending, limit, cursor)?;
+        let inner = self.inner.clone();
+
+        future_into_py(py, async move {
+            let members = inner
+                .get_cluster_members_page(&query)
+                .await
+                .map_err(to_runtime_error)?;
+            PyClusterMembers::try_from(members)
+        })
+    }
+
+    /// Read one cluster operation with one page of its partition group progress.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// Args:
+    ///     `selector` accepts a `ClusterOperationSelector`. Omit it to select by `operation_id` or `request_id`. With no selector or ID, the active operation is returned.
+    ///     `operation_id`: Numeric operation id when selecting by operation.
+    ///     `request_id`: 32-hex-character request id when selecting by request.
+    ///     order: Order by group namespace ID.
+    ///     descending: Must be `False` for group progress.
+    ///     limit: Maximum group progress entries per page, or `None` for the server default.
+    ///     cursor: The previous operation page's `next` value, or `None` for the first page.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterOperation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If the selector arguments or `request_id` are invalid.
+    ///     `IggyError`: If the query is invalid or the request fails.
+    #[pyo3(signature = (selector=None, operation_id=None, request_id=None, *, order=None, descending=false, limit=None, cursor=None))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterOperation]", imports=("collections.abc")))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
+    fn get_cluster_operation<'a>(
+        &self,
+        py: Python<'a>,
+        #[gen_stub(override_type(type_repr = "ClusterOperationSelector | None"))] selector: Option<
+            &Bound<'_, PyAny>,
+        >,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] operation_id: Option<u64>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] request_id: Option<&str>,
+        #[gen_stub(override_type(type_repr = "PageOrder | None"))] order: Option<PageOrder>,
+        descending: bool,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] limit: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] cursor: Option<&str>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let selector = resolve_operation_selector(selector, operation_id, request_id)?;
+        let query = validated_page_query(order, descending, limit, cursor)?;
+        let inner = self.inner.clone();
+
+        future_into_py(py, async move {
+            let operation = inner
+                .get_cluster_operation(selector, &query)
+                .await
+                .map_err(to_runtime_error)?;
+            PyClusterOperation::try_from(operation)
+        })
+    }
+
+    /// Admit a new node as a nonvoting learner with a cluster-bound join grant verifier.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     endpoint: Joining node addresses as `ClusterNodeEndpoint`.
+    ///     `grant_verifier`: A `JoinGrantVerifier` derived from `JoinGrantSecret`.
+    ///     `expires_at`: Grant expiry in Unix microseconds, in the future and at most seven days from server time.
+    ///     `requested_slot`: Optional node slot in `0..32`; `None` picks the lowest free slot.
+    ///     rack: Optional rack label for the node.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or `requested_slot` is invalid or `endpoint.replica` is zero.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the admission or the request fails.
+    #[pyo3(signature = (request_id, expected_revision, endpoint, grant_verifier, expires_at, requested_slot=None, rack=None))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
+    fn admit_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        endpoint: &PyClusterNodeEndpoint,
+        grant_verifier: &JoinGrantVerifier,
+        expires_at: u64,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] requested_slot: Option<u8>,
+        #[gen_stub(override_type(type_repr = "builtins.str | None"))] rack: Option<String>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let admission = build_admit_cluster_node(
+            request_id,
+            expected_revision,
+            endpoint,
+            grant_verifier,
+            expires_at,
+            requested_slot,
+            rack,
+        )?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.admit_cluster_node(&admission).await },
+        )
+    }
+
+    /// Cancel a pending or expired admission, or stop a placement or maintenance operation.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `operation_id`: Numeric id of the operation to cancel.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` is invalid.
+    ///     `IggyError`: If the server refuses the cancellation or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn cancel_cluster_operation<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        operation_id: u64,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let cancellation =
+            build_cancel_cluster_operation(request_id, expected_revision, operation_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move {
+            inner.cancel_cluster_operation(&cancellation).await
+        })
+    }
+
+    /// Move one partition's consensus group to an ordered list of target nodes.
+    ///
+    /// Requires root or the global `manage_servers` permission. The order of
+    /// `target_nodes` is preserved verbatim.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `stream_id`: Numeric stream id.
+    ///     `topic_id`: Numeric topic id.
+    ///     `partition_id`: Numeric partition id.
+    ///     `target_nodes`: Ordered target node slots in `0..32`.
+    ///     `primary_node`: Target node slot that leads the target configuration first.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or any node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the move or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
+    fn move_cluster_partition<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        stream_id: u32,
+        topic_id: u32,
+        partition_id: u32,
+        target_nodes: Vec<u8>,
+        primary_node: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let movement = build_move_cluster_partition(
+            request_id,
+            expected_revision,
+            stream_id,
+            topic_id,
+            partition_id,
+            target_nodes,
+            primary_node,
+        )?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.move_cluster_partition(&movement).await },
+        )
+    }
+
+    /// Evacuate every partition copy off `node_id` and retire it.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `node_id`: Node slot in `0..32` to evacuate.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or `node_id` is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the evacuation or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn evacuate_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_id: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let evacuation = build_evacuate_cluster_node(request_id, expected_revision, node_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.evacuate_cluster_node(&evacuation).await },
+        )
+    }
+
+    /// Redistribute partition copies onto the given node slots.
+    ///
+    /// Requires root or the global `manage_servers` permission. The order of
+    /// `node_ids` is preserved verbatim.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `node_ids`: Node slots in `0..32` receiving copies (strictly ascending for server validation).
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or any node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the redistribution or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn redistribute_cluster_nodes<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_ids: Vec<u8>,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let redistribution =
+            build_redistribute_cluster_nodes(request_id, expected_revision, node_ids)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move {
+            inner.redistribute_cluster_nodes(&redistribution).await
+        })
+    }
+
+    /// Replace `node_id` with an empty admitted spare node `spare_node_id`.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `node_id`: Node slot in `0..32` to replace.
+    ///     `spare_node_id`: Empty spare node slot in `0..32`.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or either node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the replacement or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn replace_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_id: u8,
+        spare_node_id: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let replacement =
+            build_replace_cluster_node(request_id, expected_revision, node_id, spare_node_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.replace_cluster_node(&replacement).await },
+        )
+    }
+
+    /// Open a maintenance window on `node_id` to drain its primary duties.
+    ///
+    /// Requires root or the global `manage_servers` permission. Cancel the
+    /// resulting operation to close the maintenance window.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `node_id`: Node slot in `0..32` to place into maintenance.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or `node_id` is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses maintenance or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn maintain_cluster_node<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node_id: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let maintenance = build_maintain_cluster_node(request_id, expected_revision, node_id)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move {
+            inner.maintain_cluster_node(&maintenance).await
+        })
+    }
+
+    /// Promote bound learner nodes to voting members of the metadata group.
+    ///
+    /// Requires root or the global `manage_servers` permission. The order of
+    /// `nodes` is preserved verbatim.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     nodes: Ordered learner node slots in `0..32` to promote.
+    ///     `primary_node`: Voter slot in `0..32` that leads the new configuration first.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or any node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the promotion or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn promote_metadata_voters<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        nodes: Vec<u8>,
+        primary_node: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let request =
+            build_promote_metadata_voters(request_id, expected_revision, nodes, primary_node)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.promote_metadata_voters(&request).await },
+        )
+    }
+
+    /// Remove one voter from the metadata group while keeping it a cluster member.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     node: Voter node slot in `0..32` to remove.
+    ///     `primary_node`: Remaining voter slot in `0..32` that leads the new configuration first.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` or either node slot is invalid.
+    ///     `OverflowError` if a node slot is negative or exceeds 255.
+    ///     `IggyError`: If the server refuses the removal or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn remove_metadata_voter<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        node: u8,
+        primary_node: u8,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let request =
+            build_remove_metadata_voter(request_id, expected_revision, node, primary_node)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(
+            py,
+            async move { inner.remove_metadata_voter(&request).await },
+        )
+    }
+
+    /// Start a coordinated release activation from `source_level` to `target_level`.
+    ///
+    /// Requires root or the global `manage_servers` permission.
+    ///
+    /// On retry, reuse the request ID, expected revision and all other arguments.
+    ///
+    /// Args:
+    ///     `request_id`: Nonzero 32-hex-character request id.
+    ///     `expected_revision`: Membership revision from `get_cluster_members_page`.
+    ///     `source_level`: Expected current release level.
+    ///     `target_level`: Release level to publish once every group crosses its barrier.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to `ClusterMutation`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `request_id` is invalid.
+    ///     `IggyError`: If the server refuses the activation or the request fails.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ClusterMutation]", imports=("collections.abc")))]
+    fn activate_release<'a>(
+        &self,
+        py: Python<'a>,
+        request_id: &str,
+        expected_revision: u64,
+        source_level: u32,
+        target_level: u32,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let request =
+            build_activate_release(request_id, expected_revision, source_level, target_level)?;
+        let inner = self.inner.clone();
+
+        cluster_mutation(py, async move { inner.activate_release(&request).await })
     }
 
     /// Describe the option catalog for a resource scope.
@@ -844,6 +1439,48 @@ impl IggyClient {
                 .await
                 .map_err(to_runtime_error)?;
             Ok(())
+        })
+    }
+
+    /// Create a personal access token for the signed-in user.
+    ///
+    /// The token is returned once, so store it when the call completes.
+    ///
+    /// Args:
+    ///     name: Token name as `str`.
+    ///     expiry: Token lifetime as `IggyExpiry`. Use `IggyExpiry.NeverExpire()` for a token that never expires.
+    ///
+    /// Returns:
+    ///     An awaitable that resolves to the raw token as `str`.
+    ///
+    /// Raises:
+    ///     `ValueError`: If the expiry is a zero duration or too large to represent. The call is not sent.
+    ///     `PendingOperationError`: If the reply is lost on TCP, QUIC, or WebSocket. The client may replay the
+    ///         create on its own, so the final answer can be code 51. The token may exist with its value lost.
+    ///         Later metadata writes on this client, such as creating streams or users, raise `lane_blocked`
+    ///         until the operation is resolved or abandoned. Deleting the token does not clear the blocked lane.
+    ///         Listing tokens still works. Settle the operation with `resolve_operation` or `abandon_operation`.
+    ///         A `lane_blocked` error on create means the call was never sent, so retry it after the earlier
+    ///         operation settles. HTTP never raises this error.
+    ///     `RuntimeError`: If the name is rejected or the server refuses the request. Binary transports reject an
+    ///         empty name or one over 255 bytes with code 4. HTTP rejects a name outside 3 to 30 bytes with code 300.
+    ///         Code 51 (TCP, QUIC, WebSocket) or 300 (HTTP) means the name already exists. On HTTP, a lost reply can return code 57 after the token was
+    ///         created, so check `get_personal_access_tokens()` for the name before calling create again.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[str]", imports=("collections.abc")))]
+    fn create_personal_access_token<'a>(
+        &self,
+        py: Python<'a>,
+        name: String,
+        expiry: &IggyExpiry,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let expiry = RustIggyExpiry::try_from(expiry)?;
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let token = inner
+                .create_personal_access_token(&name, expiry)
+                .await
+                .map_err(to_runtime_error)?;
+            Ok(token.token)
         })
     }
 
@@ -1190,9 +1827,11 @@ impl IggyClient {
     /// Replays the exact retained operation until its final result or the deadline.
     /// A committed rejection raises its original error and frees the lane.
     /// Uncertainty keeps the operation retained. HTTP does not support this operation.
-    /// A fetch progress block raises code 14010 without replaying. Only explicit
-    /// `abandon_operation` releases it, accepting the unknown server outcome.
-    /// `timeout` must be a positive timedelta; omission or None uses 30 seconds.
+    /// A blocked fetch raises code 14010 without replay. A definitive late binary reply releases
+    /// the block. Otherwise `abandon_operation` releases it without stopping the server request.
+    /// If the reply arrived first, abandonment raises `PendingOperationError` with kind
+    /// `not_retained` (14008).
+    /// `timeout` must be a positive timedelta. Omission or None uses 30 seconds.
     #[pyo3(signature = (operation_id, *, timeout=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     #[expect(
@@ -1228,7 +1867,9 @@ impl IggyClient {
     }
 
     /// Releases a retained operation without claiming whether it committed.
-    /// For a fetch, this releases every affected partition without stopping the old request.
+    /// For a fetch, this releases every affected partition without stopping the old request. If a
+    /// definitive late binary reply already released the block, this raises
+    /// `PendingOperationError` with kind `not_retained` (14008).
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
     fn abandon_operation<'a>(
         &self,
@@ -2223,6 +2864,8 @@ impl IggyClient {
     ///
     /// This method only registers the current client as a group member. To consume messages
     /// as a group, use `consumer_group()`, which enables auto-join by default.
+    /// This call waits for an open of the same group on this client to finish, including
+    /// initialization retries and cleanup after cancellation.
     ///
     /// Args:
     ///     `stream_id`: Stream identifier as `str | int`.
@@ -2246,18 +2889,19 @@ impl IggyClient {
         let stream_id = Identifier::try_from(stream_id)?;
         let topic_id = Identifier::try_from(topic_id)?;
         let group_id = Identifier::try_from(group_id)?;
-        let inner = self.inner.clone();
-
-        future_into_py(py, async move {
-            inner
-                .join_consumer_group(&stream_id, &topic_id, &group_id)
-                .await
-                .map_err(to_runtime_error)?;
-            Ok(())
-        })
+        let group = self
+            .groups
+            .group(&self.inner, stream_id, topic_id, group_id);
+        future_into_py(
+            py,
+            async move { group.join().await.map_err(to_runtime_error) },
+        )
     }
 
     /// Leave a consumer group for a stream and topic.
+    ///
+    /// This call waits for an open of the same group on this client to finish, including
+    /// initialization retries and cleanup after cancellation.
     ///
     /// Args:
     ///     `stream_id`: Stream identifier as `str | int`.
@@ -2286,15 +2930,13 @@ impl IggyClient {
         let stream_id = Identifier::try_from(stream_id)?;
         let topic_id = Identifier::try_from(topic_id)?;
         let group_id = Identifier::try_from(group_id)?;
-        let inner = self.inner.clone();
-
-        future_into_py(py, async move {
-            inner
-                .leave_consumer_group(&stream_id, &topic_id, &group_id)
-                .await
-                .map_err(to_runtime_error)?;
-            Ok(())
-        })
+        let group = self
+            .groups
+            .group(&self.inner, stream_id, topic_id, group_id);
+        future_into_py(
+            py,
+            async move { group.leave().await.map_err(to_runtime_error) },
+        )
     }
 
     /// Sends a batch of messages to a topic using the selected partitioning strategy.
@@ -2329,30 +2971,23 @@ impl IggyClient {
         partitioning: PyPartitioning,
         #[gen_stub(override_type(type_repr = "list[SendMessage]"))] messages: &Bound<'_, PyList>,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let messages: Vec<SendMessage> = messages
-            .iter()
-            .map(|item| {
-                let msg: PyRef<'_, SendMessage> = item.extract()?;
-                Ok::<_, PyErr>(msg.clone())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut messages: Vec<RustMessage> = messages
-            .into_iter()
-            .map(|message| message.inner)
-            .collect::<Vec<_>>();
-
+        let mut messages = extract_messages(messages)?;
         let stream = Identifier::try_from(stream)?;
         let topic = Identifier::try_from(topic)?;
         let partitioning = RustPartitioning::from(partitioning);
         let inner = self.inner.clone();
 
-        future_into_py(py, async move {
-            let response = inner
-                .send_messages(&stream, &topic, &partitioning, messages.as_mut())
-                .await
-                .map_err(to_runtime_error)?;
-            Ok(PySendMessagesResponse::from(response))
-        })
+        send_into_py(
+            py,
+            async move {
+                let response = inner
+                    .send_messages(&stream, &topic, &partitioning, messages.as_mut())
+                    .await
+                    .map_err(to_runtime_error)?;
+                Ok(PySendMessagesResponse::from(response))
+            },
+            false,
+        )
     }
 
     /// Creates and initializes a high-level producer bound to a stream and topic.
@@ -2427,6 +3062,7 @@ impl IggyClient {
             .map_err(to_value_error)?
             .topic_durability(crate::durability::Durability::try_from(topic_durability)?.0);
 
+        let background = matches!(mode, ProducerMode::Background(_));
         builder = match mode {
             ProducerMode::Direct(config) => builder.direct((&config).into()),
             ProducerMode::Background(config) => builder.background((&config).try_into()?),
@@ -2455,7 +3091,7 @@ impl IggyClient {
             // while this future is executing on the Rust runtime.
             let producer = builder.build();
             producer.init().await.map_err(to_runtime_error)?;
-            Ok(IggyProducer::new(producer))
+            Ok(IggyProducer::new(producer, background))
         })
     }
 
@@ -2464,10 +3100,14 @@ impl IggyClient {
     /// `options` defaults to `PollOptions()`: at most 1000 messages and 1 MiB, answered at
     /// once, and no offset stored. With `CommitPolicy.OnRead()`, the server stores the
     /// offset of the last message as part of the reply. If that reply is lost, the poll raises
-    /// `PendingOperationError` of kind `fetch_progress_uncertain`, and every later poll of the
-    /// partition raises it of kind `lane_blocked` until `abandon_operation()` releases it. A
-    /// cancelled `OnRead` poll that already sent its request blocks the partition the same way,
-    /// so a cancel never loses a batch without a trace. `CommitPolicy.Auto` raises `IggyError`
+    /// `PendingOperationError` of kind `fetch_progress_uncertain`. The block affects `Next` polls,
+    /// polls that commit offsets and offset writes on this partition. Reads from an explicit
+    /// offset without auto-commit still work. A definitive late binary reply or
+    /// `abandon_operation()` releases the block. Cancelling an `OnRead` poll after sending
+    /// its request blocks the same operations while the outcome stays unknown. If the server
+    /// committed the batch before cancellation took effect or a late reply settles the
+    /// request, the block clears with no further error, so a later `Next` poll can skip that
+    /// batch. `CommitPolicy.Auto` raises `IggyError`
     /// with `InvalidConfiguration` (2): a one-shot poll has nothing to count.
     ///
     /// To read on, pass `polled.continuation()` as the next `polling_strategy`. The poll is
@@ -2671,6 +3311,10 @@ impl IggyClient {
     /// error of the group join. A join with an unknown outcome raises `PendingOperationError`
     /// after `reader()` abandoned it on the client, so the next `reader()` joins again. A join
     /// that landed keeps its member in the group until the session ends.
+    ///
+    /// The coroutine starts when awaited. After cancellation the open finishes in the
+    /// background. If it succeeds, the SDK attempts to leave a newly joined group and
+    /// preserves an existing membership.
     #[expect(
         clippy::too_many_arguments,
         reason = "the Python method exposes these arguments separately"
@@ -2686,7 +3330,7 @@ impl IggyClient {
         prefetch_bytes=None,
         prefetch_messages=None,
     ))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[PartitionReader]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Coroutine[typing.Any, typing.Any, PartitionReader]", imports=("collections.abc", "typing")))]
     fn reader<'a>(
         &self,
         py: Python<'a>,
@@ -2708,6 +3352,20 @@ impl IggyClient {
         let consumer = RustConsumer::try_from(consumer)?;
         let stream = Identifier::try_from(stream)?;
         let topic = Identifier::try_from(topic)?;
+        if consumer.kind == iggy::prelude::ConsumerKind::ConsumerGroup {
+            if partitions.is_some() {
+                return Err(to_runtime_error(IggyError::InvalidCommand));
+            }
+            if let Some(options) = &options {
+                options.inner.validate().map_err(to_runtime_error)?;
+            }
+            if start
+                .as_ref()
+                .is_some_and(|start| start.inner.partition_id().is_some())
+            {
+                return Err(to_runtime_error(IggyError::InvalidCommand));
+            }
+        }
         let mut builder = self.inner.reader(&stream, &topic, &consumer);
         if let Some(partitions) = partitions {
             builder = builder.partitions(partitions);
@@ -2725,11 +3383,15 @@ impl IggyClient {
             builder = builder.prefetch_messages(prefetch_messages);
         }
 
-        future_into_py(py, async move {
-            // The reader starts Tokio tasks, so it must be built on the Rust runtime.
-            let reader = builder.build().await.map_err(to_runtime_error)?;
-            Ok(PartitionReader::new(reader))
-        })
+        let group = match consumer.kind {
+            iggy::prelude::ConsumerKind::ConsumerGroup => {
+                Some(self.groups.group(&self.inner, stream, topic, consumer.id))
+            }
+            iggy::prelude::ConsumerKind::Consumer | iggy::prelude::ConsumerKind::ExternalGroup => {
+                None
+            }
+        };
+        opened_reader(py, builder, group)
     }
 
     /// Creates a new consumer group consumer, which joins the group before it returns.
@@ -2758,6 +3420,10 @@ impl IggyClient {
     ///
     /// Consumer groups are not available over HTTP: this call raises `FeatureUnavailable`.
     /// Use `Consumer.Single(...)` with `poll_messages(...)` or `reader(...)` there.
+    ///
+    /// The coroutine starts when awaited. After cancellation the open finishes in the
+    /// background. If it succeeds, the SDK attempts to leave a newly joined group and
+    /// preserves an existing membership. A lost join reply can leave a member until session end.
     #[expect(
         clippy::too_many_arguments,
         reason = "the Python method exposes these arguments separately"
@@ -2778,7 +3444,7 @@ impl IggyClient {
         offset_drain_timeout=None,
         allow_replay=false,
     ))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[IggyConsumer]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]", imports=("collections.abc", "typing")))]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "the Python method extracts these arguments through PyO3"
@@ -2809,26 +3475,13 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
-        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
-        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
-        // then set them as the caller gives them: an id stays an id.
-        let mut builder = self
-            .inner
-            .consumer_group(name, &stream.to_string(), &topic.to_string())
-            .map_err(to_runtime_error)?
-            .stream(stream)
-            .topic(topic)
-            .without_encryptor();
-        builder = if create_consumer_group_if_not_exists {
-            builder.create_consumer_group_if_not_exists()
-        } else {
-            builder.do_not_create_consumer_group_if_not_exists()
-        };
-        if let Some(offset_drain_timeout) = offset_drain_timeout {
-            builder =
-                builder.offset_drain_timeout(py_delta_to_iggy_duration(&offset_drain_timeout)?);
-        }
+        let (builder, group) = self.group_builder(
+            name,
+            &stream,
+            &topic,
+            create_consumer_group_if_not_exists,
+            offset_drain_timeout.as_ref(),
+        )?;
         let settings = ConsumerSettings {
             polling_strategy: polling_strategy.map(|strategy| strategy.inner),
             poll_options,
@@ -2839,7 +3492,116 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
-        initialized_consumer(py, settings.apply(builder)?)
+        opened_consumer(py, settings.apply(builder)?, Some(group))
+    }
+
+    /// Creates one consumer over a geo topic and its shadow topics, the topics in this cluster
+    /// that serve the messages written in the other datacenters. `stream` and `topic` name the
+    /// topic in this cluster, and the consumer joins a group called `name` on each topic.
+    ///
+    /// `sources` says which of these topics it reads, `GeoSources.Both` by default, and
+    /// `discovery_interval` how often it looks for shadow topics that appeared or went away,
+    /// five seconds by default. The other arguments are those of `consumer_group()` and apply to
+    /// the consumer of each topic. The call waits for the group of the topic in this cluster
+    /// if selected. The first read starts shadow discovery. The consumer reads each shadow
+    /// topic as soon as it joins its group. It
+    /// always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
+    /// decides about the one on the topic in this cluster.
+    /// Call `shutdown()` before dropping the consumer.
+    ///
+    /// Raises `IggyError` with `InvalidConfiguration` (2) when it reads the topic in this
+    /// cluster and that is not a geo topic or its stream is a shadow stream,
+    /// `FeatureUnavailable` (5) over HTTP, `ValueError` if
+    /// `discovery_interval` is negative or zero, and the errors of `consumer_group()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Python method exposes these arguments separately"
+    )]
+    #[pyo3(signature = (
+        name,
+        stream,
+        topic,
+        *,
+        sources=None,
+        discovery_interval=None,
+        polling_strategy=None,
+        poll_options=None,
+        prefetch_bytes=None,
+        prefetch_messages=None,
+        create_consumer_group_if_not_exists=true,
+        polling_retry_interval=None,
+        init_retries=None,
+        init_retry_interval=None,
+        offset_drain_timeout=None,
+        allow_replay=false,
+    ))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[IggyGeoConsumer]", imports=("collections.abc")))]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the Python method extracts these arguments through PyO3"
+    )]
+    fn geo_consumer_group<'a>(
+        &self,
+        py: Python<'a>,
+        name: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
+        #[gen_stub(override_type(type_repr = "GeoSources | None"))] sources: Option<GeoSources>,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        discovery_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
+            &PollingStrategy,
+        >,
+        #[gen_stub(override_type(type_repr = "PollOptions | None"))] poll_options: Option<
+            PollOptions,
+        >,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] prefetch_bytes: Option<u32>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] prefetch_messages: Option<
+            u32,
+        >,
+        create_consumer_group_if_not_exists: bool,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        polling_retry_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] init_retries: Option<u32>,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        init_retry_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
+        offset_drain_timeout: Option<Py<PyDelta>>,
+        allow_replay: bool,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let (builder, group) = self.group_builder(
+            name,
+            &stream,
+            &topic,
+            create_consumer_group_if_not_exists,
+            offset_drain_timeout.as_ref(),
+        )?;
+        let settings = ConsumerSettings {
+            polling_strategy: polling_strategy.map(|strategy| strategy.inner),
+            poll_options,
+            prefetch_bytes,
+            prefetch_messages,
+            polling_retry_interval,
+            init_retries,
+            init_retry_interval,
+            allow_replay,
+        };
+        let sources = sources.unwrap_or(GeoSources::Both);
+        let mut builder = settings
+            .apply(builder)?
+            .with_shadows()
+            .sources(sources.into());
+        if let Some(discovery_interval) = discovery_interval {
+            builder = builder.discovery_interval(reject_zero(
+                py_delta_to_iggy_duration(&discovery_interval)?,
+                "discovery_interval",
+            )?);
+        }
+        opened_geo_consumer(
+            py,
+            builder,
+            (sources != GeoSources::ShadowsOnly).then_some(group),
+        )
     }
 
     /// Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it
@@ -2847,8 +3609,10 @@ impl IggyClient {
     /// stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
     ///
     /// The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
-    /// Call `shutdown()` before dropping the consumer. Raises `IggyError` with
-    /// `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
+    /// Call `shutdown()` before dropping the consumer. Returns a coroutine that starts when
+    /// awaited, and cleans up in the background if cancelled before completion. Raises
+    /// `IggyError` with `InvalidCommand` (3) without partitions, and the errors of
+    /// `poll_options`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the Python method exposes these arguments separately"
@@ -2868,7 +3632,7 @@ impl IggyClient {
         init_retry_interval=None,
         allow_replay=false,
     ))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[IggyConsumer]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]", imports=("collections.abc", "typing")))]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "the Python method extracts these arguments through PyO3"
@@ -2917,7 +3681,7 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
-        initialized_consumer(py, settings.apply(builder)?)
+        opened_consumer(py, settings.apply(builder)?, None)
     }
 
     /// Send a command code with a payload and return the raw response bytes.
@@ -2992,6 +3756,46 @@ impl IggyClient {
 
 define_stub_info_gatherer!(stub_info);
 
+impl IggyClient {
+    /// The builder of a member of the group `name` on `topic`, without its shared settings.
+    fn group_builder(
+        &self,
+        name: &str,
+        stream: &PyIdentifier,
+        topic: &PyIdentifier,
+        create_consumer_group_if_not_exists: bool,
+        offset_drain_timeout: Option<&Py<PyDelta>>,
+    ) -> PyResult<(IggyConsumerBuilder, GroupOpen)> {
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
+        // then set them as the caller gives them: an id stays an id.
+        let mut builder = self
+            .inner
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
+            .map_err(to_runtime_error)?
+            .stream(stream.clone())
+            .topic(topic.clone())
+            .without_encryptor();
+        builder = if create_consumer_group_if_not_exists {
+            builder.create_consumer_group_if_not_exists()
+        } else {
+            builder.do_not_create_consumer_group_if_not_exists()
+        };
+        if let Some(offset_drain_timeout) = offset_drain_timeout {
+            builder =
+                builder.offset_drain_timeout(py_delta_to_iggy_duration(offset_drain_timeout)?);
+        }
+        let group = self.groups.group(
+            &self.inner,
+            stream,
+            topic,
+            Identifier::named(name).map_err(to_runtime_error)?,
+        );
+        Ok((builder, group))
+    }
+}
+
 /// The settings that a standalone consumer and a consumer group member share.
 struct ConsumerSettings {
     polling_strategy: Option<RustPollingStrategy>,
@@ -3053,30 +3857,6 @@ impl ConsumerSettings {
     }
 }
 
-/// Builds the consumer and initializes it on the Rust runtime, which joins a group member.
-fn initialized_consumer(
-    py: Python<'_>,
-    builder: IggyConsumerBuilder,
-) -> PyResult<Bound<'_, PyAny>> {
-    let mut consumer = builder.build();
-    future_into_py(py, async move {
-        consumer.init().await.map_err(to_runtime_error)?;
-        let state = consumer.state();
-        let name = consumer.name().to_string();
-        let stream = PyIdentifier::try_from(consumer.stream())?;
-        let topic = PyIdentifier::try_from(consumer.topic())?;
-        Ok(IggyConsumer {
-            inner: Arc::new(Mutex::new(consumer)),
-            state,
-            name,
-            stream,
-            topic,
-            consuming: Arc::default(),
-            stopping: Arc::new(watch::Sender::new(false)),
-        })
-    })
-}
-
 #[cfg(test)]
 #[expect(
     clippy::let_underscore_must_use,
@@ -3085,424 +3865,4 @@ fn initialized_consumer(
     unused_results,
     reason = "tests inspect the final state and stop at the first broken assumption"
 )]
-mod tests {
-    use super::*;
-    use std::sync::mpsc;
-    use std::thread;
-
-    #[test]
-    fn given_root_policy_refusal_when_mapping_should_preserve_code_and_kind() {
-        Python::initialize();
-        Python::attach(|py| {
-            let error = to_runtime_error(IggyError::CannotModifyRootUser);
-            assert!(error.is_instance_of::<OptionError>(py));
-            let value = error.value(py);
-            assert_eq!(
-                value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                4108
-            );
-            assert_eq!(
-                value.getattr("kind").unwrap().extract::<String>().unwrap(),
-                "cannot_modify_root_user"
-            );
-        });
-    }
-
-    #[test]
-    fn given_replication_factor_refusal_when_mapping_should_raise_option_error_on_every_transport()
-    {
-        Python::initialize();
-        Python::attach(|py| {
-            let binary = to_runtime_error(IggyError::InvalidReplicationFactor);
-            let http = to_runtime_error(IggyError::HttpResponseError(
-                400,
-                r#"{"id":2018,"code":"invalid_replication_factor","reason":"Invalid replication factor","field":null}"#
-                    .to_owned(),
-            ));
-            for error in [binary, http] {
-                assert!(error.is_instance_of::<OptionError>(py));
-                let value = error.value(py);
-                assert_eq!(
-                    value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                    2018
-                );
-                assert_eq!(
-                    value.getattr("kind").unwrap().extract::<String>().unwrap(),
-                    "invalid_replication_factor"
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn pending_operation_errors_preserve_exact_identity_and_kind() {
-        Python::initialize();
-        Python::attach(|py| {
-            for operation_id in [(1u64 << 53) + 17, u64::MAX] {
-                for (error, kind, partition_id) in [
-                    (
-                        IggyError::OperationUncertain(operation_id),
-                        "uncertain",
-                        None,
-                    ),
-                    (IggyError::LaneBlocked(operation_id), "lane_blocked", None),
-                    (
-                        IggyError::FetchProgressUncertain(operation_id),
-                        "fetch_progress_uncertain",
-                        None,
-                    ),
-                    (
-                        IggyError::PartitionLaneBlocked(u32::MAX, operation_id),
-                        "lane_blocked",
-                        Some(u32::MAX),
-                    ),
-                    (
-                        IggyError::OperationNotRetained(operation_id),
-                        "not_retained",
-                        None,
-                    ),
-                ] {
-                    let code = error.as_code();
-                    let error = to_runtime_error(error);
-                    assert!(error.is_instance_of::<PendingOperationError>(py));
-                    assert!(error.is_instance_of::<PyIggyError>(py));
-                    assert!(error.is_instance_of::<PyRuntimeError>(py));
-                    let value = error.value(py);
-                    assert_eq!(
-                        value
-                            .getattr("operation_id")
-                            .unwrap()
-                            .extract::<u64>()
-                            .unwrap(),
-                        operation_id
-                    );
-                    assert_eq!(
-                        value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                        code
-                    );
-                    assert_eq!(
-                        value.getattr("kind").unwrap().extract::<String>().unwrap(),
-                        kind
-                    );
-                    assert_eq!(
-                        value
-                            .getattr("partition_id")
-                            .unwrap()
-                            .extract::<Option<u32>>()
-                            .unwrap(),
-                        partition_id
-                    );
-                    assert!(value.setattr("operation_id", 0).is_err());
-                    assert!(value.setattr("partition_id", 0).is_err());
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn given_decode_diagnostics_when_mapping_read_error_should_preserve_original_bytes_and_offset()
-    {
-        Python::initialize();
-        Python::attach(|py| {
-            for offset in [None, Some(10)] {
-                for record in [None, Some(Bytes::from_static(&[0, 255, 17, 128]))] {
-                    let mut read_error = RustReadError::new(Some(7), IggyError::CannotReadMessage);
-                    read_error.skip = Some(RustPollingStrategy::offset(11));
-                    read_error.offset = offset;
-                    read_error.record = record.clone();
-                    let error = to_read_error(read_error);
-                    let value = error.value(py);
-                    assert_eq!(
-                        value
-                            .getattr("offset")
-                            .unwrap()
-                            .extract::<Option<u64>>()
-                            .unwrap(),
-                        offset
-                    );
-                    let bytes = value.getattr("record").unwrap();
-                    match &record {
-                        Some(record) => {
-                            assert!(bytes.is_instance_of::<PyBytes>());
-                            assert_eq!(bytes.extract::<Vec<u8>>().unwrap(), record.to_vec());
-                        }
-                        None => assert!(bytes.is_none()),
-                    }
-                    assert!(value.setattr("offset", 0).is_err());
-                    assert!(value.setattr("record", py.None()).is_err());
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn given_read_error_when_mapping_should_keep_partition_skip_and_cause() {
-        const PARTITION_ID: u32 = 7;
-        const OPERATION_ID: u64 = 42;
-        const SKIP_OFFSET: u64 = 11;
-        Python::initialize();
-        Python::attach(|py| {
-            let cause = IggyError::FetchProgressUncertain(OPERATION_ID);
-            let code = cause.as_code();
-            let mut read_error = RustReadError::new(Some(PARTITION_ID), cause);
-            read_error.skip = Some(RustPollingStrategy::offset(SKIP_OFFSET));
-            let message = read_error.to_string();
-
-            let error = to_read_error(read_error);
-
-            assert!(error.is_instance_of::<ReadError>(py));
-            assert!(error.is_instance_of::<PyIggyError>(py));
-            assert!(error.is_instance_of::<PyRuntimeError>(py));
-            let value = error.value(py);
-            assert_eq!(
-                value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                code
-            );
-            assert_eq!(
-                value
-                    .getattr("partition_id")
-                    .unwrap()
-                    .extract::<Option<u32>>()
-                    .unwrap(),
-                Some(PARTITION_ID)
-            );
-            assert_eq!(value.str().unwrap().to_str().unwrap(), message);
-            let skip = value.getattr("skip").unwrap();
-            assert_eq!(
-                skip.extract::<PollingStrategy>().unwrap().inner,
-                RustPollingStrategy::offset(SKIP_OFFSET)
-            );
-            let cause = value.getattr("error").unwrap();
-            assert!(cause.is_instance_of::<PendingOperationError>());
-            assert_eq!(
-                cause
-                    .getattr("operation_id")
-                    .unwrap()
-                    .extract::<u64>()
-                    .unwrap(),
-                OPERATION_ID
-            );
-            assert_eq!(
-                cause.getattr("code").unwrap().extract::<u32>().unwrap(),
-                code
-            );
-        });
-    }
-
-    #[test]
-    fn given_read_error_of_a_lasting_refusal_when_mapping_should_flag_only_the_stop() {
-        Python::initialize();
-        Python::attach(|py| {
-            for (partition_id, error, flagged) in [
-                (Some(1), IggyError::Unauthorized, true),
-                (None, IggyError::Unauthorized, false),
-                (Some(1), IggyError::HistoryUnavailable, false),
-            ] {
-                let error = to_read_error(RustReadError::new(partition_id, error));
-
-                let value = error.value(py);
-                assert_eq!(
-                    value
-                        .getattr("is_lasting_refusal")
-                        .unwrap()
-                        .extract::<bool>()
-                        .unwrap(),
-                    flagged
-                );
-                assert!(value.setattr("is_lasting_refusal", false).is_err());
-            }
-        });
-    }
-
-    #[test]
-    fn given_tiered_read_failure_when_mapping_should_keep_its_code_and_flag_the_stop() {
-        const TIERED_READ_FAILED_CODE: u32 = 96;
-        const PARTITION_ID: u32 = 1;
-        Python::initialize();
-        Python::attach(|py| {
-            let raised = to_runtime_error(IggyError::TieredReadFailed);
-            assert!(raised.is_instance_of::<PyIggyError>(py));
-            assert!(!raised.is_instance_of::<OptionError>(py));
-            assert!(!raised.is_instance_of::<PendingOperationError>(py));
-            assert_eq!(
-                raised
-                    .value(py)
-                    .getattr("code")
-                    .unwrap()
-                    .extract::<u32>()
-                    .unwrap(),
-                TIERED_READ_FAILED_CODE
-            );
-
-            let read = to_read_error(RustReadError::new(
-                Some(PARTITION_ID),
-                IggyError::TieredReadFailed,
-            ));
-
-            assert!(read.is_instance_of::<ReadError>(py));
-            let value = read.value(py);
-            assert_eq!(
-                value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                TIERED_READ_FAILED_CODE
-            );
-            assert!(
-                value
-                    .getattr("is_lasting_refusal")
-                    .unwrap()
-                    .extract::<bool>()
-                    .unwrap(),
-                "the first tiered read failure stops its partition"
-            );
-            let cause = value.getattr("error").unwrap();
-            assert_eq!(
-                cause.getattr("code").unwrap().extract::<u32>().unwrap(),
-                TIERED_READ_FAILED_CODE
-            );
-        });
-    }
-
-    #[test]
-    fn given_reply_too_large_when_mapping_should_keep_its_code() {
-        const REPLY_TOO_LARGE_CODE: u32 = 97;
-        Python::initialize();
-        Python::attach(|py| {
-            let raised = to_runtime_error(IggyError::ReplyTooLarge);
-            assert!(raised.is_instance_of::<PyIggyError>(py));
-            assert!(!raised.is_instance_of::<OptionError>(py));
-            assert!(!raised.is_instance_of::<PendingOperationError>(py));
-            assert_eq!(
-                raised
-                    .value(py)
-                    .getattr("code")
-                    .unwrap()
-                    .extract::<u32>()
-                    .unwrap(),
-                REPLY_TOO_LARGE_CODE
-            );
-        });
-    }
-
-    // The Rust SDK returns 1021 without a retry, so the binding only has to keep its code.
-    #[test]
-    fn given_shadow_stream_refusal_when_mapping_should_keep_its_code_and_message() {
-        const SHADOW_STREAM_READ_ONLY_CODE: u32 = 1021;
-        Python::initialize();
-        Python::attach(|py| {
-            let raised = to_runtime_error(IggyError::ShadowStreamReadOnly);
-            assert!(raised.is_instance_of::<PyIggyError>(py));
-            assert!(!raised.is_instance_of::<OptionError>(py));
-            assert!(!raised.is_instance_of::<PendingOperationError>(py));
-            let value = raised.value(py);
-            assert_eq!(
-                value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                SHADOW_STREAM_READ_ONLY_CODE
-            );
-            assert_eq!(
-                value.str().unwrap().to_str().unwrap(),
-                IggyError::ShadowStreamReadOnly.to_string()
-            );
-        });
-    }
-
-    #[test]
-    fn given_read_error_of_the_whole_reader_when_mapping_should_have_no_partition_or_skip() {
-        Python::initialize();
-        Python::attach(|py| {
-            let error = to_read_error(RustReadError::new(None, IggyError::Disconnected));
-
-            let value = error.value(py);
-            assert!(value.getattr("partition_id").unwrap().is_none());
-            assert!(value.getattr("skip").unwrap().is_none());
-            assert!(value.getattr("lost").unwrap().is_none());
-            let cause = value.getattr("error").unwrap();
-            assert!(cause.is_instance_of::<PyIggyError>());
-            assert!(!cause.is_instance_of::<PendingOperationError>());
-        });
-    }
-
-    #[test]
-    fn given_a_lost_range_when_mapping_read_error_should_expose_its_first_and_last_offset() {
-        const PARTITION_ID: u32 = 7;
-        const OPERATION_ID: u64 = 42;
-        const FIRST: u64 = 4;
-        const LAST: u64 = 9;
-        Python::initialize();
-        Python::attach(|py| {
-            let mut read_error = RustReadError::new(
-                Some(PARTITION_ID),
-                IggyError::FetchProgressUncertain(OPERATION_ID),
-            );
-            read_error.lost = Some(FIRST..=LAST);
-
-            let error = to_read_error(read_error);
-
-            let value = error.value(py);
-            assert!(value.getattr("skip").unwrap().is_none());
-            assert_eq!(
-                value
-                    .getattr("lost")
-                    .unwrap()
-                    .extract::<Option<(u64, u64)>>()
-                    .unwrap(),
-                Some((FIRST, LAST))
-            );
-            assert!(value.setattr("lost", py.None()).is_err());
-        });
-    }
-
-    #[test]
-    fn given_the_gil_held_by_another_thread_when_mapping_errors_should_not_wait_for_it() {
-        const BUILD_TIME_LIMIT: Duration = Duration::from_secs(5);
-        const OPERATION_ID: u64 = 42;
-        Python::initialize();
-        Python::attach(|py| {
-            let (built, received) = mpsc::channel();
-            // The GIL stays with this thread until the errors arrive, as on a busy event loop.
-            thread::spawn(move || {
-                let errors = (
-                    to_runtime_error(IggyError::FetchProgressUncertain(OPERATION_ID)),
-                    to_runtime_error(IggyError::InvalidOptionValue("count".to_owned())),
-                    to_read_error(RustReadError::new(None, IggyError::Disconnected)),
-                );
-                let _ = built.send(errors);
-            });
-
-            let (pending, option, read) = received
-                .recv_timeout(BUILD_TIME_LIMIT)
-                .expect("errors are built without the GIL");
-
-            assert!(pending.is_instance_of::<PendingOperationError>(py));
-            assert_eq!(
-                pending
-                    .value(py)
-                    .getattr("operation_id")
-                    .unwrap()
-                    .extract::<u64>()
-                    .unwrap(),
-                OPERATION_ID
-            );
-            assert!(option.is_instance_of::<OptionError>(py));
-            assert!(read.is_instance_of::<ReadError>(py));
-        });
-    }
-
-    #[test]
-    fn business_rejection_keeps_original_error_without_retained_identity() {
-        Python::initialize();
-        Python::attach(|py| {
-            let rejection = IggyError::UserAlreadyExists;
-            let code = rejection.as_code();
-            let message = rejection.to_string();
-            let error = to_runtime_error(rejection);
-            assert!(error.is_instance_of::<PyIggyError>(py));
-            assert!(error.is_instance_of::<PyRuntimeError>(py));
-            assert!(!error.is_instance_of::<PendingOperationError>(py));
-            let value = error.value(py);
-            assert_eq!(
-                value.getattr("code").unwrap().extract::<u32>().unwrap(),
-                code
-            );
-            assert_eq!(value.str().unwrap().to_str().unwrap(), message);
-        });
-    }
-}
+mod tests;

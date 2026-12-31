@@ -323,7 +323,10 @@ pub struct ClusterPortReserver {
 }
 
 impl ClusterPortReserver {
-    /// Reserve ports for all nodes in a cluster.
+    /// Reserve ports for all nodes in a cluster. Keep the reservation through every restart.
+    ///
+    /// # Errors
+    /// Returns [`TestBinaryError::InvalidState`] if a node cannot acquire a port slot.
     pub fn reserve(
         node_count: usize,
         ip_kind: IpAddrKind,
@@ -342,6 +345,7 @@ impl ClusterPortReserver {
     }
 
     /// Take ownership of individual port reservers for each node.
+    #[must_use]
     pub fn into_reservers(self) -> Vec<PortReserver> {
         self.nodes
     }

@@ -128,7 +128,7 @@ func ResultSection(codes ...uint32) []byte {
 func RegisterReplyFrame(userID uint32, session uint64) []byte {
 	body := binary.LittleEndian.AppendUint32(ResultSection(), userID)
 	body = binary.LittleEndian.AppendUint64(body, session)
-	body = binary.LittleEndian.AppendUint32(body, vsr.ProtocolVersion)
+	body = binary.LittleEndian.AppendUint32(body, vsr.ProtocolVersionMin)
 	body = append(body, byte(len("0.11.0-edge.1")))
 	body = append(body, "0.11.0-edge.1"...)
 	return ReplyFrame(vsr.OperationRegister, body)

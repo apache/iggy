@@ -71,7 +71,8 @@ use tracing::{debug, error, info, warn};
 use super::bucket::{BucketReadError, PeerBucket, SegmentChunk, read_manifest, read_segment};
 use super::catch_up::{CatchUp, CatchUpRead, SegmentRead, behind_by_more_than_a_read};
 use super::follow::{
-    AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, Probed, PullState, Step,
+    AfterHandover, Handover, NextRead, PartitionFollow, PositionPacer, Probed, PullState, Skip,
+    Step,
 };
 use super::pipeline::{Answer, ReadPipeline, Taken, continues_at};
 use super::{
@@ -80,6 +81,9 @@ use super::{
 };
 use crate::metrics::{LinkedPartitionLabel, ShardMetrics};
 use crate::peer_links::{LinkUnusable, VerifiedLink};
+
+#[cfg(test)]
+mod commit_tests;
 
 /// How long a topic reads plainly after the origin first refused chained
 /// reads, before it tries them again.
@@ -364,6 +368,8 @@ enum Event {
         source: Source,
         bytes: u64,
         origin_timestamp: u64,
+        /// The skips before the batch, counted once it commits.
+        skips: Vec<Skip>,
         status: Option<u32>,
     },
     PositionStored {
@@ -384,6 +390,8 @@ pub struct TopicPull<L: LinkedLogs> {
     group: String,
     cluster_uid: u128,
     partitions: BTreeMap<u32, Pulled>,
+    /// Whether the topic tiers in the origin, as the last refresh read it.
+    tiers: bool,
     events: FuturesUnordered<LocalBoxFuture<'static, Event>>,
     routing: bool,
     creating_group: bool,
@@ -415,6 +423,7 @@ impl<L: LinkedLogs> TopicPull<L> {
             fenced,
             cluster_uid,
             partitions: BTreeMap::new(),
+            tiers: false,
             events: FuturesUnordered::new(),
             routing: false,
             creating_group: false,
@@ -496,8 +505,16 @@ impl<L: LinkedLogs> TopicPull<L> {
                 source,
                 bytes,
                 origin_timestamp,
+                skips,
                 status,
-            } => self.on_committed(partition_id, source, bytes, origin_timestamp, status),
+            } => self.on_committed(
+                partition_id,
+                source,
+                bytes,
+                origin_timestamp,
+                &skips,
+                status,
+            ),
             Event::PositionStored {
                 partition_id,
                 offset,
@@ -532,6 +549,11 @@ impl<L: LinkedLogs> TopicPull<L> {
         let depth = self.reads_in_flight();
         let metrics = &self.metrics;
         self.partitions.retain(|partition_id, pulled| {
+            // The origin can start to tier at any time, which changes what
+            // the partition may read and not which partition it is.
+            if let Some(member) = wanted.get(partition_id) {
+                pulled.member.source.tiers = member.source.tiers;
+            }
             let keep = wanted
                 .get(partition_id)
                 .is_some_and(|member| *member == pulled.member);
@@ -566,6 +588,10 @@ impl<L: LinkedLogs> TopicPull<L> {
                     reported: None,
                 });
         }
+        self.tiers = self
+            .partitions
+            .values()
+            .any(|pulled| pulled.member.source.tiers);
     }
 
     /// Take the answers that the partitions are free to handle, then start
@@ -740,21 +766,26 @@ impl<L: LinkedLogs> TopicPull<L> {
             };
             let mut by_node: BTreeMap<u8, Vec<ReadTarget>> = BTreeMap::new();
             let mut unrouted = Vec::new();
-            for target in targets {
+            let keys = targets.into_iter().map(|target| {
                 let key = PartitionKey {
                     stream_id: stream_id.clone(),
                     topic_id: topic_id.clone(),
                     partition_id: target.partition_id,
                 };
-                match link.link().partition_route(&key).await {
-                    Ok(route) => by_node
-                        .entry(route.primary_replica)
-                        .or_default()
-                        .push(target),
-                    // The read reports the error of the partition.
-                    Err(_) => unrouted.push(target),
-                }
-            }
+                (target, key)
+            });
+            link.link()
+                .route_partitions(keys, |target, route| {
+                    match route {
+                        Ok(route) => by_node
+                            .entry(route.primary_replica)
+                            .or_default()
+                            .push(target),
+                        // The read reports the error of the partition.
+                        Err(_) => unrouted.push(target),
+                    }
+                })
+                .await;
             let mut groups: Vec<Vec<ReadTarget>> = by_node
                 .into_values()
                 .flat_map(|node_targets| {
@@ -772,11 +803,16 @@ impl<L: LinkedLogs> TopicPull<L> {
         }));
     }
 
-    /// The origin's bucket, while this node reads it as the cluster that the
-    /// shadow topic was adopted from and a partition decides where it reads
-    /// next.
+    /// The origin's bucket, while the topic tiers there, this node reads it
+    /// as the cluster that the shadow topic was adopted from and a partition
+    /// decides where it reads next.
     fn readable_bucket(&self) -> Option<PeerBucket> {
-        if !self.partitions.values().any(Pulled::decides_read) {
+        if !self.tiers
+            || !self
+                .partitions
+                .values()
+                .any(|pulled| pulled.member.source.tiers && pulled.decides_read())
+        {
             return None;
         }
         self.logs
@@ -1129,6 +1165,9 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.hand_over(partition_id);
     }
 
+    /// Log where an empty shadow starts, and the ranges the step proved
+    /// gone, see [`Step::proven`]. The skips are counted when their batches
+    /// commit, see [`Self::on_committed`].
     fn note_step(&self, partition_id: u32, step: &Step) {
         let Some(pulled) = self.partitions.get(&partition_id) else {
             return;
@@ -1142,7 +1181,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                 "the empty linked shadow partition starts at the first offset the origin holds"
             );
         }
-        for skip in &step.skips {
+        for skip in &step.proven {
             error!(
                 target: "shard",
                 origin = %self.key.origin,
@@ -1150,12 +1189,9 @@ impl<L: LinkedLogs> TopicPull<L> {
                 from = skip.from,
                 to = skip.to,
                 reason = ?skip.reason,
-                "the linked shadow partition skips offsets that the origin no longer holds whole"
+                "the linked shadow partition skips offsets that the origin no longer holds whole, \
+                 once the batch after them commits"
             );
-        }
-        let skipped = step.skipped();
-        if skipped > 0 {
-            self.metrics.record_geo_link_skipped(&pulled.label, skipped);
         }
     }
 
@@ -1210,6 +1246,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                     source,
                     bytes: proposed.bytes,
                     origin_timestamp: proposed.origin_timestamp,
+                    skips: proposed.skips,
                     status,
                 }
             }));
@@ -1246,12 +1283,18 @@ impl<L: LinkedLogs> TopicPull<L> {
         self.after(partition_id, next);
     }
 
+    /// The partition answered a proposed batch. Only a commit counts the
+    /// batch's `skips`: a batch that did not commit leaves the shadow where
+    /// it was, and the read that brings it again carries them again. A
+    /// commit whose reply a view change lost counts none, and the step that
+    /// proved them logged them, see [`Step::proven`].
     fn on_committed(
         &mut self,
         partition_id: u32,
         source: Source,
         bytes: u64,
         origin_timestamp: u64,
+        skips: &[Skip],
         status: Option<u32>,
     ) {
         let Some(pulled) = self.partitions.get_mut(&partition_id) else {
@@ -1262,6 +1305,10 @@ impl<L: LinkedLogs> TopicPull<L> {
             match source {
                 Source::Link => self.metrics.record_geo_link_pulled(&pulled.label, 1, bytes),
                 Source::Bucket => self.metrics.record_geo_link_bucket(&pulled.label, 1, bytes),
+            }
+            let skipped = skips.iter().map(Skip::offsets).sum();
+            if skipped > 0 {
+                self.metrics.record_geo_link_skipped(&pulled.label, skipped);
             }
             pulled.last_origin_timestamp = Some(origin_timestamp);
             pulled.follow.on_committed();
@@ -1665,9 +1712,11 @@ fn log_state(
              offsets that the shadow holds, and the link pulls again once the origin passes \
              the shadow's end"
         ),
-        PullState::Fenced => error!(
+        PullState::Fenced => warn!(
             target: "shard", origin, namespace_raw, ?before,
-            "the origin fenced the linked shadow partition"
+            "the origin fenced a read of the linked shadow partition: the origin's partition is \
+             another incarnation, or the origin node that served the read does not know the \
+             topic's create yet; the link reads again after a backoff"
         ),
     }
 }

@@ -20,8 +20,7 @@
 # binary artifact (Docker image, PyPI wheel, etc.). ASF release policy
 # requires that each artifact bundling third-party code carries a
 # license enumeration of the packages it actually bundles. This script
-# drives cargo-about (Rust) and license-checker-rseidelsohn (Node) to
-# produce that enumeration.
+# drives cargo-about to produce that enumeration.
 #
 # Usage: third-party-licenses.sh <action> --manifest <path> [--manifest <path> ...] [--output <file>]
 #
@@ -30,14 +29,9 @@
 #                Exits non-zero on disallowed license.
 #   --generate   Render the manifest to --output.
 #
-# --manifest accepts:
-#   * Path to a Cargo.toml                          -> Rust ecosystem
-#   * Path to a directory containing package.json   -> Node ecosystem
-#
-# Multiple --manifest flags are supported. Multiple Rust manifests are
-# rendered as a deduplicated union via a synthetic root crate. Multiple
-# Node manifests are concatenated. Mixed ecosystems concatenate the
-# Rust block first, Node block second.
+# --manifest takes the path to a Cargo.toml. Multiple --manifest flags
+# are supported, and they are rendered as a deduplicated union via a
+# synthetic root crate.
 
 set -euo pipefail
 
@@ -100,16 +94,12 @@ done
 [[ ${#MANIFESTS[@]} -eq 0 ]] && die "at least one --manifest is required"
 [[ "$ACTION" == "generate" && -z "$OUTPUT" ]] && die "--generate requires --output"
 
-# Classify each manifest by ecosystem.
 RUST_MANIFESTS=()
-NODE_DIRS=()
 for m in "${MANIFESTS[@]}"; do
   if [[ -f "$m" && "$(basename "$m")" == "Cargo.toml" ]]; then
     RUST_MANIFESTS+=("$m")
-  elif [[ -d "$m" && -f "$m/package.json" ]]; then
-    NODE_DIRS+=("$m")
   else
-    die "manifest does not look like a Cargo.toml or a directory containing package.json: $m"
+    die "manifest is not a Cargo.toml: $m"
   fi
 done
 
@@ -119,14 +109,10 @@ require_cmd() {
 
 SYNTH_DIR=""
 TMP_OUT=""
-NODE_FMT_FILE=""
-NODE_JSON_FILE=""
 
 cleanup() {
   [[ -n "$SYNTH_DIR" && -d "$SYNTH_DIR" ]] && rm -rf "$SYNTH_DIR"
   [[ -n "$TMP_OUT" && -f "$TMP_OUT" ]] && rm -f "$TMP_OUT"
-  [[ -n "$NODE_FMT_FILE" && -f "$NODE_FMT_FILE" ]] && rm -f "$NODE_FMT_FILE"
-  [[ -n "$NODE_JSON_FILE" && -f "$NODE_JSON_FILE" ]] && rm -f "$NODE_JSON_FILE"
   return 0
 }
 trap cleanup EXIT
@@ -201,69 +187,14 @@ run_cargo_about() {
   return 1
 }
 
-# Run license-checker-rseidelsohn against an npm package directory and
-# pipe the JSON through render-node-licenses.mjs in either render or
-# validate-only mode.
-run_node_about() {
-  local pkg_dir="$1"
-  local mode="$2"   # render | validate
-  local out="$3"
-  require_cmd node
-  require_cmd npx
-
-  NODE_FMT_FILE="$(mktemp)"
-  NODE_JSON_FILE="$(mktemp)"
-
-  echo '{"licenseFile": ""}' > "$NODE_FMT_FILE"
-
-  # Exclude the root package itself from the manifest: it is the
-  # artifact we are licensing, not a third-party dependency. Without
-  # this, an UNLICENSED root (private app workspace) would fail
-  # validation against the third-party allow-list.
-  local pkg_dir_abs root_pkg
-  pkg_dir_abs="$(cd "$pkg_dir" && pwd)"
-  root_pkg="$(node -e "const p=require('$pkg_dir_abs/package.json'); process.stdout.write(p.name+'@'+p.version)")"
-
-  npx -y license-checker-rseidelsohn@latest \
-    --production \
-    --json \
-    --start "$pkg_dir" \
-    --excludePackages "$root_pkg" \
-    --customPath "$NODE_FMT_FILE" > "$NODE_JSON_FILE"
-
-  if [[ "$mode" == "validate" ]]; then
-    node "$SCRIPT_DIR/render-node-licenses.mjs" --validate-only "$NODE_JSON_FILE"
-  else
-    node "$SCRIPT_DIR/render-node-licenses.mjs" "$NODE_JSON_FILE" >> "$out"
-  fi
-}
-
 case "$ACTION" in
   validate)
     TMP_OUT="$(mktemp)"
-    failures=()
-
-    if (( ${#RUST_MANIFESTS[@]} > 0 )); then
-      target="$(build_rust_target_manifest)"
-      echo "Validating Rust manifests: ${RUST_MANIFESTS[*]}"
-      if ! run_cargo_about "$target" "$TMP_OUT"; then
-        failures+=("rust: ${RUST_MANIFESTS[*]}")
-      fi
-    fi
-
-    for d in "${NODE_DIRS[@]}"; do
-      echo "Validating Node manifest: $d"
-      if ! run_node_about "$d" validate "$TMP_OUT"; then
-        failures+=("node: $d")
-      fi
-    done
-
-    if (( ${#failures[@]} > 0 )); then
+    target="$(build_rust_target_manifest)"
+    echo "Validating Rust manifests: ${RUST_MANIFESTS[*]}"
+    if ! run_cargo_about "$target" "$TMP_OUT"; then
       echo "" >&2
-      echo "Validation failed for:" >&2
-      for f in "${failures[@]}"; do
-        echo "  - $f" >&2
-      done
+      echo "Validation failed for: ${RUST_MANIFESTS[*]}" >&2
       exit 1
     fi
     echo "All manifests pass third-party license validation."
@@ -271,17 +202,9 @@ case "$ACTION" in
 
   generate)
     : > "$OUTPUT"
-
-    if (( ${#RUST_MANIFESTS[@]} > 0 )); then
-      target="$(build_rust_target_manifest)"
-      echo "Generating Rust manifest section: ${RUST_MANIFESTS[*]}"
-      run_cargo_about "$target" "$OUTPUT"
-    fi
-
-    for d in "${NODE_DIRS[@]}"; do
-      echo "Generating Node manifest section: $d"
-      run_node_about "$d" render "$OUTPUT"
-    done
+    target="$(build_rust_target_manifest)"
+    echo "Generating Rust manifest section: ${RUST_MANIFESTS[*]}"
+    run_cargo_about "$target" "$OUTPUT"
 
     echo "Done. Wrote $OUTPUT"
     ;;

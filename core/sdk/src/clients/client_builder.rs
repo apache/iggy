@@ -170,7 +170,8 @@ pub struct TcpClientBuilder {
 }
 
 impl TcpClientBuilder {
-    /// Sets the server address for the TCP client.
+    /// Sets the server address for the TCP client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -256,6 +257,37 @@ impl TcpClientBuilder {
         self
     }
 
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer without a group then read from an
+    /// in-sync replica in this rack, unless they store offsets on read or
+    /// start from a stored one, and balanced sends prefer the partitions whose
+    /// primary is in it. `poll_messages` and the reads of a consumer group stay
+    /// on the primary. The rack needs the `read_topic` permission to list the
+    /// in-sync replicas, so it has no effect without it.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config = self.config.with_client_rack(client_rack);
+        self
+    }
+
+    /// Sets whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. The client connects and signs in over TCP
+    /// first, and a connection that cannot use the link stays on TCP.
+    ///
+    /// Needs the cargo feature `ipc` of this crate, on Linux. Otherwise the client
+    /// logs one warning and uses TCP.
+    ///
+    /// Each attempt to move a connection to the link binds one socket on a short
+    /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
+    /// the process never changes. If the kernel refuses that call, for example
+    /// under the default seccomp profile of Docker, the connection stays on TCP.
+    #[must_use]
+    pub fn with_ipc_enabled(mut self, ipc_enabled: bool) -> Self {
+        self.config = self.config.with_ipc_enabled(ipc_enabled);
+        self
+    }
+
     /// Builds the parent `IggyClient` with TCP configuration.
     ///
     /// # Errors
@@ -281,7 +313,8 @@ pub struct QuicClientBuilder {
 }
 
 impl QuicClientBuilder {
-    /// Sets the server address for the QUIC client.
+    /// Sets the server address for the QUIC client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -334,6 +367,20 @@ impl QuicClientBuilder {
     #[must_use]
     pub fn with_server_name(mut self, server_name: String) -> Self {
         self.config = self.config.with_server_name(server_name);
+        self
+    }
+
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer without a group then read from an
+    /// in-sync replica in this rack, unless they store offsets on read or
+    /// start from a stored one, and balanced sends prefer the partitions whose
+    /// primary is in it. `poll_messages` and the reads of a consumer group stay
+    /// on the primary. The rack needs the `read_topic` permission to list the
+    /// in-sync replicas, so it has no effect without it.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config = self.config.with_client_rack(client_rack);
         self
     }
 
@@ -407,7 +454,8 @@ pub struct WebSocketClientBuilder {
 }
 
 impl WebSocketClientBuilder {
-    /// Sets the server address for the WebSocket client.
+    /// Sets the server address for the WebSocket client: one `host:port`, or several nodes of one
+    /// cluster separated by commas, which the client tries in order when it signs in.
     #[must_use]
     pub fn with_server_address(mut self, server_address: String) -> Self {
         self.config = self.config.with_server_address(server_address);
@@ -483,6 +531,20 @@ impl WebSocketClientBuilder {
         self.config = self
             .config
             .with_tls_validate_certificate(tls_validate_certificate);
+        self
+    }
+
+    /// Sets the rack, or zone, of this client.
+    ///
+    /// A partition reader and a consumer without a group then read from an
+    /// in-sync replica in this rack, unless they store offsets on read or
+    /// start from a stored one, and balanced sends prefer the partitions whose
+    /// primary is in it. `poll_messages` and the reads of a consumer group stay
+    /// on the primary. The rack needs the `read_topic` permission to list the
+    /// in-sync replicas, so it has no effect without it.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config = self.config.with_client_rack(client_rack);
         self
     }
 
@@ -603,6 +665,44 @@ mod tests {
     }
 
     #[test]
+    fn should_pass_ipc_to_tcp_client_config() {
+        let tcp_builder = || IggyClientBuilder::new().with_tcp().with_ipc_enabled(true);
+        let config = tcp_builder().config.build().unwrap();
+        assert!(config.ipc_enabled);
+        assert!(tcp_builder().build().is_ok());
+
+        let value = "iggy+tcp://user:secret@127.0.0.1:1234?ipc=true";
+        let client_builder = IggyClientBuilder::from_connection_string(value);
+        assert!(client_builder.is_ok());
+    }
+
+    #[test]
+    fn given_a_client_rack_when_building_should_pass_it_to_every_binary_transport() {
+        let tcp = IggyClientBuilder::new()
+            .with_tcp()
+            .with_client_rack("zone-a")
+            .config
+            .build()
+            .unwrap();
+        let quic = IggyClientBuilder::new()
+            .with_quic()
+            .with_client_rack("zone-a")
+            .config
+            .build()
+            .unwrap();
+        let websocket = IggyClientBuilder::new()
+            .with_websocket()
+            .with_client_rack("zone-a")
+            .config
+            .build()
+            .unwrap();
+
+        assert_eq!(tcp.client_rack.as_deref(), Some("zone-a"));
+        assert_eq!(quic.client_rack.as_deref(), Some("zone-a"));
+        assert_eq!(websocket.client_rack.as_deref(), Some("zone-a"));
+    }
+
+    #[test]
     fn should_succeed_with_tcp_protocol() {
         let connection_string_prefix = "iggy+";
         let protocol = TransportProtocol::Tcp;
@@ -681,5 +781,33 @@ mod tests {
         let value = format!("{connection_string_prefix}{protocol}://{pat}@{server_address}:{port}");
         let client_builder = IggyClientBuilder::from_connection_string(&value);
         assert!(client_builder.is_ok());
+    }
+
+    #[tokio::test]
+    async fn given_several_nodes_when_building_a_quic_client_should_keep_every_node() {
+        let client = IggyClientBuilder::new()
+            .with_quic()
+            .with_server_address("127.0.0.1:8080, node-2:8080".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(
+            client.get_connection_info().await.server_address,
+            "127.0.0.1:8080"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_several_nodes_when_building_a_websocket_client_should_keep_every_node() {
+        let client = IggyClientBuilder::new()
+            .with_websocket()
+            .with_server_address("127.0.0.1:8092, node-2:8092".to_string())
+            .build()
+            .expect("expected every node of the address to pass");
+
+        assert_eq!(
+            client.get_connection_info().await.server_address,
+            "127.0.0.1:8092"
+        );
     }
 }

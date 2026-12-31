@@ -27,9 +27,10 @@ use ext_php_rs::{
     types::{ZendObject, Zval},
     zend::{ClassEntry, ExecutorGlobals, ce},
 };
-use iggy::prelude::{IggyError, ReadError};
+use iggy::prelude::{GeoReadError, IggyError, ReadError};
 use serde_json::Value;
 
+use crate::geo_consumer::GeoOrigin;
 use crate::receive_message::PollingStrategy;
 
 #[php_class]
@@ -127,6 +128,8 @@ impl PendingOperationException {
 #[derive(Default)]
 pub struct ReadException {
     partition_id: Option<u32>,
+    revoked: bool,
+    first_missing: Option<u64>,
     skip: Option<PollingStrategy>,
     lasting_refusal: bool,
     lost: Option<(u64, u64)>,
@@ -138,6 +141,20 @@ impl ReadException {
     #[php(getter, change_case = "snake_case")]
     pub const fn partition_id(&self) -> Option<u32> {
         self.partition_id
+    }
+
+    /// True if the unresolved read belongs to an assignment that ended. Resume consumption
+    /// without abandoning or seeking, even if the partition has returned.
+    #[php(getter)]
+    pub const fn revoked(&self) -> bool {
+        self.revoked
+    }
+
+    /// The first potentially missing offset when a partition left or stopped before recovery, or
+    /// null if unknown.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn first_missing(&self) -> Option<u64> {
+        self.first_missing
     }
 
     /// For a message that does not decode: the continuation after it. The reader reads the
@@ -156,12 +173,7 @@ impl ReadException {
         self.lasting_refusal
     }
 
-    /// For messages that a lost read committed and that the reader could not read again: their
-    /// first and last offset, as [first, last]. The code is then `FetchProgressUncertain`
-    /// (14010). Null for every other error. This error stops nothing and needs no seek. A
-    /// batch that the reader holds after the range comes next, and a seek before the
-    /// application takes it drops it. If the reader stopped the partition, the error that
-    /// stopped it comes after that batch.
+    /// The inclusive range `[first, last]` skipped by this reader after a lost poll, or Null for other errors. `FetchProgressUncertain` (14010) can cover offsets lost to retention, a refusal or another member's progress. If `revoked` is also true, the lost poll committed these offsets before a rebalance moved the partition. No member delivers them automatically. Read again without seeking so the reader can return any retained batch and then any error that stopped the partition.
     #[php(getter)]
     pub fn lost(&self) -> Option<Vec<u64>> {
         self.lost.map(|(first, last)| vec![first, last])
@@ -172,9 +184,90 @@ impl From<&ReadError> for ReadException {
     fn from(error: &ReadError) -> Self {
         Self {
             partition_id: error.partition_id,
+            revoked: error.revoked,
+            first_missing: error.first_missing,
             skip: error.skip.map(PollingStrategy::from),
             lasting_refusal: error.is_lasting_refusal(),
             lost: error.lost.as_ref().map(|lost| (*lost.start(), *lost.end())),
+        }
+    }
+}
+
+/// A failed read of one topic of a `GeoConsumer`, or of its search for shadow topics. The
+/// consumer stays usable and the other topics read on.
+///
+/// The code and the previous exception are those of a `ReadException`.
+#[php_class]
+#[php(name = "Iggy\\Exception\\GeoReadException")]
+#[php(extends(IggyException))]
+#[derive(Default)]
+pub struct GeoReadException {
+    // ext-php-rs binds the properties of a class to its own Rust type, so this class cannot
+    // extend `ReadException` and reads its properties from here.
+    read: ReadException,
+    origin: Option<GeoOrigin>,
+    stream: Option<String>,
+}
+
+#[php_impl]
+impl GeoReadException {
+    /// The origin of the topic of the error, for `GeoConsumer::seek()`. Null for an error of the
+    /// consumer itself, such as a listing of the streams that failed.
+    #[php(getter)]
+    pub fn origin(&self) -> Option<GeoOrigin> {
+        self.origin.clone()
+    }
+
+    /// The stream of that topic, which can be a shadow stream. Null when `origin` is null.
+    #[php(getter)]
+    pub fn stream(&self) -> Option<String> {
+        self.stream.clone()
+    }
+
+    /// The partition of the error in the topic of `origin`, or null for an error of the whole
+    /// topic or of the consumer.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn partition_id(&self) -> Option<u32> {
+        self.read.partition_id()
+    }
+
+    /// As `revoked` of a `ReadException`.
+    #[php(getter)]
+    pub const fn revoked(&self) -> bool {
+        self.read.revoked()
+    }
+
+    /// As `first_missing` of a `ReadException`.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn first_missing(&self) -> Option<u64> {
+        self.read.first_missing()
+    }
+
+    /// As `skip` of a `ReadException`.
+    #[php(getter)]
+    pub fn skip(&self) -> Option<PollingStrategy> {
+        self.read.skip()
+    }
+
+    /// As `is_lasting_refusal` of a `ReadException`.
+    #[php(getter, change_case = "snake_case")]
+    pub const fn is_lasting_refusal(&self) -> bool {
+        self.read.is_lasting_refusal()
+    }
+
+    /// As `lost` of a `ReadException`.
+    #[php(getter)]
+    pub fn lost(&self) -> Option<Vec<u64>> {
+        self.read.lost()
+    }
+}
+
+impl From<GeoReadError> for GeoReadException {
+    fn from(error: GeoReadError) -> Self {
+        Self {
+            read: ReadException::from(&error.error),
+            origin: error.origin.map(|inner| GeoOrigin { inner }),
+            stream: error.stream,
         }
     }
 }
@@ -212,6 +305,17 @@ impl IntoPhpException for ReadError {
             error_object(&self.error)
                 .and_then(|error| exception_object(exception, &message, code, Some(error))),
         )
+    }
+}
+
+impl IntoPhpException for GeoReadError {
+    fn into_php_exception(self) -> PhpException {
+        let message = self.to_string();
+        let code = self.error.error.as_code().cast_signed();
+        let previous = error_object(&self.error.error);
+        let exception = GeoReadException::from(self);
+
+        thrown(previous.and_then(|error| exception_object(exception, &message, code, Some(error))))
     }
 }
 
@@ -567,6 +671,17 @@ mod tests {
             PhpExceptionKind::Base
         ));
         assert!(PendingOperationException::from_error(&error).is_none());
+    }
+
+    #[test]
+    fn given_a_revoked_read_when_mapping_the_error_should_expose_the_first_missing_offset() {
+        let mut read = ReadError::new(Some(7), IggyError::FetchProgressUncertain(42));
+        read.revoked = true;
+        read.first_missing = Some(0);
+        let exception = ReadException::from(&read);
+        assert!(exception.revoked());
+        assert_eq!(exception.first_missing(), Some(0));
+        assert_eq!(exception.lost(), None);
     }
 
     #[test]

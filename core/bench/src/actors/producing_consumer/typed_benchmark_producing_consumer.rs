@@ -132,7 +132,8 @@ impl TypedBenchmarkProducingConsumer {
         } else {
             let producer =
                 LowLevelProducerClient::new(client_factory.clone(), producer_config.clone());
-            let consumer = LowLevelConsumerClient::new(client_factory, consumer_config.clone());
+            let consumer =
+                LowLevelConsumerClient::new(client_factory, consumer_config.clone(), None);
             Self::Low(Box::new(BenchmarkProducingConsumer {
                 producer,
                 consumer,

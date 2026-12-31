@@ -61,7 +61,8 @@ pub enum CpuAllocation {
 pub struct NumaConfig {
     /// Which NUMA nodes to use. Empty means: use all of them.
     pub nodes: Vec<usize>,
-    /// How many cores to take from each node. `0` means: take all.
+    /// How many cores to take from each node. With `0`, use the first
+    /// selected node's core count for every selected node.
     pub cores_per_node: usize,
     /// `true` means skip hyperthread twins, use only one thread per core.
     pub avoid_hyperthread: bool,
@@ -170,23 +171,22 @@ impl Serialize for CpuAllocation {
             Self::Count(n) => serializer.serialize_u64(*n as u64),
             Self::Range(start, end) => serializer.serialize_str(&format!("{start}..{end}")),
             Self::NumaAware(numa) => {
-                if numa.nodes.is_empty() && numa.cores_per_node == 0 {
-                    serializer.serialize_str("numa:auto")
-                } else {
-                    let nodes_str = numa
-                        .nodes
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-
-                    let full_str = format!(
-                        "numa:nodes={};cores={};no_ht={}",
-                        nodes_str, numa.cores_per_node, numa.avoid_hyperthread
-                    );
-
-                    serializer.serialize_str(&full_str)
+                let cores = numa.cores_per_node;
+                let no_ht = numa.avoid_hyperthread;
+                if numa.nodes.is_empty() {
+                    if cores == 0 && no_ht {
+                        return serializer.serialize_str("numa:auto");
+                    }
+                    return serializer.serialize_str(&format!("numa:cores={cores};no_ht={no_ht}"));
                 }
+
+                let nodes = numa
+                    .nodes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                serializer.serialize_str(&format!("numa:nodes={nodes};cores={cores};no_ht={no_ht}"))
             }
         }
     }
@@ -267,6 +267,22 @@ mod tests {
             cores_per_node: 4,
             avoid_hyperthread: true,
         });
+        let serialized = serde_json::to_string(&original).unwrap();
+        let deserialized: CpuAllocation = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(original, deserialized);
+    }
+
+    #[test]
+    fn test_numa_cores_without_nodes_serde_roundtrip() {
+        let original: CpuAllocation = "numa:cores=4".parse().unwrap();
+        let serialized = serde_json::to_string(&original).unwrap();
+        let deserialized: CpuAllocation = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(original, deserialized);
+    }
+
+    #[test]
+    fn test_numa_hyperthreads_without_nodes_serde_roundtrip() {
+        let original: CpuAllocation = "numa:no_ht=false".parse().unwrap();
         let serialized = serde_json::to_string(&original).unwrap();
         let deserialized: CpuAllocation = serde_json::from_str(&serialized).unwrap();
         assert_eq!(original, deserialized);

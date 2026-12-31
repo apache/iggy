@@ -62,15 +62,18 @@ on:
       swift_matrix:
         description: "Matrix for Swift SDK"
         value: ${{ jobs.detect.outputs.swift_matrix }}
-      bdd_matrix:
-        description: "Matrix for BDD tests"
-        value: ${{ jobs.detect.outputs.bdd_matrix }}
+      conformance_matrix:
+        description: "Matrix for the conformance agents"
+        value: ${{ jobs.detect.outputs.conformance_matrix }}
       examples_matrix:
         description: "Matrix for examples tests"
         value: ${{ jobs.detect.outputs.examples_matrix }}
       docs:
         description: "Whether the docs pages get a test build"
         value: ${{ jobs.detect.outputs.docs }}
+      helm_smoke_matrix:
+        description: "Helm smoke tests and availability of shared runtime binaries"
+        value: ${{ jobs.detect.outputs.helm_smoke_matrix }}
       other_matrix:
         description: "Matrix for other components"
         value: ${{ jobs.detect.outputs.other_matrix }}
@@ -80,7 +83,7 @@ permissions:
 
 jobs:
   detect:
-    runs-on: ubuntu-slim
+    runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     outputs:
       runtime: ${{ steps.mk.outputs.runtime }}
@@ -97,9 +100,10 @@ jobs:
       csharp_matrix: ${{ steps.mk.outputs.csharp_matrix }}
       cpp_matrix: ${{ steps.mk.outputs.cpp_matrix }}
       swift_matrix: ${{ steps.mk.outputs.swift_matrix }}
-      bdd_matrix: ${{ steps.mk.outputs.bdd_matrix }}
+      conformance_matrix: ${{ steps.mk.outputs.conformance_matrix }}
       examples_matrix: ${{ steps.mk.outputs.examples_matrix }}
       docs: ${{ steps.mk.outputs.docs }}
+      helm_smoke_matrix: ${{ steps.mk.outputs.helm_smoke_matrix }}
       other_matrix: ${{ steps.mk.outputs.other_matrix }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -119,10 +123,6 @@ jobs:
               - '**/.cargo/**'
               - 'rust-toolchain*'
               - '.npmrc'
-              - 'web/package.json'
-              - 'web/package-lock.json'
-              - 'web/npm-shrinkwrap.json'
-              - 'web/.npmrc'
               - '**/LICENSE*'
               - '**/NOTICE*'
               - 'about.toml'
@@ -130,7 +130,6 @@ jobs:
               - 'scripts/ci/third-party-licenses.sh'
               - 'core/server/Dockerfile'
               - '.dockerignore'
-              - 'scripts/ci/render-node-licenses.mjs'
               - '.github/actions/utils/validate-third-party-licenses/**'
               - '.github/actions/utils/setup-rust/**'
               - '.github/workflows/_detect.yml'
@@ -144,10 +143,11 @@ jobs:
           if ! command -v yq &> /dev/null; then
             YQ_VERSION="v4.47.1"
             YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-            wget -qO /tmp/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-            echo "${YQ_CHECKSUM}  /tmp/yq" | sha256sum -c - || exit 1
-            chmod +x /tmp/yq
-            sudo mv /tmp/yq /usr/local/bin/yq
+            mkdir -p "${RUNNER_TEMP}/bin"
+            wget -qO "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+            echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+            chmod +x "${RUNNER_TEMP}/bin/yq"
+            export PATH="${RUNNER_TEMP}/bin:$PATH"
           fi
           echo "components=$(yq -o=json -I=0 '.' .github/config/components.yml | jq -c)" >> "$GITHUB_OUTPUT"
 
@@ -322,7 +322,7 @@ jobs:
               console.log(`Total files changed: ${files.length}`);
             }
 
-            const groups = { rust:[], python:[], php:[], node:[], go:[], java:[], csharp:[], cpp:[], swift:[], bdd:[], examples:[], docs:[], other:[] };
+            const groups = { rust:[], python:[], php:[], node:[], go:[], java:[], csharp:[], cpp:[], swift:[], conformance:[], examples:[], docs:[], other:[] };
 
             // Process affected components and generate tasks
             console.log('');
@@ -352,10 +352,7 @@ jobs:
               else if (name === 'sdk-csharp') groups.csharp.push(...entries);
               else if (name === 'sdk-cpp') groups.cpp.push(...entries);
               else if (name === 'sdk-swift') groups.swift.push(...entries);
-              else if (name.startsWith('bdd-') || name.startsWith('conformance-')) {
-                // Individual BDD tests should run separately with proper Docker setup
-                groups.bdd.push(...entries);
-              }
+              else if (name.startsWith('conformance-')) groups.conformance.push(...entries);
               else if (name.startsWith('examples-')) {
                 groups.examples.push(...entries);
               }
@@ -419,6 +416,9 @@ jobs:
               console.log(`::notice title=Stack ${stack.number}::The top pull request tests the changes of every unmerged layer.`);
             }
 
+            // Only Helm smoke needs to wait for an optional runtime build.
+            const helmSmoke = groups.other.filter(({component, task}) => component === 'helm' && task === 'smoke');
+            groups.other = groups.other.filter(entry => !helmSmoke.includes(entry));
             const matrix = a => a.length ? { include: a } : { include: [{ component: 'noop', task: 'noop' }] };
 
             // Final summary of what will run
@@ -435,9 +435,10 @@ jobs:
               { name: 'C# SDK', tasks: groups.csharp },
               { name: 'C++ SDK', tasks: groups.cpp },
               { name: 'Swift SDK', tasks: groups.swift },
-              { name: 'BDD Tests', tasks: groups.bdd },
+              { name: 'Conformance', tasks: groups.conformance },
               { name: 'Examples', tasks: groups.examples },
               { name: 'Docs', tasks: groups.docs },
+              { name: 'Helm', tasks: helmSmoke },
               { name: 'Other', tasks: groups.other }
             ];
 
@@ -451,7 +452,7 @@ jobs:
             });
 
             // Overall stats
-            const totalTasks = Object.values(groups).reduce((sum, g) => sum + g.length, 0);
+            const totalTasks = jobSummary.reduce((sum, {tasks}) => sum + tasks.length, 0);
             console.log('');
             console.log(`Total: ${affectedComponents.size} components affected, ${totalTasks} tasks to run`);
 
@@ -462,16 +463,22 @@ jobs:
             };
 
             const rustRuntime = groups.rust.filter(({task}) => task === 'test' || task === 'test-storage-compat');
-            const rustChecks = groups.rust.filter(entry => !rustRuntime.includes(entry));
+            const rustChecks = groups.rust.filter(entry => !rustRuntime.includes(entry)).flatMap(entry => {
+              if (entry.task === 'miri') {
+                return [1, 2].map(partition => ({...entry, partition, partitions: 2}));
+              }
+              if (entry.task === 'test-scaling-compat') {
+                return ['storage', 'upgrade'].map(partition => ({...entry, partition}));
+              }
+              return [entry];
+            });
             const needsRuntime = rustRuntime.length > 0 ||
-              groups.bdd.length > 0 || groups.examples.length > 0 ||
+              groups.conformance.length > 0 || groups.examples.length > 0 ||
               ['python', 'php', 'java', 'cpp'].some(group => groups[group].some(({task}) => task === 'test')) ||
               ['node', 'go', 'csharp', 'swift'].some(group => groups[group].some(({task}) => task.startsWith('e2e')));
             setOutput('runtime', String(needsRuntime));
-            setOutput('conformance', String(groups.bdd.some(({task}) => task.startsWith('conformance-'))));
-            for (const group of ['bdd', 'examples']) {
-              groups[group] = groups[group].map(entry => ({...entry, name: entry.task.startsWith(`${group}-`) ? entry.task.slice(group.length + 1) : entry.task}));
-            }
+            setOutput('conformance', String(groups.conformance.length > 0));
+            groups.examples = groups.examples.map(entry => ({...entry, name: entry.task.startsWith('examples-') ? entry.task.slice('examples-'.length) : entry.task}));
             groups.other = groups.other.map(entry => ({...entry, name: `${entry.component}/${entry.task}`}));
 
             setOutput('rust_plan', rustChecks.length ? JSON.stringify({checks: rustChecks}) : '');
@@ -488,7 +495,8 @@ jobs:
             setOutput('csharp_matrix', JSON.stringify(matrix(groups.csharp)));
             setOutput('cpp_matrix', JSON.stringify(matrix(groups.cpp)));
             setOutput('swift_matrix', JSON.stringify(matrix(groups.swift)));
-            setOutput('bdd_matrix', JSON.stringify(matrix(groups.bdd)));
+            setOutput('conformance_matrix', JSON.stringify(matrix(groups.conformance)));
             setOutput('examples_matrix', JSON.stringify(matrix(groups.examples)));
             setOutput('docs', String(groups.docs.length > 0));
+            setOutput('helm_smoke_matrix', JSON.stringify(matrix(helmSmoke.map(entry => ({...entry, prebuilt: needsRuntime})))));
             setOutput('other_matrix', JSON.stringify(matrix(groups.other)));

@@ -62,13 +62,21 @@ where
         .mux_stm
         .streams()
         .read(|inner| shadow_partition(inner, &request));
-    let Some((stream_id, topic_id, incarnation)) = held else {
+    let Some(ShadowHeld {
+        stream_id,
+        topic_id,
+        incarnation,
+    }) = held
+    else {
         return Ok(ShadowPartitionResponse::NotHeld);
     };
     metadata
         .mux_stm
         .users()
         .authorize(|permissioner| permissioner.poll_messages(user_id, stream_id, topic_id))?;
+    // The peer cannot tell yet whether the shadow holds the asker's log, and
+    // an answer that it holds none would let the asker reuse its offsets.
+    let incarnation = incarnation.ok_or(IggyError::TransientNotAccepted)?;
     Ok(ShadowPartitionResponse::Held {
         stream_id: u32::try_from(stream_id).map_err(|_| IggyError::InvalidCommand)?,
         topic_id: u32::try_from(topic_id).map_err(|_| IggyError::InvalidCommand)?,
@@ -76,33 +84,51 @@ where
     })
 }
 
-/// The stream and topic ids of the linked shadow topic that holds the
-/// partition `request` names, with the revision of the partition, `None`
+/// The linked shadow topic that matches the partition a request names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowHeld {
+    pub stream_id: usize,
+    pub topic_id: usize,
+    /// The revision of the partition. `None` while the shadow topic holds
+    /// the log of a cluster before the asker's, which no successor proved
+    /// or ruled out yet: it can hold the asker's log or another one.
+    pub incarnation: Option<u64>,
+}
+
+/// The linked shadow topic that holds the partition `request` names, `None`
 /// when no shadow topic holds it.
 #[must_use]
 pub fn shadow_partition(
     inner: &StreamsInner,
     request: &GetShadowPartitionRequest,
-) -> Option<(usize, usize, u64)> {
+) -> Option<ShadowHeld> {
     let topic_id = usize::try_from(request.topic_id).ok()?;
     let partition_id = usize::try_from(request.partition_id).ok()?;
     inner.items.iter().find_map(|(stream_id, stream)| {
         let source = stream.shadow.as_ref()?;
-        let from_the_cluster = source.cluster_uid == request.origin_cluster_uid
-            || source.cluster_uid == request.successor_cluster_uid;
-        if source.origin != request.origin
-            || source.stream_id != request.stream_id
-            || !from_the_cluster
-        {
+        if source.origin != request.origin || source.stream_id != request.stream_id {
             return None;
         }
         let topic = stream.topics.get(topic_id)?;
         let shadow = topic.shadow.as_ref()?;
-        if !shadow.is_linked() || shadow.created_revision != request.created_revision {
+        // A shadow topic that its stream's cluster did not prove yet holds the
+        // log of the cluster before it, not the one of a topic under its key.
+        let holds_log_of = shadow.proven_from.unwrap_or(source.cluster_uid);
+        let from_the_cluster = holds_log_of == request.origin_cluster_uid
+            || holds_log_of == request.successor_cluster_uid;
+        let unresolved = shadow.is_unproven() && !shadow.not_restored;
+        if !(from_the_cluster || unresolved)
+            || !shadow.is_linked()
+            || shadow.created_revision != request.created_revision
+        {
             return None;
         }
         let partition = topic.partitions.get(partition_id)?;
-        Some((stream_id, topic_id, partition.created_revision))
+        Some(ShadowHeld {
+            stream_id,
+            topic_id,
+            incarnation: from_the_cluster.then_some(partition.created_revision),
+        })
     })
 }
 
@@ -143,6 +169,10 @@ mod tests {
             deleted_at: None,
             retention: ShadowRetention::default(),
             geo_mode,
+            origin_tiers: false,
+            published: false,
+            proven_from: None,
+            not_restored: false,
         });
         topic
     }
@@ -182,10 +212,7 @@ mod tests {
     fn given_the_shadow_of_the_topic_when_asked_should_answer_its_partition() {
         for cluster_uid in [RETIRED, SUCCESSOR] {
             let inner = catalog(cluster_uid, RECREATED_REVISION, GeoMode::GeoLink);
-            assert_eq!(
-                shadow_partition(&inner, &request()),
-                Some((1, 0, SHADOW_PARTITION_REVISION))
-            );
+            assert_eq!(shadow_partition(&inner, &request()), Some(held()));
         }
     }
 
@@ -226,5 +253,58 @@ mod tests {
         }
         let store_read = catalog(RETIRED, RECREATED_REVISION, GeoMode::Geo);
         assert_eq!(shadow_partition(&store_read, &request()), None);
+    }
+
+    fn held() -> ShadowHeld {
+        ShadowHeld {
+            stream_id: 1,
+            topic_id: 0,
+            incarnation: Some(SHADOW_PARTITION_REVISION),
+        }
+    }
+
+    /// The shadow of `catalog` whose stream follows `cluster_uid`, holding
+    /// the log of [`RETIRED`] that `cluster_uid` did not prove.
+    fn unproven(cluster_uid: u128, not_restored: bool) -> StreamsInner {
+        let mut inner = catalog(cluster_uid, RECREATED_REVISION, GeoMode::GeoLink);
+        let mut stream = inner.items[1].as_ref().clone();
+        let shadow = stream.topics[0].shadow.as_mut().unwrap();
+        shadow.proven_from = Some(RETIRED);
+        shadow.not_restored = not_restored;
+        inner.items = StreamsInner::default().items;
+        inner.items.insert(Arc::new(Stream::default()), WITHOUT_OP);
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
+        inner
+    }
+
+    #[test]
+    fn given_an_unproven_shadow_when_asked_for_the_cluster_whose_log_it_holds_should_answer_it() {
+        let inner = unproven(SUCCESSOR, false);
+
+        assert_eq!(shadow_partition(&inner, &request()), Some(held()));
+    }
+
+    /// After a second recovery the shadow can hold the tail of the cluster
+    /// that asks, or the log of another topic under the same key.
+    #[test]
+    fn given_an_unproven_shadow_after_two_recoveries_when_the_next_cluster_asks_should_answer_it_unresolved()
+     {
+        const NEXT: u128 = 0xC;
+        let inner = unproven(NEXT, false);
+        let of_the_successor = GetShadowPartitionRequest {
+            origin_cluster_uid: SUCCESSOR,
+            successor_cluster_uid: NEXT,
+            ..request()
+        };
+
+        assert_eq!(
+            shadow_partition(&inner, &of_the_successor),
+            Some(ShadowHeld {
+                incarnation: None,
+                ..held()
+            })
+        );
+        let ruled_out = unproven(NEXT, true);
+        assert_eq!(shadow_partition(&ruled_out, &of_the_successor), None);
     }
 }

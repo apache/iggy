@@ -25,7 +25,7 @@ use crate::store_identity::own_cluster_uid;
 use ahash::AHashMap;
 use bytes::Bytes;
 use futures::future::LocalBoxFuture;
-use iggy_common::{PartitionStats, TopicRuntimeOptions};
+use iggy_common::PartitionStats;
 use iggy_object_store::{TierJobCancelled, TierScope};
 use journal::superblock::PingPongSuperblock;
 use message_bus::{IggyMessageBus, MessageBus};
@@ -34,6 +34,7 @@ use partitions::{
     IggyPartition, IggyPartitions, LinkRecoveryPlan, StoreView, StoreViewOutcome, StoreViewRequest,
     StoredRecoveryPlan, object_prefix,
 };
+use server_common::PartitionRuntimeOptions;
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -179,7 +180,7 @@ pub(super) async fn load_prior_life(
     let wait = ctx.take_chain_wait(ns).filter(|wait| {
         wait.request().is_for(
             partition_metadata.created_revision,
-            partition_metadata.deleted_up_to_offset,
+            partition_metadata.delete_watermark(),
         )
     });
     let request = match wait {
@@ -299,7 +300,8 @@ pub(super) struct PriorLife<'a> {
     pub(super) partition_stats: &'a Arc<PartitionStats>,
     pub(super) partition_metadata: &'a Partition,
     pub(super) placement: &'a GroupPlacement,
-    pub(super) topic_runtime: TopicRuntimeOptions,
+    pub(super) topic_runtime: PartitionRuntimeOptions,
+    pub(super) peer_prefix: Option<iggy_object_store::ObjectPrefix>,
     pub(super) partitions: &'a IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
 }
 
@@ -314,6 +316,7 @@ impl PriorLife<'_> {
                 partition_stats: Arc::clone(self.partition_stats),
                 partition_metadata: self.partition_metadata,
                 topic_runtime: self.topic_runtime,
+                peer_prefix: self.peer_prefix,
                 cluster_id: ctx.cluster_id,
                 self_replica_id: ctx.self_replica_id,
             },

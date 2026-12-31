@@ -17,10 +17,8 @@
 
 //! Deletes of the objects of removed segments by the partition primary.
 //!
-//! A pass over a partition starts one job in a detached task, as an upload
-//! pass does. The task holds no partition reference: it sends its result back
-//! as a frame, and the pump, the single writer of partition state, settles
-//! it.
+//! The pump submits one job per pass in inbox order. A detached task awaits
+//! the result and sends it back as a frame for the pump to settle.
 //!
 //! The objects of an incarnation a committed delete removed have no
 //! partition left to delete them. Their owner takes the shard's deleter with
@@ -66,7 +64,7 @@ where
         namespace: IggyNamespace,
         created_revision: u64,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) {
         let Some(sender) = self.senders.get(self.id as usize) else {
             return;
@@ -82,12 +80,37 @@ where
             .ok();
     }
 
+    pub(crate) fn on_continue_object_delete(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        bound: u64,
+    ) where
+        M: StreamsFrontend,
+    {
+        // Metadata can replace the incarnation before the local partition is reconciled.
+        let committed = self
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| {
+                (partition.created_revision, partition.delete_watermark())
+            });
+        if let Some((revision, Some(watermark))) = committed
+            && revision == created_revision
+        {
+            let now = IggyTimestamp::from(self.bus.realtime_micros());
+            self.on_delete_objects(namespace, created_revision, now, Some(bound.min(watermark)));
+        }
+    }
+
     pub(crate) fn on_delete_objects(
         &self,
         namespace: IggyNamespace,
         created_revision: u64,
         now: IggyTimestamp,
-        committed_up_to: u64,
+        committed_up_to: Option<u64>,
     ) where
         M: StreamsFrontend,
     {
@@ -132,6 +155,8 @@ where
             return;
         };
         let id = job.id;
+        // Submit before spawning so executor polling cannot reorder delete slots.
+        let outcome = deleter.run(job, scope);
         let undelivered = Rc::clone(&self.undelivered_object_deletes);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
@@ -140,7 +165,7 @@ where
                 namespace,
                 created_revision,
                 id,
-                outcome: deleter.run(job, scope).await,
+                outcome: outcome.await,
             });
             let frame =
                 ShardFrame::lifecycle(LifecycleFrame::ObjectDeleteFinished(finished_delete));
@@ -165,12 +190,28 @@ where
             .get_mut_by_ns(&finished.namespace)
             .filter(|partition| partition.created_revision() == finished.created_revision)
         {
-            let deleted = partition.finish_object_delete(
+            let progress = partition.finish_object_delete(
                 finished.id,
                 finished.outcome,
                 IggyTimestamp::from(self.bus.realtime_micros()),
             );
-            self.metrics.record_long_term_objects_deleted(deleted);
+            self.metrics
+                .record_long_term_objects_deleted(progress.long_term_deleted);
+            if let Some(bound) = progress.continue_through
+                && let Some(sender) = self.senders.get(self.id as usize)
+            {
+                // Yield to queued partitions. A full inbox leaves the next
+                // turn to the cleaner, just like a refused timer pass.
+                let _: Option<()> = sender
+                    .try_send(ShardFrame::lifecycle(
+                        LifecycleFrame::ContinueObjectDelete {
+                            namespace: finished.namespace,
+                            created_revision: finished.created_revision,
+                            bound,
+                        },
+                    ))
+                    .ok();
+            }
         }
     }
 }

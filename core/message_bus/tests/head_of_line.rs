@@ -83,7 +83,10 @@ async fn slow_peer_does_not_block_other_peers() {
     start_connector(
         &bus0,
         0,
-        vec![(1, addr_a), (PEER_B_ID, addr_b)],
+        vec![
+            (1, addr_a.try_into().unwrap()),
+            (PEER_B_ID, addr_b.try_into().unwrap()),
+        ],
         dial_delegate,
         bus0.config().reconnect_period,
     )

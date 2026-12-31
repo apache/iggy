@@ -11,7 +11,7 @@ We also run a public **[benchmark dashboard](https://benchmarks.iggy.apache.org)
 
 *A 0.10.0 [run page](https://benchmarks.iggy.apache.org/runs/fb6369bd-24a4-41b2-a148-76e90d854304) on the benchmark dashboard: 20 producers on one AWS i4i.4xlarge node.*
 
-Iggy comes with a built-in benchmarking tool, `iggy-bench`. It's written in Rust and uses the `tokio` runtime for asynchronous I/O, mimicking the example client applications, so you can use it to estimate the performance of the server in your environment. It is part of the [core repository](https://github.com/apache/iggy/tree/server-0.10.0/core/bench) and lives in the `core/bench` directory.
+Iggy comes with a built-in benchmarking tool, `iggy-bench`. It's written in Rust and uses the `tokio` runtime for asynchronous I/O, mimicking the example client applications, so you can use it to estimate the performance of the server in your environment. It is part of the [core repository](https://github.com/apache/iggy/tree/master/core/bench) and lives in the `core/bench` directory.
 
 ![Bench CLI](/img/bench_cli.png)
 
@@ -19,24 +19,26 @@ Iggy comes with a built-in benchmarking tool, `iggy-bench`. It's written in Rust
 
 ## Running benchmarks
 
-First build the project in release mode:
+From the repository root, build release binaries for the CPU that will run each one. On separate server and load-generator hosts, build on each host or on a machine with the same CPU features.
 
 ```bash
-cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release --bin iggy-server --bin iggy-bench
 ```
+
+Run the binaries directly. A later `cargo run` without the same `RUSTFLAGS` can rebuild them for the target's default CPU. Use release builds for every measurement. [Linux tuning](/docs/server/linux-tuning#build-for-the-host-cpu) explains the flag and its limits.
 
 **`iggy-bench` doesn't start a server.** It only connects, and fails with a connection error when nothing is listening. For a disposable development server with an empty data directory, use the credentials expected by the benchmark defaults:
 
 ```bash
-cargo run --bin iggy-server -r -- --with-default-root-credentials
+MIMALLOC_ALLOW_THP=0 ./target/release/iggy-server --with-default-root-credentials
 ```
 
 This flag affects only the first creation of the root user. Existing credentials remain unchanged, and environment variables take precedence. For another server, pass its credentials with `iggy-bench -u USER -p PASSWORD` before the benchmark kind.
 
-The repo's driver script builds, starts the server, runs a send and a poll benchmark, and shuts the server down. **Use it only in a disposable checkout on an isolated host: it deletes `local_data` and signals matching `iggy-server` and `iggy-bench` processes by name.**
+As a separate option, the driver script rebuilds the project, starts the server, runs a send and a poll benchmark, and shuts the server down. **Use it only in a disposable checkout on an isolated host: it deletes `local_data` and signals matching `iggy-server` and `iggy-bench` processes by name.**
 
 ```bash
-./scripts/run-benches.sh
+MIMALLOC_ALLOW_THP=0 RUSTFLAGS="-C target-cpu=native" ./scripts/run-benches.sh
 ```
 
 With a server running, invoke the benchmark kind and transport of your choice. Workloads that produce create their benchmark streams and topics, deleting pre-existing `bench-stream-{n}` streams unless `--reuse-streams` is set. Consumer-only workloads (`pc` and `bcg`) require those streams and enough messages to exist already. Run the corresponding producer workload first, with matching stream, partition, and message counts.
@@ -52,49 +54,61 @@ Eight kinds are available, each with a short alias:
 1. Pinned producer (`pp`): N producers, each sending to its own stream-topic with a single partition:
 
    ```bash
-   cargo r --bin iggy-bench -r -- pinned-producer tcp
+   ./target/release/iggy-bench pinned-producer tcp
    ```
 
 2. Pinned consumer (`pc`): N consumers, each polling its own stream-topic with a single partition:
 
    ```bash
-   cargo r --bin iggy-bench -r -- pinned-consumer tcp
+   ./target/release/iggy-bench pinned-consumer tcp
+   ```
+
+   For a preloaded stream, the low-level `pc` client accepts `--start-offset` and
+   `--offset-pattern sequential` or `random`. Sequential polls continue from the last reply.
+   Random polls sample offsets uniformly with replacement up to the partition's last offset
+   at setup. Warmup resets the sequence before measurement. Each consumer adds its zero-based
+   number to `--seed`, which defaults to zero. This example skips the readiness probe at offset
+   zero and requests one message per poll.
+
+   ```bash
+   ./target/release/iggy-bench --messages-per-batch 1 --message-batches 1000 \
+     --rate-limit 380MB pc -c 1 --start-offset 1 --offset-pattern random --seed 42 tcp
    ```
 
 3. Pinned producer and consumer (`ppc`), in parallel:
 
    ```bash
-   cargo r --bin iggy-bench -r -- pinned-producer-and-consumer tcp
+   ./target/release/iggy-bench pinned-producer-and-consumer tcp
    ```
 
 4. Balanced producer (`bp`): N producers sending to M partitions in K streams with balanced partitioning:
 
    ```bash
-   cargo r --bin iggy-bench -r -- balanced-producer tcp
+   ./target/release/iggy-bench balanced-producer tcp
    ```
 
 5. Balanced consumer group (`bcg`): N consumers assigned to M consumer groups polling from K partitions:
 
    ```bash
-   cargo r --bin iggy-bench -r -- balanced-consumer-group tcp
+   ./target/release/iggy-bench balanced-consumer-group tcp
    ```
 
 6. Balanced producer and consumer group (`bpcg`), in parallel:
 
    ```bash
-   cargo r --bin iggy-bench -r -- balanced-producer-and-consumer-group tcp
+   ./target/release/iggy-bench balanced-producer-and-consumer-group tcp
    ```
 
 7. End-to-end producing consumer (`e2e`): each task alternates producing and consuming, measuring latency from the messages' producer timestamps:
 
    ```bash
-   cargo r --bin iggy-bench -r -- end-to-end-producing-consumer tcp
+   ./target/release/iggy-bench end-to-end-producing-consumer tcp
    ```
 
 8. End-to-end producing consumer group (`e2ecg`): N producing consumers assigned to M consumer groups:
 
    ```bash
-   cargo r --bin iggy-bench -r -- end-to-end-producing-consumer-group tcp
+   ./target/release/iggy-bench end-to-end-producing-consumer-group tcp
    ```
 
 ## Transports
@@ -102,8 +116,18 @@ Eight kinds are available, each with a short alias:
 The transport subcommands are `tcp`, `quic`, `http`, and `websocket` (alias `ws`). Consumer-group workloads (`bcg`, `bpcg`, and `e2ecg`) require a binary transport: HTTP consumer-group joining returns `FeatureUnavailable`, even though the benchmark CLI accepts that combination. Each transport subcommand takes `--server-address` for a non-default server, for example:
 
 ```bash
-cargo r --bin iggy-bench -r -- pinned-producer tcp --server-address 127.0.0.1:8090
+./target/release/iggy-bench pinned-producer tcp --server-address 127.0.0.1:8090
 ```
+
+`tcp` also takes `--ipc`, which moves the connection to the server on the same host to its [shared memory link](/docs/server/shared-memory-link). In a cluster, the connections to the other servers use TCP. The link works on Linux only. The server has it on by default:
+
+```bash
+cargo r --bin iggy-bench -r -- pinned-producer tcp --ipc
+```
+
+With `--ipc`, a producer or consumer starts to measure only when its client uses the link. If a client still uses TCP 20 seconds after the first client started to wait for the link, the bench exits with an error that names the producer or consumer. Set `RUST_LOG=info,iggy::links=debug` to see why the SDK retries or stays on TCP. A busy server triggers a retry after 30 seconds, beyond the benchmark's wait.
+
+After each measured batch, the benchmark checks that the connection stayed on shared memory. A TCP restart or a roster change that removes or replaces the replica on the link invalidates the run, even if the client returns to shared memory within one batch or during warmup. The benchmark names the affected producer or consumer and writes no report. In a producing consumer group, only roles with work wait for the link and check it.
 
 Message count, batch size, message size, and both durability flags precede the kind subcommand. Producer, consumer, stream, and partition counts belong to the selected kind. `iggy-bench --help` and `iggy-bench examples` show the full surface.
 
@@ -112,12 +136,16 @@ Message count, batch size, message size, and both durability flags precede the k
 Each transport subcommand accepts a trailing `output` subcommand that persists the run (raw JSON data and charts):
 
 ```bash
-cargo r --bin iggy-bench -r -- pinned-producer tcp output -o performance_results --identifier my-host
+./target/release/iggy-bench pinned-producer tcp output -o performance_results --identifier my-host
 ```
 
 When the server address uses `localhost` or `127.0.0.1`, the saved command includes non-secret environment settings from the server configuration catalog. Credentials and unknown `IGGY_` variables are omitted.
 
 `-o/--output-dir` defaults to `performance_results`. Optional flags (`--remark`, `--gitref`, extra info) annotate the run. Generated charts use the in-repo report library (`core/bench/report`). The runner (`core/bench/runner`) executes benchmarks across Git revisions. You can browse or compare results in the dashboard (`core/bench/dashboard`), the same code that runs the public [benchmark dashboard](https://benchmarks.iggy.apache.org). A prebuilt dashboard image is available: `docker pull apache/iggy-bench-dashboard:edge`.
+
+When deploying the benchmark dashboard behind a reverse proxy, configure the proxy to connect to the dashboard over HTTP/1.1.
+
+Use each group's `latency_distribution.percentiles` in the saved JSON for percentiles across all its batches. The `p999_ms` and `p9999_ms` fields report p99.9 and p99.99 in milliseconds. Older reports omit these two fields. The group summary's `average_p*` fields average individual actor percentiles.
 
 ## Performance
 
@@ -125,12 +153,22 @@ The server is thread-per-core and shared-nothing, built on `io_uring` on Linux (
 
 ## Prepare the host and topic policies
 
-Use the [Linux tuning guide](/docs/server/linux-tuning) to check process limits, swap, huge pages, CPU/NUMA placement, writeback, and network capacity before measuring. Record the exact host settings and change one variable at a time. Use a separate load generator, or disjoint CPU sets when it shares a host with the server.
+A benchmark measures the host as much as the server. Prepare the host the same way before every run and record what it ran with. The [Linux tuning guide](/docs/server/linux-tuning) distinguishes measured changes from experiments, and [CPU placement](/docs/server/cpu-placement) covers interrupts and CPU sets.
+
+1. Build the server and `iggy-bench` in release mode for the CPU of the host, and run the binaries natively.
+2. Use a separate load generator, or disjoint CPU sets when it shares a host with the server.
+3. Start the server with `MIMALLOC_ALLOW_THP=0` in its environment, not in its `.env` file, and confirm that `/proc/PID/status` of the server shows `THP_enabled: 0`. With transparent huge pages on, memory compaction stalled shard threads and raised p99.9 latency about ten times in a recorded run.
+4. If buffered writes arrive in bursts, try `vm.dirty_background_bytes` and measure the effect on writeback and latency.
+5. Put the data directory on the disk you want to measure. Test `noatime` separately. On storage that supports discard, run `fstrim` outside the measurement window after large deletions. An untrimmed SSD lost about a fifth of its throughput over three passes in a recorded run.
+6. Start every compared run from the same host state: the same sysctl values, the same huge page pool, and an empty data directory or the same data.
+7. Record the kernel, the THP mode, the mount options, the I/O scheduler, the writeback limits and the server's `THP_enabled` with the result.
+8. Record changes in `compact_stall` and `thp_fault_fallback` from `/proc/vmstat`. These counters cover the whole host. Compare them with the server's `AnonHugePages` and latency. A fallback to small pages alone does not establish a stall.
+9. Change one variable at a time. Alternate the order of the two variants, A then B and B then A, repeat the pairs, and compare only runs that finished without errors.
 
 `--durability` and `--consumer-offset-durability` independently default to `replicated`. Place them before the benchmark kind. For example, this keeps consumer offsets replicated while measuring persisted message acknowledgments:
 
 ```bash
-cargo r --bin iggy-bench -r -- --durability persisted balanced-producer-and-consumer-group tcp
+./target/release/iggy-bench --durability persisted balanced-producer-and-consumer-group tcp
 ```
 
 Add `--consumer-offset-durability persisted` to request that policy too. These are create-time options and have no effect on existing topics with `--reuse-streams`. Poll auto-commit remains asynchronous, so poll latency is not an acknowledged offset-store measurement. `iggy-bench examples` shows all benchmark kinds, transports, policy combinations, and available topic-option examples.
@@ -142,7 +180,7 @@ Keep both policies, replication-group size, batch and message sizes, CPU allocat
 `--max-wait` defaults to one second, and `--min-count` defaults to one. `--max-bytes` defaults to at least 1 MiB, increased when needed to fit the configured batch. Place these flags before the benchmark kind.
 
 ```bash
-cargo run --release --bin iggy-bench -- --max-wait 5s --min-count 100 pinned-consumer tcp
+./target/release/iggy-bench --max-wait 5s --min-count 100 pinned-consumer tcp
 ```
 
 Keep `min_count` within the smallest `messages-per-batch` value. After warmup, consumer-only runs restart their reads from offset zero. This does not help a `bcg` run on data that its group already read: run the producer workload again first. Record wait and byte limits with results because they change batching and latency.

@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::eviction::{KEEP_NOTHING, confirm, evict};
-use super::remote_poll::layout;
+use super::eviction::{KEEP_NOTHING, confirm, evict, reboot, tiered_partition_on_disk};
+use super::floor_eviction::apply;
+use super::remote_poll::{attach, layout};
 use super::segment_chain::{PREFIX, tiered_partition};
 use super::segment_upload::Recording;
 use super::*;
@@ -28,17 +29,45 @@ use crate::{
     SegmentLocation, SweptObjects, delete_incarnation, delete_objects, delete_segments,
     list_segment_starts, upload_segment,
 };
+use futures::channel::oneshot;
+use futures::future::{Either, select};
+use iggy_common::PollingStrategy;
 use iggy_object_store::{
     DeleteFailure, DeleteOutcome, InlineTierExecutor, ListPage, ListRequest, ListedObject,
     LongTermKey, MAX_KEYS_PER_REQUEST, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange,
     ObjectStore, ObjectStoreError, PutBody, PutOptions, PutOutcome, SEGMENT_HASH_LEN, SegmentKey,
     SegmentMetadata, SegmentObject, TierJobClass, UserMetadata,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Sealed segments of a partition with [`RECEIVER_OPS`] one-message ops, as
 /// `(start offset, end offset)`. The active segment starts at offset 4.
 const SEALED: [(u64, u64); 2] = [(0, 1), (2, 3)];
+
+type StoreGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[derive(Default)]
+struct IndexGate(RefCell<Option<StoreGate>>);
+
+impl IndexGate {
+    fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        assert!(self.0.replace(Some((entered, resume))).is_none());
+        (waiting, release)
+    }
+
+    async fn wait(&self, key: &str) {
+        if layout()
+            .parse_segment_key(key)
+            .is_some_and(|key| key.object == SegmentObject::Index)
+            && let Some((entered, resume)) = self.0.take()
+        {
+            entered.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+}
 
 /// What [`Faulty`] does with a delete.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -56,7 +85,7 @@ pub(super) enum Deletes {
 /// keys it does not hold.
 #[derive(Default)]
 pub(super) struct Faulty {
-    pub(super) inner: MemoryStore,
+    pub(super) inner: Rc<MemoryStore>,
     pub(super) deletes: RefCell<Deletes>,
     pub(super) delete_calls: RefCell<Vec<usize>>,
     lists_also: RefCell<Vec<String>>,
@@ -67,6 +96,28 @@ pub(super) struct Faulty {
     /// The moment a HEAD gives the identity object, in place of its own.
     identity_moved_to: Cell<Option<std::time::SystemTime>>,
     head_calls: RefCell<Vec<String>>,
+    /// Replace both objects just after HEAD returned the old log identity.
+    replace_after_log_head: Cell<Option<(u64, u64)>>,
+    /// A wider log that arrives just after HEAD reported it missing.
+    replace_missing_log: Cell<Option<(u64, u64)>>,
+    index_put: IndexGate,
+    index_delete: IndexGate,
+    timeout_log_delete: Cell<bool>,
+    /// Report a directory sync failure after the conditional unlink.
+    fail_sync_for: Cell<Option<SegmentObject>>,
+    conditional_deletes: RefCell<Vec<(String, String)>>,
+    /// Expose content etags to the deleter even when identical index bytes are recreated.
+    content_index_etags: bool,
+}
+
+impl Faulty {
+    fn index_content_etag(&self, key: &str, meta: &ObjectMeta) -> Option<String> {
+        (self.content_index_etags
+            && layout()
+                .parse_segment_key(key)
+                .is_some_and(|key| key.object == SegmentObject::Index))
+        .then(|| format!("index-{:08x}", meta.crc32c.unwrap()))
+    }
 }
 
 impl ObjectStore for Faulty {
@@ -76,6 +127,7 @@ impl ObjectStore for Faulty {
         body: PutBody,
         options: &PutOptions,
     ) -> Result<PutOutcome, ObjectStoreError> {
+        self.index_put.wait(key).await;
         self.inner.put(key, body, options).await
     }
 
@@ -92,13 +144,79 @@ impl ObjectStore for Faulty {
         if self.heads_fail.get() {
             return Err(ObjectStoreError::Unavailable("503".to_owned()));
         }
-        let mut held = self.inner.head(key).await?;
+        let result = self.inner.head(key).await;
+        if matches!(result, Err(ObjectStoreError::NotFound { .. }))
+            && let Some((start, end)) = self.replace_missing_log.get()
+            && key == key_of(PREFIX, start, SegmentObject::Log)
+        {
+            self.replace_missing_log.set(None);
+            put_log(self, start, recording(start, end)).await;
+        }
+        let mut held = result?;
+        if let Some(etag) = self.index_content_etag(key, &held) {
+            held.etag = etag;
+        }
         if key == layout().identity_key()
             && let Some(moved) = self.identity_moved_to.get()
         {
             held.last_modified = moved;
         }
+        if let Some((start, end)) = self.replace_after_log_head.get()
+            && key == key_of(PREFIX, start, SegmentObject::Log)
+        {
+            self.replace_after_log_head.set(None);
+            put_log(self, start, recording(start, end)).await;
+            put(self, &key_of(PREFIX, start, SegmentObject::Index)).await;
+        }
         Ok(held)
+    }
+
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), ObjectStoreError> {
+        self.conditional_deletes
+            .borrow_mut()
+            .push((key.to_owned(), etag.to_owned()));
+        self.index_delete.wait(key).await;
+        let call = self.delete_calls.borrow().len();
+        self.delete_calls.borrow_mut().push(1);
+        if self.timeout_log_delete.get()
+            && layout()
+                .parse_segment_key(key)
+                .is_some_and(|key| key.object == SegmentObject::Log)
+        {
+            self.timeout_log_delete.set(false);
+            return Err(ObjectStoreError::Transport(
+                "log delete timed out".to_owned(),
+            ));
+        }
+        let refused = match &*self.deletes.borrow() {
+            Deletes::RefuseKey(refused) => refused == key,
+            Deletes::FailFromCall(first) => call >= *first,
+            Deletes::Work => false,
+        };
+        if refused {
+            return Err(ObjectStoreError::Unavailable("503".to_owned()));
+        }
+        if self.content_index_etags
+            && let Ok(held) = self.inner.head(key).await
+            && let Some(content_etag) = self.index_content_etag(key, &held)
+        {
+            if content_etag != etag {
+                return Err(ObjectStoreError::PreconditionFailed {
+                    key: key.to_owned(),
+                });
+            }
+            return self.inner.delete_if_match(key, &held.etag).await;
+        }
+        self.inner.delete_if_match(key, etag).await?;
+        if layout()
+            .parse_segment_key(key)
+            .is_some_and(|segment| Some(segment.object) == self.fail_sync_for.get())
+        {
+            return Err(ObjectStoreError::Unavailable(
+                "directory sync failed".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -214,6 +332,28 @@ async fn upload_sealed(partition: &mut IggyPartition<IggyMessageBus>, store: &Fa
     assert_eq!(store.inner.len(), 2 * SEALED.len());
 }
 
+/// Upload the same records with a wider segment boundary on the other replica.
+async fn upload_wider_segment(records: &[Vec<u8>], store: &Faulty) -> u64 {
+    let (_directory, other) = Box::pin(wider_partition(records)).await;
+    let upload = other.next_segment_upload().unwrap();
+    upload_segment(store, &layout(), &upload).await.unwrap();
+    upload.record.end_offset
+}
+
+async fn wider_partition(
+    records: &[Vec<u8>],
+) -> (tempfile::TempDir, IggyPartition<IggyMessageBus>) {
+    let (directory, mut other) = Box::pin(tiered_partition(&[], 0)).await;
+    let size = IggyByteSize::from(2 * other.log.active_segment().max_size.as_bytes_u64());
+    other.runtime_options.segment_size = Some(size);
+    other.log.active_segment_mut().max_size = size;
+    Box::pin(commit_records(&mut other, 1, records)).await;
+    let upload = other.next_segment_upload().unwrap();
+    assert_eq!(upload.record.start_offset, SEALED[0].0);
+    assert_eq!(upload.record.end_offset, SEALED[1].1);
+    (directory, other)
+}
+
 /// Enforce a truncation through `up_to_offset`, as the pump does.
 async fn truncate(partition: &mut IggyPartition<IggyMessageBus>, up_to_offset: u64) {
     Box::pin(partition.remove_sealed_segments_up_to(up_to_offset)).await;
@@ -235,13 +375,15 @@ pub(super) fn past_the_grace_period() -> IggyTimestamp {
 }
 
 /// One pass: start the next job, run it and hand its result back. Returns
-/// what the job did, `None` when the pass started none.
+/// what the job did, `None` when the pass started none. A `committed_up_to` of
+/// zero stands for no committed watermark.
 pub(super) async fn pass(
     partition: &mut IggyPartition<IggyMessageBus>,
     deleter: &dyn ObjectDeleter,
     now: IggyTimestamp,
     committed_up_to: u64,
 ) -> Option<ObjectDeleteWork> {
+    let committed_up_to = (committed_up_to > 0).then_some(committed_up_to);
     let (job, scope) = partition.begin_object_delete(now, committed_up_to)?;
     let (id, work) = (job.id, job.work.clone());
     let outcome = deleter.run(job, scope).await;
@@ -249,9 +391,11 @@ pub(super) async fn pass(
     Some(work)
 }
 
-fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
+fn delete_of(start_offsets: &[u64], bound: u64) -> ObjectDeleteWork {
     ObjectDeleteWork::Delete {
         start_offsets: start_offsets.to_vec(),
+        retry_etags: BTreeMap::new(),
+        bound,
     }
 }
 
@@ -259,7 +403,9 @@ fn delete_of(start_offsets: &[u64]) -> ObjectDeleteWork {
 fn sweep_of(partition: &IggyPartition<IggyMessageBus>, committed_up_to: u64) -> ObjectDeleteWork {
     ObjectDeleteWork::Sweep {
         segment_starts: partition.segment_start_offsets(),
-        bound: partition.object_delete_bound(committed_up_to).unwrap(),
+        bound: partition
+            .object_delete_bound(Some(committed_up_to))
+            .unwrap(),
     }
 }
 
@@ -318,7 +464,7 @@ async fn given_a_removed_segment_when_passes_run_should_delete_its_objects_only_
     let later = past_the_grace_period();
     assert_eq!(
         pass(&mut partition, &deleter, later, committed).await,
-        Some(delete_of(&[SEALED[0].0]))
+        Some(delete_of(&[SEALED[0].0], committed))
     );
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
     assert_eq!(queued(&partition), [0_u64; 0]);
@@ -328,6 +474,116 @@ async fn given_a_removed_segment_when_passes_run_should_delete_its_objects_only_
     assert_eq!(
         delete_objects(store(&deleter), &keys_of(SEALED[0].0)).await,
         Vec::<String>::new()
+    );
+    assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_blocked_log_after_the_view_sweep_when_retention_retries_should_retire_its_objects_once()
+ {
+    let (directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    upload_sealed(&mut partition, store(&deleter)).await;
+    truncate(&mut partition, SEALED[0].1).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, IggyTimestamp::now(), SEALED[0].1).await,
+        Some(sweep_of(&partition, SEALED[0].1))
+    );
+    assert_eq!(
+        pass(
+            &mut partition,
+            &deleter,
+            past_the_grace_period(),
+            SEALED[0].1
+        )
+        .await,
+        Some(delete_of(&[SEALED[0].0], SEALED[0].1))
+    );
+
+    let (start, end) = SEALED[1];
+    let log = directory.path().join(format!("{start:020}.log"));
+    let saved = log.with_extension("saved");
+    std::fs::rename(&log, &saved).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let before = partition.stats.messages_count_inconsistent();
+    let before_trim = IggyTimestamp::now();
+    truncate(&mut partition, end).await;
+    assert_eq!(partition.pending_retention_start(), Some(start));
+    let due = past_the_grace_period();
+    assert_eq!(
+        pass(
+            &mut partition,
+            &deleter,
+            after(before_trim, grace() - 1),
+            end
+        )
+        .await,
+        None
+    );
+    assert_eq!(store(&deleter).inner.keys(), keys_of(start));
+
+    // Advance the local retry independently of the object deletion clock.
+    let advance_to_retry = |partition: &IggyPartition<IggyMessageBus>| {
+        let clock = partition.consensus.tick_clock();
+        let deadline = partition.retention_retry_deadline().unwrap();
+        while clock.now() < deadline {
+            clock.advance();
+        }
+    };
+    advance_to_retry(&partition);
+    truncate(&mut partition, end).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, due, end).await,
+        Some(delete_of(&[start], end))
+    );
+    assert!(store(&deleter).inner.is_empty());
+    assert_eq!(partition.pending_retention_start(), Some(start));
+    assert_eq!(partition.stats.messages_count_inconsistent(), before);
+
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&saved, &log).unwrap();
+    advance_to_retry(&partition);
+    truncate(&mut partition, end).await;
+    assert!(!log.exists());
+    assert_eq!(partition.pending_retention_start(), None);
+    assert_eq!(
+        partition.stats.messages_count_inconsistent(),
+        before - (end - start + 1)
+    );
+    assert_eq!(queued(&partition), [0_u64; 0]);
+}
+
+#[compio::test]
+async fn given_a_recovered_trim_with_its_log_when_retiring_after_the_sweep_should_queue_its_objects()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut partition) = Box::pin(tiered_partition_on_disk(root.path())).await;
+    let deleter = deleter();
+    upload_sealed(&mut partition, store(&deleter)).await;
+    let (start, end) = SEALED[0];
+    // Crash after the trim reached disk but before the log was unlinked.
+    let job = partition.capture_segment_removal().unwrap();
+    job.trim
+        .unwrap()
+        .execute(&partition.storage())
+        .await
+        .unwrap();
+    drop(partition);
+
+    let mut partition = Box::pin(reboot(&config)).await;
+    assert_eq!(partition.chain_trim_point(), Some(end));
+    assert_eq!(partition.log.segments()[0].start_offset, start);
+    assert_eq!(
+        pass(&mut partition, &deleter, IggyTimestamp::now(), end).await,
+        Some(sweep_of(&partition, end))
+    );
+    assert_eq!(queued(&partition), [0_u64; 0]);
+    truncate(&mut partition, end).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, past_the_grace_period(), end).await,
+        Some(delete_of(&[start], end))
     );
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
 }
@@ -354,8 +610,368 @@ async fn given_a_primary_when_it_removes_a_segment_should_queue_its_objects_with
             SEALED[0].1
         )
         .await,
-        Some(delete_of(&[SEALED[0].0]))
+        Some(delete_of(&[SEALED[0].0], SEALED[0].1))
     );
+}
+
+#[compio::test]
+async fn given_a_wider_stored_log_when_its_local_segment_retires_should_wait_for_its_remote_end() {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    let (start, end) = SEALED[0];
+    let wide_end = Box::pin(upload_wider_segment(&records, store)).await;
+    truncate(&mut partition, end).await;
+
+    pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+    let due = past_the_grace_period();
+    assert_eq!(
+        pass(&mut partition, &deleter, due, end).await,
+        Some(delete_of(&[start], end))
+    );
+    assert_eq!(store.inner.keys(), keys_of(start));
+    assert!(store.delete_calls.borrow().is_empty());
+    assert_eq!(pass(&mut partition, &deleter, due, end).await, None);
+
+    // These passes share a tick: learning the stored end does not restart grace.
+    assert_eq!(pass(&mut partition, &deleter, due, wide_end).await, None);
+    truncate(&mut partition, wide_end).await;
+    let Some(ObjectDeleteWork::Delete {
+        start_offsets,
+        bound,
+        ..
+    }) = pass(&mut partition, &deleter, due, wide_end).await
+    else {
+        panic!("the wider segment is already due");
+    };
+    assert!(start_offsets.contains(&start));
+    assert_eq!(bound, wide_end);
+    assert!(store.inner.is_empty());
+}
+
+#[compio::test]
+async fn given_a_log_replaced_during_retirement_when_deleting_should_keep_the_new_pair() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    upload_sealed(&mut partition, store).await;
+    let (start, end) = SEALED[0];
+    truncate(&mut partition, end).await;
+    pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+    store.replace_after_log_head.set(Some((start, SEALED[1].1)));
+
+    pass(&mut partition, &deleter, past_the_grace_period(), end).await;
+    assert_eq!(store.inner.len(), 4);
+    assert_eq!(queued(&partition), [start]);
+    pass(&mut partition, &deleter, past_the_grace_period(), end).await;
+    assert_eq!(store.inner.len(), 4);
+}
+
+#[compio::test]
+async fn given_a_divergent_delayed_upload_when_retiring_should_keep_the_wider_pair() {
+    let records = segment_records(RECEIVER_OPS);
+    let (_directory, mut partition) = Box::pin(tiered_partition(&records, 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    let (start, end) = SEALED[0];
+    Box::pin(upload_wider_segment(&records, store)).await;
+    let (upload, _scope, attempt) = partition.begin_segment_upload().unwrap();
+    let outcome = upload_segment(store, &layout(), &upload).await;
+    assert!(matches!(outcome, Err(crate::UploadError::Diverged { .. })));
+    truncate(&mut partition, end).await;
+    pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+    assert_eq!(
+        pass(&mut partition, &deleter, past_the_grace_period(), end).await,
+        None
+    );
+
+    assert_eq!(
+        partition.finish_segment_upload(attempt, &upload.record, &Ok(outcome)),
+        None
+    );
+    pass(&mut partition, &deleter, past_the_grace_period(), end).await;
+    assert_eq!(store.inner.keys(), keys_of(start));
+    assert!(store.delete_calls.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_an_index_put_after_its_log_was_deleted_when_the_successor_uploads_should_replace_the_hint_and_advance()
+ {
+    let records = segment_records(RECEIVER_OPS);
+    let mut old_records = records.clone();
+    // The second batch has a different byte position under the old log's index.
+    old_records[0] = build_segment_record_with_payload(
+        IggyNamespace::new(1, 1, 0),
+        0,
+        Bytes::from_static(b"a longer first payload"),
+    );
+    let (_old_dir, mut old) = Box::pin(tiered_partition(&old_records, 0)).await;
+    let (_wide_dir, mut wide) = Box::pin(wider_partition(&records)).await;
+    let (narrow, _scope, old_attempt) = old.begin_segment_upload().unwrap();
+    let (start, end) = SEALED[0];
+    assert_eq!(
+        (narrow.record.start_offset, narrow.record.end_offset),
+        (start, end)
+    );
+    let [index, log] = keys_of(start);
+    let deleter = deleter();
+    let store = store(&deleter);
+    let layout = layout();
+    let (waiting, release) = store.index_put.arm();
+    let pending = Box::pin(upload_segment(store, &layout, &narrow));
+    let Either::Left((Ok(()), pending)) = select(waiting, pending).await else {
+        panic!("the old upload ended before its index PUT");
+    };
+    let old_log = store.inner.head(&log).await.unwrap();
+    assert!(matches!(
+        store.inner.head(&index).await,
+        Err(ObjectStoreError::NotFound { .. })
+    ));
+
+    // Another primary can retire these objects while the old uploader is suspended.
+    let scope = iggy_object_store::TierScope::new();
+    let job = crate::ObjectDeleteJob {
+        id: 1,
+        prefix: PREFIX,
+        work: delete_of(&[start], end),
+    };
+    store.head_calls.take();
+    assert!(
+        matches!(deleter.run(job, scope.token()).await, Ok(ObjectDeleteDone::Deleted { failed, wider })
+        if failed.is_empty() && wider.is_empty())
+    );
+    assert_eq!(store.head_calls.take(), [index.clone(), log.clone()]);
+    assert_eq!(
+        store.conditional_deletes.take(),
+        [(log.clone(), old_log.etag)]
+    );
+    assert!(store.inner.is_empty());
+    release.send(()).unwrap();
+    let outcome = pending.await;
+    assert!(matches!(
+        &outcome,
+        Err(crate::UploadError::Store(ObjectStoreError::Contended { key })) if key == &log
+    ));
+    assert!(
+        old.finish_segment_upload(old_attempt, &narrow.record, &Ok(outcome))
+            .is_none()
+    );
+    let stale = store.inner.head(&index).await.unwrap();
+    assert_eq!(
+        SegmentMetadata::try_from(&stale.metadata).unwrap(),
+        SegmentMetadata::from(&narrow.record)
+    );
+    assert_eq!(store.inner.keys(), std::slice::from_ref(&index));
+
+    let (replacement, _scope, attempt) = wide.begin_segment_upload().unwrap();
+    let expected_index = std::fs::read(&replacement.index_path).unwrap();
+    let stale_bytes = store
+        .inner
+        .get_range(&index, 0..stale.size)
+        .await
+        .unwrap()
+        .bytes;
+    assert_ne!(
+        &stale_bytes[IGGY_INDEX_SIZE..2 * IGGY_INDEX_SIZE],
+        &expected_index[IGGY_INDEX_SIZE..2 * IGGY_INDEX_SIZE]
+    );
+    upload_segment(store, &layout, &replacement).await.unwrap();
+    let repaired = store.inner.head(&index).await.unwrap();
+    assert_ne!(repaired.etag, stale.etag);
+    assert_eq!(
+        SegmentMetadata::try_from(&repaired.metadata).unwrap(),
+        SegmentMetadata::from(&replacement.record)
+    );
+    assert_eq!(
+        store
+            .inner
+            .get_range(&index, 0..repaired.size)
+            .await
+            .unwrap()
+            .bytes
+            .as_ref(),
+        expected_index.as_slice()
+    );
+    let advance = wide
+        .finish_segment_upload(
+            attempt,
+            &replacement.record,
+            &Ok(Ok(crate::StoredSegment::default())),
+        )
+        .unwrap();
+    Box::pin(apply(&mut wide, 100, advance)).await;
+    assert_eq!(wide.tiered_floor(), Some(SEALED[1].1));
+}
+
+#[compio::test]
+async fn given_a_reused_index_etag_when_the_old_log_delete_loses_should_cold_read_the_wider_log() {
+    for timeout in [false, true] {
+        Box::pin(cold_read_after_old_delete(timeout)).await;
+    }
+}
+
+async fn cold_read_after_old_delete(timeout: bool) {
+    let records = segment_records(RECEIVER_OPS);
+    let (_old_dir, mut old) = Box::pin(tiered_partition(&[], 0)).await;
+    let (_wide_dir, mut wide) = Box::pin(tiered_partition(&[], 0)).await;
+    // Flush each segment in one group: both real indexes contain just the common first entry.
+    old.runtime_options.messages_required_to_save = Some(2);
+    wide.runtime_options.messages_required_to_save = Some(4);
+    let size = IggyByteSize::from(2 * old.log.active_segment().max_size.as_bytes_u64());
+    wide.runtime_options.segment_size = Some(size);
+    wide.log.active_segment_mut().max_size = size;
+    Box::pin(commit_records(&mut old, 1, &records)).await;
+    Box::pin(commit_records(&mut wide, 1, &records)).await;
+    let narrow = old.next_segment_upload().unwrap();
+    let replacement = wide.next_segment_upload().unwrap();
+    let (start, end) = SEALED[0];
+    assert_eq!(
+        (narrow.record.start_offset, narrow.record.end_offset),
+        (start, end)
+    );
+    assert_eq!(
+        (
+            replacement.record.start_offset,
+            replacement.record.end_offset
+        ),
+        (start, SEALED[1].1)
+    );
+    let hint = std::fs::read(&narrow.index_path).unwrap();
+    assert_eq!(hint.len(), IGGY_INDEX_SIZE);
+    assert_eq!(std::fs::read(&replacement.index_path).unwrap(), hint);
+    let expected = std::fs::read(&replacement.log_path).unwrap();
+
+    let deleter = ExecutorDeleter::new(
+        InlineTierExecutor::new(Faulty {
+            content_index_etags: true,
+            ..Default::default()
+        }),
+        layout(),
+    );
+    let store = store(&deleter);
+    upload_segment(&*store.inner, &layout(), &narrow)
+        .await
+        .unwrap();
+    truncate(&mut old, end).await;
+    pass(&mut old, &deleter, IggyTimestamp::now(), end).await;
+    let due = past_the_grace_period();
+    let (job, scope) = old.begin_object_delete(due, Some(end)).unwrap();
+    assert_eq!(job.work, delete_of(&[start], end));
+    let id = job.id;
+    let [index, log] = keys_of(start);
+    let old_hint = store.head(&index).await.unwrap();
+    let old_log = store.inner.head(&log).await.unwrap();
+    store.head_calls.take();
+    let (waiting, release) = store.index_delete.arm();
+    let Either::Left((Ok(()), pending)) = select(waiting, deleter.run(job, scope)).await else {
+        panic!("the deleter did not reach the conditional index delete");
+    };
+    assert_eq!(store.head_calls.take(), [index.clone(), log.clone()]);
+
+    // A second retirement finishes first, freeing the keys for the wider upload.
+    let hint_etag = store.inner.head(&index).await.unwrap().etag;
+    store
+        .inner
+        .delete_if_match(&index, &hint_etag)
+        .await
+        .unwrap();
+    store
+        .inner
+        .delete_if_match(&log, &old_log.etag)
+        .await
+        .unwrap();
+    upload_segment(&*store.inner, &layout(), &replacement)
+        .await
+        .unwrap();
+    let wide_hint = store.head(&index).await.unwrap();
+    assert_eq!(wide_hint.etag, old_hint.etag);
+    assert_eq!(
+        SegmentMetadata::try_from(&wide_hint.metadata).unwrap(),
+        SegmentMetadata::from(&replacement.record)
+    );
+    let wide_log = store.inner.head(&log).await.unwrap();
+    assert_ne!(old_log.etag, wide_log.etag);
+    store.timeout_log_delete.set(timeout);
+    release.send(()).unwrap();
+    let outcome = pending.await;
+    assert!(
+        matches!(&outcome, Ok(ObjectDeleteDone::Deleted { failed, wider })
+        if failed.len() == 1 && failed.contains_key(&start) && wider.is_empty())
+    );
+    old.finish_object_delete(id, outcome, due);
+    assert_eq!(queued(&old), [start]);
+    assert_eq!(
+        store.conditional_deletes.take(),
+        [(index, old_hint.etag), (log.clone(), old_log.etag)]
+    );
+    assert_eq!(store.inner.keys(), std::slice::from_ref(&log));
+    assert_eq!(store.inner.head(&log).await.unwrap().etag, wide_log.etag);
+
+    Box::pin(assert_cold_segment(
+        &mut wide,
+        store,
+        &replacement,
+        &expected,
+    ))
+    .await;
+}
+
+async fn assert_cold_segment(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    store: &Faulty,
+    upload: &crate::SegmentUpload,
+    expected: &[u8],
+) {
+    let (start, end) = (upload.record.start_offset, upload.record.end_offset);
+    attach(partition, store.inner.clone());
+    confirm(partition, &[start]);
+    Box::pin(evict(partition, end, KEEP_NOTHING)).await;
+    assert_eq!(
+        partition.log.segments()[0].location,
+        SegmentLocation::Remote
+    );
+    assert!(!Path::new(&upload.log_path).exists());
+    std::fs::remove_file(&upload.index_path).unwrap();
+    partition.invalidate_segment_reads();
+    partition
+        .log
+        .journal()
+        .inner
+        .release_ring_bodies(usize::MAX, None);
+    let count = u32::try_from(end - start + 1).unwrap();
+    let args = PollingArgs::new(PollingStrategy::offset(start), count, false);
+    let plan = partition.build_poll_plan(PollingConsumer::Consumer(1, 0), &args, true);
+    assert!(matches!(&plan.tier, PollTier::Disk { disk, .. }
+        if matches!(disk.segments[0].source, SegmentSource::Remote(_))));
+    let result = plan.execute().await.checked().unwrap();
+    assert_eq!(result.message_count, count);
+    assert_eq!(result.last_matching_offset, Some(end));
+    let completion = partition.complete_poll(result).unwrap();
+    let bytes: Vec<u8> = completion
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.as_slice().iter().copied())
+        .collect();
+    assert_eq!(bytes, expected);
+}
+
+#[compio::test]
+async fn given_a_retired_segment_without_range_metadata_when_deleting_should_keep_both_keys() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    let (start, end) = SEALED[0];
+    for key in keys_of(start) {
+        put(store, &key).await;
+    }
+    truncate(&mut partition, end).await;
+    pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+    pass(&mut partition, &deleter, past_the_grace_period(), end).await;
+    assert_eq!(store.inner.keys(), keys_of(start));
+    assert!(store.delete_calls.borrow().is_empty());
 }
 
 #[compio::test]
@@ -401,7 +1017,7 @@ async fn given_a_delete_that_fails_when_it_finishes_should_keep_its_segments_que
     store(&deleter).deletes.replace(Deletes::FailFromCall(0));
     assert_eq!(
         pass(&mut partition, &deleter, later, committed).await,
-        Some(delete_of(&both))
+        Some(delete_of(&both, committed))
     );
     assert_eq!(queued(&partition), both);
     assert_eq!(store(&deleter).inner.len(), 4);
@@ -411,20 +1027,107 @@ async fn given_a_delete_that_fails_when_it_finishes_should_keep_its_segments_que
     store(&deleter)
         .deletes
         .replace(Deletes::RefuseKey(refused.clone()));
-    assert_eq!(
+    assert!(matches!(
         pass(&mut partition, &deleter, later, committed).await,
-        Some(delete_of(&both))
-    );
+        Some(ObjectDeleteWork::Delete { start_offsets, .. }) if start_offsets == both
+    ));
     assert_eq!(queued(&partition), [SEALED[1].0]);
     assert_eq!(store(&deleter).inner.keys(), [refused]);
 
     store(&deleter).deletes.replace(Deletes::Work);
-    assert_eq!(
+    assert!(matches!(
         pass(&mut partition, &deleter, later, committed).await,
-        Some(delete_of(&[SEALED[1].0]))
-    );
+        Some(ObjectDeleteWork::Delete { start_offsets, .. }) if start_offsets == [SEALED[1].0]
+    ));
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert!(store(&deleter).inner.is_empty());
+}
+
+#[compio::test]
+async fn given_an_unlink_with_failed_directory_sync_when_retrying_should_confirm_the_same_etag() {
+    for object in SegmentObject::ALL {
+        let (_directory, mut partition) =
+            Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+        let deleter = deleter();
+        let store = store(&deleter);
+        upload_sealed(&mut partition, store).await;
+        let (start, end) = SEALED[0];
+        let key = key_of(PREFIX, start, object);
+        let etag = store.inner.head(&key).await.unwrap().etag;
+        truncate(&mut partition, end).await;
+        pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+        let due = past_the_grace_period();
+
+        store.fail_sync_for.set(Some(object));
+        pass(&mut partition, &deleter, due, end).await;
+        assert!(matches!(
+            store.inner.head(&key).await,
+            Err(ObjectStoreError::NotFound { .. })
+        ));
+        assert_eq!(queued(&partition), [start]);
+        if object == SegmentObject::Index {
+            assert!(
+                store
+                    .inner
+                    .head(&key_of(PREFIX, start, SegmentObject::Log))
+                    .await
+                    .is_ok()
+            );
+        }
+        store.conditional_deletes.take();
+        pass(&mut partition, &deleter, due, end).await;
+        assert_eq!(
+            store.conditional_deletes.take(),
+            [(key.clone(), etag.clone())]
+        );
+        assert_eq!(queued(&partition), [start]);
+
+        store.fail_sync_for.set(None);
+        pass(&mut partition, &deleter, due, end).await;
+        assert_eq!(
+            store.conditional_deletes.borrow().first(),
+            Some(&(key, etag))
+        );
+        assert_eq!(queued(&partition), Vec::<u64>::new());
+        assert_eq!(store.inner.keys(), keys_of(SEALED[1].0));
+    }
+}
+
+#[compio::test]
+async fn given_a_replacement_after_missing_head_when_retrying_an_unlink_should_keep_the_new_log() {
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    upload_sealed(&mut partition, store).await;
+    let (start, end) = SEALED[0];
+    let log = key_of(PREFIX, start, SegmentObject::Log);
+    let old = store.inner.head(&log).await.unwrap().etag;
+    truncate(&mut partition, end).await;
+    pass(&mut partition, &deleter, IggyTimestamp::now(), end).await;
+    let due = past_the_grace_period();
+    store.fail_sync_for.set(Some(SegmentObject::Log));
+    pass(&mut partition, &deleter, due, end).await;
+    store.conditional_deletes.take();
+
+    store.fail_sync_for.set(None);
+    store.replace_missing_log.set(Some((start, SEALED[1].1)));
+    pass(&mut partition, &deleter, due, end).await;
+    assert_eq!(
+        store.conditional_deletes.take(),
+        [(log.clone(), old.clone())]
+    );
+    assert_eq!(queued(&partition), [start]);
+    let replacement = store.inner.head(&log).await.unwrap().etag;
+    assert_ne!(old, replacement);
+
+    pass(&mut partition, &deleter, due, end).await;
+    assert_eq!(pass(&mut partition, &deleter, due, end).await, None);
+    assert_eq!(
+        store.conditional_deletes.take(),
+        Vec::<(String, String)>::new()
+    );
+    assert_eq!(store.inner.head(&log).await.unwrap().etag, replacement);
 }
 
 /// The next primary starts without the queue and finds a segment only by its
@@ -445,7 +1148,7 @@ async fn given_a_refused_index_delete_when_primacy_moves_should_leave_the_log_fo
     store(&deleter).deletes.replace(Deletes::RefuseKey(refused));
     assert_eq!(
         pass(&mut partition, &deleter, past_the_grace_period(), committed).await,
-        Some(delete_of(&[SEALED[0].0, SEALED[1].0]))
+        Some(delete_of(&[SEALED[0].0, SEALED[1].0], committed))
     );
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[1].0));
 
@@ -457,7 +1160,7 @@ async fn given_a_refused_index_delete_when_primacy_moves_should_leave_the_log_fo
     );
     assert_eq!(
         pass(&mut partition, &deleter, past_the_grace_period(), committed).await,
-        Some(delete_of(&[SEALED[1].0]))
+        Some(delete_of(&[SEALED[1].0], committed))
     );
     assert!(store(&deleter).inner.is_empty());
 }
@@ -632,7 +1335,7 @@ async fn given_a_new_primary_when_it_sweeps_should_delete_the_objects_below_both
             SEALED[1].1
         )
         .await,
-        Some(delete_of(&[SEALED[0].0, SEALED[1].0]))
+        Some(delete_of(&[SEALED[0].0, SEALED[1].0], SEALED[1].1))
     );
     assert!(store(&deleter).inner.is_empty());
 }
@@ -650,7 +1353,7 @@ async fn given_a_committed_watermark_below_the_trim_point_when_sweeping_should_k
     let later = past_the_grace_period();
     assert_eq!(
         pass(&mut partition, &deleter, later, SEALED[1].1).await,
-        Some(delete_of(&[SEALED[0].0]))
+        Some(delete_of(&[SEALED[0].0], SEALED[1].1))
     );
     assert_eq!(
         pass(&mut partition, &deleter, later, SEALED[1].1).await,
@@ -780,12 +1483,15 @@ async fn given_an_object_that_records_an_end_at_the_bound_when_a_primary_sweeps_
 
     assert_eq!(
         sweep_then_delete(&mut partition, &deleter).await,
-        Some(delete_of(&[SEALED[0].0]))
+        Some(delete_of(&[SEALED[0].0], SEALED[0].1))
     );
 
     assert_eq!(store(&deleter).inner.keys(), [second]);
     // The second segment can end above the watermark, so nothing asked it.
-    assert_eq!(store(&deleter).head_calls.take(), [first]);
+    assert_eq!(
+        store(&deleter).head_calls.take(),
+        [first.clone(), keys_of(SEALED[0].0)[0].clone(), first]
+    );
 }
 
 /// Two primaries that sealed at different offsets: the object at the first
@@ -875,11 +1581,53 @@ async fn given_an_index_without_its_log_when_a_primary_sweeps_should_keep_it_and
         "a missing object is an answer"
     );
     assert_eq!(queued(&partition), [0_u64; 0]);
-    assert_eq!(store(&deleter).inner.keys(), [index, next]);
     assert_eq!(
         store(&deleter).head_calls.take(),
-        [key_of(PREFIX, SEALED[0].0, SegmentObject::Log)]
+        [
+            key_of(PREFIX, SEALED[0].0, SegmentObject::Log),
+            index.clone()
+        ]
     );
+    assert_eq!(store(&deleter).inner.keys(), [index, next]);
+    assert!(store(&deleter).delete_calls.borrow().is_empty());
+}
+
+#[compio::test]
+async fn given_a_bound_index_without_its_log_when_the_next_primary_sweeps_should_collect_its_hint()
+{
+    let (_directory, mut partition) =
+        Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
+    let deleter = deleter();
+    let store = store(&deleter);
+    upload_sealed(&mut partition, store).await;
+    let (start, end) = SEALED[0];
+    let [index, log] = keys_of(start);
+    let hint = store.inner.head(&index).await.unwrap();
+    assert_eq!(
+        SegmentMetadata::try_from(&hint.metadata).unwrap(),
+        SegmentMetadata::from(&partition.sealed_segment_record(start).unwrap())
+    );
+    let log_etag = store.inner.head(&log).await.unwrap().etag;
+    store.inner.delete_if_match(&log, &log_etag).await.unwrap();
+    truncate(&mut partition, end).await;
+    regain_primacy(&mut partition);
+    store.head_calls.take();
+
+    let now = IggyTimestamp::now();
+    assert_eq!(
+        pass(&mut partition, &deleter, now, end).await,
+        Some(sweep_of(&partition, end))
+    );
+    assert_eq!(store.head_calls.take(), [log, index.clone()]);
+    assert_eq!(queued(&partition), [start]);
+    assert!(store.conditional_deletes.borrow().is_empty());
+    assert_eq!(
+        pass(&mut partition, &deleter, after(now, grace()), end).await,
+        Some(delete_of(&[start], end))
+    );
+    assert_eq!(store.conditional_deletes.take(), [(index, hint.etag)]);
+    assert_eq!(store.inner.keys(), keys_of(SEALED[1].0));
+    assert_eq!(queued(&partition), [0_u64; 0]);
 }
 
 #[compio::test]
@@ -922,7 +1670,7 @@ async fn given_a_head_that_fails_when_a_primary_sweeps_should_delete_nothing_and
     assert_eq!(queued(&partition), [SEALED[0].0]);
     assert_eq!(
         pass(&mut partition, &deleter, past_the_grace_period(), committed).await,
-        Some(delete_of(&[SEALED[0].0]))
+        Some(delete_of(&[SEALED[0].0], committed))
     );
     assert_eq!(store(&deleter).inner.keys(), [second]);
 }
@@ -958,7 +1706,7 @@ async fn given_a_listing_that_fails_when_it_finishes_should_list_again_on_the_ne
     let committed = SEALED[0].1;
     let now = IggyTimestamp::now();
 
-    let (job, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (job, _scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert_eq!(job.work, sweep_of(&partition, committed));
     partition.finish_object_delete(
         job.id,
@@ -968,7 +1716,7 @@ async fn given_a_listing_that_fails_when_it_finishes_should_list_again_on_the_ne
         now,
     );
 
-    let (job, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (job, _scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert_eq!(job.work, sweep_of(&partition, committed));
 }
 
@@ -993,7 +1741,11 @@ async fn given_an_upload_that_lands_after_its_segment_was_removed_when_it_finish
     let landed = IggyTimestamp::now();
 
     assert_eq!(
-        partition.finish_segment_upload(attempt, &upload.record, &Ok(Ok(()))),
+        partition.finish_segment_upload(
+            attempt,
+            &upload.record,
+            &Ok(Ok(crate::StoredSegment::default()))
+        ),
         None,
         "no advance over a segment that is gone"
     );
@@ -1014,14 +1766,14 @@ async fn given_an_upload_that_lands_after_its_segment_was_removed_when_it_finish
     assert_eq!(store(&deleter).inner.keys(), keys_of(SEALED[0].0));
     assert_eq!(
         pass(&mut partition, &deleter, past_the_grace_period(), committed).await,
-        Some(delete_of(&[SEALED[0].0]))
+        Some(delete_of(&[SEALED[0].0], committed))
     );
     assert!(store(&deleter).inner.is_empty());
     // The next upload is the next segment, as if the first never ran. Its
     // advance reaches over the removed one, so it waits for a pass that
     // brings the watermark of that truncation.
     assert!(partition.begin_segment_upload().is_none());
-    partition.note_committed_truncation(committed);
+    partition.note_committed_truncation(Some(committed));
     let (next, _scope, _attempt) = partition.begin_segment_upload().unwrap();
     assert_eq!(next.record.start_offset, SEALED[1].0);
 }
@@ -1039,6 +1791,7 @@ async fn given_segments_still_in_the_list_when_passes_run_should_never_delete_th
     }
     // The `.log` of the first two leaves the disk, and the third stays.
     confirm(&mut partition, &[0, 2]);
+    attach(&mut partition, Rc::clone(&store(&deleter).inner) as _);
     Box::pin(evict(&mut partition, 3, KEEP_NOTHING)).await;
     truncate(&mut partition, 1).await;
     assert_eq!(
@@ -1072,7 +1825,7 @@ async fn given_segments_still_in_the_list_when_passes_run_should_never_delete_th
     }
     assert_eq!(
         pass(&mut partition, &deleter, past_the_grace_period(), committed).await,
-        Some(delete_of(&[0]))
+        Some(delete_of(&[0], SEALED[0].1))
     );
 
     let mut left = [keys_of(2), keys_of(4)].concat();
@@ -1088,9 +1841,11 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
     let committed = SEALED[0].1;
     let now = IggyTimestamp::now();
 
-    let (job, scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (job, scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert!(
-        partition.begin_object_delete(now, committed).is_none(),
+        partition
+            .begin_object_delete(now, Some(committed))
+            .is_none(),
         "one job at a time"
     );
     // A result of another job is not the one this partition waits for.
@@ -1099,13 +1854,21 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
         Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
         now,
     );
-    assert!(partition.begin_object_delete(now, committed).is_none());
+    assert!(
+        partition
+            .begin_object_delete(now, Some(committed))
+            .is_none()
+    );
     assert!(!partition.object_deletes.swept);
 
     // The next view's primary is another replica.
     let view = partition.consensus.view() + 1;
     partition.consensus.set_view(view);
-    assert!(partition.begin_object_delete(now, committed).is_none());
+    assert!(
+        partition
+            .begin_object_delete(now, Some(committed))
+            .is_none()
+    );
     assert!(
         scope.is_cancelled(),
         "the pass stops the demoted replica's job"
@@ -1119,7 +1882,7 @@ async fn given_a_job_in_flight_when_passes_run_should_start_no_other_and_cancel_
         Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
         now,
     );
-    let (again, _scope) = partition.begin_object_delete(now, committed).unwrap();
+    let (again, _scope) = partition.begin_object_delete(now, Some(committed)).unwrap();
     assert_eq!(
         again.work,
         sweep_of(&partition, committed),
@@ -1135,7 +1898,9 @@ async fn given_a_listing_that_ends_after_primacy_moved_when_it_finishes_should_q
     truncate(&mut partition, SEALED[1].1).await;
     regain_primacy(&mut partition);
     let now = IggyTimestamp::now();
-    let (job, _scope) = partition.begin_object_delete(now, SEALED[1].1).unwrap();
+    let (job, _scope) = partition
+        .begin_object_delete(now, Some(SEALED[1].1))
+        .unwrap();
     let listed = Ok(ObjectDeleteDone::Swept(Ok(swept_of(&SEALED))));
 
     let view = partition.consensus.view() + 1;
@@ -1155,7 +1920,9 @@ async fn given_a_listing_of_an_earlier_view_when_it_finishes_should_queue_nothin
     truncate(&mut partition, SEALED[1].1).await;
     regain_primacy(&mut partition);
     let now = IggyTimestamp::now();
-    let (job, _scope) = partition.begin_object_delete(now, SEALED[1].1).unwrap();
+    let (job, _scope) = partition
+        .begin_object_delete(now, Some(SEALED[1].1))
+        .unwrap();
 
     regain_primacy(&mut partition);
     partition.finish_object_delete(
@@ -1174,7 +1941,9 @@ async fn given_a_primary_in_a_state_transfer_when_passes_run_should_queue_and_st
         Box::pin(tiered_partition(&segment_records(RECEIVER_OPS), 0)).await;
     truncate(&mut partition, SEALED[0].1).await;
     let now = IggyTimestamp::now();
-    let (job, scope) = partition.begin_object_delete(now, SEALED[1].1).unwrap();
+    let (job, scope) = partition
+        .begin_object_delete(now, Some(SEALED[1].1))
+        .unwrap();
 
     partition.consensus.begin_state_transfer_await();
     assert!(partition.consensus.is_primary());
@@ -1192,7 +1961,7 @@ async fn given_a_primary_in_a_state_transfer_when_passes_run_should_queue_and_st
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert!(
         partition
-            .begin_object_delete(past_the_grace_period(), SEALED[1].1)
+            .begin_object_delete(past_the_grace_period(), Some(SEALED[1].1))
             .is_none()
     );
 }
@@ -1212,7 +1981,7 @@ async fn given_a_partition_without_a_chain_when_it_removes_a_segment_should_queu
     assert_eq!(queued(&partition), [0_u64; 0]);
     assert!(
         partition
-            .begin_object_delete(past_the_grace_period(), u64::MAX)
+            .begin_object_delete(past_the_grace_period(), Some(u64::MAX))
             .is_none()
     );
 }
@@ -1665,7 +2434,10 @@ async fn given_a_cancelled_or_foreign_result_when_an_incarnation_job_finishes_sh
 
     for outcome in [
         Err(iggy_object_store::TierJobCancelled),
-        Ok(ObjectDeleteDone::Deleted { failed: Vec::new() }),
+        Ok(ObjectDeleteDone::Deleted {
+            failed: BTreeMap::new(),
+            wider: Vec::new(),
+        }),
         Ok(ObjectDeleteDone::Swept(Ok(SweptObjects::default()))),
     ] {
         let (job, _scope) = queue.begin(now, VIEW, |_| false).unwrap();

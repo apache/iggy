@@ -455,7 +455,7 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
     // without a WAL the partition converges instead of fencing.
     let missing_staged_segment = crate::state_transfer::StagedSegmentMeta {
         start_offset: 0,
-        end_offset: 0,
+        end_offset: OFFERED_NEXT_OFFSET - 1,
         index_size: 0,
         size: 8,
         start_timestamp: 0,
@@ -464,6 +464,7 @@ async fn given_queued_offset_mutations_when_failed_install_converges_should_clea
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -512,6 +513,7 @@ async fn queue_offset_mutations_then_arm_transfer(
     // One message makes offset 0 storable, and a delete on a replicated
     // partition needs a durable entry to remove.
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.seed_recovered_consumer_offset(ConsumerKind::Consumer, deleted, 0, 0);
     partition
         .on_request(
@@ -563,11 +565,14 @@ async fn given_in_flight_sealed_poll_when_state_is_installed_should_wipe_its_rea
         remote: None,
         object_prefix: None,
         index_fetches: IndexFetchFence::detached(),
-        next_remote: None,
+        local: crate::poll_plan::LocalReads::default(),
+        cache: None,
+        next_segment: None,
         cut: false,
         deadline: None,
+        request_deadline: None,
         bytes_per_message: None,
-        widest_batch_bytes: 0,
+        first_batch_limit: None,
         read_settings: crate::remote_segments::ReadPolicy::default(),
         validate_checksum: true,
         segments: vec![DiskSegment {
@@ -682,7 +687,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
     // preflight, forcing recovery to replace the served log with an empty one.
     let missing_staged_segment = crate::state_transfer::StagedSegmentMeta {
         start_offset: 0,
-        end_offset: 0,
+        end_offset: 1,
         index_size: 0,
         size: 8,
         start_timestamp: 0,
@@ -691,6 +696,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         log_staging: directory.path().join("00000000000000000000.log.staging"),
         index_staging: directory.path().join("00000000000000000000.index.staging"),
         checksum: 0,
+        hashes: None,
         linked: false,
         gap_start: None,
         holds_placed: false,
@@ -705,6 +711,7 @@ async fn given_read_when_failed_install_converges_should_reject_the_previous_his
         prepare_checksum: None,
         checkpoint_prepare: Vec::new(),
         next_offset: 2,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -819,6 +826,7 @@ async fn given_full_prepare_queue_when_poll_completes_should_queue_its_context_a
     // One visible message makes offset 0 valid. Its explicit store occupies
     // the only prepare slot while the request queue remains available.
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let mut explicit = store_offset_request(
         client_id,
         1,
@@ -892,6 +900,7 @@ async fn given_full_prepare_and_request_queues_when_poll_completes_should_preser
     // Fill both admission paths: the first explicit store owns the prepare
     // slot, and the second waits in the only request slot.
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(
@@ -1089,6 +1098,7 @@ async fn given_full_offset_table_when_storing_new_id_should_reject_before_replic
         Some(directory.path().to_string_lossy().into_owned());
     partition.set_consumer_offsets_max(1);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
 
     partition
         .on_request(
@@ -1133,6 +1143,7 @@ async fn given_full_offset_table_when_updating_existing_id_should_succeed() {
         Some(directory.path().to_string_lossy().into_owned());
     partition.set_consumer_offsets_max(1);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for request_id in 1..=2 {
         partition
             .on_request(
@@ -1169,6 +1180,7 @@ async fn given_solo_persisted_offset_when_wal_is_pending_should_withhold_reply()
             .into_owned(),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.open_persistence().await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     persistence.set_group_commit_delay(std::time::Duration::from_millis(1));

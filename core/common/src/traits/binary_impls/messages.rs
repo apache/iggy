@@ -21,10 +21,10 @@ use crate::wire_conversions::{
 };
 use crate::{
     BatchProducer, CommitPolicy, Consumer, DecodeError, DeferredPollOptions, FetchedSection,
-    Identifier, IggyError, IggyMessage, MessageClient, Partitioning, PollOptions, PolledMessages,
-    PollingStrategy, SendMessagesResponse,
+    Identifier, IdleRoute, IggyError, IggyMessage, MessageClient, Partitioning, PollOptions,
+    PolledMessages, PollingStrategy, SendMessagesResponse,
 };
-use crate::{BinaryClient, VsrSessionControl};
+use crate::{BinaryClient, RoutedCount, VsrSessionControl};
 use crate::{
     PartitioningKind, TopicClient, binary_operation_deadline, calculate_32, with_binary_deadline,
     with_binary_lineage,
@@ -33,13 +33,13 @@ use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::WireError;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::codec::WireEncode;
-use iggy_binary_protocol::codes::SEND_MESSAGES_CODE;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     FetchMessagesRequest, FetchMessagesTarget, PollMessagesRequest, RawMessage, SendMessagesEncoder,
 };
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The key of a group in [`crate::ConsumerGroupClientState`].
 #[doc(hidden)]
@@ -138,16 +138,39 @@ pub async fn refresh_group_assignments<B: BinaryClient>(client: &B) {
 }
 
 /// The topic's partition count for client-side produce partitioning: the
-/// count of a usable cached route, else a fresh one.
-async fn topic_partition_count<B: BinaryClient>(
+/// count that the cached routes tell, else the one that a lookup tells.
+async fn send_partition_count<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
+    partitioning: &Partitioning,
 ) -> Result<u32, IggyError> {
-    match client.routed_partition_count(stream_id, topic_id) {
-        Some(count) => Ok(count),
-        None => fresh_topic_partition_count(client, stream_id, topic_id).await,
+    let idle = match client.routed_partition_count(stream_id, topic_id, partitioning) {
+        RoutedCount::Known(count) => return Ok(count),
+        RoutedCount::Idle(route) => Some(route),
+        RoutedCount::Unknown => None,
+    };
+    look_up_partition_count(client, stream_id, topic_id, idle).await
+}
+
+/// The partition count from a lookup of the `idle` route, else from the
+/// topic details.
+#[doc(hidden)]
+pub async fn look_up_partition_count<B: BinaryClient>(
+    client: &B,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    idle: Option<IdleRoute>,
+) -> Result<u32, IggyError> {
+    // The partition can have no primary or be gone, and the topic details do not depend on it.
+    if let Some(idle) = idle
+        && let Ok(count) = client
+            .partition_count_by_route(stream_id, topic_id, idle.partition_id)
+            .await
+    {
+        return Ok(count);
     }
+    fresh_topic_partition_count(client, stream_id, topic_id).await
 }
 
 /// The partition count from a fresh read of the topic details. A send that
@@ -161,11 +184,12 @@ async fn fresh_topic_partition_count<B: BinaryClient>(
     let details = TopicClient::get_topic(client, stream_id, topic_id)
         .await?
         .ok_or_else(|| IggyError::TopicIdNotFound(topic_id.clone(), stream_id.clone()))?;
+    client.observe_topic_partition_count(stream_id, topic_id, &details);
     Ok(details.partitions_count)
 }
 
 /// A chunk keeps its selected partition while an earlier lane blocker resolves.
-/// Only a definitive missing-partition result permits one fresh selection.
+/// A definitive refusal for a missing partition or replaced history permits one fresh selection.
 /// An idempotent producer rides along, so every send of the chunk carries it.
 #[doc(hidden)]
 pub struct BinarySendPartitioning<'a> {
@@ -173,7 +197,17 @@ pub struct BinarySendPartitioning<'a> {
     selected: Option<Cow<'a, Partitioning>>,
     refreshed: bool,
     producer: Option<BatchProducer>,
+    transforms: SendTransforms,
+    /// The client layers that the send is inside of now.
+    layer: u8,
 }
+
+/// How many client layers, from the outermost, transformed the messages of a
+/// chunk. A resend of the chunk carries it, so that each layer transforms the
+/// messages once.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SendTransforms(u8);
 
 impl<'a> BinarySendPartitioning<'a> {
     #[must_use]
@@ -183,15 +217,57 @@ impl<'a> BinarySendPartitioning<'a> {
             selected: None,
             refreshed: false,
             producer: None,
+            transforms: SendTransforms(0),
+            layer: 0,
         }
     }
 
-    /// The producer counts its sequence per partition, so `original` must
-    /// name the partition.
+    /// A send of messages that an earlier send of the chunk left with `transforms`.
+    #[must_use]
+    pub const fn with_transforms(mut self, transforms: SendTransforms) -> Self {
+        self.transforms = transforms;
+        self
+    }
+
+    #[must_use]
+    pub const fn transforms(&self) -> SendTransforms {
+        self.transforms
+    }
+
+    /// Enters the next client layer of the send. Returns whether the messages
+    /// still owe that layer its transform.
+    pub const fn enter_layer(&mut self) -> bool {
+        let owed = self.layer >= self.transforms.0;
+        self.layer = self.layer.saturating_add(1);
+        owed
+    }
+
+    /// Records that the layer entered last transformed the messages.
+    pub fn transformed_layer(&mut self) {
+        self.transforms.0 = self.transforms.0.max(self.layer);
+    }
+
+    pub const fn leave_layer(&mut self) {
+        self.layer = self.layer.saturating_sub(1);
+    }
+
+    /// The producer counts its sequence per partition, so it must have selected or named the partition.
     #[must_use]
     pub const fn with_producer(mut self, producer: BatchProducer) -> Self {
-        debug_assert!(matches!(self.original.kind, PartitioningKind::PartitionId));
+        debug_assert!(
+            self.selected.is_some() || matches!(self.original.kind, PartitioningKind::PartitionId)
+        );
         self.producer = Some(producer);
+        self
+    }
+
+    /// Only the caller that picked this partition can order the messages in its replacement.
+    #[must_use]
+    pub fn with_selected(mut self, partition_id: u32) -> Self {
+        if self.original.kind != PartitioningKind::PartitionId {
+            self.selected = Some(Cow::Owned(Partitioning::partition_id(partition_id)));
+            self.refreshed = true;
+        }
         self
     }
 
@@ -228,14 +304,23 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     if partitioning.original.kind == PartitioningKind::PartitionId {
                         Cow::Borrowed(partitioning.original)
                     } else {
-                        let count = topic_partition_count(client, stream_id, topic_id).await?;
-                        Cow::Owned(Partitioning::partition_id(select_partition(
+                        let count = send_partition_count(
                             client,
                             stream_id,
                             topic_id,
                             partitioning.original,
-                            count,
-                        )?))
+                        )
+                        .await?;
+                        Cow::Owned(Partitioning::partition_id(
+                            select_counted_partition(
+                                client,
+                                stream_id,
+                                topic_id,
+                                partitioning.original,
+                                count,
+                            )
+                            .await?,
+                        ))
                     },
                 );
             }
@@ -252,28 +337,26 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     messages,
                 )?;
                 match client
-                    .send_raw_with_context(
-                        SEND_MESSAGES_CODE,
-                        payload,
-                        crate::PartitionContext::default(),
-                    )
+                    .send_messages_with_response(payload, partitioning.original.kind)
                     .await
                 {
-                    Err(IggyError::PartitionNotFound(..))
+                    Err(IggyError::PartitionNotFound(..) | IggyError::HistoryUnavailable)
                         if !partitioning.refreshed
                             && partitioning.original.kind != PartitioningKind::PartitionId =>
                     {
                         partitioning.refreshed = true;
                         let count =
                             fresh_topic_partition_count(client, stream_id, topic_id).await?;
-                        partitioning.selected =
-                            Some(Cow::Owned(Partitioning::partition_id(select_partition(
+                        partitioning.selected = Some(Cow::Owned(Partitioning::partition_id(
+                            select_counted_partition(
                                 client,
                                 stream_id,
                                 topic_id,
                                 partitioning.original,
                                 count,
-                            )?)));
+                            )
+                            .await?,
+                        )));
                     }
                     result => {
                         return result.map(|response| committed_send_confirmations(&response));
@@ -307,12 +390,15 @@ pub async fn select_send_partition<B: BinaryClient>(
     let count = if fresh {
         fresh_topic_partition_count(client, stream_id, topic_id).await?
     } else {
-        topic_partition_count(client, stream_id, topic_id).await?
+        send_partition_count(client, stream_id, topic_id, partitioning).await?
     };
-    select_partition(client, stream_id, topic_id, partitioning, count)
+    select_counted_partition(client, stream_id, topic_id, partitioning, count).await
 }
 
-fn select_partition<B: BinaryClient>(
+/// The partition of `count` that a send with a balanced or keyed `partitioning` goes to. A
+/// balanced pick moves the topic's cursor on, over the partitions that the client prefers.
+#[doc(hidden)]
+pub async fn select_counted_partition<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -326,13 +412,35 @@ fn select_partition<B: BinaryClient>(
         ));
     }
     let partition = match partitioning.kind {
-        PartitioningKind::Balanced => client
-            .consumer_group_state()
-            .next_balanced_partition(stream_id, topic_id, count),
+        PartitioningKind::Balanced => {
+            let preferred = preferred_send_partitions(client, stream_id, topic_id, count).await;
+            client.consumer_group_state().next_balanced_partition_among(
+                stream_id,
+                topic_id,
+                count,
+                preferred.as_deref().unwrap_or(&[]),
+            )
+        }
         PartitioningKind::MessagesKey => calculate_32(&partitioning.value) % count,
         PartitioningKind::PartitionId => return Err(IggyError::InvalidCommand),
     };
     Ok(partition)
+}
+
+/// The partitions of a topic of `count` that a balanced send prefers, in id order, as
+/// [`BinaryClient::balanced_partitions`] names them, or `None` to spread over every partition.
+#[doc(hidden)]
+pub async fn preferred_send_partitions<B: BinaryClient>(
+    client: &B,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    count: u32,
+) -> Option<Arc<[u32]>> {
+    if client.prefers_rack() {
+        Some(client.balanced_partitions(stream_id, topic_id, count).await)
+    } else {
+        None
+    }
 }
 
 /// Read up to `count` messages from several partitions in one request to their primary, and
@@ -355,11 +463,14 @@ fn select_partition<B: BinaryClient>(
 ///
 /// A fetch with `auto_commit` or a `next` target waits for the offset reads, stores and
 /// deletes of the client on its partitions. A store or delete with an unknown outcome blocks
-/// it with [`IggyError::PartitionLaneBlocked`], which names the partition. A committing fetch
-/// with an unknown outcome returns [`IggyError::FetchProgressUncertain`] and keeps all
-/// affected progress lanes blocked until explicit `Client::abandon_operation`. The local
-/// recovery identity survives reconnect and session replacement. Resolution never replays
-/// the fetch, and abandonment accepts uncertainty without stopping the server request.
+/// it with [`IggyError::PartitionLaneBlocked`], which names the partition.
+///
+/// A committing fetch with an unknown outcome returns [`IggyError::FetchProgressUncertain`].
+/// Progress on its partitions stays blocked across reconnects and session changes. A definitive
+/// late binary reply releases the block. A subsequent `abandon_operation` then returns
+/// [`IggyError::OperationNotRetained`]. Otherwise abandonment releases the block without stopping
+/// the server request. Resolution never replays the fetch.
+///
 /// GetOffset and stateless reads remain usable. A partial reply keeps healthy sections and
 /// attaches the recovery error to uncertain sections. Record decoding and decryption failures
 /// of known healthy sections retain their ordinary rewind behavior. A noncommitting `next`

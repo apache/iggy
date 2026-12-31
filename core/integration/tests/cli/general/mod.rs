@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod test_connector_quiet_output;
 mod test_help_command;
 mod test_missing_credentials;
 mod test_overview_command;
