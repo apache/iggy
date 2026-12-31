@@ -1060,6 +1060,80 @@ async fn given_a_first_read_beside_the_stored_offsets_that_finds_nothing_when_fe
     assert_eq!(counts, [(0, 0), (1, STORED_BATCH_MESSAGES)]);
 }
 
+/// A fetch of one target named by offset, without a wait: the read a peer
+/// gets from a recovery that asks where its shadow of a partition ends.
+fn lone_offset_read(fixture: &Fixture) -> FetchMessagesRequest {
+    FetchMessagesRequest {
+        wait_us: 0,
+        min_count: 1,
+        ..fetch_of(vec![fixture.target(0, WirePollingStrategy::offset(5))])
+    }
+}
+
+/// A recovery takes a lost section of its read as the shadow ending at the
+/// read's start, so the section may go only when nothing is committed there.
+#[compio::test]
+async fn given_a_lone_offset_read_without_a_wait_when_nothing_is_committed_at_its_start_should_leave_out_its_section()
+ {
+    let fixture = Fixture::new(1);
+    let wire = lone_offset_read(&fixture);
+    let fetch = fixture.fetch(&wire);
+    let mut fetch = pin!(fetch);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+
+    let wait = fixture.answer_wait(Vec::new());
+
+    assert_eq!(
+        wait.targets
+            .iter()
+            .map(|target| (target.partition_id, target.strategy.value))
+            .collect::<Vec<_>>(),
+        [(0, 5)],
+        "the owner looks for a committed message at the start"
+    );
+    let Poll::Ready(reply) = futures::poll!(fetch.as_mut()) else {
+        panic!("a wait that found nothing ends the fetch");
+    };
+    let reply = reply.expect("the fetch succeeds").into_contiguous();
+    assert!(
+        sections(reply.as_slice()).is_empty(),
+        "the target has no section"
+    );
+    assert!(fixture.owner_frames().is_empty(), "nothing is read");
+}
+
+#[compio::test]
+async fn given_a_lone_offset_read_without_a_wait_when_its_partition_cannot_serve_should_answer_an_error_section()
+ {
+    let fixture = Fixture::new(1);
+    let wire = lone_offset_read(&fixture);
+    let fetch = fixture.fetch(&wire);
+    let mut fetch = pin!(fetch);
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+
+    fixture.answer_wait_with(cannot_serve());
+    assert!(futures::poll!(fetch.as_mut()).is_pending());
+    fixture
+        .reads()
+        .remove(&0)
+        .expect("a refused wait reads the target, so the read reports its own refusal")
+        .answer(cannot_serve());
+
+    let Poll::Ready(reply) = futures::poll!(fetch.as_mut()) else {
+        panic!("the fetch answers once its read answered");
+    };
+    let reply = reply.expect("the fetch succeeds").into_contiguous();
+    let statuses: Vec<_> = sections(reply.as_slice())
+        .iter()
+        .map(|section| (section.header.partition_id, section.header.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [(0, IggyError::TransientNotAccepted.as_code())],
+        "a partition that cannot serve says so, rather than leaving its section out"
+    );
+}
+
 /// The answer of an owner whose partition cannot serve a read yet.
 const fn cannot_serve() -> PartitionReadReply {
     PartitionReadReply::Rejected(IggyError::TransientNotAccepted)

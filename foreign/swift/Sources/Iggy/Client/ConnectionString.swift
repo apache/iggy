@@ -30,7 +30,8 @@ extension ClientConfiguration {
     /// `tls_domain`, `tls_ca_file`, `reconnection_retries` (a count or
     /// `unlimited`), `reconnection_interval`, `reestablish_after`,
     /// `heartbeat_interval` (durations such as `5s`, `500ms` or `1h 30m`),
-    /// `nodelay`, `max_pending_operations` and `max_pending_operation_bytes`.
+    /// `nodelay`, `max_pending_operations`, `max_pending_operation_bytes` and
+    /// `client_rack`, which sets ``clientRack`` and must not be blank.
     /// An unknown option fails the parse. Swift does not yet accept the Rust
     /// TCP options `reconnection_max_retries` and `tls_validate_certificate`.
     /// Swift reports an invalid retry count as `invalidNumberValue`, while Rust
@@ -186,6 +187,11 @@ enum ConnectionString {
             case "reestablish_after": reestablishAfter = value
             case "heartbeat_interval": heartbeatInterval = value
             case "nodelay": configuration.noDelay = try flag(value, option: pair[0])
+            case "client_rack":
+                guard !value.allSatisfy(\.isWhitespace) else {
+                    throw IggyError(.invalidConnectionString, context: "client_rack must not be blank")
+                }
+                configuration.clientRack = value
             default: throw IggyError(.invalidConnectionString, context: "unknown option \(pair[0])")
             }
         }

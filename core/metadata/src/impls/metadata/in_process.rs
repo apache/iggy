@@ -1040,8 +1040,9 @@ where
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
-    /// retention of a tiered topic, decided by the partition primary), not by
-    /// a client `DeleteSegments`.
+    /// retention of a tiered topic, decided by the partition primary, or a
+    /// deletion floor every voter's retained start covers), not by a client
+    /// `DeleteSegments`.
     ///
     /// Same in-process path as the PAT cleaner's delete: the reserved
     /// internal client `0`, no request preflight, no receipt. The watermark
@@ -1097,6 +1098,14 @@ where
             build_prepare_message(consensus, &header, operation, body),
             consensus.retry_capacity(&self.client_table.borrow()),
         );
+        // A retention start takes an empty placement reservation, so the
+        // creates admitted while it waits are placed. A body of this node's
+        // own encoding always decodes.
+        let _: Option<Option<u64>> = self
+            .placement
+            .borrow_mut()
+            .remember(&prepare, consensus.replica_count())
+            .ok();
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)
@@ -1131,6 +1140,19 @@ where
             }
             BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => None,
         }
+    }
+
+    /// Whether the local log seals this node's source configuration: an open
+    /// cut out of the installed epoch, committed or staging. Shard 0 withholds
+    /// partition admission while it holds, so two isolated source voters cannot
+    /// keep crediting admission from their matching, stale epoch and serve a
+    /// principal the cut revoked past the freshness window.
+    #[must_use]
+    pub fn source_sealed_by_cut(&self, consensus: &VsrConsensus<B>) -> bool {
+        matches!(
+            self.metadata_cut_seal(consensus),
+            Some(MetadataCutSeal::Source)
+        )
     }
 
     /// Whether the pipeline or the journal holds a transition report above

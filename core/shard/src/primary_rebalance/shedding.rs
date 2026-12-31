@@ -18,6 +18,7 @@
 //! An overloaded node gives up the partition primaries it leads, with the
 //! pass that a node that leaves runs, and takes them again once it recovered.
 
+use super::takers::PASS_REFUSALS;
 use super::{
     GRANT_TIMEOUT, HANDOFF_NODES, HeartbeatAnswers, PrimaryHandoff, STATUS_ENTRIES_PER_FRAME,
     partition_kept_up, partition_log_ready,
@@ -109,7 +110,7 @@ where
     /// keeps its own pass.
     pub(crate) fn tick_primary_shedding(&self) {
         let overloaded = self.node_overloaded();
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let now = self.bus.monotonic_now();
         let pass_due = match &mut *handoff {
             PrimaryHandoff::Off => overloaded,
@@ -181,36 +182,6 @@ where
         };
     }
 
-    /// What asked for the transfer `request` of the primary of `namespace`, as
-    /// logs name it. The pass keeps a cancelled handoff until its next tick, so
-    /// a grant can apply while the pass still lists the partition.
-    pub(super) fn primary_transfer_origin(
-        &self,
-        namespace: IggyNamespace,
-        request: &PreparedPrimaryTransfer,
-    ) -> &'static str {
-        match &*self.primary_handoff.borrow() {
-            PrimaryHandoff::Walking {
-                shedding,
-                handed_off,
-                ..
-            } if handed_off
-                .iter()
-                .any(|(handed, asked)| *handed == namespace && asked == request) =>
-            {
-                if *shedding {
-                    "overload"
-                } else {
-                    "shutdown"
-                }
-            }
-            PrimaryHandoff::Off
-            | PrimaryHandoff::Walking { .. }
-            | PrimaryHandoff::Done
-            | PrimaryHandoff::Shed { .. } => "coordinator",
-        }
-    }
-
     pub(super) fn local_primaries(&self) -> Vec<IggyNamespace> {
         let partitions = self.plane.partitions();
         partitions
@@ -260,7 +231,7 @@ where
     /// limits on heartbeat votes pace the pass.
     pub(crate) fn tick_primary_handoff(&self) {
         self.begin_primary_transfer_tick();
-        let mut handoff = self.primary_handoff.borrow_mut();
+        let mut handoff = self.primary_handoff.pass.borrow_mut();
         let PrimaryHandoff::Walking {
             shedding,
             remaining,
@@ -323,12 +294,14 @@ where
             }
             let consensus = partition.consensus();
             let candidates = self.handoff_candidates(consensus, *leaving);
-            let takers = answers.takers(namespace);
+            let link = |node| self.bus.replica_link_epoch(node);
+            let takers = answers.takers(namespace, link, PASS_REFUSALS);
             // A member that declines answered, but one may still take the
             // partition while none does.
             if waiting_for_answers
                 && candidates != 0
-                && (candidates & !answers.answered(namespace) != 0 || candidates & takers == 0)
+                && (candidates & !answers.answered(namespace, link) != 0
+                    || candidates & takers == 0)
             {
                 remaining.push_front(namespace);
                 continue;
@@ -436,7 +409,7 @@ where
 
     /// The in-sync members of `consensus` that frames reach, except this node
     /// and the nodes of `leaving`.
-    fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
+    pub(super) fn handoff_candidates(&self, consensus: &VsrConsensus<B>, leaving: u32) -> u32 {
         let own = 1_u32
             .checked_shl(u32::from(consensus.node_id()))
             .unwrap_or(0);

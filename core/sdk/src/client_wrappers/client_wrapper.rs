@@ -38,8 +38,8 @@ use iggy_common::{
     BinaryTransport, ClientState, Consumer, DeferredPollOptions, FetchedSection, Identifier,
     IdleRoute, IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
     PollingStrategy, RoutedCount, SendMessagesResponse, SystemClient, binary_operation_deadline,
-    fetch_binary_messages, group_cache_key, look_up_partition_count, select_counted_partition,
-    select_send_partition, send_binary_messages, sync_group_assignment,
+    fetch_binary_messages, group_cache_key, look_up_partition_count, preferred_send_partitions,
+    select_counted_partition, select_send_partition, send_binary_messages, sync_group_assignment,
 };
 
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
@@ -348,13 +348,41 @@ impl ClientWrapper {
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Tcp(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::Quic(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::WebSocket(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
+            }
+        }
+    }
+
+    /// The partitions of a topic of `count` that a balanced send prefers, or `None` to spread
+    /// over every partition. See [`preferred_send_partitions`].
+    pub(crate) async fn preferred_send_partitions(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        count: u32,
+    ) -> Option<Arc<[u32]>> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(
+                    client
+                        .client
+                        .read()
+                        .await
+                        .preferred_send_partitions(stream, topic, count),
+                )
+                .await
+            }
+            Self::Http(_) => None,
+            Self::Tcp(client) => preferred_send_partitions(client, stream, topic, count).await,
+            Self::Quic(client) => preferred_send_partitions(client, stream, topic, count).await,
+            Self::WebSocket(client) => {
+                preferred_send_partitions(client, stream, topic, count).await
             }
         }
     }
@@ -569,23 +597,37 @@ impl ClientWrapper {
         topic: &Identifier,
         partitions: &[u32],
     ) -> Result<Vec<Vec<u32>>, IggyError> {
+        self.readiness_groups_of(stream, topic, partitions, false)
+            .await
+    }
+
+    /// [`Self::readiness_groups`] of a reader whose fetches all need the primary when
+    /// `on_primary`, such as a consumer group's. It groups by primary alone, also with a client
+    /// rack.
+    pub(crate) async fn readiness_groups_of(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions: &[u32],
+        on_primary: bool,
+    ) -> Result<Vec<Vec<u32>>, IggyError> {
         match self {
             Self::Tcp(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Quic(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::WebSocket(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
@@ -595,7 +637,7 @@ impl ClientWrapper {
                         .client
                         .read()
                         .await
-                        .readiness_groups(stream, topic, partitions),
+                        .readiness_groups_of(stream, topic, partitions, on_primary),
                 )
                 .await
             }

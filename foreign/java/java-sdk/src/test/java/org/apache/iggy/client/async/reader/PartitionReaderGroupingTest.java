@@ -23,18 +23,24 @@ import org.apache.iggy.client.async.reader.FakeTransport.Read;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
+import org.apache.iggy.message.FetchedMessages;
 import org.apache.iggy.message.PolledMessages;
+import org.apache.iggy.message.PollingStrategy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigInteger;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.iggy.client.async.reader.FakeTransport.TIMEOUT;
+import static org.apache.iggy.client.async.reader.FakeTransport.empty;
 import static org.apache.iggy.client.async.reader.FakeTransport.section;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.MANUAL;
 import static org.apache.iggy.client.async.reader.PartitionReaderTest.QUIET;
@@ -68,6 +74,40 @@ class PartitionReaderGroupingTest {
         try {
             assertThat(transport.nextRead().targets()).containsOnlyKeys(1L);
             assertThat(transport.groupings).hasSize(2);
+        } finally {
+            reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * The transport moves the nodes that read the partitions, as a client in a rack does once partition 2 leaves the
+     * in-sync replicas in its rack. No read is refused, and the reader still looks its groups up again, so partitions 1
+     * and 3 read together apart from partition 2.
+     */
+    @Test
+    void shouldLookUpTheGroupsAgainOnceTheTransportMovesTheirDestinations() throws Exception {
+        AtomicBoolean split = new AtomicBoolean();
+        FakeTransport transport = new FakeTransport(false)
+                .groupedBy(ids -> split.get() ? List.of(List.of(1L, 3L), List.of(2L)) : List.of(ids));
+        PartitionReader reader = standalone(transport, PollingStrategy.offset(BigInteger.ZERO), MANUAL, 1L, 2L, 3L);
+        try {
+            Read whole = transport.nextRead();
+            assertThat(whole.targets()).containsOnlyKeys(1L, 2L, 3L);
+            split.set(true);
+            transport.destinations.incrementAndGet();
+            whole.answer(empty(1, 0), empty(2, 0), empty(3, 0));
+
+            // A read that started before the new groups came still reads the old group.
+            Set<Set<Long>> read = new HashSet<>();
+            for (int reads = 0; reads < 20 && !read.containsAll(List.of(Set.of(1L, 3L), Set.of(2L))); reads++) {
+                Read next = transport.nextRead();
+                read.add(next.targets().keySet());
+                next.answer(next.targets().keySet().stream()
+                        .map(partition -> empty(partition, 0))
+                        .toArray(FetchedMessages[]::new));
+            }
+
+            assertThat(read).contains(Set.of(1L, 3L), Set.of(2L));
         } finally {
             reader.closeAsync().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
         }

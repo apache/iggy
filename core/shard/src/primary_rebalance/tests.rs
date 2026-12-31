@@ -30,8 +30,8 @@ use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
 };
 use consensus::{
-    ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
-    Sequencer as _, StateTransferStage, TimeoutManager,
+    BootstrapPhase, ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
+    PlaneKind, ReplicaSet, Sequencer as _, StateTransferStage, Status, TimeoutManager,
 };
 use iggy_binary_protocol::{
     CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, Operation,
@@ -42,10 +42,11 @@ use journal::prepare_journal::PrepareJournal;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::{BusMessage, SendError};
 use metadata::impls::metadata::{IggySnapshot, PartitionPlacementView, StreamsFrontend};
-use metadata::stm::stream::Streams;
+use metadata::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
+use metadata::stm::stream::{Streams, StreamsInner};
 use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
-use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
+use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig, PrimaryTransferOrigin};
 use server_common::iobuf::Frozen;
 use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
 use server_common::{MESSAGE_ALIGN, MessageBag};
@@ -89,6 +90,17 @@ pub struct RecordingBus {
     disconnected: Cell<bool>,
     /// A mask of the nodes whose link is down.
     links_down: Cell<u32>,
+    /// The epoch of the link to each node, see [`Self::restart_link`].
+    link_epochs: RefCell<[u32; 32]>,
+}
+
+impl RecordingBus {
+    /// The link to `node` closes and comes back as the next epoch, with no
+    /// look at it while it was down, as when the node restarts between two
+    /// ticks.
+    pub fn restart_link(&self, node: u8) {
+        self.link_epochs.borrow_mut()[usize::from(node)] += 1;
+    }
 }
 
 #[expect(
@@ -133,6 +145,11 @@ impl MessageBus for RecordingBus {
     fn replica_is_up(&self, replica: u8) -> bool {
         self.links_down.get() & (1 << replica) == 0
     }
+
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.replica_is_up(replica)
+            .then(|| self.link_epochs.borrow()[usize::from(replica)])
+    }
 }
 
 pub type TestShard<SB = PingPongSuperblock> = IggyShard<
@@ -172,14 +189,46 @@ pub fn owner_at<SB: SuperblockStore>(
     );
     consensus.set_view(view);
     consensus.init();
-    owner_of(bus, consensus, superblock)
+    owner_of(bus, consensus, superblock, MuxStateMachine::default())
 }
 
-/// A shard 0 around a metadata `consensus` that already holds its view.
+/// A shard 0 whose metadata log already holds `transition`, so a source seal
+/// can be exercised without a journaled cut. The consensus holds `view` in the
+/// source epoch of the transition.
+fn owner_with_metadata_transition<SB: SuperblockStore>(
+    replica: u8,
+    replica_count: u8,
+    view: u32,
+    transition: MetadataTransitionRecord,
+) -> (TestShard<SB>, Receiver<ShardFrame>) {
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        replica,
+        replica_count,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(view);
+    consensus.init();
+    let mut streams = StreamsInner::new();
+    let _: Option<MetadataTransitionRecord> = streams
+        .cluster
+        .metadata_transitions
+        .insert(transition.operation_id, transition);
+    let mux = MuxStateMachine::new((Users::default(), (streams.into(), ())));
+    owner_of(bus, consensus, None::<Rc<SB>>, mux)
+}
+
+/// A shard 0 around a metadata `consensus` that already holds its view, over
+/// `mux_stm` as its metadata state machine.
 fn owner_of<SB: SuperblockStore>(
     bus: Rc<RecordingBus>,
     consensus: VsrConsensus<Rc<RecordingBus>>,
     superblock: Option<Rc<SB>>,
+    mux_stm: MuxStateMachine<variadic!(Users, Streams)>,
 ) -> (TestShard<SB>, Receiver<ShardFrame>) {
     let replica = consensus.node_id();
     let replica_count = consensus.replica_count();
@@ -197,18 +246,11 @@ fn owner_of<SB: SuperblockStore>(
             path_layout: PartitionPathLayout::default(),
         },
     );
-    let metadata = IggyMetadata::new(
-        Some(consensus),
-        None,
-        None,
-        superblock,
-        MuxStateMachine::<variadic!(Users, Streams)>::default(),
-        None,
-    )
-    .with_applied_frontier(Arc::new(
-        metadata::AppliedFrontier::default()
-            .with_partition_freshness(bus.monotonic_now(), HEARTBEAT_TIMEOUT),
-    ));
+    let metadata = IggyMetadata::new(Some(consensus), None, None, superblock, mux_stm, None)
+        .with_applied_frontier(Arc::new(
+            metadata::AppliedFrontier::default()
+                .with_partition_freshness(bus.monotonic_now(), HEARTBEAT_TIMEOUT),
+        ));
     let mut shard = TestShard::<SB>::without_inbox(
         ShardIdentity::new(0, "primary-rebalance-test".to_owned()),
         Rc::clone(&bus),

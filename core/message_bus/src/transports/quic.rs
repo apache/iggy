@@ -62,7 +62,9 @@
 //! `QUIC_PROTOCOL_VIOLATION`. Per-command 0-RTT enablement requires a
 //! per-command idempotence audit before being turned on.
 
-use super::{ActorContext, TransportConn, TransportListener};
+use super::{
+    ActorContext, DEFAULT_CLOSE_GRACE, DEFAULT_HANDSHAKE_GRACE, TransportConn, TransportListener,
+};
 use crate::config::QuicTuning;
 use crate::framing;
 use crate::lifecycle::connection_registry::BusMessage;
@@ -77,7 +79,8 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::stream::{FuturesUnordered, StreamExt};
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE,
+    POLL_MESSAGES_DEFERRED_CODE,
 };
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::{
@@ -104,14 +107,6 @@ use tracing::{debug, warn};
 pub(crate) const QUIC_SHUTDOWN: u32 = 0x1003;
 /// QUIC application close code of a peer that broke the stream protocol.
 pub(crate) const QUIC_PROTOCOL_VIOLATION: u32 = 0x1004;
-
-/// Default wall-clock bound on `accept_handshake`. Mirrors
-/// [`crate::MessageBusConfig::handshake_grace`]; consumed by the
-/// trait-impl `accept` path which has no plumbing for caller config.
-/// Production accept loops route through
-/// [`crate::client_listener::quic::run`] which threads
-/// `MessageBusConfig::handshake_grace` directly.
-const DEFAULT_HANDSHAKE_GRACE: Duration = Duration::from_secs(10);
 
 /// Build a [`compio_quic::TransportConfig`] from a runtime
 /// [`QuicTuning`] derived from the schema's `[quic]` block.
@@ -172,11 +167,10 @@ pub fn transport_config_from(tuning: &QuicTuning) -> compio_quic::TransportConfi
 /// - [`Self::next_incoming`] yields a bare [`Incoming`]. The client
 ///   listener accept loop calls this and then spawns a per-incoming
 ///   handshake task, so a slow / hostile peer cannot wedge subsequent
-///   accepts behind its handshake or first-bidi await.
-/// - [`TransportListener::accept`] still drives the handshake and first
-///   `accept_bi` pair to completion before yielding a
-///   [`QuicTransportConn`]. Tests and any single-connection caller use
-///   this; production accept loops should not.
+///   accepts behind its handshake.
+/// - [`TransportListener::accept`] drives the handshake to completion
+///   before yielding a [`QuicTransportConn`]. Tests and any
+///   single-connection caller use this; production accept loops should not.
 pub struct QuicTransportListener {
     endpoint: Endpoint,
 }
@@ -281,14 +275,6 @@ async fn accept_handshake_inner(incoming: Incoming) -> Option<(QuicTransportConn
     Some((QuicTransportConn::new(connection), addr))
 }
 
-/// Default wall-clock budget for the joint reader+writer drain plus
-/// `Connection::close(QUIC_SHUTDOWN, _)` invocation in
-/// [`QuicTransportConn::run`]. Mirrors
-/// [`crate::transports::tcp_tls::DEFAULT_CLOSE_GRACE`]; the installer
-/// overrides it in production via [`QuicTransportConn::with_close_grace`]
-/// using `MessageBusConfig::close_grace`.
-pub(crate) const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(2);
-
 /// How long a stream waits for its reply before it resets. A request whose
 /// dispatch never answers (both partition queues full, or a pathologically
 /// slow commit) would otherwise hold its stream credit for the life of the
@@ -302,7 +288,7 @@ const QUIC_NO_REPLY: u32 = 0x1005;
 
 /// `Command` byte offset shared by every consensus header (after the
 /// fixed checksum/cluster/size/view/release prefix).
-const COMMAND_OFFSET: usize = 60;
+const COMMAND_OFFSET: usize = offset_of!(GenericHeader, command);
 
 /// How an outbound frame routes to the waiting streams.
 enum ReplyRoute {
@@ -352,7 +338,9 @@ fn deferred_timeout(code: u32, body: &[u8]) -> Option<Duration> {
                 .request_timeout_us
         }
         // The server decodes the targets anyway, so the transport thread reads only the timers.
-        FETCH_MESSAGES_CODE => FetchMessagesRequest::peek_request_timeout_us(body)?,
+        FETCH_MESSAGES_CODE | FETCH_MESSAGES_FROM_REPLICA_CODE => {
+            FetchMessagesRequest::peek_request_timeout_us(body)?
+        }
         _ => return None,
     };
     Some(Duration::from_micros(micros))
@@ -646,9 +634,9 @@ impl QuicTransportConn {
         self
     }
 
-    /// Deconstruct back to the raw `Connection`. Currently unused by
-    /// production code; retained for symmetry with [`Self::new`] and
-    /// for tests that need to drive the connection directly.
+    /// Unwrap the raw [`Connection`]. Used by
+    /// [`crate::client_listener::quic`] when installing an accepted
+    /// connection.
     #[must_use]
     pub fn into_inner(self) -> Connection {
         self.connection
@@ -786,7 +774,8 @@ pub fn server_config_with_cert(
 mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
-    use crate::transports::tls::install_default_crypto_provider;
+    use crate::transports::test_support::{drive, header_only};
+    use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
     use async_channel::bounded;
     use compio::io::AsyncWrite;
     use compio::net::UdpSocket;
@@ -799,7 +788,7 @@ mod tests {
         Command, GenericHeader, HEADER_SIZE, Operation, SIZE_FIELD_OFFSET, WireConsumer,
         WireEncode, WireIdentifier, WirePollingStrategy,
     };
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use server_common::iobuf::Frozen;
     use server_common::{MESSAGE_ALIGN, Message};
     use std::cell::Cell;
@@ -833,22 +822,9 @@ mod tests {
     /// No consumer kind has this value.
     const UNKNOWN_CONSUMER_KIND: u8 = u8::MAX;
 
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
     fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
-        let cert_der = CertificateDer::from(cert.cert);
-        let key_der: PrivateKeyDer<'static> =
-            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-        (cert_der, key_der)
+        let mut creds = self_signed_for_loopback();
+        (creds.cert_chain.remove(0), creds.key_der)
     }
 
     async fn server_endpoint(
@@ -869,33 +845,6 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
         Endpoint::new(socket, EndpointConfig::default(), None, Some(config))
             .expect("client endpoint")
-    }
-
-    /// Spawn `conn.run(ctx)` with fresh channels; return the test-side
-    /// handles.
-    fn drive(
-        conn: QuicTransportConn,
-    ) -> (
-        async_channel::Sender<BusMessage>,
-        async_channel::Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size: framing::MAX_MESSAGE_SIZE,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
     }
 
     fn tuning(max_concurrent_bidi_streams: u32) -> QuicTuning {
@@ -1076,9 +1025,8 @@ mod tests {
         let server_task = compio::runtime::spawn(async move {
             let (conn, _peer) = listener.accept().await.expect("accept");
             let (out_tx, in_rx, shutdown, handle) = drive(conn);
-            // For each accepted bidi the server reads one inbound frame
-            // and then awaits exactly one reply on `rx` before
-            // accepting the next bidi. Feed three replies in step.
+            // With `ONE_STREAM` credit, the client opens one bidi at a time;
+            // feed three replies in step.
             let a = in_rx.recv().await.unwrap();
             out_tx
                 .send(header_only(Command::Reply).into())
@@ -1519,11 +1467,15 @@ mod tests {
                 fetch(wait_us, request_timeout_us).to_bytes(),
                 without_targets,
             ] {
-                assert_eq!(
-                    deferred_timeout(FETCH_MESSAGES_CODE, &body),
-                    Some(Duration::from_micros(request_timeout_us)),
-                    "wait {wait_us}, timeout {request_timeout_us}"
-                );
+                // A replica fetch carries the same body and must get the same
+                // backstop, so a slow replica read is not reset before it ends.
+                for code in [FETCH_MESSAGES_CODE, FETCH_MESSAGES_FROM_REPLICA_CODE] {
+                    assert_eq!(
+                        deferred_timeout(code, &body),
+                        Some(Duration::from_micros(request_timeout_us)),
+                        "code {code}, wait {wait_us}, timeout {request_timeout_us}"
+                    );
+                }
             }
         }
     }

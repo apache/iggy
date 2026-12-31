@@ -568,7 +568,7 @@ impl ClusterState {
 
     /// The metadata group committed its cut and its target has not confirmed,
     /// so no other membership change applies.
-    fn metadata_sealed(&self) -> bool {
+    pub(crate) fn metadata_sealed(&self) -> bool {
         self.metadata_transition()
             .is_some_and(|record| matches!(record.phase, BootstrapPhase::Cut { .. }))
     }
@@ -613,6 +613,7 @@ impl ClusterState {
         let applied = match &request.action {
             WireClusterAction::ActivateRelease { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -766,6 +767,7 @@ impl ClusterState {
             | WireClusterAction::PromoteMetadataVoters(_)
             | WireClusterAction::RemoveMetadataVoter { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -1532,6 +1534,7 @@ impl ClusterState {
             | WireClusterAction::MovePartition(_)
             | WireClusterAction::MaintainNode { .. }
             | WireClusterAction::BeginMigration { .. }
+            | WireClusterAction::BeginUntrimmedMigration { .. }
             | WireClusterAction::SealMigration { .. }
             | WireClusterAction::DecideMigration { .. }
             | WireClusterAction::DecideSignedMigration { .. }
@@ -2635,6 +2638,20 @@ impl StateHandler for ReportClusterTransitionRequest {
                     .cluster
                     .expire_migration(self, &context, timestamp.as_micros())
             }
+            Self::RetentionStart {
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+                ..
+            } => state.record_retention_start(
+                namespace,
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset,
+            ),
             Self::MigrationSealed { .. }
             | Self::MigrationUnsealed { .. }
             | Self::MigrationProducerState { .. } => {

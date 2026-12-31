@@ -318,7 +318,9 @@ pub enum IggyError {
     /// the request: they drop the captured context and any position read
     /// under it, route again for the current context, and send new work. A
     /// `DeleteSegments` that meets a recreated partition answers
-    /// [`Self::PartitionHistoryChanged`] instead.
+    /// [`Self::PartitionHistoryChanged`] instead. A `CreateConsumerGroup`
+    /// that names a topic revision commits this when the topic of its id is
+    /// another incarnation.
     #[error("The partition history is no longer available; this request cannot execute again")]
     HistoryUnavailable = 87,
     /// A committed lifecycle operation on the same stream or topic is still in
@@ -1386,9 +1388,10 @@ pub enum IggyError {
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,
-    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    /// Export requires supported streams and persisted three-copy topics with at
+    /// most 1000 partitions and no message expiry or size limit.
     #[error(
-        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
     )]
     ClusterMigrationUnsupportedProfile = 15061,
     /// Import requires an empty destination with no previous migration.

@@ -548,7 +548,8 @@ name = "iggy-cluster"
 #   4294967295ms (about 49.7 days).
 
 # Interval between grid ticks (duration). Heartbeats join a batch only on grid
-# ticks.
+# ticks, except one that a partition primary sends at once before it hands the
+# partition to another node, so that its backups answer sooner.
 commit_heartbeat_grid = "100ms"
 
 # Interval between the heartbeats of a busy group (duration). A group is busy
@@ -1901,16 +1902,20 @@ handshake_grace = "10 s"
 # longer wait for every producer. Up to 10 s.
 # A geo topic can set its own with the topic option of the same name.
 #fresh_upload_interval = "10 ms"
-# The bytes of messages one partition that stores them in fresh objects may
-# have committed that its primary has not yet rewritten into long-term
-# segments. Past it, the primary slows the sends to that partition and never
-# refuses them: each send waits before it is taken, 10 ms just past the limit
-# and longer the further past it is, up to 250 ms at twice the limit. A
-# producer that waits for each answer then sends less, and the rewrites catch
-# up. Sends to other partitions are not slowed. The next rewrite of a
-# partition past the limit does not wait out its usual interval, only the
-# shortest one, 1 s after its last rewrite. "0" turns the delay off.
-# Otherwise at least 64 MiB, what one long-term segment holds.
+# The bytes of messages one partition of a geo topic may have committed that
+# its primary has not yet rewritten into long-term segments. Past it, the
+# primary slows the sends to that partition: each send waits before it is
+# taken, 10 ms just past the limit and longer the further past it is, up to
+# 250 ms at twice the limit. A producer that waits for each answer then sends
+# less, and the rewrites catch up. Sends to other partitions are not slowed.
+# A `geo` partition is never refused for its backlog. A `geo_tiered` partition
+# keeps those messages only on local disk, so past twice the limit its sends
+# are refused with TransientNotAccepted (58), and so is a delayed send that
+# finds the backlog there when its wait ends, with the sends queued behind it.
+# The next rewrite of a partition past the limit does not wait out its usual
+# interval, only the shortest one, 1 s after its last rewrite. "0" turns the
+# delay and the refusal off. Otherwise at least 64 MiB, what one long-term
+# segment holds.
 #long_term_backlog_limit = "1 GiB"
 # The most bytes of messages one shard holds for sends to geo topics that have
 # not reached their partitions yet: in the open upload window, in the fresh
@@ -2126,8 +2131,9 @@ handshake_grace = "10 s"
 # How much longer than a geo_link topic's message_expiry the position of a
 # peer keeps the messages that the peer did not pull yet. Past it, retention
 # removes them whatever the peer's position, and the peer skips them when it
-# returns. Only the primary of each partition reads it. No effect on a topic
-# that never expires. "0 s" keeps nothing past the expiry.
+# returns. Every replica reads it and link_hold_max_size, so give both the
+# same values on every node. No effect on a topic that never expires. "0 s"
+# keeps nothing past the expiry.
 #link_hold_max_age = "7 days"
 # How many bytes more than its share of max_topic_size each partition of a
 # geo_link topic keeps for a peer that did not pull them yet. "unlimited", the
@@ -2150,13 +2156,28 @@ handshake_grace = "10 s"
 # messages the store proves committed and drops the rest.
 #recover_unproven = true
 # Whether the recovery takes the geo_link topics back while a linked peer
-# gives no answer. Only the shadow topics of the peers hold the messages a
-# geo_link topic committed past its last sealed segment in the store, and any
-# peer may hold the most. With false, the default, the recovery waits: it
-# restores nothing, retries every 5 s and logs why, until every peer answers.
-# With true it takes the longest tail of the peers that answered, or restarts
-# at the end of the store, and the shadows that hold more report
-# "origin_lost_tail". Set it only once those peers cannot come back.
+# gives no answer, or holds a shadow whose copy breaks, so that it gives no
+# tail. Only the shadow topics of the peers hold the messages a geo_link topic
+# committed past its last sealed segment in the store, and any peer may hold
+# the most. With false, the default, the recovery waits: it restores nothing,
+# retries every 5 s and logs why, until every peer answers. A broken copy
+# holds it back only while that copy goes on past the longest whole tail of
+# the other peers, else the recovery takes that tail. After a walk of the
+# store's segments that stopped before a segment the store still lists, a
+# shadow that holds nothing past the segments the walk took counts as no
+# answer too, since its peer may still take the rest from the store, unless
+# every node of that peer named the shadow and one named it unsettled, which
+# shows that each stopped taking from the store when asked.
+# With true it takes the longest tail of the peers that answered whole, or
+# restarts at the end of the store, and the shadows that hold more report
+# "origin_lost_tail". A broken copy gives nothing, so what that peer holds
+# past the cutover is lost. Set it only once those peers cannot come back,
+# their copies cannot be repaired, or, after a walk that stopped early, those
+# peers cannot take the segment where the walk stopped. A peer that the store
+# records as one that pulled a geo_link topic, and that this cluster has no
+# link settings for in [[geo.peers]] or [[geo.recover_links]], makes the
+# recovery wait too: give it a link, or once that peer holds no shadow of the
+# topic, delete its record, which the log names, rather than accept the loss.
 #recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
@@ -2302,6 +2323,35 @@ handshake_grace = "10 s"
 # of the peer must carry; empty verifies each node against the host the link
 # dialled.
 #[geo.peers.link.tls]
+#enabled = false
+#ca_file = ""
+#domain = ""
+# The links of the peers that only the recovery of recover_cluster_uid dials,
+# at most 16, which count apart from the 16 of [[geo.peers]]. The recovery
+# asks every peer that the store records as a puller of a geo_link topic
+# where it holds the shadow of each partition, and takes the tail from the
+# one that holds the most. A puller that this cluster neither reads nor pulls
+# from needs only such a link, with the keys of [geo.peers.link]. Its user
+# needs the permission to poll the shadow topics of the lost cluster's topics
+# in that peer. Nothing is pulled over the link, the node dials it only while
+# recover_cluster_uid is set, and the recovery asks it about every geo_link
+# topic, as it asks a peer of [[geo.peers]] with a link. A peer that gives no
+# answer makes the recovery wait as any other peer does, unless
+# recover_accept_link_loss is set. An origin or an address that this cluster,
+# [[geo.peers]] or another entry names is refused: a peer of [[geo.peers]]
+# takes its link in its own table. As environment variables, for the first
+# entry: IGGY_GEO_RECOVER_LINKS_0_ORIGIN,
+# IGGY_GEO_RECOVER_LINKS_0_LINK_ADDRESSES, IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN
+# and the other keys of the link under the same prefix. A variable for one key
+# of an entry replaces the whole list of this file.
+#[[geo.recover_links]]
+#origin = "dc-q"
+#[geo.recover_links.link]
+#addresses = ["dc-q-1.example.com:8090"]
+#username = ""
+#password = ""
+#token = ""
+#[geo.recover_links.link.tls]
 #enabled = false
 #ca_file = ""
 #domain = ""
