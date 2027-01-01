@@ -20,6 +20,7 @@
 
 use super::partition_repair_driver_tests::step_until_true;
 use super::stale_prepare_commit_tests::isolate;
+use super::tests::checkpointing_sim;
 use super::*;
 use consensus::{StateTransferStage, Status};
 use iggy_binary_protocol::PrepareHeader;
@@ -231,6 +232,84 @@ fn checkpoint_op(sim: &Simulator, replica: u8) -> u64 {
         .read_latest_sync()
         .and_then(|record| consensus::VsrState::try_from(record.as_slice()).ok())
         .map_or(0, |state| state.checkpoint_op)
+}
+
+/// A backup missed the op above its commit point, which the group then
+/// trimmed, and an entry below the snapshot that it fetches does not read
+/// back. The install rewrites the WAL, and that rewrite must not read back
+/// the entries that the snapshot replaces.
+#[test]
+fn given_a_damaged_entry_below_the_snapshot_when_installing_should_catch_up() {
+    const PRIMARY: u8 = 0;
+    const DONOR: u8 = 1;
+    const LAGGING: u8 = 2;
+    /// The lagging replica's lowest missing op, which no repair brings back.
+    const HOLE: u64 = 13;
+    /// Past the donor's checkpoint at op 16 and the entries above it that the
+    /// lagging replica journals.
+    const HEAD: u64 = 24;
+    fn hide_hole(packet: &Packet) -> bool {
+        metadata_prepare(packet).is_some_and(|header| header.op == HOLE)
+    }
+    /// Until the view changes, nobody tells it that the hole is evicted.
+    fn hide_hole_and_eviction(packet: &Packet) -> bool {
+        hide_hole(packet) || packet.message.header().command == Command::RangeEvicted
+    }
+
+    // One already applied, one that the snapshot replaces.
+    for damaged in [HOLE - 1, HOLE + 1] {
+        let (mut sim, client, _directory) = checkpointing_sim(3, 0x5EED_1659);
+        let mut sequence = 0;
+        while metadata_commit(&sim, LAGGING) < HOLE - 1 {
+            create_stream(&mut sim, &client, PRIMARY, &format!("warm-{sequence}"));
+            sequence += 1;
+        }
+        for peer in [PRIMARY, DONOR] {
+            *sim.network
+                .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(LAGGING)) =
+                Some(hide_hole_and_eviction);
+        }
+        while snapshot_floor(&sim, DONOR) < HOLE || metadata_commit(&sim, PRIMARY) < HEAD {
+            assert!(sequence < 200, "the donor never trimmed the hole");
+            create_stream(&mut sim, &client, PRIMARY, &format!("trim-{sequence}"));
+            sequence += 1;
+        }
+        assert_eq!(metadata_commit(&sim, LAGGING), HOLE - 1);
+        // An install from that checkpoint must remove what the lagging
+        // replica journaled above it, so it rewrites the WAL.
+        assert!(journaled(&sim, LAGGING, checkpoint_op(&sim, DONOR)).is_some());
+        let journal = &sim.replicas[usize::from(LAGGING)].metadata_journal;
+        assert!(journal.forget_body(damaged));
+        journal.verify_kept_bodies();
+
+        let head = metadata_commit(&sim, PRIMARY);
+        sim.replica_crash(PRIMARY);
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(DONOR), ProcessId::Replica(LAGGING)) =
+            Some(hide_hole);
+        assert!(
+            step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+                metadata_commit(sim, LAGGING) >= head
+            }),
+            "with op {damaged} damaged, the lagging replica stayed at op {} below {head}, \
+             installs {:?}",
+            metadata_commit(&sim, LAGGING),
+            sim.transfer_history.metadata_counts(LAGGING)
+        );
+        // The group of two needs the lagging replica's ack.
+        let request = client.create_stream("with-one-voter-down");
+        let request_id = request.header().request;
+        sim.submit_request(client.client_id(), DONOR, request.into_generic());
+        assert!(
+            (0..RECOVERY_STEPS).any(|_| {
+                sim.step().iter().any(|reply| {
+                    reply.header().client == client.client_id()
+                        && reply.header().request == request_id
+                })
+            }),
+            "with op {damaged} damaged, a create got no reply"
+        );
+    }
 }
 
 /// The receiver of [`ReplacedEntry`].

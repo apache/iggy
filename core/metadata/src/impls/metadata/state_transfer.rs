@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#[cfg(test)]
+use super::{CheckpointBoundary, checkpoint_boundary};
 use super::{
     IggyMetadata, IggySnapshot, InstallOutcome, OFFER_BYTES_PAST_LIMIT, OFFER_FIXED_ARTIFACTS,
     OFFER_SEGMENTS_MAX, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator,
@@ -636,8 +638,14 @@ where
             pairing_durable = self
                 .persist_installed_pairing(consensus, snapshot_seq, commit_op)
                 .await?;
-            self.drop_unvouched_entries(consensus, snapshot_seq, truncate_from, remove_boundary)
-                .await?;
+            self.drop_unvouched_entries(
+                consensus,
+                snapshot_seq,
+                truncate_from,
+                remove_boundary,
+                pairing_durable,
+            )
+            .await?;
 
             // Commits may progress while the snapshot reaches disk. Its bytes remain
             // a valid checkpoint, but must not replace a newer in-memory state.
@@ -1056,50 +1064,68 @@ where
         snapshot_seq: u64,
         truncate_from: u64,
         remove_boundary: bool,
+        pairing_durable: bool,
     ) -> Result<(), SnapshotError> {
         if let Some(journal) = &self.journal {
+            let journal = journal.handle();
+            let wal_head = journal.last_op().unwrap_or(0);
+            let held = |op: &u64| {
+                usize::try_from(*op)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some()
+            };
             // An acknowledged entry may be committed above the offered checkpoint.
             // Keep the prefix whose identities the installed view proves, or a
             // later DoViewChange could falsely nack it. The commit walk matches
             // by op, so the first unvouched entry and everything above still go
             // before the snapshot advances its floor. Appends are excluded while
             // transferring, and the lowered binding is already durable above.
-            let truncated = journal
-                .handle()
-                .truncate_from(truncate_from)
+            //
+            // The checkpoint replaces an unvouched boundary, but a separately
+            // vouched suffix may contain the last copy of a committed entry.
+            let unvouched: Vec<u64> = (truncate_from..=wal_head)
+                .chain((remove_boundary && snapshot_seq < truncate_from).then_some(snapshot_seq))
+                .filter(held)
+                .collect();
+            if unvouched.is_empty() {
+                return Ok(());
+            }
+            // The rewrite reads back every entry that it keeps, so one damaged
+            // entry that the checkpoint replaces would fail each install. A
+            // durable pairing restores the state below the snapshot op without
+            // them, and without a coordinator only the WAL can.
+            let replaced_below =
+                if pairing_durable && self.coordinator.is_some() && self.superblock.is_some() {
+                    snapshot_seq.min(wal_head.saturating_add(1))
+                } else {
+                    0
+                };
+            // A checkpoint drains the entries below its op.
+            let doomed: Vec<u64> = (journal.snapshot_op().max(1)..replaced_below)
+                .filter(held)
+                .chain(unvouched.iter().copied())
+                .collect();
+            #[cfg(test)]
+            checkpoint_boundary(CheckpointBoundary::TransferPaired)?;
+            let removed = journal
+                .remove_ops(&doomed)
                 .await
                 .map_err(SnapshotError::Io)?;
-            if truncated > 0 {
+            if removed > 0 {
                 // The DVC snapshot's head and commit point do not move when
                 // entries are removed under them; left stale it would advertise
                 // headers this replica can no longer serve.
                 consensus.note_journal_mutation();
             }
-            // The checkpoint replaces an unvouched boundary, but a separately
-            // vouched suffix may contain the last copy of a committed entry.
-            let boundary_removed = if remove_boundary {
-                let removed = journal
-                    .handle()
-                    .remove_range(snapshot_seq..=snapshot_seq)
-                    .await
-                    .map_err(SnapshotError::Io)?;
-                if removed > 0 {
-                    consensus.note_journal_mutation();
-                }
-                removed
-            } else {
-                0
-            };
-            let removed = truncated + boundary_removed;
-            if removed > 0 {
-                tracing::warn!(
-                    target: "metadata::impls::metadata",
-                    snapshot_seq,
-                    truncate_from,
-                    removed,
-                    "state transfer dropped {removed} unvouched journal entries"
-                );
-            }
+            let dropped = unvouched.len();
+            tracing::warn!(
+                target: "metadata::impls::metadata",
+                snapshot_seq,
+                truncate_from,
+                removed = dropped,
+                "state transfer dropped {dropped} unvouched journal entries"
+            );
         }
         Ok(())
     }
