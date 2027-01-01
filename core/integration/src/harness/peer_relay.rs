@@ -45,7 +45,7 @@ use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE, MAX_RECORD_REPLY
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Builder;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
@@ -56,6 +56,10 @@ const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(50);
 /// before its first frame.
 const PREAMBLE_LEN: usize = 8;
 const COPY_BUFFER_LEN: usize = 64 * 1024;
+/// Bytes that one direction of a delayed connection holds before it stops
+/// reading, so a destination that reads slowly holds the sender back, as a
+/// direct connection does, instead of filling the test process's memory.
+const DELAYED_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 pub(super) type PeerFrameFilter = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
@@ -502,6 +506,7 @@ where
     let line = DelayLine {
         sender,
         delay_micros,
+        budget: Arc::new(Semaphore::new(DELAYED_BYTES_MAX)),
     };
     tokio::try_join!(
         read_counted(reader, line, counter, skip, filter),
@@ -511,21 +516,36 @@ where
 }
 
 /// Bytes read from one side of a connection, the time they may reach the
-/// other side, and, without a delay, whom to tell once they did.
-type DelayedBytes = (Instant, Vec<u8>, Option<oneshot::Sender<()>>);
+/// other side, without a delay whom to tell once they did, and their share of
+/// [`DELAYED_BYTES_MAX`], which returns once they are written.
+type DelayedBytes = (
+    Instant,
+    Vec<u8>,
+    Option<oneshot::Sender<()>>,
+    OwnedSemaphorePermit,
+);
 
 /// Hands what one side of a connection sends to the task that writes it to
 /// the other side.
 struct DelayLine<'a> {
     sender: mpsc::UnboundedSender<DelayedBytes>,
     delay_micros: &'a AtomicU64,
+    /// The bytes that this direction may hold, in permits of one byte.
+    budget: Arc<Semaphore>,
 }
 
 impl DelayLine<'_> {
     /// Passes `bytes` on after the current delay. Without a delay it waits
     /// until they are written, so a side that stops reading holds the other
-    /// back as a direct connection does.
+    /// back as a direct connection does. With one it waits while this
+    /// direction holds [`DELAYED_BYTES_MAX`]. A piece larger than that takes
+    /// the whole budget.
     async fn pass(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let permits = u32::try_from(bytes.len().min(DELAYED_BYTES_MAX)).unwrap_or(u32::MAX);
+        let held = Arc::clone(&self.budget)
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         let delay = Duration::from_micros(self.delay_micros.load(Ordering::Relaxed));
         let (written, ack) = if delay.is_zero() {
             let (written, ack) = oneshot::channel();
@@ -534,7 +554,7 @@ impl DelayLine<'_> {
             (None, None)
         };
         self.sender
-            .send((Instant::now() + delay, bytes, written))
+            .send((Instant::now() + delay, bytes, written, held))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         if let Some(ack) = ack {
             ack.await
@@ -553,9 +573,10 @@ async fn write_delayed<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some((due, bytes, written)) = receiver.recv().await {
+    while let Some((due, bytes, written, held)) = receiver.recv().await {
         sleep_until(due).await;
         writer.write_all(&bytes).await?;
+        drop(held);
         if let Some(written) = written {
             let _ = written.send(());
         }
@@ -631,7 +652,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{Instant, timeout};
 
-    use super::{FrameCounter, PREAMBLE_LEN, PeerRelays, TrafficCounter};
+    use super::{DELAYED_BYTES_MAX, FrameCounter, PREAMBLE_LEN, PeerRelays, TrafficCounter};
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 
     const PROMPTLY: Duration = Duration::from_secs(5);
@@ -648,6 +669,24 @@ mod tests {
                 tokio::spawn(async move {
                     let (mut reader, mut writer) = stream.split();
                     let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+        address
+    }
+
+    /// Accepts connections and never reads from them.
+    async fn stalled_server() -> SocketAddr {
+        let listener = TcpListener::bind(SocketAddr::new(LOOPBACK, 0))
+            .await
+            .expect("bind the stalled server");
+        let address = listener.local_addr().expect("stalled server address");
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept a client");
+                tokio::spawn(async move {
+                    let _open = stream;
+                    std::future::pending::<()>().await;
                 });
             }
         });
@@ -818,6 +857,27 @@ mod tests {
 
         assert!(relays.delay(0, 0, ONE_WAY).is_err());
         assert!(relays.delay(0, 3, ONE_WAY).is_err());
+    }
+
+    #[tokio::test]
+    async fn given_a_delayed_link_when_the_destination_stops_reading_should_hold_the_sender_back() {
+        const ONE_WAY: Duration = Duration::from_millis(10);
+        const SENT_LEN: usize = 8 * DELAYED_BYTES_MAX;
+        const STALL_WINDOW: Duration = Duration::from_secs(2);
+        let stalled = stalled_server().await;
+        let relays =
+            PeerRelays::bind(LOOPBACK, &[stalled, stalled], None).expect("bind the relays");
+        let mut dialed = connect(&relays, 0, 1).await;
+        relays
+            .delay(0, 1, ONE_WAY)
+            .expect("delay the link from node 0 to node 1");
+
+        let sent = timeout(STALL_WINDOW, dialed.write_all(&vec![0; SENT_LEN])).await;
+
+        assert!(
+            sent.is_err(),
+            "the relay read every byte for a destination that reads none"
+        );
     }
 
     #[tokio::test]
