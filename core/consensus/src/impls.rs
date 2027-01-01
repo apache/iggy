@@ -965,6 +965,22 @@ impl LocalPipeline {
         self.prepare_queue.back()
     }
 
+    /// Drop every prepare at or above `from_op` from the tail of the prepare
+    /// queue, preserving the consecutive-op invariant, and return how many
+    /// entries were removed.
+    pub fn truncate_prepares_from(&mut self, from_op: u64) -> usize {
+        let mut removed = 0;
+        while self
+            .prepare_queue
+            .back()
+            .is_some_and(|entry| entry.header.op >= from_op)
+        {
+            let _: Option<PipelineEntry> = self.prepare_queue.pop_back();
+            removed += 1;
+        }
+        removed
+    }
+
     /// Drop the newest prepare when it is `op`, returning it.
     ///
     /// `None` (and no mutation) when the tail is a different op. The queue holds
@@ -1195,6 +1211,10 @@ impl Pipeline for LocalPipeline {
 
     fn remove_tail(&mut self, op: u64, checksum: u128) -> Option<Self::Entry> {
         Self::remove_prepare_tail(self, op, checksum)
+    }
+
+    fn truncate_prepares_from(&mut self, from_op: u64) -> usize {
+        Self::truncate_prepares_from(self, from_op)
     }
 
     fn clear(&mut self) {

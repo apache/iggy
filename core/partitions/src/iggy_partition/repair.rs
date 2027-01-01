@@ -607,19 +607,38 @@ where
         }
     }
 
-    /// Bytes that repair journaled above `commit_min` while the view log was
-    /// unproven.
-    const fn proof_walk_bytes(&self) -> u64 {
-        let (commit_min, bytes) = self.proof_walk;
-        if commit_min == self.consensus().commit_min() {
+    /// Floor keying the active proof-walk memory charge: `fence_floor()` while
+    /// view-fenced so commits climbing to `recovered_commit` do not reset the
+    /// charge, and `commit_min()` otherwise.
+    fn proof_walk_floor(&self) -> u64 {
+        if self.view_fenced() {
+            self.fence_floor()
+        } else {
+            self.consensus().commit_min()
+        }
+    }
+
+    /// Bytes that repair journaled above [`Self::proof_walk_floor`] while the
+    /// view log was unproven or any view fence (post-view-change or
+    /// cut-anchored) held the window.
+    fn proof_walk_bytes(&self) -> u64 {
+        let (floor, bytes) = self.proof_walk;
+        if floor == self.proof_walk_floor() {
             bytes
         } else {
             0
         }
     }
 
+    /// Whether repair frames must stay bounded against the WAL and shared node
+    /// memory budgets: covers both unproven view logs and any active view fence
+    /// (post-view-change or cut-anchored).
+    fn proof_walk_active(&self) -> bool {
+        self.consensus.view_log_unproven() || self.view_fenced()
+    }
+
     pub(super) fn refresh_proof_walk_memory(&mut self) {
-        if !self.consensus.view_log_unproven() || self.proof_walk.0 != self.consensus.commit_min() {
+        if !self.proof_walk_active() || self.proof_walk.0 != self.proof_walk_floor() {
             self.reset_proof_walk_memory();
         }
     }
@@ -628,22 +647,24 @@ where
         if let Some(memory) = &mut self.proof_walk_memory {
             memory.clear();
         }
-        self.proof_walk = (self.consensus.commit_min(), 0);
+        self.proof_walk = (self.proof_walk_floor(), 0);
     }
 
-    /// Whether an unproven repair exceeded its WAL budget or exhausted the
-    /// shared allocation budget before accepting another frame.
+    /// Whether an unproven or view-fenced repair (post-view-change or
+    /// cut-anchored) exceeded its WAL budget or exhausted the shared allocation
+    /// budget before accepting another frame.
     ///
-    /// The walk fetches ops from the adopted head down, and nothing above
-    /// `commit_min` commits before it reaches `commit_min`, so every body it
-    /// fetches stays in memory until then. The WAL budget already caps the
-    /// prepares that a partition holds above its WAL checkpoint, so the walk
-    /// can hold as much, plus the one body that crosses it. Past that, state
-    /// transfer takes the window. Bodies that a later truncation drops still
-    /// count, so the bound errs toward transfer. The node's allocation budget
-    /// also applies without a WAL and never admits the body that exceeds it.
+    /// Nothing above `fence_floor()` commits while a view fence holds, and
+    /// nothing above `commit_min()` commits while the view log is unproven, so
+    /// every body repair fetches stays in memory until the proof lifts. The WAL
+    /// budget already caps the prepares that a partition holds above its WAL
+    /// checkpoint, so the walk can hold as much, plus the one body that crosses
+    /// it. Past that, state transfer takes the window. Bodies that a later
+    /// truncation drops still count, so the bound errs toward transfer. The
+    /// node's allocation budget also applies without a WAL and never admits the
+    /// body that exceeds it.
     fn proof_walk_over_budget(&self) -> bool {
-        self.consensus().view_log_unproven()
+        self.proof_walk_active()
             && (self
                 .proof_walk_memory
                 .as_ref()
@@ -690,9 +711,16 @@ where
         // Bodies name no sender or request, so only this replica's view log can vouch.
         let journal = &self.log.journal().inner;
         let held_at = |op| {
-            journal
-                .header_by_op(op)
-                .map(|held| (held, consensus.view_log_entry_proven(op)))
+            journal.header_by_op(op).map(|held| {
+                let proven = (consensus.view_log_entry_proven(op) && !self.view_fence_covers(op))
+                    || self.view_fence_anchors(&held);
+                (held, proven)
+            })
+        };
+        let evidence_view = if self.view_fence_anchors(&header) {
+            header.view
+        } else {
+            consensus.view()
         };
         let (named, evidence) = consensus
             .with_pending_view_log(|pending| {
@@ -701,23 +729,31 @@ where
                         expected.op == header.op
                             && dvc_header_kind(expected) != DvcHeaderKind::Blank
                     }),
-                    repaired_prepare_evidence(&header, consensus.view(), Some(pending), held_at),
+                    repaired_prepare_evidence(&header, evidence_view, Some(pending), held_at),
                 )
             })
             .unwrap_or_else(|| {
                 (
                     false,
-                    repaired_prepare_evidence(&header, consensus.view(), None, held_at),
+                    repaired_prepare_evidence(&header, evidence_view, None, held_at),
                 )
             });
+        let evidence = if self.view_fence_contradicts(&header) {
+            RepairEvidence::Contradicted
+        } else {
+            evidence
+        };
         if header.op > session.commit_to_op && !named {
             return RepairIngest::Handled;
         }
-        // An unproven frame may wait for `view_log_proof` only where the walk
-        // still covers its op: nothing journaled there is committed, served or
-        // reported before the walk proves it against the view's hash chain.
+        // An unproven frame may wait for `view_log_proof` or an active view
+        // fence only where that walk covers its op: nothing journaled there is
+        // committed, served or reported before the walk proves it against the
+        // view's hash chain.
         if evidence == RepairEvidence::Contradicted
-            || (evidence == RepairEvidence::Unproven && !consensus.view_log_proof_covers(header.op))
+            || (evidence == RepairEvidence::Unproven
+                && !consensus.view_log_proof_covers(header.op)
+                && !self.view_fence_covers(header.op))
         {
             return RepairIngest::Unvouched;
         }
@@ -839,7 +875,7 @@ where
         if self.proof_walk_over_budget() {
             return RepairIngest::Handled;
         }
-        let charge = if self.consensus.view_log_unproven() {
+        let charge = if self.proof_walk_active() {
             message.retained_allocation_size().unwrap_or(usize::MAX)
         } else {
             0
@@ -848,6 +884,13 @@ where
             && !memory.try_add(charge)
         {
             return RepairIngest::Handled;
+        }
+        if self.consensus.with_pipeline(|pipeline| {
+            pipeline
+                .message_by_op(header.op)
+                .is_some_and(|entry| entry.header.checksum != header.checksum)
+        }) {
+            self.truncate_pipeline_from(header.op).await;
         }
         let applied = if header.operation == Operation::SendMessages {
             self.append_repaired_send_messages(message).await
@@ -872,9 +915,9 @@ where
         // its peer serves it again every round, and a refund per serve would
         // pin the session to that peer.
         self.restart_repair_budget();
-        if self.consensus().view_log_unproven() {
+        if self.proof_walk_active() {
             self.proof_walk = (
-                self.consensus().commit_min(),
+                self.proof_walk_floor(),
                 self.proof_walk_bytes() + u64::from(header.size),
             );
         }
