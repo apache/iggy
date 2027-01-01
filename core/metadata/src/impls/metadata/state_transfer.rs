@@ -465,7 +465,8 @@ where
     ///
     /// `donor_view` is the view in the accepted `StateTransferTarget` reply
     /// when the donor answered, at or above the view that committed
-    /// `commit_op`.
+    /// `commit_op`, or `u32::MAX` for a donor of a newer configuration epoch,
+    /// whose views no local log can match.
     ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
@@ -476,10 +477,11 @@ where
     /// fit the WAL (see [`Self::verify_state_transfer_tail`]), the persist
     /// fails, or the in-place restore is rejected. An `Err` leaves the state
     /// machine, client table and frontiers as they were. The snapshot file, the
-    /// superblock record and the WAL suffix above the incoming floor can already
-    /// have moved, each in an order a restart recovers from. A failed install
-    /// removes no segment file that a root lists or can list. It removes the
-    /// files that it wrote, unless the root on disk can be one that lists them.
+    /// superblock record, the WAL entries that the install drops and the log
+    /// head can already have moved, each in an order a restart recovers from.
+    /// A failed install removes no segment file that a root lists or can list.
+    /// It removes the files that it wrote, unless the root on disk can be one
+    /// that lists them.
     ///
     /// # Panics
     /// If called on a shard without consensus (state transfer is a shard-0
@@ -981,8 +983,9 @@ where
         Ok(pairing_durable)
     }
 
-    /// Drop the WAL entries that the installed view does not vouch for, for
-    /// [`Self::install_state_transfer`].
+    /// Drop the WAL entries that the installed view does not vouch for, and in
+    /// the same rewrite the entries below the snapshot op when a durable
+    /// pairing replaces them, for [`Self::install_state_transfer`].
     async fn drop_unvouched_entries(
         &self,
         consensus: &VsrConsensus<B>,

@@ -201,9 +201,9 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
                 return;
             };
-            // An install keeps the entries at and below its floor until the
-            // next checkpoint drains them, and the view that it installed can
-            // have replaced any of them.
+            // An install can keep the entries at and below its floor until
+            // the next checkpoint drains them, and the view that it installed
+            // can have replaced any of them.
             let Some(prepare_header) = usize::try_from(request.from_op)
                 .ok()
                 .filter(|_| request.from_op > journal.snapshot_op())

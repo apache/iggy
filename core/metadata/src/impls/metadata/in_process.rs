@@ -1167,7 +1167,8 @@ where
     }
 
     /// Whether the local log seals this node's source configuration: an open
-    /// cut out of the installed epoch, committed or staging. Shard 0 withholds
+    /// cut out of the installed epoch, committed or staging, or a confirmed
+    /// transition to an epoch above the node's own. Shard 0 withholds
     /// partition admission while it holds, so two isolated source voters cannot
     /// keep crediting admission from their matching, stale epoch and serve a
     /// principal the cut revoked past the freshness window.
