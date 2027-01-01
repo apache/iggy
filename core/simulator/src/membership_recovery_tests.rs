@@ -24,12 +24,15 @@ use crate::membership_growth_tests::{
     streams, undriven_voters, wait,
 };
 use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::{PacketSimulatorOptions, ProcessId};
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::replica::read_bootstrap;
 use crate::workload::ops::manage_cluster::admission;
 use crate::{Simulator, disk_incarnation};
 use consensus::{BootstrapPhase, Consensus, MetadataHandle, VsrConsensus};
-use iggy_binary_protocol::requests::cluster::{WireClusterAction, WirePromoteMetadataVoters};
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WireClusterAction, WirePromoteMetadataVoters,
+};
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireDecode};
 use iggy_common::StorageIncarnation;
 use journal::Journal;
 use journal::superblock::SuperblockStore;
@@ -39,6 +42,7 @@ use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PROMOTED: u8 = 3;
 const LAGGING: u8 = 2;
@@ -473,6 +477,111 @@ fn given_a_voter_that_installed_past_the_cut_over_dead_entries_when_every_voter_
 }
 
 #[test]
+fn given_a_source_voter_that_led_a_later_view_when_it_installs_from_the_target_should_not_commit_its_dead_entries()
+ {
+    const STALE: u8 = 0;
+    const BACKUP: u8 = 1;
+    const CUTTER: u8 = 2;
+    const LEARNER: u8 = 3;
+    const WRITERS: usize = 12;
+    static DROP_START_VIEW: AtomicBool = AtomicBool::new(false);
+    fn start_view(packet: &Packet) -> bool {
+        DROP_START_VIEW.load(Ordering::Relaxed)
+            && packet.message.header().command == Command::StartView
+    }
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client, writers) =
+        checkpointing_voters_with_writers(24_656, directory.path(), WRITERS);
+    start_learner(&mut sim, &client, LEARNER);
+    // A log long enough that a checkpoint half a WAL past the cut stays above
+    // the margin that forces one.
+    commit_until(&mut sim, &client, STALE, 64);
+    let all = [STALE, BACKUP, CUTTER, LEARNER];
+    let others = |node: u8| {
+        all.into_iter()
+            .filter(move |other| *other != node)
+            .collect::<Vec<_>>()
+    };
+    // Two failovers, so the cut is prepared in view 2, below the first view
+    // of the target.
+    for (old, next) in [(STALE, BACKUP), (BACKUP, CUTTER)] {
+        split(&mut sim, &[old], &others(old), false);
+        wait(&mut sim, |sim| normal_primary(sim, next));
+        split(&mut sim, &[old], &others(old), true);
+        let view = sim
+            .metadata_consensus(usize::from(next))
+            .expect("the new primary")
+            .view();
+        wait(&mut sim, |sim| {
+            [STALE, BACKUP, CUTTER].iter().all(|node| {
+                sim.metadata_consensus(usize::from(*node))
+                    .is_some_and(|group| group.is_normal() && group.view() == view)
+            })
+        });
+    }
+
+    // Only the primary's own WAL holds the cut.
+    for peer in [STALE, BACKUP] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(CUTTER), ProcessId::Replica(peer)) =
+            Some(metadata_cut_prepare);
+    }
+    let _promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: LEARNER,
+        }),
+    );
+    wait(&mut sim, |sim| journaled_cut(sim, CUTTER).is_some());
+    let cut = journaled_cut(&sim, CUTTER).expect("the journaled cut");
+    split(&mut sim, &[CUTTER], &others(CUTTER), false);
+
+    // The stale voter leads view 3 on the backup's vote, and the backup never
+    // learns that the view started.
+    DROP_START_VIEW.store(true, Ordering::Relaxed);
+    *sim.network
+        .link_drop_packet_fn(ProcessId::Replica(STALE), ProcessId::Replica(BACKUP)) =
+        Some(start_view);
+    wait(&mut sim, |sim| normal_primary(sim, STALE));
+    split(&mut sim, &[STALE], &others(STALE), false);
+    DROP_START_VIEW.store(false, Ordering::Relaxed);
+    journal_dead_creates(&mut sim, &writers, STALE, cut);
+    sim.replica_crash(STALE);
+    for (from, to) in [(CUTTER, STALE), (CUTTER, BACKUP), (STALE, BACKUP)] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) = None;
+    }
+    split(&mut sim, &[STALE], &others(STALE), true);
+    split(&mut sim, &[CUTTER], &others(CUTTER), true);
+    wait(&mut sim, |sim| {
+        [BACKUP, CUTTER, LEARNER]
+            .iter()
+            .all(|node| epoch(sim, *node) == 1)
+    });
+
+    // A checkpoint past the cut, below the stale voter's dead tail.
+    sim.set_metadata_journal_slots(usize::try_from(2 * (cut + 2)).expect("a small log"));
+    checkpoint_past(&mut sim, &client, &[BACKUP, CUTTER, LEARNER], cut);
+    let leader = target_primary(&sim).expect("a target primary");
+    commit_until(&mut sim, &client, leader, cut + 2 * WRITERS as u64);
+
+    sim.replica_restart(STALE);
+    drive_membership(&sim, STALE);
+    settle(&mut sim, 12_000);
+    let dead: Vec<String> = (0..WRITERS)
+        .map(|index| format!("dead-{index}"))
+        .filter(|name| has_stream(&sim, STALE, name))
+        .collect();
+    assert!(
+        dead.is_empty(),
+        "the stale voter applied creates that no quorum committed: {dead:?}"
+    );
+}
+
+#[test]
 fn given_a_learner_that_a_voter_change_does_not_name_when_it_commits_should_follow_the_new_voters()
 {
     for (primary_node, stopped_before_entry) in [(0, false), (0, true), (PROMOTED, false)] {
@@ -710,6 +819,39 @@ impl MetadataDisk {
             None => {}
         }
     }
+}
+
+/// Whether `packet` is the metadata prepare of a cut.
+fn metadata_cut_prepare(packet: &Packet) -> bool {
+    packet
+        .message
+        .try_as_typed::<PrepareHeader>()
+        .is_ok_and(|prepare| {
+            prepare.header().operation == Operation::ReportClusterTransition
+                && is_metadata_cut(prepare.body())
+        })
+}
+
+fn is_metadata_cut(body: &[u8]) -> bool {
+    matches!(
+        ReportClusterTransitionRequest::decode_from(body),
+        Ok(ReportClusterTransitionRequest::MetadataCut { .. })
+    )
+}
+
+/// The op of the metadata cut in the WAL of `node`, if it holds one.
+fn journaled_cut(sim: &Simulator, node: u8) -> Option<u64> {
+    let journal = &sim.replicas[usize::from(node)].metadata_journal;
+    journal
+        .iter_headers_from(0)
+        .iter()
+        .filter(|header| header.operation == Operation::ReportClusterTransition)
+        .find(|header| {
+            journal
+                .entry_sync(header.op)
+                .is_some_and(|entry| is_metadata_cut(entry.body()))
+        })
+        .map(|header| header.op)
 }
 
 /// [`checkpointing_voters`] with `count` more registered clients, each free to
