@@ -109,6 +109,8 @@ await using var publisher = IggyPublisherBuilder.Create(new IggyPublisherConfig
 
 A batch also flushes once its accumulated payload reaches `IggyPublisherConfig.BackgroundMaxBatchBytes` (default 256 KiB, `0` disables the byte gate) - whichever of `batchSize` or the byte limit is hit first. This knob has no builder method. Set it on the config directly if needed. If the next queued send spreads the origin timestamps of a batch more than `uint.MaxValue` microseconds apart, the batch flushes before that send. This span is the most that one TCP batch holds. Await `WaitUntilAllSendsAsync` before disposal to finish queued sends. Disposal alone can discard them. Background send calls return an empty confirmation list before delivery, and failures are reported through the subscribed events.
 
+`DisposeAsync` always waits until the handlers of `SubscribeOnBackgroundError` and `SubscribeOnMessageBatchFailed` processed the queued events, for up to five seconds. If `disposalTimeout` expired, the wait for the outcome of the canceled send uses part of these five seconds. When they end, `DisposeAsync` drops the events that are still queued and logs a warning. Do not await `DisposeAsync` in one of these handlers. It waits for that handler until the five seconds end, and then drops the other queued events.
+
 ### Publishing with rented batches
 
 `SendMessagesAsync` accepts messages with `ReadOnlyMemory<byte>` payloads, which can share backing storage. On hot paths, build a `RentedMessageBatch` instead - every payload is written into a single buffer rented from the shared array pool - and hand it to `SendAsync`:

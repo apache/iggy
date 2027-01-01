@@ -943,6 +943,36 @@ public class SendUnitTests
     }
 
     [Fact]
+    public async Task Processor_DisposeWithQueuedBatchFailures_DeliversAllBeforeReturning()
+    {
+        const int batches = 3;
+        var client = new Mock<IIggyClient>();
+        client.Setup(c => c.SendMessagesAsync(It.IsAny<Identifier>(), It.IsAny<Identifier>(),
+                It.IsAny<Partitioning>(), It.IsAny<IList<Message>>(), It.IsAny<CancellationToken>()))
+            .Returns(Task.FromException<SendMessagesResponse>(new IOException("lost")));
+
+        var processor = new BackgroundMessageProcessor(client.Object, BackgroundConfig(1), NullLoggerFactory.Instance);
+        var delivered = 0;
+        processor.SubscribeOnMessageBatchFailed(async _ =>
+        {
+            await Task.Delay(50);
+            Interlocked.Increment(ref delivered);
+        });
+        processor.Start();
+        for (var i = 0; i < batches; i++)
+        {
+            await processor.EnqueueAsync(new ReadyUnit([new Message(Guid.NewGuid(), new byte[] { 1 })], null),
+                TestContext.Current.CancellationToken);
+        }
+
+        await processor.WaitForDrainAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await processor.DisposeAsync();
+
+        Assert.Equal(batches, Volatile.Read(ref delivered));
+    }
+
+    [Fact]
     public async Task Processor_WhenDisconnectedBetweenRetries_WaitsForReconnectAndPreservesOrder()
     {
         var state = ConnectionState.Authenticated;
