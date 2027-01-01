@@ -98,9 +98,29 @@ iggy+ws://user:pass@host:port        (WebSocket)
 
 `foreign/cpp/include/iggy.hpp` provides typed values for identifiers, consumers, messages, partitioning and polling strategies. Resource options use `StreamCreateOptions`, `TopicCreateOptions` and update patches. Helpers such as `CompressionAlgorithm`, `MaxTopicSize`, `Expiry`, `SnapshotCompression` and `SystemSnapshotType` select values without raw kind strings.
 
+**Breaking change:** `IggyMessagePolled::Payload()` now returns a non-owning zero-copy
+`std::span<const std::uint8_t>` instead of `const std::vector<std::uint8_t>&`. Callers that bind it
+to a `std::vector`, compare with `==`, or call `.at()` must update, and
+`auto p = client.PollMessages(...).Messages()[0].Payload();` now yields a dangling span where
+`auto` previously copied the vector. Use `IggyMessagePolled::PayloadCopy()` when you need an owned
+`std::vector<std::uint8_t>`. The span stays valid while the `IggyMessagePolled` (or any copy or
+moved-from instance of it) remains alive, even after its `PolledMessages` batch is destroyed.
+Because every `IggyMessagePolled` (and consumer `ReceivedMessage`) retains shared ownership of the
+entire poll reply (and over IPC, its iceoryx2 chunk), applications that keep individual messages
+should call `PayloadCopy()` instead of retaining the message handle.
+
 ## Migrating direct bridge callers
 
-If you use the generated `iggy::ffi` API directly, rename references to the old opaque `ffi::Consumer` handle to `ffi::IggyConsumer`. The new `ffi::Consumer` is a value containing a consumer kind and identifier.
+If you use the generated `iggy::ffi` API directly, rename references to the old opaque
+`ffi::Consumer` handle to `ffi::IggyConsumer`. The new `ffi::Consumer` is a value containing a
+consumer kind and identifier.
+
+The old `ffi::PollOutcome`, `ffi::PolledMessages`, `ffi::IggyMessagePolled`, and
+`ffi::ReceivedMessage` structs are removed. Poll and reader calls return opaque `ffi::PolledBatch`
+handles, `PendingPoll::wait` returns `Box<PolledBatch>` checked with `is_present()`,
+`IggyConsumer::next` returns `ffi::ReceivedMessageHandle` alongside `ffi::ReceivedMessageInfo`
+metadata, and `GeoConsumer::next` returns `ffi::GeoReceivedMessageHandle`, so payload slices can be
+read without copying the batch across the bridge.
 
 Where a poll or consumer-offset call previously took separate kind and ID arguments, pass one `ffi::Consumer` value instead:
 
@@ -118,11 +138,27 @@ It creates, lists and deletes personal access tokens, and `LoginWithPersonalAcce
 
 ## Readers and recovery
 
-`Reader` reads batches from explicit partitions or a group assignment. `StandaloneConsumer` and `GroupConsumer` yield individual messages. Call `Close` before destruction. Manual commits are the default, and reader waits default to five seconds.
+`Reader` reads batches from explicit partitions or a group assignment. `StandaloneConsumer` and `GroupConsumer` yield
+individual messages. Call `Close` before destruction; concurrent `Close` calls wait for admitted commits and marks,
+offset rewinds and group leave before returning. Manual commits are the default, and reader waits default to five
+seconds. Under `CommitPolicy::OnRead`, a zero-timeout `Next` checks for a ready item without clearing demand so a read
+it starts can arrive on a later call, while a positive timed-out `Next` stops new reads until the next call and cancels
+parked committing reads on binary transports (very short positive timeouts may expire before the worker starts a read);
+over HTTP there is no server-side cancel frame, so an already-sent request can still advance the stored offset and
+deliver its late batch on a later read.
 
-`IggyException::OperationId()` identifies retained uncertain operations. `ResolveOperation` retries a mutation with its retained identity, without returning the original payload. `AbandonOperation` frees local state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition progress until a definitive late binary reply settles it or abandonment.
+`IggyException::OperationId()` identifies retained uncertain operations on raw client writes such as
+`StoreConsumerOffset`. When a reader or consumer abandons an uncertain offset write, it throws
+`transient_not_committed` without a dead operation ID so a later commit can proceed. `ResolveOperation` retries a
+retained mutation with its original identity, without returning the original payload. `AbandonOperation` frees local
+state without undoing the result. A lost committing poll reports `fetch_progress_uncertain` and blocks partition
+progress until a definitive late binary reply settles it or abandonment.
 
-`IggyException::Code()` and `Kind()` identify errors returned by the Rust SDK. `StartPollMessages()` returns a `PendingPoll` whose `Wait()` reports the result or throws the poll's error. `GetMetadataChanges()` follows the metadata log, and `SendBinaryRequestToReplica()` targets a node for supported non-replicated commands.
+`IggyException::Code()` and `Kind()` identify errors returned by the Rust SDK. `StartPollMessages()` returns a
+`PendingPoll` whose `Wait()` reports the result or throws the poll's error. `Cancel()` cancels unsent committing polls
+before dispatch and sends a server-side cancel frame on binary transports while keeping any completed batch,
+independent error or in-flight committing reply available to one `Wait()`. `GetMetadataChanges()` follows the metadata
+log, and `SendBinaryRequestToReplica()` targets a node for supported non-replicated commands.
 
 ## Geo topics and their shadow topics
 

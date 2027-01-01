@@ -23,11 +23,12 @@ use iggy::prelude::{
     GeoOrigin as RustGeoOrigin, GeoReceivedMessage as RustGeoReceivedMessage,
     GeoSources as RustGeoSources, IggyGeoConsumer as RustIggyGeoConsumer,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::timeout;
 
 use crate::client::optional_unsigned;
 use crate::error::to_php_exception;
+use crate::message_iterator::LazyIteratorState;
 use crate::reader::block_on_write;
 use crate::receive_message::{Checkpoint, PollingStrategy, ReceiveMessage};
 use crate::runtime::runtime;
@@ -182,17 +183,21 @@ impl IggyGeoConsumer {
     /// `Consumer::commit()` does. A checkpoint that no topic of this consumer handed over, also
     /// one of a shadow topic that is gone, fails with `InvalidCommand` (3).
     pub fn commit(&self, checkpoint: &Checkpoint) -> PhpResult {
-        let commit = self.inner.blocking_lock().commit(checkpoint.inner);
+        let commit = {
+            let consumer = lock_geo_consumer(&self.inner, "commit()")?;
+            consumer.commit(checkpoint.inner)
+        };
         block_on_write(commit).map_err(to_php_exception)
     }
 
     /// Counts a checkpoint under `CommitPolicy::auto()` in the topic that handed it over, as
     /// `Consumer::mark()` does.
     pub fn mark(&self, checkpoint: &Checkpoint) -> PhpResult {
-        self.inner
-            .blocking_lock()
-            .mark(checkpoint.inner)
-            .map_err(to_php_exception)
+        let result = {
+            let consumer = lock_geo_consumer(&self.inner, "mark()")?;
+            consumer.mark(checkpoint.inner)
+        };
+        result.map_err(to_php_exception)
     }
 
     /// Sets the next read position of a partition in the topic of `origin`, as
@@ -205,13 +210,17 @@ impl IggyGeoConsumer {
         partition_id: u32,
         start: &PollingStrategy,
     ) -> PhpResult {
-        let mut consumer = self.inner.blocking_lock();
-        block_on_write(consumer.seek(&origin.inner, partition_id, start.into()))
-            .map_err(to_php_exception)
+        let result = {
+            let mut consumer = lock_geo_consumer(&self.inner, "seek()")?;
+            block_on_write(consumer.seek(&origin.inner, partition_id, start.into()))
+        };
+        result.map_err(to_php_exception)
     }
 
     /// Returns an iterator over the messages of every topic for use with foreach.
     ///
+    /// Iterators share the stream. `valid()` checks availability without delivery. Taking a
+    /// message through another iterator counts the previous one under `CommitAfter::Processing`.
     /// `idle_timeout_micros` and the count of a message under `CommitPolicy::auto()` are those of
     /// `Consumer::iterMessages()`. An error of one topic, or of the search for shadow topics,
     /// throws Iggy\Exception\GeoReadException. The consumer stays usable after it, and a later
@@ -225,9 +234,7 @@ impl IggyGeoConsumer {
         Ok(GeoMessageIterator {
             inner: Arc::clone(&self.inner),
             idle_timeout,
-            current: None,
-            key: 0,
-            started: false,
+            state: LazyIteratorState::new(),
         })
     }
 
@@ -235,11 +242,24 @@ impl IggyGeoConsumer {
     /// what its commit policy says and leaves its group. Every topic shuts down whatever the
     /// others return, and the first error is thrown. A second call does nothing.
     pub fn shutdown(&self) -> PhpResult {
-        let mut consumer = self.inner.blocking_lock();
-        runtime()
-            .block_on(consumer.shutdown())
-            .map_err(to_php_exception)
+        let result = {
+            let mut consumer = lock_geo_consumer(&self.inner, "shutdown()")?;
+            runtime().block_on(consumer.shutdown())
+        };
+        result.map_err(to_php_exception)
     }
+}
+
+/// Locks the geo consumer without blocking indefinitely if a previous call left it held.
+fn lock_geo_consumer<'a>(
+    consumer: &'a Mutex<RustIggyGeoConsumer>,
+    call: &str,
+) -> PhpResult<MutexGuard<'a, RustIggyGeoConsumer>> {
+    consumer.try_lock().map_err(|_| {
+        to_php_exception(format!(
+            "{call} cannot run while another geo consumer call runs"
+        ))
+    })
 }
 
 #[php_class]
@@ -248,64 +268,89 @@ impl IggyGeoConsumer {
 pub struct GeoMessageIterator {
     inner: Arc<Mutex<RustIggyGeoConsumer>>,
     idle_timeout: Option<Duration>,
-    current: Option<GeoReceivedMessage>,
-    key: u64,
-    started: bool,
+    state: LazyIteratorState<GeoReceivedMessage>,
 }
 
-impl GeoMessageIterator {
-    fn poll_next(&mut self) -> PhpResult {
-        // A read that throws leaves no message, so the message before it is not yielded again.
-        self.current = None;
-        let mut consumer = self.inner.blocking_lock();
-        let idle_timeout = self.idle_timeout;
-
+fn poll_geo_consumer(
+    inner: &Mutex<RustIggyGeoConsumer>,
+    idle_timeout: Option<Duration>,
+) -> PhpResult<Option<GeoReceivedMessage>> {
+    let next = {
+        let mut consumer = lock_geo_consumer(inner, "iterMessages()")?;
         // The read is cancel safe, so a message that arrives after the timeout stays in the
         // consumer for the next iteration.
-        let next = runtime().block_on(async {
+        runtime().block_on(async {
             match idle_timeout {
                 Some(idle_timeout) => timeout(idle_timeout, consumer.read()).await.ok().flatten(),
                 None => consumer.read().await,
             }
-        });
-        self.current = next
-            .transpose()
-            .map_err(to_php_exception)?
-            .map(GeoReceivedMessage::from);
-        Ok(())
+        })
+    };
+    next.transpose()
+        .map_err(to_php_exception)
+        .map(|message| message.map(GeoReceivedMessage::from))
+}
+
+impl GeoMessageIterator {
+    fn finish(&self, message: Option<GeoReceivedMessage>) {
+        if let Some(item) = message
+            && let Ok(mut consumer) = self.inner.try_lock()
+        {
+            consumer.finish_message(item.message.checkpoint);
+        }
     }
 }
 
 #[php_impl]
 impl GeoMessageIterator {
-    pub fn current(&self) -> Option<GeoReceivedMessage> {
-        self.current.clone()
+    pub fn current(&mut self) -> PhpResult<Option<GeoReceivedMessage>> {
+        let inner = &self.inner;
+        let idle_timeout = self.idle_timeout;
+        self.state
+            .current(|| poll_geo_consumer(inner, idle_timeout))
     }
 
     pub const fn key(&self) -> u64 {
-        self.key
+        self.state.key()
     }
 
     pub fn next(&mut self) -> PhpResult {
-        if self.current.is_some() {
-            self.key += 1;
-        }
-
-        self.poll_next()
+        let message = self
+            .state
+            .advance(|| poll_geo_consumer(&self.inner, Some(Duration::ZERO)))?;
+        self.finish(message);
+        Ok(())
     }
 
-    /// Reads the first message, and on a started iterator the message after the last one it
-    /// yielded, as a stream has no earlier messages to go back to.
-    pub fn rewind(&mut self) -> PhpResult {
-        if !self.started {
-            self.started = true;
-            return self.poll_next();
-        }
-
-        self.next()
+    /// Starts a loop on the next unread message, moving past a message only if `current()`
+    /// already handed it out, as a stream has no earlier messages to go back to.
+    pub fn rewind(&mut self) {
+        let message = self.state.rewind();
+        self.finish(message);
     }
 
-    pub const fn valid(&self) -> bool {
-        self.current.is_some()
+    pub fn valid(&mut self) -> PhpResult<bool> {
+        let inner = &self.inner;
+        let idle_timeout = self.idle_timeout;
+        self.state.valid(|| {
+            let ready = {
+                let mut consumer = lock_geo_consumer(inner, "iterMessages()")?;
+                runtime().block_on(async {
+                    match idle_timeout {
+                        Some(duration) => timeout(duration, consumer.has_next_message())
+                            .await
+                            .unwrap_or_else(|_| {
+                                consumer.end_wait();
+                                None
+                            }),
+                        None => consumer.has_next_message().await,
+                    }
+                })
+            };
+            ready
+                .transpose()
+                .map(|message| message.is_some())
+                .map_err(to_php_exception)
+        })
     }
 }

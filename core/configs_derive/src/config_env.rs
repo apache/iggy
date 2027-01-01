@@ -79,6 +79,7 @@ struct FieldOpts {
     secret: Option<bool>,
 
     /// Preserve the original spelling, even if it looks numeric or boolean.
+    /// On by default for `String` and `Option<String>`.
     raw_string: Option<bool>,
 
     /// Treat this field as a leaf value (not a nested config struct)
@@ -429,6 +430,10 @@ fn is_primitive_type(ty: &Type) -> bool {
     false
 }
 
+fn is_string_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(type_path) if type_path.path.segments.last().is_some_and(|segment| segment.ident == "String"))
+}
+
 /// Extract type info, unwrapping Vec/Arc/Box/Option.
 /// Returns `(inner_type, is_vec)`.
 fn extract_type_info(ty: &Type) -> (Type, bool) {
@@ -500,7 +505,9 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
                 env_suffix,
                 config_path: field_name,
                 is_secret: field.secret.unwrap_or_default(),
-                raw_string: field.raw_string.unwrap_or_default(),
+                raw_string: field
+                    .raw_string
+                    .unwrap_or_else(|| !is_vec && is_string_type(&inner_type)),
                 builder_method_name,
             });
         } else {

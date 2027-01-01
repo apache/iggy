@@ -1708,6 +1708,12 @@ namespace Iggy {
         /**
          * Returns an iterator over messages for use with foreach.
          *
+         * All iterators of one consumer share a stream. `valid()` checks availability without
+         * delivery. `current()` takes the message. Neither `next()` nor `rewind()` reads ahead.
+         * Taking a message through another iterator counts the previous message under
+         * `CommitAfter::Processing`. A nested `consumeMessages()` counts its own successful
+         * callbacks. A later commit in the same partition can cover the outer message.
+         *
          * With `idle_timeout_micros`, the iteration ends when no message arrives for that long,
          * and a later foreach over the same iterator reads on. Null waits without a limit.
          *
@@ -1780,8 +1786,12 @@ namespace Iggy {
          * `CommitPolicy::onRead()`, it moves the offset of each
          * partition back to the last delivered message, so the next run reads the prefetched
          * messages again. A group member then leaves its group. Afterwards `consumeMessages()`
-         * returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
-         * consumer without `shutdown()` sends only the queued stores and does not leave the group.
+         * returns at once and `iterMessages()` ends. A second call does nothing.
+         *
+         * When the last reference to the consumer and its iterators disappears without shutdown,
+         * cleanup makes a best-effort attempt to flush already counted automatic offsets and leave
+         * the group within two seconds. It skips unfinished work and does not rewind `onRead()`
+         * prefetches. A failed leave can keep the member in the group until its session ends.
          *
          * `shutdown()` throws if an automatic offset store fails or times out during the drain. With
          * `onRead()`, it throws the first rewind failure or `FetchProgressUncertain` (14010) when a
@@ -1972,6 +1982,8 @@ namespace Iggy {
         /**
          * Returns an iterator over the messages of every topic for use with foreach.
          *
+         * Iterators share the stream. `valid()` checks availability without delivery. Taking a
+         * message through another iterator counts the previous one under `CommitAfter::Processing`.
          * `idle_timeout_micros` and the count of a message under `CommitPolicy::auto()` are those of
          * `Consumer::iterMessages()`. An error of one topic, or of the search for shadow topics,
          * throws Iggy\Exception\GeoReadException. The consumer stays usable after it, and a later
@@ -2054,8 +2066,8 @@ namespace Iggy {
         public function next(): void {}
 
         /**
-         * Reads the first message, and on a started iterator the message after the last one it
-         * yielded, as a stream has no earlier messages to go back to.
+         * Starts a loop on the next unread message, moving past a message only if `current()`
+         * already handed it out, as a stream has no earlier messages to go back to.
          *
          * @return void
          */
@@ -2195,8 +2207,8 @@ namespace Iggy {
         public function next(): void {}
 
         /**
-         * Reads the first message, and on a started iterator the message after the last one it
-         * yielded, as a stream has no earlier messages to go back to.
+         * Starts a loop on the next unread message, moving past a message only if `current()`
+         * already handed it out, as a stream has no earlier messages to go back to.
          *
          * @return void
          */
@@ -3499,7 +3511,8 @@ namespace Iggy {
         public function __construct() {}
 
         /**
-         * Stops the reader. It waits at most until the deadlines of the reads in flight. Under
+         * Stops the reader. After started seek writes and committing reads settle, final owner
+         * checks, offset stores, `onRead()` rewinds and group leave share ten seconds. Under
          * `CommitPolicy::manual()` it commits nothing, and under `CommitPolicy::auto()` it stores the
          * latest counted position of each partition. A group reader then leaves its group. A second call does nothing, and
          * every other method of a closed reader throws.
@@ -3639,15 +3652,19 @@ namespace Iggy {
 
     /**
      * A poll that runs in the background, from `Client::startPollMessages()`. Wait for its batch in
-     * steps, or cancel it. Destroying it cancels the poll.
+     * steps, or cancel it. Destroying it cancels the poll. A finished poll with
+     * `CommitPolicy::onRead()` skips its messages if nobody calls `wait()`.
      */
     class PendingPoll {
         public function __construct() {}
 
         /**
-         * Drops the request. A parked deferred poll is then cancelled on the server, and one with
-         * `CommitPolicy::onRead()` that the server had not answered stores nothing. It returns after
-         * the request was dropped and does nothing after the poll ended.
+         * Requests cancellation once. A completed poll keeps its result for one `wait()`.
+         * On binary transports a parked `onRead()` poll that accepts cancellation stores nothing.
+         * If the server can still commit, `cancel()` waits up to two seconds for its reply. A later
+         * `wait()` can still return the batch or report uncertainty until the original poll settles.
+         * Over HTTP cancellation stops the local wait. The server can still commit the offset.
+         * If progress is blocked, check the stored offset and use `abandonOperation()` to resume.
          *
          * @return void
          */
@@ -3657,7 +3674,9 @@ namespace Iggy {
          * The batch of the poll. Without `timeout_micros`, the call blocks until the poll ends.
          * With it, the call returns null while the poll still runs. A deferred poll that found no
          * message in its max wait returns an empty batch. A failed poll throws, and so does a call
-         * after the batch was returned or the poll was cancelled.
+         * after the batch was returned or after an aborted poll was cancelled. If `cancel()` ran
+         * after the poll had already finished (or while a committing reply was already on its way),
+         * one subsequent `wait()` still returns that batch or throws its error.
          *
          * @param mixed $timeout_micros
          * @return \Iggy\PolledMessages|null

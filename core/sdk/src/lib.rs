@@ -314,6 +314,8 @@ mod driver;
 /// The client of the HTTP REST API.
 pub mod http;
 mod links;
+#[doc(hidden)]
+pub use links::with_committing_cancel;
 pub mod prelude;
 /// The client over QUIC.
 pub mod quic;

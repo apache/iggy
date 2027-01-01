@@ -440,6 +440,35 @@ func TestIggyConsumer_ConsumeEndsWhenItsContextEndsBetweenMessages(t *testing.T)
 	assert.Equal(t, []uint64{0}, handled)
 }
 
+func TestIggyConsumer_MessagesEndsWhenItsContextEndsBetweenMessages(t *testing.T) {
+	client := newFakeClient()
+	consumer := autoConsumer(t, client, iggcon.CommitAfterDelivery)
+	t.Cleanup(func() { _ = consumer.Shutdown(context.Background()) })
+	client.nextRead(t).answer(section(1, 0, 1, 2))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var delivered []uint64
+	var terminal error
+	for message, err := range consumer.Messages(ctx) {
+		if err != nil {
+			terminal = err
+			break
+		}
+		delivered = append(delivered, message.Checkpoint.Offset())
+		cancel()
+	}
+	require.ErrorIs(t, terminal, context.Canceled)
+	require.Equal(t, []uint64{0}, delivered)
+	require.Eventually(t, func() bool {
+		return len(client.recordedStores()) > 0
+	}, testTimeout, time.Millisecond)
+	require.Equal(t, []store{{1, 0}}, client.recordedStores())
+
+	next := <-receiveInBackground(consumer)
+	require.NoError(t, next.err)
+	require.Equal(t, uint64(1), next.message.Checkpoint.Offset())
+}
+
 func manualConsumer(t *testing.T, client *fakeClient, partitions ...uint32) *IggyConsumer {
 	t.Helper()
 	consumer, err := NewIggyConsumer(context.Background(), client, identifier(t, 1), identifier(t, 2),
