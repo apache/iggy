@@ -18,7 +18,8 @@
 use crate::prepare_repair::{RepairRangeReply, prepares_request};
 use crate::{IggyShard, MetadataStm, control_body_checksum, control_suffix_body_verified};
 use consensus::{
-    MetadataHandle, Sequencer, StateTransferStage, VsrConsensus, verify_prepare_integrity,
+    Consensus, MetadataHandle, Sequencer, StateTransferStage, VsrConsensus,
+    verify_prepare_integrity,
 };
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{
@@ -29,7 +30,7 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::CommitWalkStop;
-use metadata::impls::metadata::StreamsFrontend;
+use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::cluster::node_mask;
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -400,6 +401,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             }
             consensus.note_journal_mutation();
             consensus.advance_commit_max(header.op);
+            settle_superseded_view_log(consensus, journal, &header);
             self.reconcile_metadata_view_divergence().await;
             let _: CommitWalkStop = metadata.commit_journal().await;
             if next_cut_op(consensus, journal) != header.op {
@@ -428,6 +430,38 @@ where
                 .is_none_or(|slot| journal.header(slot).is_none())
         })
         .unwrap_or(missing)
+}
+
+/// Settle the proof of an unproven view log that names a prepare other than
+/// the committed `header` at its op. The donor committed the op, so that view
+/// lost with every op it names above, and a proof against it would remove the
+/// committed op and wait for a body that no quorum stored.
+fn settle_superseded_view_log<B, J>(
+    consensus: &VsrConsensus<B>,
+    journal: &J,
+    header: &PrepareHeader,
+) where
+    B: MessageBus,
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    let superseded = consensus.view_log_unproven()
+        && consensus
+            .with_pending_view_log(|pending| {
+                pending.headers.iter().any(|named| {
+                    named.op == header.op
+                        && named.checksum != 0
+                        && named.checksum != header.checksum
+                })
+            })
+            .unwrap_or(false);
+    if !superseded {
+        return;
+    }
+    consensus.settle_view_log_proof();
+    if consensus.is_normal() {
+        let (op, checksum) = metadata_wal_head(journal, u64::MAX);
+        consensus.certify_view_log(op, checksum);
+    }
 }
 
 /// The checksum that the cut prepare after `previous` must name as its
