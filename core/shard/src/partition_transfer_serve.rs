@@ -260,13 +260,13 @@ where
         ) {
             return;
         }
-        if let TransferPeer::Learner(node) = requester {
-            partition.retain_staged(|staged| staged != node);
-        }
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
         let waited_ticks = parked_wait.unwrap_or_else(|| {
+            if let TransferPeer::Learner(node) = requester {
+                self.invalidate_staged_learner(namespace, partition, node);
+            }
             self.parked_partition_transfer_requests
                 .borrow_mut()
                 .remove(&(header.group, requester))

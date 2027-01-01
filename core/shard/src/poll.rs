@@ -1424,7 +1424,7 @@ where
         ) {
             return None;
         }
-        if partition.sealed_source() {
+        if partition.handover_blocks_reads() {
             return Some(IggyError::TransientNotAccepted);
         }
         partition
@@ -1625,9 +1625,11 @@ where
         if partition.requires_state_transfer() || partition.read_history_is_changing() {
             return Some(IggyError::TransientNotAccepted);
         }
-        // A learner holds history it was only served, and a sealed source
-        // hands the partition to its target at the cut.
-        if reads_messages_or_offset && (consensus.is_learner() || partition.sealed_source()) {
+        // A learner holds history it was only served, a sealed source hands
+        // the partition to its target at the cut, and an unconfirmed target
+        // epoch cannot serve before confirming its cut.
+        if reads_messages_or_offset && (consensus.is_learner() || partition.handover_blocks_reads())
+        {
             return Some(IggyError::TransientNotAccepted);
         }
         // The merged log of a new view can hold a message append or an offset

@@ -500,7 +500,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: MetadataStm,
+        M: MetadataStm + StreamsFrontend,
     {
         let header = *msg.header();
         if matches!(
@@ -565,7 +565,8 @@ where
             if !partition.persist_superblock_if_needed().await {
                 return;
             }
-            (consensus, partition.replication_progress(), Some(partition))
+            let (progress, probed) = partition_probe_progress(partition);
+            (consensus, progress, probed)
         };
         if header.kind != PrepareProgressHeader::PROBE
             || header.nonce == 0
@@ -575,6 +576,9 @@ where
             || header.replica != consensus.primary_index(consensus.view())
             || header.replica == consensus.replica()
         {
+            return;
+        }
+        if consensus.is_learner() && !self.learner_probe_matches_active_move(&header, consensus) {
             return;
         }
         if consensus.is_normal() && !consensus.is_transferring() {
@@ -598,6 +602,36 @@ where
                 held_op,
             );
         }
+    }
+
+    fn learner_probe_matches_active_move(
+        &self,
+        header: &PrepareProgressHeader,
+        consensus: &VsrConsensus<B>,
+    ) -> bool
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm + StreamsFrontend,
+    {
+        header.observed_op != 0
+            && self.plane.inner().0.mux_stm.streams().read(|state| {
+                state
+                    .cluster
+                    .moves
+                    .get(&header.observed_op)
+                    .is_some_and(|record| {
+                        record.is_active()
+                            && record.namespace == header.group
+                            && record.partition_incarnation == consensus.partition_incarnation()
+                            && record.source.epoch == consensus.configuration_epoch()
+                            && 1u32
+                                .checked_shl(u32::from(consensus.node_id()))
+                                .is_some_and(|bit| record.incoming_nodes() & bit != 0)
+                    })
+            })
     }
 
     fn prepare_progress_reply(
@@ -994,5 +1028,19 @@ where
         let partition = planes.1.0.get_by_ns(&IggyNamespace::from_raw(group))?;
         (!partition.read_history_is_changing() && !partition.consensus().needs_superblock_persist())
             .then(|| partition.consensus())
+    }
+}
+
+fn partition_probe_progress<B: MessageBus, SB: SuperblockStore>(
+    partition: &IggyPartition<B, SB>,
+) -> (Option<BackupPrefix>, Option<&IggyPartition<B, SB>>) {
+    if partition.consensus().is_learner() {
+        let prefix = partition.durable_applied_op().map(|op| BackupPrefix {
+            held_op: op,
+            received_op: op,
+        });
+        (prefix, None)
+    } else {
+        (partition.replication_progress(), Some(partition))
     }
 }

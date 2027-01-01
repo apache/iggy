@@ -159,6 +159,7 @@ where
             fatal: None,
             pending_consumer_offset_commits: HashMap::new(),
             view_fence: None,
+            cut_fence: None,
             recovered_unproven: false,
             recovered_commit: 0,
             unreplayed_commit: 0,

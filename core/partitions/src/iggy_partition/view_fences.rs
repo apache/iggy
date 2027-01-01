@@ -18,14 +18,15 @@
 use super::{IggyPartition, accumulate_committed_info, peek_op, peek_operation};
 use crate::log::JournalInfo;
 use crate::types::FatalCommit;
-use crate::view_fence::{ViewFence, ViewWindowVerdict, view_window_verdict};
+use crate::view_fence::{CutAnchor, ViewFence, ViewWindowVerdict, view_window_verdict};
 use consensus::{Consensus, Sequencer};
-use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_binary_protocol::{CHECKSUM_UNSEALED, Operation, PrepareHeader};
 use iggy_common::IggyError;
 use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::send_messages::decode_prepare_batch_trusted;
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use tracing::{debug, error, warn};
 
@@ -44,8 +45,18 @@ where
     /// view discarded under the view's commit point, which nothing else compares
     /// against the view's log.
     pub fn fence_view_window(&mut self, through: u64, anchor: Option<PrepareHeader>) {
-        if through <= self.fence_floor() {
+        let floor = self.fence_floor();
+        if let Some(cut) = self.cut_fence.as_deref().copied() {
+            if cut.op <= floor {
+                self.cut_fence = None;
+            } else {
+                self.fence_cut_window(cut.op, cut.checksum);
+                return;
+            }
+        }
+        if through <= floor {
             self.view_fence = None;
+            self.refresh_proof_walk_memory();
             return;
         }
         let view = self.consensus.view();
@@ -56,6 +67,7 @@ where
             .filter(|fence| fence.view == view && fence.through == through);
         let anchor = anchor
             .filter(PrepareHeader::anchors_chain)
+            .map(|header| header.parent)
             .or_else(|| previous.and_then(|fence| fence.anchor));
         if previous.is_none() {
             debug!(
@@ -63,7 +75,7 @@ where
                 namespace_raw = self.namespace().inner(),
                 view,
                 commit_min = self.consensus.commit_min(),
-                floor = self.fence_floor(),
+                floor,
                 recovered_commit = self.recovered_commit,
                 through,
                 anchored = anchor.is_some(),
@@ -77,6 +89,76 @@ where
             hole: previous.and_then(|fence| fence.hole),
             unanchored_ticks: previous.map_or(0, |fence| fence.unanchored_ticks),
         }));
+    }
+
+    /// Remember the metadata-recorded cut so later view adoptions reinstall its
+    /// fence until `fence_floor()` reaches `cut_op`.
+    pub(crate) fn remember_cut_fence(&mut self, cut_op: u64, cut_checksum: u128) {
+        if cut_op <= self.fence_floor() || cut_checksum == CHECKSUM_UNSEALED {
+            return;
+        }
+        self.cut_fence = Some(Box::new(CutAnchor {
+            op: cut_op,
+            checksum: cut_checksum,
+        }));
+    }
+
+    /// Forget the remembered cut once the replica leaves the source configuration.
+    pub(crate) fn clear_cut_fence(&mut self) {
+        self.cut_fence = None;
+    }
+
+    /// Hold `(fence_floor, cut_op]` back from commit and acknowledgement until
+    /// [`Self::prove_view_window`] links every entry into `cut_checksum`, the
+    /// checksum metadata recorded for the cut at `cut_op`.
+    pub(crate) fn fence_cut_window(&mut self, cut_op: u64, cut_checksum: u128) {
+        if cut_op <= self.fence_floor() || cut_checksum == CHECKSUM_UNSEALED {
+            return;
+        }
+        self.remember_cut_fence(cut_op, cut_checksum);
+        let view = self.consensus.view();
+        if let Some(existing) = self.view_fence.as_deref()
+            && existing.view == view
+            && existing.through == cut_op
+            && existing.anchor == Some(cut_checksum)
+        {
+            return;
+        }
+        self.view_fence = Some(Box::new(ViewFence {
+            view,
+            through: cut_op,
+            anchor: Some(cut_checksum),
+            hole: None,
+            unanchored_ticks: 0,
+        }));
+    }
+
+    /// Whether an active fence already proves `(fence_floor, cut_op]` against
+    /// `cut_checksum` in the current view.
+    #[must_use]
+    pub fn has_cut_fence(&self, cut_op: u64, cut_checksum: u128) -> bool {
+        self.view_fence.as_deref().is_some_and(|fence| {
+            fence.view == self.consensus.view()
+                && fence.through == cut_op
+                && fence.anchor == Some(cut_checksum)
+        })
+    }
+
+    /// Whether the active fence anchor vouches for `header` at `fence.through`.
+    pub(super) fn view_fence_anchors(&self, header: &PrepareHeader) -> bool {
+        header.checksum != CHECKSUM_UNSEALED && self.has_cut_fence(header.op, header.checksum)
+    }
+
+    /// Whether `header` sits at `fence.through` with a checksum that contradicts
+    /// the active fence anchor.
+    pub(super) fn view_fence_contradicts(&self, header: &PrepareHeader) -> bool {
+        self.view_fence.as_deref().is_some_and(|fence| {
+            fence.view == self.consensus.view()
+                && fence.through == header.op
+                && fence.anchor.is_some_and(|anchor| {
+                    header.checksum == CHECKSUM_UNSEALED || header.checksum != anchor
+                })
+        })
     }
 
     /// Highest op through which this replica holds every entry above its commit
@@ -211,9 +293,16 @@ where
     }
 
     /// An installed snapshot replaces the history that the WAL commit points named.
-    pub(crate) const fn forget_recovered_commit(&mut self) {
+    pub(crate) fn forget_recovered_commit(&mut self) {
         self.recovered_commit = 0;
         self.unreplayed_commit = 0;
+        if self
+            .cut_fence
+            .as_deref()
+            .is_some_and(|cut| cut.op <= self.fence_floor())
+        {
+            self.clear_cut_fence();
+        }
     }
 
     /// Whether a fenced walk still has recovered committed ops to take.
@@ -280,10 +369,10 @@ where
         if let Some(fence) = self.view_fence.as_mut()
             && fence.anchor.is_none()
             && fence.view == header.view
-            && header.op == fence.through + 1
+            && matches!(fence.through.checked_add(1), Some(op) if op == header.op)
             && header.anchors_chain()
         {
-            fence.anchor = Some(*header);
+            fence.anchor = Some(header.parent);
             fence.hole = None;
             return true;
         }
@@ -322,6 +411,10 @@ where
         let floor = self.fence_floor();
         if window.through <= floor {
             self.view_fence = None;
+            if self.cut_fence.as_deref().is_some_and(|cut| cut.op <= floor) {
+                self.cut_fence = None;
+            }
+            self.refresh_proof_walk_memory();
             self.persist_repaired_prefix();
             return Some(ViewWindowVerdict::Proven);
         }
@@ -334,7 +427,7 @@ where
             return Some(ViewWindowVerdict::Hole { op: hole });
         }
         let journal = &self.log.journal().inner;
-        let verdict = view_window_verdict(floor, window.through, anchor.parent, |op| {
+        let verdict = view_window_verdict(floor, window.through, anchor, |op| {
             journal.repair_header(op)
         });
         match verdict {
@@ -360,6 +453,7 @@ where
                     "the adopted view's log proves the held partition entries"
                 );
                 self.view_fence = None;
+                self.refresh_proof_walk_memory();
                 // A Break earlier in this fence left it naming a dropped entry.
                 let head = self.consensus.sequencer().current_sequence();
                 if let Some(header) = self.log.journal().inner.repair_header(head) {
@@ -405,7 +499,7 @@ where
             // is in flight or a transition is queued the fence keeps holding, and
             // the next proof finds the same break.
             if !self.view_proof_deferred() {
-                self.unproven_drop_from = Some(op);
+                self.unproven_drop_from = NonZeroU64::new(op);
                 self.defer_view_truncation(op..=u64::MAX, Vec::new(), None);
             }
             return;
@@ -449,7 +543,10 @@ where
     fn queue_acks_withheld_by_fence(&self, through: u64, head: u64) {
         let view = self.consensus.view();
         let mut pending = self.pending_persisted_acks.borrow_mut();
-        for op in through + 1..=head {
+        let Some(start) = through.checked_add(1) else {
+            return;
+        };
+        for op in start..=head {
             if let Some(header) = self.log.journal().inner.repair_header(op)
                 && header.view == view
             {
@@ -527,6 +624,48 @@ where
         }
         let _: usize = self.remove_resident_range(ops).await?;
         Ok(())
+    }
+
+    /// Drop in-flight prepares from `from_op`, rewind the primary sequencer and
+    /// prepare checksum to the kept tail when entries were removed, and deny any
+    /// parked requests so later projections stay consecutive and offset resync
+    /// observes an empty request queue.
+    pub(super) async fn truncate_pipeline_from(&self, from_op: u64) {
+        let removed = self.consensus.truncate_pipeline_prepares_from(from_op);
+        if removed > 0 {
+            let kept_op = self
+                .consensus
+                .with_pipeline(|pipeline| pipeline.prepare_tail().map(|entry| entry.header.op))
+                .unwrap_or_else(|| {
+                    self.consensus
+                        .commit_min()
+                        .max(self.log.journal().inner.last_op().unwrap_or(0))
+                        .min(from_op.saturating_sub(1))
+                });
+            self.consensus.sequencer().set_sequence(kept_op);
+            let checksum = if kept_op == 0 {
+                0
+            } else {
+                self.consensus
+                    .with_pipeline(|pipeline| {
+                        pipeline
+                            .prepare_tail()
+                            .filter(|entry| entry.header.op == kept_op)
+                            .map(|entry| entry.header.checksum)
+                    })
+                    .or_else(|| {
+                        self.log
+                            .journal()
+                            .inner
+                            .repair_header(kept_op)
+                            .map(|header| header.checksum)
+                    })
+                    .or_else(|| self.applied_header(kept_op).map(|header| header.checksum))
+                    .unwrap_or(0)
+            };
+            self.consensus.set_last_prepare_checksum(checksum);
+        }
+        self.deny_queued_requests("partition truncation").await;
     }
 
     pub(super) async fn remove_resident_range(
@@ -608,6 +747,7 @@ where
                 self.offset_space.committed_seeded = false;
             }
         }
+        self.truncate_pipeline_from(*ops.start()).await;
         self.consensus.note_journal_mutation();
         if *ops.start() <= self.recovered_commit {
             let lowered = ops.start().saturating_sub(1);

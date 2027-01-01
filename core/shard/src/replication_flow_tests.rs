@@ -31,10 +31,21 @@ use consensus::{
 use iggy_binary_protocol::{ConsensusHeader, Operation, PrepareProgressHeader};
 use iggy_common::StorageIncarnation;
 
+use crate::shards_table::PapayaShardsTable;
 use journal::prepare_journal::PrepareJournal;
-use message_bus::IggyMessageBus;
+use journal::superblock::PingPongSuperblock;
+use message_bus::{
+    BusMessage, ConnectionLostFn, IggyMessageBus, JoinHandle, MessageBus, ReplicaForwardFn,
+    ReplicaLinkId, SendError,
+};
+use metadata::MuxStateMachine;
+use metadata::impls::metadata::IggySnapshot;
+use metadata::stm::stream::Streams;
+use metadata::stm::user::Users;
+use partitions::{PartitionPathLayout, PartitionsConfig};
 use server_common::iobuf::Owned;
 use server_common::sharding::METADATA_GROUP;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -110,6 +121,8 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
     const LEARNER: u8 = 3;
     const STRANGER: u8 = 4;
     let (shard, _) = recording_shard();
+    crate::test_support::connect_replica_on(&shard.bus, LEARNER, 1);
+    crate::test_support::connect_replica_on(&shard.bus, STRANGER, 1);
     let namespace = insert(&shard, 0, 1, 0);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     let consensus = partition.consensus();
@@ -125,7 +138,14 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
     let origin = |link_node| FrameOrigin {
         link_node,
         queued_at: configuration_installs(),
-        link: None,
+        link: shard
+            .bus
+            .replica_link_epoch(link_node)
+            .map(|epoch| ReplicaLinkId {
+                replica: link_node,
+                link: 0,
+                epoch,
+            }),
     };
     let progress = |replica, applied| {
         MessageBag::PrepareProgress(ready_reply(consensus, replica, 0, 0, applied))
@@ -138,8 +158,8 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
         shard
             .on_replica_frame(progress(replica, applied), origin(node))
             .await;
-        assert!(!partition.learner_staged(LEARNER, 0));
-        assert!(!partition.learner_staged(STRANGER, 0));
+        assert!(!partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX));
+        assert!(!partition.learner_staged(STRANGER, 0, partitions::handover::TARGET_READY_LAG_MAX));
     }
 
     for (view, incarnation, ready) in [(1, 1, 1), (0, 0, 1), (0, 1, 0)] {
@@ -156,7 +176,7 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
             .on_replica_frame(MessageBag::PrepareProgress(frame), origin(LEARNER))
             .await;
         assert!(
-            !partition.learner_staged(LEARNER, 0),
+            !partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
             "view {view}, incarnation {incarnation}, ready {ready}"
         );
     }
@@ -169,14 +189,29 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
         .on_replica_frame(MessageBag::PrepareProgress(reply), origin(LEARNER))
         .await;
     assert!(
-        !backup.learner_staged(LEARNER, 0),
+        !backup.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
         "only a primary credits progress"
     );
 
     shard
         .on_replica_frame(progress(u8::MAX, 0), origin(LEARNER))
         .await;
-    assert!(partition.learner_staged(LEARNER, 0));
+    assert!(partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX));
+
+    let unready = ready_reply(consensus, u8::MAX, 0, 0, 0).transmute_header(
+        |original, header: &mut PrepareProgressHeader| {
+            *header = original;
+            header.ready = 0;
+            header.seal();
+        },
+    );
+    shard
+        .on_replica_frame(MessageBag::PrepareProgress(unready), origin(LEARNER))
+        .await;
+    assert!(
+        !partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
+        "an unready reply must clear previously staged progress"
+    );
 }
 
 #[compio::test]
@@ -463,4 +498,260 @@ async fn given_several_groups_and_peers_in_replay_when_ticks_advance_should_boun
         );
     }
     assert_eq!(observed, expected);
+}
+
+#[compio::test]
+async fn given_a_queued_learner_progress_from_a_closed_link_when_delivered_after_reconnect_should_be_ignored()
+ {
+    const LEARNER: u8 = 3;
+    let (shard, _sent) = recording_shard();
+    let namespace = insert(&shard, 0, 1, 0);
+    let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+    let consensus = partition.consensus();
+    let learners = LearnerSet::new(
+        &consensus.members(),
+        &[Learner {
+            node: LEARNER,
+            incarnation: StorageIncarnation::from(1),
+        }],
+    )
+    .unwrap();
+    consensus.register_learners(learners).unwrap();
+
+    shard.bus.owner_table().try_claim(
+        ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: 0,
+        },
+        0,
+    );
+    shard.bus.refresh_replica_bundle(LEARNER);
+    let old_epoch = shard
+        .bus
+        .replica_link_epoch(LEARNER)
+        .expect("connected learner");
+    let old_origin = FrameOrigin {
+        link_node: LEARNER,
+        queued_at: configuration_installs(),
+        link: Some(ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: old_epoch,
+        }),
+    };
+    let queued_ready = MessageBag::PrepareProgress(ready_reply(consensus, u8::MAX, 0, 0, 0));
+
+    let new_epoch = old_epoch + 1;
+    shard.bus.owner_table().release(
+        ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: old_epoch,
+        },
+        0,
+    );
+    shard.bus.owner_table().try_claim(
+        ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: new_epoch,
+        },
+        0,
+    );
+    shard.bus.refresh_replica_bundle(LEARNER);
+    assert_eq!(shard.bus.replica_link_epoch(LEARNER), Some(new_epoch));
+
+    shard.on_replica_frame(queued_ready, old_origin).await;
+    assert!(
+        !partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
+        "a queued ready report from a closed link must not credit the replacement link"
+    );
+
+    let new_origin = FrameOrigin {
+        link_node: LEARNER,
+        queued_at: configuration_installs(),
+        link: Some(ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: new_epoch,
+        }),
+    };
+    let fresh_ready = MessageBag::PrepareProgress(ready_reply(consensus, u8::MAX, 0, 0, 0));
+    shard.on_replica_frame(fresh_ready, new_origin).await;
+    assert!(partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX));
+
+    let stale_unready = ready_reply(consensus, u8::MAX, 0, 0, 0).transmute_header(
+        |original, header: &mut PrepareProgressHeader| {
+            *header = original;
+            header.ready = 0;
+            header.held_op = 0;
+            header.received_op = 0;
+            header.seal();
+        },
+    );
+    shard
+        .on_replica_frame(MessageBag::PrepareProgress(stale_unready), old_origin)
+        .await;
+    assert!(
+        partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
+        "a queued withdrawal from a closed link must not clear progress on the replacement link"
+    );
+}
+
+#[derive(Clone)]
+struct CountingSendBus {
+    inner: Rc<IggyMessageBus>,
+    send_calls: Rc<Cell<usize>>,
+}
+
+impl MessageBus for CountingSendBus {
+    async fn send_to_client(
+        &self,
+        client_id: u128,
+        data: impl Into<BusMessage>,
+    ) -> Result<(), SendError> {
+        self.inner.send_to_client(client_id, data).await
+    }
+
+    async fn send_to_replica(
+        &self,
+        replica: u8,
+        data: Frozen<MESSAGE_ALIGN>,
+    ) -> Result<(), SendError> {
+        self.send_calls.set(self.send_calls.get() + 1);
+        self.inner.send_to_replica(replica, data).await
+    }
+
+    fn set_connection_lost_fn(&self, f: ConnectionLostFn) {
+        self.inner.set_connection_lost_fn(f);
+    }
+
+    fn set_replica_forward_fn(&self, f: ReplicaForwardFn) {
+        self.inner.set_replica_forward_fn(f);
+    }
+
+    fn track_background(&self, handle: JoinHandle<()>) {
+        self.inner.track_background(handle);
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.inner.replica_is_up(replica)
+    }
+
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.inner.replica_link_epoch(replica)
+    }
+}
+
+type CountingShard = IggyShard<
+    CountingSendBus,
+    PrepareJournal,
+    IggySnapshot,
+    MuxStateMachine<variadic!(Users, Streams)>,
+    PapayaShardsTable,
+    PingPongSuperblock,
+>;
+
+#[compio::test]
+async fn given_an_unready_learner_with_disconnected_primary_when_confirming_history_should_send_immediately_on_reconnect()
+ {
+    const PRIMARY: u8 = 4;
+    const LEARNER: u8 = 3;
+    let inner_bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    inner_bus.set_replica_forward_fn(Box::new(move |replica, _, frame| {
+        captured.borrow_mut().push((replica, frame));
+        Ok(())
+    }));
+    let send_calls = Rc::new(Cell::new(0));
+    let bus = CountingSendBus {
+        inner: Rc::clone(&inner_bus),
+        send_calls: Rc::clone(&send_calls),
+    };
+    let segment_size = iggy_common::IggyByteSize::from(1_048_576_u64);
+    let config = PartitionsConfig {
+        messages_required_to_save: 100,
+        size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
+        validate_checksum: true,
+        segment_size,
+        preallocate_segments: false,
+        key_context: Arc::default(),
+        path_layout: PartitionPathLayout::default(),
+    };
+    let shard = CountingShard::without_inbox(
+        ShardIdentity::new(0, "counting-send-test".to_string()),
+        bus.clone(),
+        IggyMetadata::new(
+            None,
+            None,
+            None,
+            None,
+            MuxStateMachine::<variadic!(Users, Streams)>::default(),
+            None,
+        ),
+        IggyPartitions::new(ShardId::new(0), config),
+        PapayaShardsTable::new(),
+        PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 3), bus.clone()),
+    );
+    let namespace = IggyNamespace::new(0, 0, 9);
+    let members = consensus::ReplicaSet::new(&[PRIMARY, 1, 2]).unwrap();
+    let learner = Learner {
+        node: LEARNER,
+        incarnation: StorageIncarnation::from(1),
+    };
+    let learner_consensus = consensus::VsrConsensus::learner(
+        1,
+        LEARNER,
+        consensus::GroupConfiguration::derived(members),
+        LearnerSet::new(&members, &[learner]).unwrap(),
+        namespace.inner(),
+        bus,
+        consensus::LocalPipeline::new(),
+        consensus::ConsensusClock::system(),
+    )
+    .unwrap();
+    learner_consensus.init();
+    let partitions = shard.plane.partitions();
+    let mut learner_partition = partitions::IggyPartition::with_in_memory_storage(
+        Arc::new(iggy_common::PartitionStats::default()),
+        learner_consensus,
+        partitions.config().segment_size,
+    );
+    learner_partition.set_created_revision(1);
+    learner_partition.fence_view_window(1, None);
+    assert_eq!(learner_partition.durable_applied_op(), None);
+    let _inserted = partitions.insert(namespace, learner_partition);
+
+    assert!(!shard.bus.replica_is_up(PRIMARY));
+
+    sent.borrow_mut().clear();
+    let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+    shard.confirm_staged_history(partition).await;
+    assert_eq!(
+        send_calls.get(),
+        0,
+        "an unready learner must not build or invoke send_to_replica while its primary is disconnected"
+    );
+    assert!(sent.borrow().is_empty());
+
+    crate::test_support::connect_replica_on(&inner_bus, PRIMARY, 1);
+    assert!(shard.bus.replica_is_up(PRIMARY));
+
+    shard.confirm_staged_history(partition).await;
+    assert_eq!(send_calls.get(), 1);
+    let frames = sent.borrow();
+    assert_eq!(
+        frames.len(),
+        1,
+        "reconnecting the primary must trigger an immediate unready report"
+    );
+    let reply =
+        Message::<PrepareProgressHeader>::try_from(Owned::copy_from_slice(frames[0].1.as_slice()))
+            .expect("progress reply");
+    assert_eq!(reply.header().kind, PrepareProgressHeader::REPLY);
+    assert_eq!(reply.header().replica, u8::MAX);
+    assert_eq!(reply.header().ready, 0);
 }
