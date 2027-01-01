@@ -552,7 +552,6 @@ async fn given_a_certificate_above_a_replaced_floor_entry_when_the_entry_goes_sh
     assert!(certificate.binds(committed[3].header().checksum));
 }
 
-/// `prepare` as the primary of `view` stamps it on top of `parent`.
 /// A backup of five voters at commit point 2 that adopted view 2, whose
 /// primary was cut off with the prepares at ops 3 and 4 that no quorum
 /// stored. The backup holds the head but not the op below it. Returns the
@@ -628,6 +627,7 @@ async fn land_first_cut_op(
     next
 }
 
+/// `prepare` as the primary of `view` stamps it on top of `parent`.
 fn restamped(prepare: &Message<PrepareHeader>, view: u32, parent: u128) -> Message<PrepareHeader> {
     prepare
         .clone()
