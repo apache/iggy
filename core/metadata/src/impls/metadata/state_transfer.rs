@@ -971,10 +971,13 @@ where
             // A failed write is only DEGRADED while the durable binding survives
             // the truncate and no dropped entry needs the recovery record: the
             // snapshot on disk is the one the recorded pairing names or a newer
-            // one, and `verify_checkpoint_pairing` accepts both.
+            // one, and `verify_checkpoint_pairing` accepts both. A forgotten
+            // view counts too, since a restart would resume it and raise the
+            // head back over the entries that the rewrite drops.
             if !pairing_durable {
                 if consensus.history_certificate_needs_persist()
                     || consensus.storage_recovering_needs_persist()
+                    || consensus.adopted_view_needs_persist()
                 {
                     return Err(SnapshotError::TransferSuperblockNotDurable { snapshot_seq });
                 }

@@ -346,6 +346,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             || self.adopted_view_dirty.get()
     }
 
+    /// True when the superblock still records an accepted `StartView` that
+    /// this replica adopted or forgot since.
+    #[must_use]
+    pub const fn adopted_view_needs_persist(&self) -> bool {
+        self.adopted_view_dirty.get()
+    }
+
     /// Only the metadata replica records its recovery: a partition copy is fenced
     /// again from its own files on every load, so the record would cost two
     /// superblock writes per restarted copy and change nothing.
