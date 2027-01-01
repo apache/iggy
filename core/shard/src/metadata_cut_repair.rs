@@ -294,6 +294,57 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         self.arm_metadata_transfer(consensus, sender).await;
     }
 
+    /// Drop what an interrupted install or a superseded view left below
+    /// `header`, a committed prepare of the cut history, that its parent
+    /// cannot chain to. The donor serves the dropped ops again.
+    ///
+    /// An install that stopped after its superblock write keeps the entry
+    /// that its checkpoint replaced at the snapshot op, and the committed
+    /// prepare above it chains to the checkpoint instead. A view log that
+    /// names another prepare at the op lost there, and so did the entries
+    /// that this node repaired under it above its commit point.
+    async fn drop_lost_cut_chain(&self, consensus: &VsrConsensus<B>, header: &PrepareHeader)
+    where
+        MJ: JournalHandle,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        let metadata = self.plane.metadata();
+        let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
+            return;
+        };
+        let committed = consensus.commit_min();
+        let previous = header.op - 1;
+        if previous == committed && previous == journal.snapshot_op() {
+            let _: bool = metadata.drop_replaced_floor_entry(consensus, header).await;
+            return;
+        }
+        let lost = || {
+            previous > committed
+                && consensus.commit_min() == committed
+                && names_superseded_prepare(consensus, header)
+                && cut_parent(consensus, journal, previous, header.parent) != Some(header.parent)
+        };
+        if !lost() {
+            return;
+        }
+        let _guard = metadata.hold_journal_writes().await;
+        if !lost() {
+            return;
+        }
+        let (bound_op, bound_checksum) = metadata_wal_head(journal, committed + 1);
+        consensus.lower_history_certificate(committed + 1, bound_op, bound_checksum);
+        if !metadata.persist_superblock_if_needed(consensus).await
+            || journal.truncate_from(committed + 1).await.is_err()
+        {
+            return;
+        }
+        consensus.sequencer().set_sequence(committed);
+        if bound_op == committed {
+            consensus.set_last_prepare_checksum(bound_checksum);
+        }
+        consensus.note_journal_mutation();
+    }
+
     pub(super) fn install_metadata_cut_history<'a>(
         &'a self,
         reply: &'a Message<RepairRangeReplyHeader>,
@@ -350,12 +401,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             };
             let header = *prepare.header();
             let previous = header.op - 1;
-            // An install that stopped after its superblock write keeps the
-            // entry that its checkpoint replaced, and the committed prepare
-            // that the donor serves chains to the checkpoint instead.
-            if previous == consensus.commit_min() && previous == journal.snapshot_op() {
-                let _: bool = metadata.drop_replaced_floor_entry(consensus, &header).await;
-            }
+            self.drop_lost_cut_chain(consensus, &header).await;
             let parent = cut_parent(consensus, journal, previous, header.parent);
             if parent != Some(header.parent) {
                 tracing::debug!(
@@ -384,15 +430,10 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 // The donor serves only ops that it committed, and this one
                 // sits above the local commit point, so another local entry
                 // here lost. Its view says nothing: a view change carries a
-                // prepare with the view that journaled it first. A view log
-                // that names another prepare here lost with every op that it
-                // names above, so its head and entries above go too.
+                // prepare with the view that journaled it first.
                 let existing = journal.header(op).map(|stored| stored.checksum);
-                let superseded_above = names_superseded_prepare(consensus, &header)
-                    && (consensus.sequencer().current_sequence() > header.op
-                        || journal.last_op().is_some_and(|last| last > header.op));
                 let replace = existing.is_some_and(|checksum| checksum != header.checksum)
-                    || superseded_above;
+                    || holds_superseded_suffix(consensus, journal, &header);
                 if replace {
                     consensus.lower_history_certificate(header.op, previous, header.parent);
                     if !metadata.persist_superblock_if_needed(consensus).await
@@ -464,6 +505,24 @@ fn settle_superseded_view_log<B, J>(
         let (op, checksum) = metadata_wal_head(journal, u64::MAX);
         consensus.certify_view_log(op, checksum);
     }
+}
+
+/// Whether the unproven view log names a prepare other than the committed
+/// `header` at its op while the log reaches above that op. That view lost with
+/// every op that it names above, so its head and the entries above go with
+/// the entry at the op.
+fn holds_superseded_suffix<B, J>(
+    consensus: &VsrConsensus<B>,
+    journal: &J,
+    header: &PrepareHeader,
+) -> bool
+where
+    B: MessageBus,
+    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    names_superseded_prepare(consensus, header)
+        && (consensus.sequencer().current_sequence() > header.op
+            || journal.last_op().is_some_and(|last| last > header.op))
 }
 
 /// Whether the unproven view log names a prepare other than the committed

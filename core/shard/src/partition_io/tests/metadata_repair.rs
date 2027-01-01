@@ -379,6 +379,90 @@ async fn given_a_replaced_entry_at_the_snapshot_op_when_cut_history_lands_above_
         journal.header(3).unwrap().checksum,
         committed[2].header().checksum
     );
+    assert!(
+        group
+            .history_certificate()
+            .is_none_or(|certificate| !certificate.binds(replaced.header().checksum))
+    );
+}
+
+/// A backup adopted the view of a primary cut off with prepares that no quorum
+/// stored, and repaired the first of them from that primary before the link
+/// went. The committed op above it arrives as cut history and chains to the
+/// committed prepare below, so the repaired entries go and the committed ops
+/// come in their place.
+#[compio::test]
+async fn given_a_superseded_view_with_repaired_ops_below_the_cut_history_when_it_lands_should_drop_them()
+ {
+    const PEER: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let committed = metadata_prepares(4, 1);
+    let repaired = restamped(&committed[2], 2, committed[1].header().checksum);
+    let dead_head = restamped(&committed[3], 2, repaired.header().checksum);
+    for prepare in [&committed[0], &committed[1], &repaired] {
+        journal.append(prepare.clone()).await.unwrap();
+    }
+    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    let group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.sequencer().set_sequence(2);
+    group.set_last_prepare_checksum(committed[1].header().checksum);
+    group.certify_view_log(2, committed[1].header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    group.advance_commit_max(2);
+    metadata.commit_journal().await;
+    group.restore_adopted_view(Some(&consensus::AdoptedView {
+        view: 2,
+        group: METADATA_GROUP,
+        partition_incarnation: 0,
+        op_head: 4,
+        commit_max: 2,
+        headers: vec![*dead_head.header(), *repaired.header()],
+    }));
+    group.resume_adopted_view();
+    assert!(group.view_log_unproven());
+    let next = requested_cut_ops(&owner, PEER);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 4);
+
+    owner
+        .install_metadata_cut_history(&cut_reply(PEER, nonce, &committed[3]), PEER)
+        .await;
+    let journal = metadata.journal.as_ref().unwrap();
+    assert_eq!(
+        (group.commit_min(), group.sequencer().current_sequence()),
+        (2, 2)
+    );
+    assert_eq!(journal.last_op(), Some(2));
+    for entry in &committed[2..] {
+        owner.request_metadata_cut_history(group, PEER).await;
+        let (op, nonce) = next.take().unwrap();
+        assert_eq!(op, entry.header().op);
+        owner
+            .install_metadata_cut_history(&cut_reply(PEER, nonce, entry), PEER)
+            .await;
+        assert_eq!(group.commit_min(), op);
+    }
+    assert!(!group.view_log_unproven());
+    assert_eq!(
+        journal.header(3).unwrap().checksum,
+        committed[2].header().checksum
+    );
 }
 
 /// Repair drops the entry that an interrupted install left at the snapshot
