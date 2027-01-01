@@ -424,6 +424,7 @@ where
                             ServedStateTransfer {
                                 nonce: header.nonce,
                                 offer: ServedOffer::Metadata(offer),
+                                view: consensus.view(),
                                 idle_ticks: 0,
                                 fully_served: false,
                                 pulled: false,

@@ -2513,6 +2513,11 @@ impl ServedSegmentCache {
 struct ServedStateTransfer {
     nonce: u128,
     offer: ServedOffer,
+    /// The view stamped on the first descriptor of the offer. Every repeat of
+    /// a partition offer under the nonce stamps it again: the offer holds ops
+    /// through a commit of that view, which a later view can discard, and the
+    /// receiver takes the sender for the primary of the view it stamps.
+    view: u32,
     /// Ticks since this offer last served a chunk. An offer owns a full copy of
     /// the snapshot and the encoded client table, so a completed or abandoned
     /// transfer must not pin them for the process lifetime. There is no

@@ -735,6 +735,7 @@ async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_onl
             crate::ServedStateTransfer {
                 nonce: NONCE,
                 offer: crate::ServedOffer::Partition(Rc::new(offer)),
+                view: 0,
                 idle_ticks: 0,
                 fully_served: false,
                 pulled: true,
@@ -1177,6 +1178,7 @@ async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_
         crate::ServedStateTransfer {
             nonce: NONCE,
             offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            view: 0,
             idle_ticks: 0,
             fully_served: false,
             pulled: true,
@@ -2401,5 +2403,75 @@ async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_waits_out_a_vi
     assert!(
         !leased(),
         "the discarded nonce still leases the repair tail"
+    );
+}
+
+#[compio::test]
+async fn given_a_lost_offer_descriptor_when_the_donor_answers_the_retry_in_a_later_view_should_stamp_the_first_view()
+ {
+    const NONCE: u128 = 1;
+    // A primary that hears its quorum refuses a lone vote for the next view.
+    const NEXT_VIEW: u32 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let views = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&views);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if message.header().command == Command::StateTransferTarget {
+            let target = Message::<StateTransferTargetHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            recorded
+                .borrow_mut()
+                .push((target.header().available, target.header().view));
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let served = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    serve_to_requester(&owner, &bus, served);
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    commit_acked_write(&owner, served, 1).await;
+    owner
+        .on_message(request_state_transfer(served, NONCE, SERVED_INCARNATION))
+        .await;
+    let vote = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = served.inner();
+            header.partition_incarnation = SERVED_INCARNATION;
+            header.replica = TRANSFER_REQUESTER;
+            header.view = NEXT_VIEW;
+            header.seal();
+        });
+    owner.on_message(MessageBag::StartViewChange(vote)).await;
+    let view = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&served)
+            .unwrap()
+            .consensus()
+            .view()
+    };
+    assert_eq!(view(), NEXT_VIEW);
+
+    // The requester lost the first descriptor and asks again under its nonce.
+    owner
+        .on_message(request_state_transfer(served, NONCE, SERVED_INCARNATION))
+        .await;
+
+    assert_eq!(
+        *views.borrow(),
+        [(1, 0), (1, 0)],
+        "(available, view) per descriptor: a repeat of the offer stamps the view that built it"
     );
 }

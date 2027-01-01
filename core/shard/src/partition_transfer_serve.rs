@@ -463,6 +463,7 @@ where
                         ServedStateTransfer {
                             nonce: header.nonce,
                             offer: ServedOffer::Partition(Rc::clone(&offer)),
+                            view: partition.consensus().view(),
                             idle_ticks: 0,
                             fully_served: false,
                             pulled: false,
@@ -607,6 +608,14 @@ where
         // `commit_max` below the descriptor's own `commit_op` -- which only
         // makes the receiver's gate refuse, and refusals feed a backoff.
         let (view, commit_max) = serving_progress(partition);
+        // The descriptor that first went out under the nonce can be lost, and
+        // this replica can be in a later view when the requester asks again.
+        let view = self
+            .state_transfer_offers
+            .borrow()
+            .get(&(header.group, requester))
+            .filter(|served| served.nonce == header.nonce)
+            .map_or(view, |served| served.view);
         let offered = self
             .send_state_transfer_target(
                 TransferTargetReply {

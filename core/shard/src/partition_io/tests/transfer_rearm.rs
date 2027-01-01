@@ -2611,6 +2611,7 @@ fn serve_partition_offer(owner: &IoTestShard, namespace: u64, fully_served: bool
         crate::ServedStateTransfer {
             nonce: 0,
             offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            view: 0,
             idle_ticks: 0,
             fully_served,
             pulled: true,
