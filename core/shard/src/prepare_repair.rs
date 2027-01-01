@@ -1418,9 +1418,9 @@ where
             return;
         }
         // The last recount or arming site counted the refused session, which
-        // the refusal cleared. Its slot goes back first, as in
-        // `rotate_stalled_repair`, or at the ceiling the request below would
-        // ask nobody.
+        // the refusal cleared. Its slot goes back first, as a backup's
+        // rotation in `rotate_stalled_repair` gives it back, or at the ceiling
+        // the request below would ask nobody.
         self.partition_repairs_inflight
             .set(self.partition_repairs_inflight.get().saturating_sub(1));
         self.request_partition_view_repair(
