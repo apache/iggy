@@ -90,6 +90,15 @@ public partial class IggyPublisher : IAsyncDisposable
     ///     Disposes the publisher, stops the background processor if running,
     ///     and logs out and disposes the client if it was created by the publisher.
     /// </summary>
+    /// <remarks>
+    ///     With background sending, disposal waits up to five seconds until the event handlers processed the queued
+    ///     events, and drops the events that are still queued after that.
+    ///     <para>
+    ///         Do not await this in a handler of <see cref="SubscribeOnBackgroundError" /> or
+    ///         <see cref="SubscribeOnMessageBatchFailed" />: disposal then waits for that handler until the five seconds
+    ///         end, and drops the other queued events.
+    ///     </para>
+    /// </remarks>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposeState, 1) == 1)
