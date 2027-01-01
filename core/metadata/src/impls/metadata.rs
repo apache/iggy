@@ -2527,6 +2527,15 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         if let Err(error) = self.change_log.append(&header, committed.changes) {
             panic!("apply_prepare: change log refused committed metadata op={op}: {error}");
         }
+        // A prepare that journal repair or cut repair appended never passed
+        // `on_replicate`, and a new primary can commit one from its rebuilt
+        // pipeline before the placement refresh reads it, so the groups that
+        // the apply committed count here, on every commit path.
+        self.allocator.observe(
+            self.mux_stm
+                .streams()
+                .highest_committed_consensus_group_id(),
+        );
         committed.reply
     }
 
