@@ -1098,6 +1098,8 @@ public sealed partial class NativeRecoveryTests
         var refused = malformed || failure == "invalid credentials";
         var binding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signIn = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storeRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // The link of the partition primary does not bind, so the write holds its lane and waits for that link.
         cluster.OnBind = request =>
         {
@@ -1120,8 +1122,16 @@ public sealed partial class NativeRecoveryTests
             else
             {
                 // The server accepts the sign-in and ends the new session at the next read, which refuses no
-                // credential.
+                // credential. The store reads the roster on the link of the sign-in too. After the bind, its read
+                // could take the eviction meant for the recovery, so the sign-in waits until that read arrived.
                 cluster.RosterEviction = EvictionReason.SessionError;
+                cluster.OnRoster = _ =>
+                {
+                    storeRead.TrySetResult();
+                    return null;
+                };
+                cluster.Parks = request => request.Operation == (byte)VsrOperation.Register
+                                           && signIn.TrySetResult(request);
             }
             cluster.PingEviction = EvictionReason.SessionError;
 
@@ -1138,6 +1148,9 @@ public sealed partial class NativeRecoveryTests
             }
             else
             {
+                await storeRead.Task.WaitAsync(cluster.Token);
+                var register = await signIn.Task.WaitAsync(cluster.Token);
+                await cluster.Coordinator.AnswerParkedAsync(register, Answer(register));
                 await Assert.ThrowsAsync<NotConnectedException>(() => store);
             }
         }
@@ -2173,7 +2186,10 @@ public sealed partial class NativeRecoveryTests
         internal volatile bool PrimaryLeads;
         internal ushort PrimaryEndpoint;
         internal EvictionReason? PingEviction;
-        /// <summary>Evicts the next cluster metadata read once.</summary>
+        /// <summary>
+        ///     Evicts the next cluster metadata read of a bound session once. The server never evicts a read from before
+        ///     the sign-in.
+        /// </summary>
         internal EvictionReason? RosterEviction;
         internal bool RejectRegister;
         internal EvictionReason RegisterRefusal = EvictionReason.InvalidCredentials;
@@ -2195,6 +2211,8 @@ public sealed partial class NativeRecoveryTests
         internal Func<MockRequest, byte[]> OnSend = request => Reply(request.Operation, new byte[4]);
         internal Func<MockRequest, byte[]> OnWrite = request => Result(request);
         internal Action<MockRequest, byte[]>? BeforeReply;
+        /// <summary>Leaves a request to the coordinator parked when it returns true.</summary>
+        internal Func<MockRequest, bool>? Parks;
         /// <summary>Holds the reply to a request until the returned task ends, without blocking the node.</summary>
         internal Func<MockRequest, Task>? HoldReply;
         internal Func<MockRequest, byte[]> OnPoll = request => Reply(request.Operation, new byte[40]);
@@ -2205,7 +2223,8 @@ public sealed partial class NativeRecoveryTests
         {
             _timeout.CancelAfter(timeout ?? TimeSpan.FromSeconds(10));
             PrimaryEndpoint = _primary.Port;
-            _coordinator.Serve(request => OnCoordinator?.Invoke(request) ?? Handle(request), BeforeReplyAsync);
+            _coordinator.Serve(request => Parks?.Invoke(request) is true ? null
+                : OnCoordinator?.Invoke(request) ?? Handle(request), BeforeReplyAsync);
             _primary.Serve(request => OnPrimary?.Invoke(request) ?? Handle(request), BeforeReplyAsync);
         }
 
@@ -2226,7 +2245,8 @@ public sealed partial class NativeRecoveryTests
             {
                 return Eviction(reason);
             }
-            if (request.Code == CommandCodes.GET_CLUSTER_METADATA_CODE && RosterEviction is { } rosterReason
+            if (request is { Code: CommandCodes.GET_CLUSTER_METADATA_CODE, Session: not 0 }
+                && RosterEviction is { } rosterReason
                 && Interlocked.Exchange(ref _rosterEvicted, 1) == 0)
             {
                 return Eviction(rosterReason);
