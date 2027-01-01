@@ -27,9 +27,8 @@ use crate::websocket::websocket_client::WebSocketClient;
 use async_dropper::AsyncDrop;
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
-use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
-use iggy_binary_protocol::responses::messages::PollMessagesResponseHeader;
+use iggy_binary_protocol::responses::messages::PollMessagesResponse;
 use iggy_common::locking::IggyRwLockFn;
 use iggy_common::wire_conversions::{
     consumer_to_wire, identifier_to_wire, polling_strategy_to_wire,
@@ -39,8 +38,8 @@ use iggy_common::{
     BinaryTransport, ClientState, Consumer, DeferredPollOptions, FetchedSection, Identifier,
     IdleRoute, IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
     PollingStrategy, RoutedCount, SendMessagesResponse, SystemClient, binary_operation_deadline,
-    fetch_binary_messages, group_cache_key, look_up_partition_count, select_counted_partition,
-    select_send_partition, send_binary_messages, sync_group_assignment,
+    fetch_binary_messages, group_cache_key, look_up_partition_count, preferred_send_partitions,
+    select_counted_partition, select_send_partition, send_binary_messages, sync_group_assignment,
 };
 
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
@@ -72,10 +71,6 @@ use tokio::time::timeout;
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
 // in `iggy_common`, which hands its signatures to this crate.
 /// A client of any transport. Each call of a client trait goes to the client inside.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "boxing a variant changes the payload type of a public enum"
-)]
 #[derive(Debug)]
 #[whichever::dispatch(Client, from = false)]
 #[whichever::dispatch(ClusterClient)]
@@ -118,6 +113,14 @@ pub(crate) enum TopicIdentity {
 
 /// A name of a topic, and what a lookup found under it.
 pub(crate) type NamedIdentity = (Destination, Result<Option<TopicIdentity>, IggyError>);
+
+/// Result of a non-committing context probe poll: the partition context and the offset of the
+/// first retained message at or after the probed strategy, if any.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollProbe {
+    pub(crate) context: PartitionContext,
+    pub(crate) first_offset: Option<u64>,
+}
 
 impl ClientWrapper {
     pub(crate) async fn operation_lineage(&self) -> Option<BinaryOperationLineage> {
@@ -271,6 +274,19 @@ impl ClientWrapper {
         }
     }
 
+    /// Monotonic count of topic incarnation changes observed in the binary route cache.
+    pub(crate) async fn route_incarnation_changes(&self) -> u64 {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(client.client.read().await.route_incarnation_changes()).await
+            }
+            Self::Http(_) => 0,
+            Self::Tcp(client) => client.driver.incarnation_changes(),
+            Self::Quic(client) => client.driver.incarnation_changes(),
+            Self::WebSocket(client) => client.driver.incarnation_changes(),
+        }
+    }
+
     /// What the cached routes of the topic tell a send with `partitioning` about the partition
     /// count, without a request. HTTP has no routes, and its server picks the partition, so there
     /// it is [`IggyError::FeatureUnavailable`].
@@ -332,13 +348,41 @@ impl ClientWrapper {
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Tcp(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::Quic(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
             }
             Self::WebSocket(client) => {
-                select_counted_partition(client, stream, topic, partitioning, count)
+                select_counted_partition(client, stream, topic, partitioning, count).await
+            }
+        }
+    }
+
+    /// The partitions of a topic of `count` that a balanced send prefers, or `None` to spread
+    /// over every partition. See [`preferred_send_partitions`].
+    pub(crate) async fn preferred_send_partitions(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        count: u32,
+    ) -> Option<Arc<[u32]>> {
+        match self {
+            Self::Iggy(client) => {
+                Box::pin(
+                    client
+                        .client
+                        .read()
+                        .await
+                        .preferred_send_partitions(stream, topic, count),
+                )
+                .await
+            }
+            Self::Http(_) => None,
+            Self::Tcp(client) => preferred_send_partitions(client, stream, topic, count).await,
+            Self::Quic(client) => preferred_send_partitions(client, stream, topic, count).await,
+            Self::WebSocket(client) => {
+                preferred_send_partitions(client, stream, topic, count).await
             }
         }
     }
@@ -367,16 +411,14 @@ impl ClientWrapper {
     }
 
     /// [`Client::resolve_operation`], which also tells what ended a replay that proved no
-    /// outcome.
+    /// outcome. Each wait ends by `deadline`, also when the operation deadline in force is later.
     pub(crate) async fn replay_operation(
         &self,
         op: u64,
         deadline: Instant,
     ) -> Result<(), CallFailure> {
         match self {
-            Self::Iggy(client) => {
-                Box::pin(client.client.read().await.replay_operation(op, deadline)).await
-            }
+            Self::Iggy(client) => Box::pin(client.replay_until(op, deadline)).await,
             Self::Http(client) => Ok(client.resolve_operation(op, deadline).await?),
             Self::Tcp(client) => client.driver.replay(op, deadline.into()).await,
             Self::Quic(client) => client.driver.replay(op, deadline.into()).await,
@@ -478,9 +520,9 @@ impl ClientWrapper {
         }
     }
 
-    /// The context of the reply to a poll that commits nothing. The records of the reply stay
-    /// undecoded, so a message that does not decode cannot fail it. HTTP returns
-    /// `FeatureUnavailable`.
+    /// The context of the reply to a poll that commits nothing, along with the offset of the first
+    /// retained message when the reply carries one. Record payloads stay undecoded, so a message
+    /// that does not decode cannot fail it. HTTP returns `FeatureUnavailable`.
     pub(crate) async fn poll_context(
         &self,
         stream_id: &Identifier,
@@ -489,7 +531,7 @@ impl ClientWrapper {
         consumer: &Consumer,
         strategy: &PollingStrategy,
         options: PollOptions,
-    ) -> Result<PartitionContext, IggyError> {
+    ) -> Result<PollProbe, IggyError> {
         let request = PollMessagesRequest {
             consumer: consumer_to_wire(consumer)?,
             stream_id: identifier_to_wire(stream_id)?,
@@ -527,9 +569,17 @@ impl ClientWrapper {
                 .await;
             }
         }?;
-        let (header, _) = PollMessagesResponseHeader::decode(&reply)
-            .map_err(|_| IggyError::InvalidNumberEncoding)?;
-        Ok(header.context)
+        let mut response =
+            PollMessagesResponse::decode(&reply).map_err(|_| IggyError::InvalidNumberEncoding)?;
+        let first_offset = response
+            .messages
+            .next()
+            .and_then(Result::ok)
+            .map(|msg| msg.offset);
+        Ok(PollProbe {
+            context: response.header.context,
+            first_offset,
+        })
     }
 
     /// The partitions grouped by primary endpoint and split to fit one request
@@ -547,23 +597,37 @@ impl ClientWrapper {
         topic: &Identifier,
         partitions: &[u32],
     ) -> Result<Vec<Vec<u32>>, IggyError> {
+        self.readiness_groups_of(stream, topic, partitions, false)
+            .await
+    }
+
+    /// [`Self::readiness_groups`] of a reader whose fetches all need the primary when
+    /// `on_primary`, such as a consumer group's. It groups by primary alone, also with a client
+    /// rack.
+    pub(crate) async fn readiness_groups_of(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions: &[u32],
+        on_primary: bool,
+    ) -> Result<Vec<Vec<u32>>, IggyError> {
         match self {
             Self::Tcp(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Quic(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::WebSocket(client) => {
                 client
                     .driver
-                    .readiness_groups(stream, topic, partitions)
+                    .readiness_groups(stream, topic, partitions, on_primary)
                     .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
@@ -573,7 +637,7 @@ impl ClientWrapper {
                         .client
                         .read()
                         .await
-                        .readiness_groups(stream, topic, partitions),
+                        .readiness_groups_of(stream, topic, partitions, on_primary),
                 )
                 .await
             }

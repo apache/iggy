@@ -379,6 +379,7 @@ Examples:
  iggy message poll --timestamp 2026-10-08T10:00:00Z stream topic 1
  iggy message poll --timestamp 1791453600000000 stream topic 1
  iggy message poll --since 15min stream topic 1
+ iggy message poll --first --follow stream topic 0
  iggy message poll --consumer-group group --next stream topic
  iggy message poll --consumer-group group --next --follow stream topic
 
@@ -461,7 +462,9 @@ Options:
       --follow
           Keep polling until interrupted with Ctrl-C
 {CLAP_INDENT}
-          Requires --consumer-group. Each message is printed as it arrives.
+          Follow one partition or a consumer group. Each message is printed as it arrives.
+          A partition poll continues from the next offset after each batch.
+          Only --auto-commit updates the stored offset.
           Cannot be combined with --message-count. With --consumer-group and
           without this flag, the command stops after --message-count messages
           or once no message arrives for five seconds.

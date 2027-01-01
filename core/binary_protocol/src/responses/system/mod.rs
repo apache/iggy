@@ -25,6 +25,8 @@ pub mod get_cluster_metadata;
 pub mod get_me;
 /// `GetMetadataChanges`, code 17: a page of the metadata change log or of current state.
 pub mod get_metadata_changes;
+/// `GetNodeRacks`, code 24: the rack of each node that has one.
+pub mod get_node_racks;
 /// `GetSnapshot`, code 11: a diagnostic snapshot archive.
 pub mod get_snapshot;
 /// `GetStats`, code 10: process, host and resource statistics of the server.
@@ -40,6 +42,7 @@ pub use get_me::GetMeResponse;
 pub use get_metadata_changes::{
     GetMetadataChangesResponse, WireMetadataChangeRecord, WireMetadataItem,
 };
+pub use get_node_racks::{NodeRackResponse, NodeRacksResponse};
 pub use get_snapshot::GetSnapshotResponse;
 pub use get_stats::StatsResponse;
 pub use ping::PingResponse;

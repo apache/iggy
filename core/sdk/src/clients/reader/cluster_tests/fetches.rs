@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::codes::CANCEL_DEFERRED_REQUEST_CODE;
+use iggy_common::MessageClient;
 
 #[tokio::test(start_paused = true)]
 async fn given_reader_options_when_reading_should_send_them_in_each_request() {
@@ -188,4 +190,117 @@ async fn given_an_uncertain_store_of_a_second_target_when_a_committing_member_fe
                 .all(|fetch| partitions_of(fetch) == [OTHER_PARTITION]),
         "no fetch reads the blocked partition"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_blocked_partition_when_committing_through_reader_should_report_read_error_on_stream()
+ {
+    const OFFSET: u64 = 7;
+    let (client, cluster) = connect_to_three_replicas().await;
+    script_fetches(&cluster, [served_answer(PARTITION, OFFSET)]);
+    let mut reader = standalone(client, [PARTITION]).build().await.unwrap();
+    let batch = timeout(POLL_TIMEOUT, reader.next()).await.unwrap().unwrap();
+    let checkpoint = batch.checkpoint().unwrap();
+
+    // Another caller on the same client sends an auto_commit poll whose reply is lost,
+    // blocking PARTITION's progress lane.
+    cluster.script(
+        &endpoint(PRIMARY),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [Answer::Silence],
+    );
+    let lost = reader
+        .config
+        .client
+        .read()
+        .await
+        .poll_messages(
+            &identifier(STREAM_ID),
+            &identifier(TOPIC_ID),
+            PARTITION,
+            &Consumer::new(identifier(CONSUMER_ID)),
+            &PollingStrategy::next(),
+            PollOptions {
+                commit: CommitPolicy::OnRead,
+                ..PollOptions::default()
+            },
+        )
+        .await;
+    let Err(IggyError::FetchProgressUncertain(op)) = lost else {
+        panic!("expected FetchProgressUncertain, got {lost:?}");
+    };
+
+    let commit_err = reader.commit(checkpoint).await.unwrap_err();
+    assert_eq!(commit_err, IggyError::PartitionLaneBlocked(PARTITION, op));
+
+    let stream_err = timeout(POLL_TIMEOUT, reader.next())
+        .await
+        .expect("stream must surface PartitionLaneBlocked instead of silently stopping")
+        .unwrap_err();
+    assert_eq!(
+        stream_err,
+        ReadError::new(
+            Some(PARTITION),
+            IggyError::PartitionLaneBlocked(PARTITION, op)
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_parked_committing_read_when_end_wait_runs_should_cancel_it_and_stop_further_reads()
+{
+    let (client, cluster) = connect_to_three_replicas().await;
+    let mut server = ServerOffset::default();
+    script_initial_next(&cluster, &[(PARTITION, 0)]);
+    cluster.hold(FETCH_MESSAGES_CODE);
+    script_fetches(
+        &cluster,
+        [
+            Answer::Refuse(IggyError::TransientNotAccepted),
+            server.read(&[0, 1]),
+        ],
+    );
+    let mut reader = committing(standalone(client, [PARTITION]))
+        .start(PollingStrategy::next())
+        .build()
+        .await
+        .unwrap();
+
+    // Wait long enough for the committing fetch to leave the client and park on the server.
+    assert!(
+        timeout(Duration::from_millis(50), reader.next())
+            .await
+            .is_err()
+    );
+    eventually("committing fetch parked on primary", || {
+        cluster.count(FETCH_MESSAGES_CODE) == 1
+    })
+    .await;
+
+    assert!(reader.end_wait());
+    // Must cancel immediately (well before the 5 s max_wait / request_timeout).
+    let cancelled = timeout(Duration::from_millis(100), async {
+        while cluster.count(CANCEL_DEFERRED_REQUEST_CODE) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        cancelled.is_ok(),
+        "end_wait() must cancel the parked committing fetch immediately, before max_wait expires"
+    );
+
+    // Release the cancelled fetch with TransientNotAccepted; no second fetch may start while
+    // nobody is waiting in `next()`.
+    cluster.release(FETCH_MESSAGES_CODE);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        cluster.count(FETCH_MESSAGES_CODE),
+        1,
+        "no new committing fetch may start after end_wait()"
+    );
+
+    // The next `next()` re-establishes demand and fetches the batch.
+    let batch = timeout(POLL_TIMEOUT, reader.next()).await.unwrap().unwrap();
+    assert_eq!(partition_and_offsets(&batch), (PARTITION, vec![0, 1]));
 }

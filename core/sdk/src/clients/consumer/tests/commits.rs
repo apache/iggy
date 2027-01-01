@@ -27,13 +27,15 @@ use std::time::Duration;
 use futures::StreamExt;
 use iggy_binary_protocol::codes::{
     CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE,
-    GET_CONSUMER_OFFSET_CODE, POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, LEAVE_CONSUMER_GROUP_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::requests::messages::FetchMessagesRequest;
 use iggy_binary_protocol::{PartitionContext, WireDecode, WirePollingStrategy};
+use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
-    AutoCommit, Checkpoint, CommitAfter, CommitEvery, CommitPolicy, IggyDuration, IggyError,
-    NonZeroIggyDuration, PollOptions, PollingStrategy,
+    AutoCommit, Checkpoint, CommitAfter, CommitEvery, CommitPolicy, Consumer, Identifier,
+    IggyDuration, IggyError, NonZeroIggyDuration, PollOptions, PollingStrategy,
 };
 use tokio::sync::oneshot;
 use tokio::task::yield_now;
@@ -41,14 +43,15 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::{
     PARTITION_PRIMARY, POLL_RETRY_INTERVAL, POLL_TIMEOUT, POLLED_PARTITION, ROUTE_INCARNATION,
-    answer_lookups, builder_on, committing_consumer, connect_to_three_replicas, deleted_partitions,
-    next_message, poll_reply_of, reading_consumer, reply_of, script_primary, standalone,
-    start_fetch, stored_offsets,
+    answer_lookups, assignment, builder_on, committing_consumer, connect_to_three_replicas,
+    deleted_partitions, existing_consumer_group, fetch_of, group, next_message, poll_reply_of,
+    reading_consumer, reply_of, script_primary, standalone, start_fetch, stored_offsets,
 };
+use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::consumer::{IggyConsumer, IggyConsumerState, ReceivedMessage};
 use crate::clients::consumer_builder::IggyConsumerBuilder;
 use crate::clients::reader::ReadError;
-use crate::clients::reader::fixtures::lookup_answer;
+use crate::clients::reader::fixtures::{lookup_answer, polled_answer_in, served};
 use crate::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
 use crate::links::fake_cluster::{Answer, FakeCluster, TEST_BUDGET, endpoint, eventually};
 
@@ -394,10 +397,7 @@ async fn given_a_commit_with_an_unknown_outcome_when_deleting_should_send_the_de
 
     let deleted = consumer.delete_offset(Some(POLLED_PARTITION)).await;
 
-    assert!(
-        matches!(committed, Err(IggyError::OperationUncertain(_))),
-        "{committed:?}"
-    );
+    assert_eq!(committed, Err(IggyError::TransientNotCommitted));
     assert!(deleted.is_ok(), "{deleted:?}");
     let mutations: Vec<_> = cluster
         .codes(&endpoint(PARTITION_PRIMARY))
@@ -412,6 +412,30 @@ async fn given_a_commit_with_an_unknown_outcome_when_deleting_should_send_the_de
     assert_eq!(
         mutations,
         [STORE_CONSUMER_OFFSET_CODE, DELETE_CONSUMER_OFFSET_CODE]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_commit_when_abandoned_by_reader_should_return_transient_not_committed()
+{
+    let (consumer, cluster) = consumer_without_reader(&[POLLED_PARTITION], identity).await;
+    script_primary(&cluster, STORE_CONSUMER_OFFSET_CODE, [Answer::Silence]);
+
+    let committed = consumer
+        .commit(captured_checkpoint(
+            &consumer,
+            POLLED_PARTITION,
+            LOWER_OFFSET,
+        ))
+        .await;
+
+    assert_eq!(committed, Err(IggyError::TransientNotCommitted));
+    let op = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
+        .header
+        .request;
+    assert!(
+        !consumer.client.read().await.retains_operation(op).await,
+        "reader must still abandon the uncertain store on the client"
     );
 }
 
@@ -1247,4 +1271,292 @@ fn counted_offset(state: &IggyConsumerState) -> Option<u64> {
         .progress
         .last_counted(POLLED_PARTITION)
         .map(|checkpoint| checkpoint.offset())
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_on_read_when_partition_returns_with_other_member_progress_and_shutting_down_should_not_rewind_over_it()
+ {
+    const OLD_OWNER: PartitionContext = PartitionContext {
+        owner_generation: 1,
+        ..CAPTURED
+    };
+    const NEW_OWNER: PartitionContext = PartitionContext {
+        owner_generation: 3,
+        metadata_op: 9,
+        ..CAPTURED
+    };
+    let (client, cluster) = connect_to_three_replicas().await;
+    answer_lookups(&cluster);
+    let metadata_primary = endpoint(0);
+    cluster.script(
+        &metadata_primary,
+        GET_CONSUMER_GROUP_CODE,
+        repeat_n(existing_consumer_group(), 64),
+    );
+    cluster.script(
+        &metadata_primary,
+        SYNC_CONSUMER_GROUP_CODE,
+        repeat_n(assignment(1, vec![POLLED_PARTITION]), 64),
+    );
+    let mut section = served(POLLED_PARTITION, &[0, 1], 2);
+    section.0.context = OLD_OWNER;
+    script_primary(
+        &cluster,
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(POLLED_PARTITION, &[0], OLD_OWNER)],
+    );
+    script_primary(&cluster, FETCH_MESSAGES_CODE, [fetch_of(&[section])]);
+    cluster.install_owner(OLD_OWNER);
+    let mut consumer = builder_on(client, group())
+        .poll_options(PollOptions {
+            commit: CommitPolicy::OnRead,
+            ..PollOptions::wait(IggyDuration::ONE_SECOND)
+        })
+        .build();
+    consumer.init().await.unwrap();
+    assert_eq!(next_message(&mut consumer).await.message.header.offset, 0);
+
+    // Partition moves to another member (which stores offset 9) and returns with NEW_OWNER.
+    cluster.install_owner(NEW_OWNER);
+    script_primary(
+        &cluster,
+        POLL_MESSAGES_DEFERRED_CODE,
+        [polled_answer_in(POLLED_PARTITION, &[], NEW_OWNER)],
+    );
+    script_primary(
+        &cluster,
+        GET_CONSUMER_OFFSET_CODE,
+        [lookup_answer(POLLED_PARTITION, Some(9))],
+    );
+
+    let _: Option<()> = consumer.shutdown().await.ok();
+
+    let stores_under_new_owner: Vec<_> = cluster
+        .received(STORE_CONSUMER_OFFSET_CODE)
+        .into_iter()
+        .filter(|req| {
+            req.header.owner_generation == NEW_OWNER.owner_generation
+                || req.header.owner_generation == 0
+        })
+        .collect();
+    assert!(
+        stores_under_new_owner.is_empty(),
+        "shutdown must not overwrite another member's offset 9 under the new owner: {stores_under_new_owner:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_auto_commit_with_slow_store_past_drain_timeout_when_shutting_down_should_report_error_and_leave_partition_unblocked()
+ {
+    const REPLY_DELAY: Duration = Duration::from_secs(8);
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+    let builder_on_shared = |client: IggyRwLock<ClientWrapper>, consumer: Consumer| {
+        IggyConsumerBuilder::new(
+            client,
+            "consumer".to_owned(),
+            consumer,
+            Identifier::numeric(1).unwrap(),
+            Identifier::numeric(1).unwrap(),
+            None,
+        )
+        .polling_retry_interval(NonZeroIggyDuration::new(POLL_RETRY_INTERVAL).unwrap())
+    };
+    for in_background in [false, true] {
+        let (client, cluster) = connect_to_three_replicas().await;
+        answer_lookups(&cluster);
+        let client_ref = IggyRwLock::new(ClientWrapper::Tcp(client));
+        script_primary(
+            &cluster,
+            FETCH_MESSAGES_CODE,
+            [reply_of(&[0]), Answer::Silence],
+        );
+        let policy = if in_background {
+            EACH_MESSAGE
+        } else {
+            auto(CommitAfter::Delivery)
+        };
+        let mut consumer = builder_on_shared(client_ref.clone(), standalone())
+            .partitions([POLLED_PARTITION])
+            .polling_strategy(PollingStrategy::first())
+            .poll_options(auto_options(policy))
+            .offset_drain_timeout(IggyDuration::new(DRAIN_TIMEOUT))
+            .build();
+        consumer.init().await.unwrap();
+        cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+        assert_eq!(next_message(&mut consumer).await.message.header.offset, 0);
+        if in_background {
+            eventually("background auto store sent", || {
+                cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+            })
+            .await;
+        }
+
+        let shut_down = consumer.shutdown().await;
+        assert!(
+            shut_down.is_err(),
+            "in_background={in_background}: shutdown must not return Ok for a store that timed out"
+        );
+
+        sleep(REPLY_DELAY).await;
+        cluster.release(STORE_CONSUMER_OFFSET_CODE);
+
+        // A replacement consumer on the same client must be able to read the partition without
+        // hitting PartitionLaneBlocked.
+        answer_lookups(&cluster);
+        script_primary(
+            &cluster,
+            FETCH_MESSAGES_CODE,
+            [reply_of(&[1]), Answer::Silence],
+        );
+        let mut replacement = builder_on_shared(client_ref, standalone())
+            .partitions([POLLED_PARTITION])
+            .polling_strategy(PollingStrategy::next())
+            .poll_options(PollOptions::wait(IggyDuration::ONE_SECOND))
+            .build();
+        replacement.init().await.unwrap();
+        let next = timeout(TEST_BUDGET, replacement.next())
+            .await
+            .expect("replacement consumer must read without lane block")
+            .unwrap();
+        assert!(
+            next.is_ok(),
+            "in_background={in_background}: replacement consumer hit lane block: {next:?}"
+        );
+        replacement.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_zero_offset_drain_timeout_when_shutting_down_with_pending_auto_commit_should_skip_drain_and_return_ok()
+ {
+    let (client, cluster) = connect_to_three_replicas().await;
+    let client_ref = IggyRwLock::new(ClientWrapper::Tcp(client));
+    answer_lookups(&cluster);
+    script_primary(
+        &cluster,
+        FETCH_MESSAGES_CODE,
+        [reply_of(&[0]), Answer::Silence],
+    );
+    let mut consumer = IggyConsumerBuilder::new(
+        client_ref,
+        "consumer".to_owned(),
+        standalone(),
+        Identifier::numeric(1).unwrap(),
+        Identifier::numeric(1).unwrap(),
+        None,
+    )
+    .partitions([POLLED_PARTITION])
+    .polling_strategy(PollingStrategy::first())
+    .poll_options(auto_options(auto(CommitAfter::Delivery)))
+    .offset_drain_timeout(IggyDuration::from(Duration::ZERO))
+    .build();
+    consumer.init().await.unwrap();
+    assert_eq!(next_message(&mut consumer).await.message.header.offset, 0);
+
+    consumer.shutdown().await.unwrap();
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_zero_drain_when_processing_the_last_message_should_not_trigger_an_automatic_store() {
+    let policy = CommitPolicy::Auto(AutoCommit {
+        interval: None,
+        every: Some(CommitEvery::Message),
+        after: CommitAfter::Processing,
+    });
+    let (mut consumer, cluster) = reading_consumer(policy, &[&BATCH]).await;
+    consumer.offset_drain_timeout = IggyDuration::from(Duration::ZERO);
+    let state = consumer.state();
+    next_message(&mut consumer).await;
+    consumer.shutdown().await.unwrap();
+    assert_eq!(counted_offset(&state), None);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stalled_group_store_when_dropping_should_reserve_time_to_leave() {
+    let (client, cluster) = connect_to_three_replicas().await;
+    answer_lookups(&cluster);
+    cluster.script(
+        &endpoint(0),
+        GET_CONSUMER_GROUP_CODE,
+        repeat_n(existing_consumer_group(), 64),
+    );
+    cluster.script(
+        &endpoint(0),
+        SYNC_CONSUMER_GROUP_CODE,
+        repeat_n(assignment(1, vec![POLLED_PARTITION]), 64),
+    );
+    let owner = PartitionContext {
+        owner_generation: 1,
+        ..CAPTURED
+    };
+    cluster.install_owner(owner);
+    let mut section = served(POLLED_PARTITION, &[0], 1);
+    section.0.context = owner;
+    script_primary(
+        &cluster,
+        FETCH_MESSAGES_CODE,
+        [fetch_of(&[section]), Answer::Silence],
+    );
+    let mut consumer = builder_on(client, group())
+        .polling_strategy(PollingStrategy::first())
+        .poll_options(auto_options(auto(CommitAfter::Delivery)))
+        .build();
+    consumer.init().await.unwrap();
+    assert_eq!(next_message(&mut consumer).await.message.header.offset, 0);
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    consumer.flush_counted_and_leave(deadline).await;
+    assert!(Instant::now() <= deadline);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_unbounded_drain_when_shutting_down_should_flush_counted_offsets() {
+    let (mut consumer, cluster) = reading_consumer(auto(CommitAfter::Processing), &[&BATCH]).await;
+    consumer.offset_drain_timeout = IggyDuration::new(Duration::MAX);
+    next_message(&mut consumer).await;
+    consumer.shutdown().await.unwrap();
+    assert_eq!(stored_offsets(&cluster), [(POLLED_PARTITION, BATCH[0])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_on_read_store_when_the_assignment_returns_before_its_reply_should_ignore_the_old_position()
+ {
+    let (client, cluster) = connect_to_three_replicas().await;
+    let consumer = builder_on(client, group())
+        .poll_options(auto_options(CommitPolicy::OnRead))
+        .build();
+    let state = consumer.state();
+    let progress = &state.progress;
+    progress.assign(&[POLLED_PARTITION], &[]);
+    let checkpoint = captured_checkpoint(&consumer, POLLED_PARTITION, DELIVERED);
+    progress.deliver(&Checkpoint::stamped(
+        POLLED_PARTITION,
+        DELIVERED,
+        PartitionContext {
+            owner_generation: 1,
+            ..CAPTURED
+        },
+        checkpoint.stamp(),
+    ));
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let reassign = async {
+        eventually("store sent", || {
+            cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        })
+        .await;
+        progress.assign(&[], &[]);
+        progress.assign(&[POLLED_PARTITION], &[]);
+        cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    };
+    let (result, ()) = tokio::join!(
+        state.store_offset(STORED_OFFSET, Some(POLLED_PARTITION)),
+        reassign
+    );
+    result.unwrap();
+    assert_eq!(progress.take_seeks(), []);
+    assert!(progress.last_committed(POLLED_PARTITION).is_none());
 }

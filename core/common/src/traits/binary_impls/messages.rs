@@ -33,13 +33,13 @@ use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::WireError;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::codec::WireEncode;
-use iggy_binary_protocol::codes::SEND_MESSAGES_CODE;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
 use iggy_binary_protocol::requests::messages::{
     FetchMessagesRequest, FetchMessagesTarget, PollMessagesRequest, RawMessage, SendMessagesEncoder,
 };
 use iggy_binary_protocol::responses::consumer_groups::SyncConsumerGroupResponse;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The key of a group in [`crate::ConsumerGroupClientState`].
 #[doc(hidden)]
@@ -184,11 +184,12 @@ async fn fresh_topic_partition_count<B: BinaryClient>(
     let details = TopicClient::get_topic(client, stream_id, topic_id)
         .await?
         .ok_or_else(|| IggyError::TopicIdNotFound(topic_id.clone(), stream_id.clone()))?;
+    client.observe_topic_partition_count(stream_id, topic_id, &details);
     Ok(details.partitions_count)
 }
 
 /// A chunk keeps its selected partition while an earlier lane blocker resolves.
-/// Only a definitive missing-partition result permits one fresh selection.
+/// A definitive refusal for a missing partition or replaced history permits one fresh selection.
 /// An idempotent producer rides along, so every send of the chunk carries it.
 #[doc(hidden)]
 pub struct BinarySendPartitioning<'a> {
@@ -250,18 +251,17 @@ impl<'a> BinarySendPartitioning<'a> {
         self.layer = self.layer.saturating_sub(1);
     }
 
-    /// The producer counts its sequence per partition, so `original` must
-    /// name the partition.
+    /// The producer counts its sequence per partition, so it must have selected or named the partition.
     #[must_use]
     pub const fn with_producer(mut self, producer: BatchProducer) -> Self {
-        debug_assert!(matches!(self.original.kind, PartitioningKind::PartitionId));
+        debug_assert!(
+            self.selected.is_some() || matches!(self.original.kind, PartitioningKind::PartitionId)
+        );
         self.producer = Some(producer);
         self
     }
 
-    /// Sends to a partition that the caller picked before the send. A missing
-    /// partition fails the send, because only the caller can order the messages
-    /// in the partition that replaces it.
+    /// Only the caller that picked this partition can order the messages in its replacement.
     #[must_use]
     pub fn with_selected(mut self, partition_id: u32) -> Self {
         if self.original.kind != PartitioningKind::PartitionId {
@@ -311,13 +311,16 @@ pub async fn send_binary_messages<B: BinaryClient>(
                             partitioning.original,
                         )
                         .await?;
-                        Cow::Owned(Partitioning::partition_id(select_counted_partition(
-                            client,
-                            stream_id,
-                            topic_id,
-                            partitioning.original,
-                            count,
-                        )?))
+                        Cow::Owned(Partitioning::partition_id(
+                            select_counted_partition(
+                                client,
+                                stream_id,
+                                topic_id,
+                                partitioning.original,
+                                count,
+                            )
+                            .await?,
+                        ))
                     },
                 );
             }
@@ -334,14 +337,10 @@ pub async fn send_binary_messages<B: BinaryClient>(
                     messages,
                 )?;
                 match client
-                    .send_raw_with_context(
-                        SEND_MESSAGES_CODE,
-                        payload,
-                        crate::PartitionContext::default(),
-                    )
+                    .send_messages_with_response(payload, partitioning.original.kind)
                     .await
                 {
-                    Err(IggyError::PartitionNotFound(..))
+                    Err(IggyError::PartitionNotFound(..) | IggyError::HistoryUnavailable)
                         if !partitioning.refreshed
                             && partitioning.original.kind != PartitioningKind::PartitionId =>
                     {
@@ -355,7 +354,8 @@ pub async fn send_binary_messages<B: BinaryClient>(
                                 topic_id,
                                 partitioning.original,
                                 count,
-                            )?,
+                            )
+                            .await?,
                         )));
                     }
                     result => {
@@ -392,13 +392,13 @@ pub async fn select_send_partition<B: BinaryClient>(
     } else {
         send_partition_count(client, stream_id, topic_id, partitioning).await?
     };
-    select_counted_partition(client, stream_id, topic_id, partitioning, count)
+    select_counted_partition(client, stream_id, topic_id, partitioning, count).await
 }
 
 /// The partition of `count` that a send with a balanced or keyed `partitioning` goes to. A
-/// balanced pick moves the topic's cursor on.
+/// balanced pick moves the topic's cursor on, over the partitions that the client prefers.
 #[doc(hidden)]
-pub fn select_counted_partition<B: BinaryClient>(
+pub async fn select_counted_partition<B: BinaryClient>(
     client: &B,
     stream_id: &Identifier,
     topic_id: &Identifier,
@@ -412,13 +412,35 @@ pub fn select_counted_partition<B: BinaryClient>(
         ));
     }
     let partition = match partitioning.kind {
-        PartitioningKind::Balanced => client
-            .consumer_group_state()
-            .next_balanced_partition(stream_id, topic_id, count),
+        PartitioningKind::Balanced => {
+            let preferred = preferred_send_partitions(client, stream_id, topic_id, count).await;
+            client.consumer_group_state().next_balanced_partition_among(
+                stream_id,
+                topic_id,
+                count,
+                preferred.as_deref().unwrap_or(&[]),
+            )
+        }
         PartitioningKind::MessagesKey => calculate_32(&partitioning.value) % count,
         PartitioningKind::PartitionId => return Err(IggyError::InvalidCommand),
     };
     Ok(partition)
+}
+
+/// The partitions of a topic of `count` that a balanced send prefers, in id order, as
+/// [`BinaryClient::balanced_partitions`] names them, or `None` to spread over every partition.
+#[doc(hidden)]
+pub async fn preferred_send_partitions<B: BinaryClient>(
+    client: &B,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    count: u32,
+) -> Option<Arc<[u32]>> {
+    if client.prefers_rack() {
+        Some(client.balanced_partitions(stream_id, topic_id, count).await)
+    } else {
+        None
+    }
 }
 
 /// Read up to `count` messages from several partitions in one request to their primary, and
@@ -441,11 +463,14 @@ pub fn select_counted_partition<B: BinaryClient>(
 ///
 /// A fetch with `auto_commit` or a `next` target waits for the offset reads, stores and
 /// deletes of the client on its partitions. A store or delete with an unknown outcome blocks
-/// it with [`IggyError::PartitionLaneBlocked`], which names the partition. A committing fetch
-/// with an unknown outcome returns [`IggyError::FetchProgressUncertain`] and keeps all
-/// affected progress lanes blocked until explicit `Client::abandon_operation`. The local
-/// recovery identity survives reconnect and session replacement. Resolution never replays
-/// the fetch, and abandonment accepts uncertainty without stopping the server request.
+/// it with [`IggyError::PartitionLaneBlocked`], which names the partition.
+///
+/// A committing fetch with an unknown outcome returns [`IggyError::FetchProgressUncertain`].
+/// Progress on its partitions stays blocked across reconnects and session changes. A definitive
+/// late binary reply releases the block. A subsequent `abandon_operation` then returns
+/// [`IggyError::OperationNotRetained`]. Otherwise abandonment releases the block without stopping
+/// the server request. Resolution never replays the fetch.
+///
 /// GetOffset and stateless reads remain usable. A partial reply keeps healthy sections and
 /// attaches the recovery error to uncertain sections. Record decoding and decryption failures
 /// of known healthy sections retain their ordinary rewind behavior. A noncommitting `next`
@@ -713,29 +738,22 @@ fn encode_messages(
             message.header.id = crate::utils::random_id::get_uuid();
         }
     }
-    let raw_messages: Vec<RawMessage<'_>> = messages
-        .iter()
-        .map(|m| RawMessage {
-            id: m.header.id,
-            origin_timestamp: m.header.origin_timestamp,
-            headers: m.user_headers.as_deref(),
-            payload: &m.payload,
-        })
-        .collect();
-    let size = SendMessagesEncoder::encoded_size(
-        &wire_stream_id,
-        &wire_topic_id,
-        &wire_partitioning,
-        &raw_messages,
-    );
-    let mut buf = BytesMut::with_capacity(size);
-    SendMessagesEncoder::encode_with_producer(
+    let raw_messages = messages.iter().map(|m| RawMessage {
+        id: m.header.id,
+        origin_timestamp: m.header.origin_timestamp,
+        headers: m.user_headers.as_deref(),
+        payload: &m.payload,
+    });
+    let layout = SendMessagesEncoder::measure(raw_messages.clone());
+    let mut buf = BytesMut::new();
+    SendMessagesEncoder::encode_iter_with_producer(
         &mut buf,
         &wire_stream_id,
         &wire_topic_id,
         &wire_partitioning,
         producer,
-        &raw_messages,
+        layout,
+        raw_messages,
     )
     .map_err(|error| match error {
         WireError::InvalidMessageTimestampDelta(delta) => {

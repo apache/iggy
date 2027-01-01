@@ -35,7 +35,7 @@
 use super::SessionOwner;
 use super::pending::Reservation;
 use crate::driver::PartitionKey;
-use crate::links::Frame;
+use crate::links::{Frame, Link};
 use crate::vsr::encode_request_header;
 use bytes::Bytes;
 use iggy_binary_protocol::HEADER_SIZE;
@@ -45,7 +45,7 @@ use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::IggyError;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{Instant, timeout_at};
 
@@ -149,6 +149,7 @@ struct FetchBlock {
     /// Set once the one reply of a cancelled request proved the outcome: the partitions whose
     /// outcome it left unknown.
     settled: OnceLock<Vec<u32>>,
+    link: OnceLock<Weak<Link>>,
 }
 
 /// Lifts the progress blocks of a committing fetch or poll whose caller left, once the reply
@@ -157,24 +158,27 @@ struct FetchBlock {
 #[derive(Debug)]
 pub struct FetchSettlement {
     owner: Arc<SessionOwner>,
-    block: Arc<FetchBlock>,
+    block: Weak<FetchBlock>,
 }
 
 impl FetchSettlement {
     /// Every target keeps its block only when it is in `uncertain`.
     pub(crate) fn settle(self, uncertain: Vec<u32>) {
         let mut lanes = self.owner.lanes();
-        if self.block.settled.set(uncertain).is_err() {
+        let Some(block) = self.block.upgrade() else {
+            return;
+        };
+        if block.settled.set(uncertain).is_err() {
             return;
         }
-        let settled = self.block.settled.get().map_or(&[][..], Vec::as_slice);
+        let settled = block.settled.get().map_or(&[][..], Vec::as_slice);
         lanes.retain(|key, lane| {
             if let LaneKey::Progress { partition_id, .. } = key
                 && !settled.contains(partition_id)
                 && lane
                     .fetch_block
                     .as_ref()
-                    .is_some_and(|block| Arc::ptr_eq(block, &self.block))
+                    .is_some_and(|held| Arc::ptr_eq(held, &block))
             {
                 lane.fetch_block = None;
             }
@@ -232,6 +236,7 @@ pub struct LaneTicket {
     operation: Option<RetainedOperation>,
     reservation: Option<Arc<Reservation>>,
     fetch_reservation: Option<Arc<Reservation>>,
+    fetch_link: Weak<Link>,
     fetch_block: Option<Arc<FetchBlock>>,
     /// None retains all targets. A valid partial reply narrows that set.
     uncertain_targets: Option<Vec<u32>>,
@@ -462,19 +467,22 @@ impl SessionOwner {
     )]
     pub(crate) fn abandon(&self, op: u64) -> Result<(), IggyError> {
         let mut lanes = self.lanes();
-        let mut abandoned_fetch = false;
+        let mut abandoned_fetch = None;
         lanes.retain(|_, lane| {
             if lane
                 .fetch_block
                 .as_ref()
                 .is_some_and(|block| block.operation_id == op)
             {
-                lane.fetch_block = None;
-                abandoned_fetch = true;
+                abandoned_fetch = lane.fetch_block.take();
             }
             lane.tickets > 0 || lane.retained.is_some() || lane.fetch_block.is_some()
         });
-        if abandoned_fetch {
+        if let Some(block) = abandoned_fetch {
+            drop(lanes);
+            if let Some(link) = block.link.get().and_then(Weak::upgrade) {
+                link.forget_cancelled(op);
+            }
             return Ok(());
         }
         let Some((&key, lane)) = lanes.iter_mut().find(|(_, lane)| lane.holds(op)) else {
@@ -502,7 +510,8 @@ impl SessionOwner {
 }
 
 /// Replays cannot cross a session reset. Local fetch blocks do not depend on a
-/// replay receipt and remain until explicit abandonment.
+/// replay receipt and remain until a definitive late binary reply settles them
+/// or the caller abandons them.
 pub(super) fn drop_retained(lanes: &mut Lanes) {
     lanes.retain(|_, lane| {
         lane.retained = None;
@@ -532,6 +541,7 @@ impl LaneTicket {
             reservation: None,
             fetch_reservation: None,
             fetch_block: None,
+            fetch_link: Weak::new(),
             uncertain_targets: None,
             fence: 0,
             resumed,
@@ -539,6 +549,21 @@ impl LaneTicket {
             done: false,
             proved: None,
         }
+    }
+
+    /// Whether this ticket already holds the exact mutation and progress lanes
+    /// required by `key` and `progress`.
+    pub(crate) fn matches_lanes(
+        &self,
+        key: Option<LaneKey>,
+        progress: impl IntoIterator<Item = LaneKey>,
+    ) -> bool {
+        self.key == key
+            && self
+                .progress
+                .iter()
+                .map(|ticket| ticket.key)
+                .eq(progress.into_iter().map(Some))
     }
 
     /// Reserves client-wide capacity before allocating a request id. Reads and
@@ -585,10 +610,11 @@ impl LaneTicket {
     }
 
     /// The settlement of the frozen committing request, for the reply of its cancel.
-    pub(crate) fn settlement(&self) -> Option<FetchSettlement> {
+    pub(crate) fn settlement(&mut self, link: Weak<Link>) -> Option<FetchSettlement> {
+        self.fetch_link = link;
         self.fetch_block.as_ref().map(|block| FetchSettlement {
             owner: Arc::clone(&self.owner),
-            block: Arc::clone(block),
+            block: Arc::downgrade(block),
         })
     }
 
@@ -656,6 +682,7 @@ impl LaneTicket {
                 operation_id: frame.header.request,
                 _reservation: Arc::clone(fetch_reservation),
                 settled: OnceLock::new(),
+                link: OnceLock::new(),
             }));
         }
         self.operation = reservation.map(|reservation| RetainedOperation {
@@ -728,6 +755,9 @@ impl Drop for LaneTicket {
             && let Some(block) = &self.fetch_block
         {
             let mut lanes = self.owner.lanes();
+            let _: &Weak<Link> = block
+                .link
+                .get_or_init(|| std::mem::take(&mut self.fetch_link));
             let settled = block.settled.get();
             for progress in &self.progress {
                 if let Some(key @ LaneKey::Progress { partition_id, .. }) = progress.key
@@ -872,6 +902,34 @@ mod tests {
 
     fn lane_count(owner: &SessionOwner) -> usize {
         owner.lanes().len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_abandoned_fetch_when_the_reply_is_pending_should_free_the_only_slot() {
+        let owner = owner_with_limits(1, 4096);
+        let mut first = owner
+            .enter_progress_lanes(&[(PARTITION_ID, INCARNATION)], deadline())
+            .await
+            .unwrap();
+        first.reserve_fetch(deadline()).await.unwrap();
+        let frame = first
+            .freeze(
+                FETCH_MESSAGES_CODE,
+                Bytes::new(),
+                PartitionContext::default(),
+                None,
+            )
+            .unwrap();
+        *first.sent_flag() = true;
+        let late = first.settlement(Weak::new()).unwrap();
+        drop(first);
+        owner.abandon(frame.header.request).unwrap();
+        let mut second = owner
+            .enter_progress_lanes(&[(OTHER_PARTITION_ID, INCARNATION)], deadline())
+            .await
+            .unwrap();
+        second.reserve_fetch(deadline()).await.unwrap();
+        late.settle(Vec::new());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1434,7 +1492,7 @@ mod tests {
                 )
                 .unwrap();
             *fetch.sent_flag() = true;
-            let settlement = fetch.settlement().unwrap();
+            let settlement = fetch.settlement(Weak::new()).unwrap();
             if settle_before_drop {
                 settlement.settle(vec![OTHER_PARTITION_ID]);
                 drop(fetch);

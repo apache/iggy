@@ -194,6 +194,170 @@ public sealed class GroupPollingTests
         Assert.Equal(2, node.Requests(PollMessagesCode));
     }
 
+    [Fact]
+    public async Task given_a_pending_first_sync_when_an_unrelated_topic_is_deleted_should_keep_the_assignment()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var parked = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        node.Serve(request =>
+        {
+            if (request.Code == SyncGroupCode && parked.TrySetResult(request))
+            {
+                return null;
+            }
+
+            return request.Code switch
+            {
+                SyncGroupCode => Reply(OPERATION_NON_REPLICATED, AssignmentBody(1, [7])),
+                PollMessagesCode => Reply(request.Operation, EmptyBatchBody(7)),
+                GET_CLUSTER_METADATA_CODE => StandaloneRoster(node.Port),
+                _ => Answer(request)
+            };
+        });
+
+        using var client = await ConnectAsync(node);
+        var pending = PollOnceAsync(client);
+        var sync = await parked.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        await client.DeleteTopicAsync(Identifier.Numeric(1), Identifier.Numeric(99), token);
+        await node.AnswerParkedAsync(sync, Reply(OPERATION_NON_REPLICATED, AssignmentBody(1, [7])));
+        Assert.Equal(7u, (await pending).PartitionId);
+        Assert.Equal(1, node.Requests(SyncGroupCode));
+    }
+
+    [Fact]
+    public async Task given_a_held_older_group_sync_when_newer_assignment_arrives_should_not_replace_newer_partitions()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var syncCount = 0;
+        var parkedOldSync = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        node.Serve(request =>
+        {
+            if (request.Code == SyncGroupCode)
+            {
+                var n = Interlocked.Increment(ref syncCount);
+                if (n == 1)
+                {
+                    parkedOldSync.TrySetResult(request);
+                    return null;
+                }
+                var newer = Reply(OPERATION_NON_REPLICATED, AssignmentBody(2, [0, 1]));
+                BinaryPrimitives.WriteUInt64LittleEndian(newer.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), 20);
+                return newer;
+            }
+            if (request.Code == PollMessagesCode)
+            {
+                var pid = BinaryPrimitives.ReadUInt32LittleEndian(request.Body.AsSpan(request.Body.Length - 18, 4));
+                return Reply(request.Operation, EmptyBatchBody(pid));
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request);
+        });
+
+        using var client = await ConnectAsync(node);
+        var slowPoll = PollOnceAsync(client);
+        var oldSyncReq = await parkedOldSync.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        var fastPoll = await PollOnceAsync(client);
+        Assert.Equal(0u, fastPoll.PartitionId);
+
+        var older = Reply(OPERATION_NON_REPLICATED, AssignmentBody(1, [0]));
+        BinaryPrimitives.WriteUInt64LittleEndian(older.AsSpan(VsrHeader.REPLY_COMMIT_OFFSET), 10);
+        await node.AnswerParkedAsync(oldSyncReq, older);
+        await slowPoll;
+
+        var polled = new[] { (await PollOnceAsync(client)).PartitionId, (await PollOnceAsync(client)).PartitionId };
+        Assert.Contains(0u, polled);
+        Assert.Contains(1u, polled);
+    }
+
+    [Fact]
+    public async Task given_a_held_group_sync_when_leaving_and_rejoining_should_ignore_old_sync_reply()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var syncCount = 0;
+        var parkedOldSync = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        node.Serve(request =>
+        {
+            if (request.Code == SyncGroupCode)
+            {
+                var n = Interlocked.Increment(ref syncCount);
+                if (n == 1)
+                {
+                    parkedOldSync.TrySetResult(request);
+                    return null;
+                }
+                return Reply(OPERATION_NON_REPLICATED, AssignmentBody(1, [0, 1]));
+            }
+            if (request.Code == PollMessagesCode)
+            {
+                var pid = BinaryPrimitives.ReadUInt32LittleEndian(request.Body.AsSpan(request.Body.Length - 18, 4));
+                return Reply(request.Operation, EmptyBatchBody(pid));
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request);
+        });
+
+        using var client = await ConnectAsync(node);
+        var oldPoll = PollOnceAsync(client);
+        var oldSyncReq = await parkedOldSync.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        await client.LeaveConsumerGroupAsync(Identifier.Numeric(1), Identifier.Numeric(2), Identifier.Numeric(3), token);
+        await client.JoinConsumerGroupAsync(Identifier.Numeric(1), Identifier.Numeric(2), Identifier.Numeric(3), token);
+        _ = await PollOnceAsync(client);
+
+        await node.AnswerParkedAsync(oldSyncReq, Reply(OPERATION_NON_REPLICATED, AssignmentBody(1, [0])));
+        await oldPoll;
+
+        var polled = new[] { (await PollOnceAsync(client)).PartitionId, (await PollOnceAsync(client)).PartitionId };
+        Assert.Contains(0u, polled);
+        Assert.Contains(1u, polled);
+    }
+
+    [Fact]
+    public async Task given_a_held_group_sync_when_deleting_and_recreating_group_should_ignore_old_sync_reply()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var node = new MockNode();
+        var syncCount = 0;
+        var parkedOldSync = new TaskCompletionSource<MockRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        node.Serve(request =>
+        {
+            if (request.Code == SyncGroupCode)
+            {
+                var n = Interlocked.Increment(ref syncCount);
+                if (n == 1)
+                {
+                    parkedOldSync.TrySetResult(request);
+                    return null;
+                }
+                return Reply(OPERATION_NON_REPLICATED, AssignmentBody(1, [0, 1]));
+            }
+            if (request.Code == PollMessagesCode)
+            {
+                var pid = BinaryPrimitives.ReadUInt32LittleEndian(request.Body.AsSpan(request.Body.Length - 18, 4));
+                return Reply(request.Operation, EmptyBatchBody(pid));
+            }
+            return request.Code == GET_CLUSTER_METADATA_CODE ? StandaloneRoster(node.Port) : Answer(request);
+        });
+
+        using var client = await ConnectAsync(node);
+        var oldPoll = PollOnceAsync(client);
+        var oldSyncReq = await parkedOldSync.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        await client.DeleteConsumerGroupAsync(Identifier.Numeric(1), Identifier.Numeric(2), Identifier.Numeric(3), token);
+        await client.JoinConsumerGroupAsync(Identifier.Numeric(1), Identifier.Numeric(2), Identifier.Numeric(3), token);
+        _ = await PollOnceAsync(client);
+
+        await node.AnswerParkedAsync(oldSyncReq, Reply(OPERATION_NON_REPLICATED, []));
+        await oldPoll;
+
+        var polled = new[] { (await PollOnceAsync(client)).PartitionId, (await PollOnceAsync(client)).PartitionId };
+        Assert.Contains(0u, polled);
+        Assert.Contains(1u, polled);
+        Assert.Equal(2, node.Requests(SyncGroupCode));
+    }
+
     private static async Task<TcpMessageStream> ConnectAsync(MockNode node)
     {
         var configuration = new IggyClientConfigurator

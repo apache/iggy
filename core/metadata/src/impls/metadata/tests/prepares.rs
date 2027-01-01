@@ -721,6 +721,7 @@ fn given_a_client_truncate_when_built_and_prepared_should_keep_the_clients_reque
         topic_id: WireIdentifier::named("orders").unwrap(),
         partition_id: 2,
         up_to_offset: 9,
+        delete_first_offset: false,
         expected_history: None,
     };
     let metadata = placement_metadata();
@@ -1191,6 +1192,7 @@ async fn given_retention_truncates_when_submitted_in_process_should_report_wheth
             topic_id: WireIdentifier::numeric(0),
             partition_id: 0,
             up_to_offset: 5,
+            delete_first_offset: false,
             expected_history: None,
         };
         assert_eq!(
@@ -1267,10 +1269,71 @@ fn given_begin_migration_without_verifier_or_root_when_projecting_should_refuse_
 }
 
 #[test]
+fn given_a_new_begin_migration_when_projecting_should_commit_the_untrimmed_kind() {
+    let metadata = placement_metadata();
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    let unverified = ManageClusterRequest {
+        request_id: 73,
+        expected_revision: 0,
+        action: WireClusterAction::BeginUntrimmedMigration {
+            verifier: None,
+            migration_id: 1,
+            generation: 1,
+            target_cluster: 2,
+        },
+    };
+    assert_eq!(
+        metadata
+            .prepare_request(pat_request(
+                1,
+                1,
+                Operation::ManageCluster,
+                &unverified.to_bytes(),
+            ))
+            .unwrap_err(),
+        IggyError::InvalidCommand
+    );
+
+    let begin = ManageClusterRequest {
+        request_id: 74,
+        expected_revision: 0,
+        action: WireClusterAction::BeginMigration {
+            verifier: Some([0x11; 32]),
+            migration_id: 1,
+            generation: 1,
+            target_cluster: 2,
+        },
+    };
+    let prepare = metadata
+        .prepare_request(pat_request(
+            1,
+            2,
+            Operation::ManageCluster,
+            &begin.to_bytes(),
+        ))
+        .expect("a verified begin prepares");
+    assert_eq!(
+        ManageClusterResolvedRequest::decode_from(prepare.body())
+            .expect("resolved")
+            .request,
+        ManageClusterRequest {
+            action: WireClusterAction::BeginUntrimmedMigration {
+                verifier: Some([0x11; 32]),
+                migration_id: 1,
+                generation: 1,
+                target_cluster: 2,
+            },
+            ..begin
+        }
+    );
+}
+
+#[test]
 fn given_removed_voter_admission_refusal_when_checking_classification_should_reply_not_evict() {
     for refusal in [
         IggyError::ClusterMetadataVoterRemoved,
         IggyError::ClusterStoreObjectsHeld,
+        IggyError::ClusterOriginRecoveryPending,
     ] {
         assert!(super::super::is_admission_refusal(&refusal), "{refusal}");
     }

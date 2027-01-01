@@ -393,7 +393,7 @@ where
             // Bodies that lie back to back in a segment take one read. Nothing
             // goes out before they land, so the frames keep op order.
             let read =
-                partitions::ReleasedRead::new(&partition.log, taken.released, partition.disk_io());
+                partitions::ReleasedRead::new(&partition.log, taken.released, partition.storage());
             let request = msg.clone();
             self.served_reads.start(&self.bus, read_key, async move {
                 LandedRead::Prepares {
@@ -638,6 +638,16 @@ where
             .view_log_repair_op()
             .is_none_or(|op| op == header.op);
         let ingest = partition.apply_repaired_prepare(msg).await;
+        if let RepairIngest::NeedsSnapshot { peer } = ingest {
+            tracing::debug!(
+                target: "iggy.placement",
+                namespace_raw = header.group,
+                op = header.op,
+                "learner repair cannot cross the source's newer reserved gap; refreshing the snapshot"
+            );
+            self.arm_partition_transfer(partition, peer).await;
+            return;
+        }
         if closes_proof_gap {
             prove_partition_view_log_again(self.id, partition).await;
         }
@@ -1259,6 +1269,10 @@ where
                     "RepairRangeReply",
                 ) {
                     self.arm_partition_transfer(partition, header.replica).await;
+                    #[cfg(feature = "simulator")]
+                    if let Some(mut record) = self.transfer_record(partition) {
+                        record.refused_floor(floor);
+                    }
                 }
             } else {
                 // The refusal cleared the repair session, so falling
@@ -1276,27 +1290,17 @@ where
             }
             return;
         }
-        if partition.repair().is_none() {
-            tracing::info!(
-                target: "shard",
-                shard = self.id,
-                namespace_raw = header.group,
-                through_op = header.op,
-                "partition journal repair complete"
-            );
-        } else {
+        if let Some(live) = partition.repair() {
             let repaired_through = partition.held_through();
             let proof_op = partition.consensus().view_log_repair_op();
-            let pull_from = partition
-                .repair()
-                .and_then(|live| {
-                    proof_op.filter(|&op| op != live.from_op).or_else(|| {
-                        partition_repair_next_chunk(
-                            live.requested_from,
-                            repaired_through,
-                            live.fetch_to_op,
-                        )
-                    })
+            let pull_from = proof_op
+                .filter(|&op| op != live.from_op)
+                .or_else(|| {
+                    partition_repair_next_chunk(
+                        live.requested_from,
+                        repaired_through,
+                        live.fetch_to_op,
+                    )
                 })
                 .or_else(|| partition.next_proof_walk_pull())
                 .or_else(|| partition.next_floor_pull());
@@ -1313,11 +1317,11 @@ where
                     partition.repair_mut()?.requested_from = None;
                     return None;
                 }
-                let live = partition.repair_mut()?;
-                live.from_op = from_op;
-                live.requested_from = Some(from_op);
-                live.idle_ticks = 0;
-                Some((live.peer, live.nonce, from_op, live.fetch_to_op))
+                let repair = partition.repair_mut()?;
+                repair.from_op = from_op;
+                repair.requested_from = Some(from_op);
+                repair.idle_ticks = 0;
+                Some((repair.peer, repair.nonce, from_op, repair.fetch_to_op))
             });
             if let Some((peer, nonce, from_op, to_op)) = next {
                 partition.note_repair_request();
@@ -1336,6 +1340,14 @@ where
                 )
                 .await;
             }
+        } else {
+            tracing::info!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                through_op = header.op,
+                "partition journal repair complete"
+            );
         }
     }
 

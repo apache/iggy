@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The check that a store decides the conditional puts which writers that
-//! can race rely on.
+//! Check the store conditions that protect concurrent uploads and deletes.
 //!
 //! Every object that two writers can race to create is created with
 //! [`PutMode::IfAbsent`], and the primary of a partition replaces its
@@ -30,19 +29,20 @@ use crate::store::{ObjectStore, PutBody, PutMode, PutOptions, UserMetadata};
 
 const PROBE_BODY: &[u8] = b"iggy conditional write probe\n";
 
-/// Check that `store` decides conditional creates and replaces, with puts
-/// under the probe key of `replica` in `layout`, which it then deletes.
+/// Check conditional creates, replaces and deletes under the disposable probe
+/// key of `replica` in `layout`.
 ///
 /// The store must take a create of the free key, refuse a second create,
 /// refuse a replace over an etag the object does not have and take one over
 /// the etag it has. Each node checks under a key of its own, so the checks
 /// of a cluster never meet, a node leaves one key behind at most, and no
-/// other object of the root is written. The check first deletes what a
-/// check that crashed or timed out left under the key.
+/// other object of the root is written. A conditional delete with the wrong
+/// etag must fail or explicitly report that it is unsupported. The check first
+/// deletes any object left by a previous attempt.
 ///
 /// # Errors
-/// [`ObjectStoreError::Unsupported`] when the store took or refused a put
-/// against its condition. [`ObjectStoreError::Contended`] when a refused put
+/// [`ObjectStoreError::Unsupported`] when the store violates a put condition
+/// or deletes the probe despite a stale etag. [`ObjectStoreError::Contended`] when a refused put
 /// met an object that another write left under the key, such as a put of
 /// an earlier check that timed out and landed late. Any other error of a
 /// put, a head or a delete.
@@ -51,10 +51,40 @@ pub async fn check_conditional_writes<S: ObjectStore>(
     layout: &KeyLayout,
     replica: u8,
 ) -> Result<(), ObjectStoreError> {
-    let key = layout.probe_key(replica);
-    delete_probe(store, &key).await?;
-    let checked = check_probe_key(store, &key).await;
-    let deleted = delete_probe(store, &key).await;
+    probe_conditional_writes(store, &layout.probe_key(replica)).await
+}
+
+/// Check that `store` decides conditional writes before a recovery by
+/// `successor_cluster_uid` writes its record over a foreign root.
+///
+/// The probe key names the successor, see [`KeyLayout::recovery_probe_key`].
+/// Two successors of one lost cluster both probe as replica 0, so each scopes
+/// its probe and its cleanup to a key of its own and their checks never meet.
+///
+/// # Errors
+/// As [`check_conditional_writes`].
+pub async fn check_conditional_writes_for_recovery<S: ObjectStore>(
+    store: &S,
+    layout: &KeyLayout,
+    successor_cluster_uid: u128,
+    replica: u8,
+) -> Result<(), ObjectStoreError> {
+    probe_conditional_writes(
+        store,
+        &layout.recovery_probe_key(successor_cluster_uid, replica),
+    )
+    .await
+}
+
+/// Run the conditional-write probe under `key`, deleting what a crashed or
+/// timed-out check left behind first and last.
+async fn probe_conditional_writes<S: ObjectStore>(
+    store: &S,
+    key: &str,
+) -> Result<(), ObjectStoreError> {
+    delete_probe(store, key).await?;
+    let checked = check_probe_key(store, key).await;
+    let deleted = delete_probe(store, key).await;
     checked.and(deleted)
 }
 
@@ -109,7 +139,23 @@ async fn check_probe_key<S: ObjectStore>(store: &S, key: &str) -> Result<(), Obj
         Err(error) => return Err(error),
     }
     match put(store, key, PutMode::IfMatch(etag.clone())).await {
-        Ok(_) => Ok(()),
+        Ok(stored) => {
+            let current = match stored {
+                Some(replacement_etag) => replacement_etag,
+                None => store.head(key).await?.etag,
+            };
+            // Some compatible endpoints accept a DELETE but ignore If-Match.
+            // Test only the disposable probe key before admitting mutations.
+            match store.delete_if_match(key, &another_etag(&current)).await {
+                Err(
+                    ObjectStoreError::PreconditionFailed { .. } | ObjectStoreError::Unsupported(_),
+                ) => Ok(()),
+                Ok(()) => Err(ObjectStoreError::Unsupported(format!(
+                    "conditional deletes: the store deleted {key:?} despite a different etag"
+                ))),
+                Err(error) => Err(error),
+            }
+        }
         // Only a refusal over the etag that the object still has shows
         // that the store does not take its own etags.
         Err(ObjectStoreError::PreconditionFailed { .. }) => match store.head(key).await {
@@ -179,6 +225,7 @@ mod tests {
     struct IgnoresCondition {
         store: MemoryStore,
         honors_if_absent: bool,
+        honors_if_match: bool,
     }
 
     /// A store that refuses every put over an etag, as a store does that
@@ -192,7 +239,9 @@ mod tests {
             body: PutBody,
             options: &PutOptions,
         ) -> Result<PutOutcome, ObjectStoreError> {
-            if self.honors_if_absent && options.mode == PutMode::IfAbsent {
+            if (self.honors_if_absent && options.mode == PutMode::IfAbsent)
+                || (self.honors_if_match && matches!(options.mode, PutMode::IfMatch(_)))
+            {
                 return self.store.put(key, body, options).await;
             }
             let overwrite = PutOptions {
@@ -212,6 +261,10 @@ mod tests {
 
         async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
             self.store.head(key).await
+        }
+
+        async fn delete_if_match(&self, key: &str, _etag: &str) -> Result<(), ObjectStoreError> {
+            delete_probe(&self.store, key).await
         }
 
         async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
@@ -302,11 +355,41 @@ mod tests {
         assert_only_identity_of_theirs(store).await;
     }
 
+    /// Two successors of one lost cluster both probe as replica 0. Each scopes
+    /// its probe to a key of its own, so one's cleanup never deletes the
+    /// other's object and a compliant store never reads as unsupported.
+    #[test]
+    fn given_two_successors_probing_one_root_when_recovering_should_use_distinct_keys() {
+        let store = MemoryStore::new();
+        block_on(async {
+            let _: bool = THEIRS.claim(&store, &layout()).await.unwrap();
+            // The probe of each successor leaves an object under its own key
+            // behind, standing in for a check that crashed mid-probe.
+            let one = layout().recovery_probe_key(0x0b0b, 0);
+            let two = layout().recovery_probe_key(0x0c0c, 0);
+            assert_ne!(one, two);
+            for key in [&one, &two] {
+                let _: Option<String> = put(&store, key, PutMode::IfAbsent).await.unwrap();
+            }
+
+            // Each successor probes without touching the other's object.
+            check_conditional_writes_for_recovery(&store, &layout(), 0x0b0b, 0)
+                .await
+                .unwrap();
+            check_conditional_writes_for_recovery(&store, &layout(), 0x0c0c, 0)
+                .await
+                .unwrap();
+
+            assert_only_identity_of_theirs(&store).await;
+        });
+    }
+
     #[test]
     fn given_store_that_ignores_if_none_match_when_checking_should_refuse_as_unsupported() {
         let store = IgnoresCondition {
             store: MemoryStore::new(),
             honors_if_absent: false,
+            honors_if_match: false,
         };
         let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
 
@@ -324,6 +407,7 @@ mod tests {
         let store = IgnoresCondition {
             store: MemoryStore::new(),
             honors_if_absent: true,
+            honors_if_match: false,
         };
         let _: bool = block_on(THEIRS.claim(&store, &layout())).unwrap();
 
@@ -334,6 +418,20 @@ mod tests {
             "{result:?}"
         );
         block_on(assert_only_identity_of_theirs(&store));
+    }
+
+    #[test]
+    fn given_a_store_that_ignores_conditional_delete_when_checking_should_refuse_it() {
+        let store = IgnoresCondition {
+            store: MemoryStore::new(),
+            honors_if_absent: true,
+            honors_if_match: true,
+        };
+        let result = block_on(check_conditional_writes(&store, &layout(), 0));
+        assert!(
+            matches!(result, Err(ObjectStoreError::Unsupported(reason)) if reason.contains("conditional deletes"))
+        );
+        assert!(store.store.is_empty());
     }
 
     #[test]
@@ -416,10 +514,9 @@ mod tests {
         block_on(assert_only_identity_of_theirs(&store));
     }
 
-    /// A conditional put on a filesystem leaves a lock file next to its key,
-    /// so checks of a node must not pick new keys.
+    /// All probe keys in this directory share its mutation lock.
     #[test]
-    fn given_repeated_checks_on_a_filesystem_when_checking_should_leave_one_lock_file_per_node() {
+    fn given_repeated_checks_on_a_filesystem_when_checking_should_leave_one_directory_lock() {
         let directory = tempfile::tempdir().unwrap();
         let fs = FsStore::new(directory.path());
 
@@ -439,10 +536,7 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            entries,
-            [".00.lock".to_owned(), ".01.lock".to_owned()].into(),
-        );
+        assert_eq!(entries, [".iggy-mutations.lock".to_owned()].into());
     }
 
     /// A store that decides every condition, where another write of the

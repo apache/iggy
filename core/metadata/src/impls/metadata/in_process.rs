@@ -32,10 +32,10 @@ use crate::stm::stream::TruncatePartitionRequest;
 use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
 use consensus::Sequencer;
 use consensus::{
-    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
-    Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
-    build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
-    register_preflight, request_preflight,
+    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PipelineEntry,
+    PreflightOutcome, Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
+    build_eviction_message, build_result_rejection_reply, is_applied_settled_primary,
+    is_caught_up_primary, is_settled_primary, register_preflight, request_preflight,
 };
 use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
 use iggy_binary_protocol::requests::cluster::{
@@ -931,6 +931,15 @@ where
         ) {
             self.check_pending_placement_changes()
                 .map_err(|_| MetadataSubmitError::InProgress)?;
+        } else if matches!(
+            request,
+            ReportClusterTransitionRequest::AdvancePlacement {
+                step: WirePlacementStep::MetadataVoters { .. },
+                ..
+            }
+        ) {
+            self.check_pending_membership_changes()
+                .map_err(|_| MetadataSubmitError::InProgress)?;
         }
         self.check_departing_duties(request)?;
         if self
@@ -1040,8 +1049,9 @@ where
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
-    /// retention of a tiered topic, decided by the partition primary), not by
-    /// a client `DeleteSegments`.
+    /// retention of a tiered topic, decided by the partition primary, or a
+    /// deletion floor every voter's retained start covers), not by a client
+    /// `DeleteSegments`.
     ///
     /// Same in-process path as the PAT cleaner's delete: the reserved
     /// internal client `0`, no request preflight, no receipt. The watermark
@@ -1097,6 +1107,14 @@ where
             build_prepare_message(consensus, &header, operation, body),
             consensus.retry_capacity(&self.client_table.borrow()),
         );
+        // A retention start takes an empty placement reservation, so the
+        // creates admitted while it waits are placed. A body of this node's
+        // own encoding always decodes.
+        let _: Option<Option<u64>> = self
+            .placement
+            .borrow_mut()
+            .remember(&prepare, consensus.replica_count())
+            .ok();
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)
@@ -1131,6 +1149,19 @@ where
             }
             BootstrapPhase::Confirmed { .. } | BootstrapPhase::Cancelled => None,
         }
+    }
+
+    /// Whether the local log seals this node's source configuration: an open
+    /// cut out of the installed epoch, committed or staging. Shard 0 withholds
+    /// partition admission while it holds, so two isolated source voters cannot
+    /// keep crediting admission from their matching, stale epoch and serve a
+    /// principal the cut revoked past the freshness window.
+    #[must_use]
+    pub fn source_sealed_by_cut(&self, consensus: &VsrConsensus<B>) -> bool {
+        matches!(
+            self.metadata_cut_seal(consensus),
+            Some(MetadataCutSeal::Source)
+        )
     }
 
     /// Whether the pipeline or the journal holds a transition report above
@@ -1320,5 +1351,55 @@ where
         )?;
         create.derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
         Ok(replication_factor)
+    }
+}
+
+impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+    M: StreamsFrontend,
+{
+    /// `true` when this node is the settled primary of the metadata consensus
+    /// group, is not running behind a cut or confirmed metadata transition, and
+    /// applied every op acknowledged before it took over. See
+    /// [`consensus::is_applied_settled_primary`].
+    #[must_use]
+    pub fn is_applied_settled_primary(&self) -> bool {
+        let Some(consensus) = self.consensus.as_ref() else {
+            return false;
+        };
+        let settled = self.compute_applied_settled_primary(consensus);
+        self.applied_frontier
+            .set_applied_settled_primary_hint(settled);
+        settled
+    }
+
+    /// Publish shard 0's current [`Self::is_applied_settled_primary`] answer to
+    /// the shared [`AppliedFrontier`](crate::AppliedFrontier) hint. No-op on
+    /// peer shards.
+    pub fn refresh_applied_settled_primary_hint(&self) {
+        if let Some(consensus) = self.consensus.as_ref() {
+            let settled = self.compute_applied_settled_primary(consensus);
+            self.applied_frontier
+                .set_applied_settled_primary_hint(settled);
+        }
+    }
+
+    fn compute_applied_settled_primary(&self, consensus: &VsrConsensus<B, P>) -> bool {
+        if !is_applied_settled_primary(consensus) {
+            return false;
+        }
+        let configuration_epoch = consensus.configuration_epoch();
+        self.mux_stm.streams().read(|streams| {
+            let cluster = &streams.cluster;
+            cluster
+                .metadata_configuration()
+                .is_none_or(|configuration| configuration.epoch <= configuration_epoch)
+                && !cluster.metadata_transitions.values().any(|record| {
+                    record.phase != BootstrapPhase::Authorized
+                        && record.target.epoch > configuration_epoch
+                })
+        })
     }
 }

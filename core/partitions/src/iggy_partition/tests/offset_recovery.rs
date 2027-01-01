@@ -16,7 +16,9 @@
 // under the License.
 
 use super::*;
-use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
+use iggy_binary_protocol::requests::partitions::{
+    RetireConsumerGroupOwnersRequest, TransitionPartitionHistoryRequest,
+};
 
 /// A kind directory whose presence boot cannot check may hold offsets, so
 /// the load fails instead of starting that kind empty.
@@ -111,10 +113,42 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    let external_dir = config.get_external_group_offsets_path(1, 1, 0);
+    assert_first_checkpoint_after_boot(&config).await;
+}
+
+#[compio::test]
+async fn given_lost_offset_directories_when_checkpointing_after_boot_should_succeed() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = offsets_config(&directory);
+    // Power loss can preserve the offsets directory before it publishes any children.
+    std::fs::create_dir_all(config.get_offsets_path(1, 1, 0)).unwrap();
+    assert_first_checkpoint_after_boot(&config).await;
+}
+
+/// The offset files of groups 4 and 5 are torn, and the catalog of the
+/// restored checkpoint retires group 4. No store or delete of group 4
+/// follows, so its file would hold the only slot across every restart.
+#[compio::test]
+async fn given_a_torn_offset_file_of_a_retired_group_when_recovering_should_remove_it_and_release_its_slot()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let config = offsets_config(&directory);
+    let groups = config.get_consumer_group_offsets_path(1, 1, 0);
+    std::fs::create_dir_all(config.get_consumer_offsets_path(1, 1, 0)).unwrap();
+    std::fs::create_dir_all(&groups).unwrap();
+    for group_id in [4, 5] {
+        std::fs::write(format!("{groups}/{group_id}"), [1, 2, 3]).unwrap();
+    }
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.set_partition_dir(config.get_partition_path(1, 1, 0));
-    partition.runtime_options.durability = iggy_common::Durability::Persisted;
+    partition.set_consumer_offsets_max(2);
+    partition.owner_retirement = Some(RetireConsumerGroupOwnersRequest {
+        incarnation: partition.created_revision(),
+        metadata_op: 1,
+        next_group_id: 6,
+        live_group_ids: vec![5],
+    });
+
     crate::partition_storage::configure_consumer_offsets_with_storage(
         &DiskStorage::default(),
         &mut partition,
@@ -123,10 +157,36 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     )
     .await
     .unwrap();
+
+    assert!(!std::path::Path::new(&format!("{groups}/4")).exists());
+    assert!(std::path::Path::new(&format!("{groups}/5")).exists());
+    assert_eq!(
+        partition.stranded_consumer_offset_count(ConsumerKind::ConsumerGroup),
+        1
+    );
+    assert_eq!(
+        partition.occupied_consumer_offset_count(ConsumerKind::ConsumerGroup),
+        1
+    );
+}
+
+async fn assert_first_checkpoint_after_boot(config: &PartitionsConfig) {
+    let external_dir = config.get_external_group_offsets_path(1, 1, 0);
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.set_partition_dir(config.get_partition_path(1, 1, 0));
+    partition.runtime_options.durability = iggy_common::Durability::Persisted;
+    crate::partition_storage::configure_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut partition,
+        config,
+        IggyNamespace::new(1, 1, 0),
+    )
+    .await
+    .unwrap();
     assert!(std::path::Path::new(&external_dir).is_dir());
     partition.open_persistence().await.unwrap();
     partition.log.retire_front().unwrap();
-    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.install_empty_segment(config, 0).await.unwrap();
     let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
     persistence
         .append(
@@ -139,7 +199,7 @@ async fn given_layout_without_external_groups_dir_when_checkpointing_after_boot_
     partition.consensus.restore_commit_state(1, 1);
 
     persistence.request_checkpoint();
-    partition.checkpoint_persistence(&config).await;
+    partition.checkpoint_persistence(config).await;
     persistence
         .drain_with_timeout(compio::runtime::time::sleep)
         .await
@@ -159,6 +219,7 @@ async fn given_committed_store_when_offset_persist_fails_should_set_fatal_commit
     partition.consumer_offset_dirs[ConsumerKind::Consumer.index()] =
         Some(parent.to_string_lossy().into_owned());
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition
         .on_request(
             store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum),
@@ -212,6 +273,7 @@ async fn given_queued_offset_when_wal_capacity_is_exhausted_should_deny_before_m
     partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
     partition.open_persistence().await.unwrap();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
     let retry = request.deep_copy();
     assert!(
@@ -252,6 +314,7 @@ async fn given_queued_group_store_when_its_owner_is_replaced_should_refuse_it_at
     const CLIENT_ID: u128 = (1 << 64) + 42;
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     install_test_owner(&mut partition, u64::from(GROUP_ID), CLIENT_ID).await;
     let replaced = partition.consumer_group_owner(u64::from(GROUP_ID)).unwrap();
     install_test_owner(&mut partition, u64::from(GROUP_ID), CLIENT_ID + 1).await;
@@ -296,6 +359,7 @@ async fn given_queued_auto_commit_when_already_covered_should_reply_with_committ
     const CONSUMER_ID: u32 = 7;
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let store = partition
         .build_poll_auto_commit_request(ConsumerKind::Consumer, CONSUMER_ID, 0)
         .unwrap();
@@ -324,6 +388,7 @@ async fn given_queued_auto_commit_when_its_owner_is_replaced_should_refuse_it_at
     const CLIENT_ID: u128 = 42;
     let mut partition = test_partition();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     install_test_owner(&mut partition, u64::from(GROUP_ID), CLIENT_ID).await;
     let store = partition
         .build_poll_auto_commit_request(ConsumerKind::ConsumerGroup, GROUP_ID, 0)
@@ -370,6 +435,7 @@ async fn given_queued_capacity_denial_when_promoting_should_use_the_slot_for_nex
         ConsumerOffset::new(ConsumerKind::Consumer, 7, 0, String::new()),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (request_id, consumer_id) in [(1, 8), (2, 7)] {
         assert!(
             partition
@@ -575,6 +641,7 @@ async fn given_promotion_denial_budget_when_no_more_commits_arrive_should_resume
         ConsumerOffset::new(ConsumerKind::Consumer, 7, 0, String::new()),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (request, id) in [8, 9, 10, 11, 12, 7].into_iter().enumerate() {
         partition
             .consensus
@@ -686,6 +753,7 @@ async fn given_queued_auto_commit_when_view_changes_should_release_its_provision
         ..Default::default()
     });
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_consumer_offsets_max(2);
     partition
         .on_request(
@@ -720,6 +788,7 @@ async fn given_queued_auto_commit_when_view_changes_should_release_its_provision
 async fn given_auto_commit_guard_when_pump_admits_should_transfer_to_journal_without_reply() {
     let (mut partition, sent) = recording_partition_at(0, 3);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_consumer_offsets_max(1);
     let result = poll_read_result(&partition, PollingConsumer::Consumer(7, 0), true, Some(0));
     let completion = partition
@@ -911,6 +980,7 @@ async fn given_primary_view_change_when_map_pressure_arrives_should_reclaim_only
     let (mut partition, _) = recording_partition_at(0, 3);
     partition.set_consumer_offsets_max(4);
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.seed_recovered_consumer_offset(ConsumerKind::Consumer, 7, 0, 0);
     partition
         .on_request(
@@ -922,15 +992,16 @@ async fn given_primary_view_change_when_map_pressure_arrives_should_reclaim_only
         .consumer_offset_capacity_for(ConsumerKind::Consumer)
         .reserve_provisional(9, &partition.durable_consumer_offsets)
         .unwrap();
+    partition.consensus.set_view(3);
+    partition.resynchronize_consumer_offset_reservations();
+    // The view change dropped every live offset with no committed value, so
+    // the pressure comes from polls in the new view.
     for id in 7..=10 {
         partition.consumer_offsets.borrow_mut().insert(
             id as usize,
             ConsumerOffset::new(ConsumerKind::Consumer, id, 0, String::new()),
         );
     }
-    partition.consensus.set_view(3);
-    partition.resynchronize_consumer_offset_reservations();
-    assert_eq!(partition.consumer_offsets.borrow().len(), 4);
     partition.reclaim_phantom_offsets(ConsumerKind::Consumer, 4);
     assert_eq!(partition.consumer_offsets.borrow().len(), 3);
     assert!(!partition.consumer_offsets.borrow().contains_key(&10));
@@ -970,6 +1041,83 @@ fn given_read_result_when_owner_accepts_should_advance_before_replication() {
         )
         .execute_resident();
     assert!(next_result.fragments.is_empty());
+}
+
+/// The advance before replication belongs to the view that admitted it. A
+/// view change can drop its commit, and a later auto-commit applies as a max,
+/// so the dropped offset would win and `Next` would skip the messages between.
+#[compio::test]
+async fn given_an_eager_offset_that_a_view_change_dropped_when_a_lower_offset_commits_should_serve_the_committed_offset()
+ {
+    const CONSUMER: u32 = 42;
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.offset_space.committed_seeded = true;
+    let consumer = PollingConsumer::Consumer(CONSUMER as usize, 0);
+    advance_eagerly(&mut partition, consumer, 1);
+
+    partition.consensus.set_view(1);
+    partition.resynchronize_consumer_offset_reservations();
+    let committed =
+        PendingConsumerOffsetCommit::upsert_auto_commit(ConsumerKind::Consumer, CONSUMER, 0);
+    partition
+        .persist_consumer_offset_commit(committed)
+        .await
+        .unwrap();
+    partition.apply_consumer_offset_commit(committed);
+    assert_eq!(partition.get_consumer_offset(consumer), Some(0));
+}
+
+/// A read in a view that the partition has not resynchronized with yet must
+/// leave out the advances that the view change may have dropped too.
+#[compio::test]
+async fn given_eager_offsets_above_committed_ones_when_the_view_changes_should_serve_the_committed_ones()
+ {
+    const CONSUMER: u32 = 42;
+    const GROUP_ID: u32 = 7;
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.offset_space.committed_seeded = true;
+    install_test_owner(&mut partition, u64::from(GROUP_ID), u128::from(CONSUMER)).await;
+    let consumers = [
+        (ConsumerKind::Consumer, CONSUMER),
+        (ConsumerKind::ConsumerGroup, GROUP_ID),
+    ];
+    for (kind, id) in consumers {
+        partition.seed_recovered_consumer_offset(kind, id, 0, 0);
+        advance_eagerly(&mut partition, polling_consumer(kind, id), 2);
+    }
+
+    partition.consensus.set_view(1);
+    for (kind, id) in consumers {
+        let served = partition.get_consumer_offset(polling_consumer(kind, id));
+        assert_eq!(served, Some(0), "{kind:?} {id} before the resync");
+    }
+    partition.resynchronize_consumer_offset_reservations();
+    for (kind, id) in consumers {
+        let served = partition.get_consumer_offset(polling_consumer(kind, id));
+        assert_eq!(served, Some(0), "{kind:?} {id} after the resync");
+    }
+}
+
+/// Accept an auto-commit poll of `consumer` that returned `offset`, which moves
+/// its offset before the commit replicates.
+fn advance_eagerly<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
+    consumer: PollingConsumer,
+    offset: u64,
+) {
+    let read_result = poll_read_result(partition, consumer, true, Some(offset));
+    let completion = partition.complete_poll(read_result).expect("accept poll");
+    assert!(completion.replication.is_some());
+    assert_eq!(partition.get_consumer_offset(consumer), Some(offset));
+}
+
+fn polling_consumer(kind: ConsumerKind, id: u32) -> PollingConsumer {
+    match kind {
+        ConsumerKind::ConsumerGroup => PollingConsumer::ConsumerGroup(id as usize, 0),
+        ConsumerKind::Consumer | ConsumerKind::ExternalGroup => {
+            PollingConsumer::Consumer(id as usize, 0)
+        }
+    }
 }
 
 #[test]
@@ -1341,6 +1489,201 @@ async fn shutdown_keeps_wal_enqueue_paused_after_a_late_commit_flush() {
             "shutdown must keep resident repair history out of the WAL after flushing commit {commit_max}"
         );
         assert!(persistence.is_quiescent());
+    }
+}
+
+#[compio::test]
+async fn shutdown_applies_a_committed_prepare_when_a_transfer_plan_is_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let config = repair_config();
+    partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    let prepare = checksummed_segment_prepare(1, 0, 0, b"committed");
+    let expected = prepare.as_slice()[size_of::<PrepareHeader>()..].to_vec();
+    partition
+        .append_repaired_send_messages(prepare)
+        .await
+        .unwrap();
+    partition.consensus.sequencer().set_sequence(1);
+    partition.consensus.advance_commit_max(1);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    assert!(
+        partition
+            .request_transfer_plan(&config)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    partition.begin_shutdown_io();
+    settle_partition_io(&mut partition, &config).await;
+
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert!(partition.shutdown_io_complete());
+    assert_eq!(
+        std::fs::read(directory.path().join("00000000000000000000.log")).unwrap(),
+        expected
+    );
+}
+
+#[compio::test]
+async fn shutdown_flushes_the_proven_prefix_and_drains_the_unproven_wal_tail() {
+    shutdown_drains_tail_that_needs_peer_work(false).await;
+}
+
+#[compio::test]
+async fn shutdown_drains_the_wal_while_awaiting_an_inbound_transfer() {
+    shutdown_drains_tail_that_needs_peer_work(true).await;
+}
+
+async fn shutdown_drains_tail_that_needs_peer_work(inbound_transfer: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    let mut config = repair_config();
+    config.messages_required_to_save = u32::MAX;
+    partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+    partition.runtime_options.durability = iggy_common::Durability::Persisted;
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.open_persistence().await.unwrap();
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    let first = checksummed_segment_prepare(1, 0, 0, b"proven");
+    let second = checksummed_segment_prepare(2, first.header().checksum, 1, b"unproven");
+    let tail = checksummed_segment_prepare(3, second.header().checksum, 2, b"buffered");
+    let prefix_size = (first.as_slice().len() - size_of::<PrepareHeader>()) as u64;
+    let expected_second = *second.header();
+    let expected_tail = *tail.header();
+    for prepare in [first, second] {
+        persistence
+            .append(prepare.clone().into_frozen(), true)
+            .unwrap();
+        partition
+            .append_repaired_send_messages(prepare)
+            .await
+            .unwrap();
+    }
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    persistence
+        .append(tail.clone().into_frozen(), false)
+        .unwrap();
+    partition.append_repaired_send_messages(tail).await.unwrap();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(persistence.durable_op(), 2);
+    assert_eq!(persistence.head(), 3);
+    partition.consensus.sequencer().set_sequence(3);
+    partition.consensus.advance_commit_max(1);
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 1);
+    if inbound_transfer {
+        assert!(partition.consensus.view_log_entry_proven(2));
+        partition.consensus.begin_state_transfer_await();
+    } else {
+        partition.fence_view_window(2, None);
+        assert!(partition.view_fenced());
+    }
+    partition.consensus.advance_commit_max(2);
+    assert!(!partition.flush_committed_messages(&config).await.unwrap());
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert_eq!(partition.maintenance.flush_through, Some(2));
+
+    partition.begin_shutdown_io();
+    settle_partition_io(&mut partition, &config).await;
+    persistence
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    settle_partition_io(&mut partition, &config).await;
+
+    assert!(
+        partition.shutdown_io_complete(),
+        "shutdown waited for peer work: inbound_transfer={inbound_transfer}"
+    );
+    assert!(partition.fatal().is_none());
+    assert_eq!(partition.consensus.commit_min(), 1);
+    assert_eq!(partition.flush_completed_through, Some(1));
+    assert_eq!(partition.offset_frontier(), 1);
+    assert_eq!(
+        partition.log.active_segment().size.as_bytes_u64(),
+        prefix_size
+    );
+    assert_eq!(persistence.durable_op(), 3);
+    assert!(persistence.is_quiescent());
+    let revision = partition.created_revision();
+    let group = partition.namespace().inner();
+    drop(partition);
+    drop(persistence);
+    let (_, recovered) = crate::persistence::PartitionPersistence::open(
+        &directory.path().join(format!("prepares-{revision}")),
+        group,
+        revision,
+    )
+    .await
+    .unwrap();
+    let recovered_headers: Vec<_> = recovered.iter().map(|prepare| *prepare.header()).collect();
+    assert!(recovered_headers.ends_with(&[expected_second, expected_tail]));
+}
+
+#[compio::test]
+async fn a_parked_force_flush_does_not_redefer_a_start_view() {
+    for shutting_down in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut partition, _) = recording_partition_at(1, 3);
+        let mut config = repair_config();
+        config.messages_required_to_save = u32::MAX;
+        partition.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+        partition.log.retire_front().unwrap();
+        partition.install_empty_segment(&config, 0).await.unwrap();
+        partition
+            .append_repaired_send_messages(checksummed_segment_prepare(1, 0, 0, b"committed"))
+            .await
+            .unwrap();
+        partition.consensus.sequencer().set_sequence(1);
+        partition.consensus.advance_commit_max(1);
+        partition.set_io_notifier(
+            Rc::new(|_, _| {}),
+            crate::largest_legal_job_charge().unwrap(),
+        );
+        assert!(!partition.flush_committed_messages(&config).await.unwrap());
+        let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
+            .transmute_header(|_, header: &mut StartViewHeader| {
+                header.command = Command::StartView;
+                header.size = u32::try_from(size_of::<StartViewHeader>()).unwrap();
+                header.cluster = TEST_CLUSTER;
+                header.group = partition.namespace().inner();
+                header.view = 3;
+                header.op = 1;
+                header.commit = 1;
+            });
+        partition.defer_view_transition(server_common::MessageBag::StartView(start_view));
+        if shutting_down {
+            partition.begin_shutdown_io();
+        }
+
+        assert!(matches!(
+            partition.resume_io(&config).await,
+            crate::PartitionIoStep::Transition(server_common::MessageBag::StartView(_))
+        ));
+        assert_eq!(partition.maintenance.flush_through, Some(1));
+        assert!(
+            !partition.history_is_busy(),
+            "the view would be deferred again"
+        );
+        settle_partition_io(&mut partition, &config).await;
+        assert_eq!(partition.consensus.commit_min(), 1);
+        assert_eq!(partition.flush_completed_through, Some(1));
+        assert_eq!(partition.shutdown_io_complete(), shutting_down);
     }
 }
 

@@ -196,3 +196,23 @@ async fn given_a_quiet_backup_when_one_state_gives_a_tick_work_should_stay_awake
         assert_eq!(partition.quiet_until(), None, "{name}");
     }
 }
+
+#[compio::test]
+async fn given_eviction_behind_a_retention_unlink_when_quiet_should_wake_at_the_retry_tick() {
+    let mut partition = Box::pin(quiet_backup()).await;
+    let clock = partition.consensus.tick_clock();
+    let retry_at = clock.now() + 1;
+    assert!(partition.quiet_until().unwrap() >= retry_at);
+    partition.maintenance.removing = Some(PendingSegmentRemoval {
+        segment: RemovingSegment::Retired(Segment::new(0, IggyByteSize::default())),
+        paths: Arc::new([None, None, None]),
+        trim: None,
+        retry_at,
+    });
+    partition.maintenance.eviction = Some(1);
+    assert_eq!(partition.quiet_until(), Some(retry_at));
+    assert!(!partition.needs_io_retry());
+    clock.advance();
+    assert!(partition.needs_io_retry());
+    assert_eq!(partition.quiet_until(), None);
+}

@@ -93,7 +93,7 @@ async fn given_stored_and_torn_offsets_when_inspecting_should_load_them_as_boot_
     let before = every_file(directory.path());
     let storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
 
-    let inspection = inspect_offsets(&storage, &config, namespace)
+    let inspection = inspect_offsets(&storage, &config, namespace, |_| false)
         .await
         .expect("offsets load");
 
@@ -114,14 +114,67 @@ async fn given_stored_and_torn_offsets_when_inspecting_should_load_them_as_boot_
     );
     assert_eq!(inspection.external_groups, 0);
     assert_eq!(inspection.emptied_op, 0);
+    assert_eq!(inspection.unloaded_consumers, [9]);
     assert!(
-        storage.planned_changes().contains(&PlannedChange::Remove {
+        !storage.planned_changes().contains(&PlannedChange::Remove {
             path: PathBuf::from(format!("{consumers}/9")),
         }),
         "{:?}",
         storage.planned_changes()
     );
     assert_eq!(every_file(directory.path()), before);
+}
+
+/// The offset files of groups 4 and 5 are torn, and the catalog of the
+/// checkpoint retires group 4. Boot removes its file, so its offset bounds
+/// no delete and no lost chain.
+#[compio::test]
+async fn given_a_damaged_offset_file_of_a_retired_group_when_inspecting_should_plan_its_removal_and_leave_it_out_of_the_barrier()
+ {
+    let directory = tempdir().expect("temporary directory");
+    let config = partitions_config(directory.path());
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let groups = config.get_consumer_group_offsets_path(1, 1, 0);
+    std::fs::create_dir_all(&groups).expect("groups");
+    persist_offset_with_storage(&DiskStorage::default(), &format!("{groups}/3"), 12, true)
+        .await
+        .expect("group offset");
+    for group_id in [4, 5] {
+        std::fs::write(format!("{groups}/{group_id}"), [1, 2, 3]).expect("torn offset");
+    }
+    let before = every_file(directory.path());
+    let storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
+
+    let inspection = inspect_offsets(&storage, &config, namespace, |group_id| group_id == 4)
+        .await
+        .expect("offsets load");
+
+    assert_eq!(inspection.unloaded_groups, [5]);
+    assert_eq!(
+        inspection.consumer_barrier(),
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(12)
+        }
+    );
+    assert!(
+        storage.planned_changes().contains(&PlannedChange::Remove {
+            path: PathBuf::from(format!("{groups}/4")),
+        }),
+        "{:?}",
+        storage.planned_changes()
+    );
+    assert!(!storage.planned_changes().contains(&PlannedChange::Remove {
+        path: PathBuf::from(format!("{groups}/5")),
+    }));
+    assert_eq!(every_file(directory.path()), before);
+
+    let every_damaged_retired = ReadOnlyStorage::new(directory.path()).expect("overlay");
+    let reclaimed = inspect_offsets(&every_damaged_retired, &config, namespace, |group_id| {
+        group_id != 3
+    })
+    .await
+    .expect("offsets load");
+    assert_eq!(reclaimed.consumer_barrier(), ConsumerBarrier::At(12));
 }
 
 #[compio::test]
@@ -137,7 +190,7 @@ async fn given_an_emptied_marker_when_a_stored_offset_survives_should_plan_its_r
         .await
         .expect("marker");
     let empty_storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
-    let empty = inspect_offsets(&empty_storage, &config, namespace)
+    let empty = inspect_offsets(&empty_storage, &config, namespace, |_| false)
         .await
         .expect("empty");
     assert_eq!(empty.emptied_op, 71);
@@ -150,7 +203,7 @@ async fn given_an_emptied_marker_when_a_stored_offset_survives_should_plan_its_r
         .expect("group");
     let before = every_file(directory.path());
     let storage = ReadOnlyStorage::new(directory.path()).expect("overlay");
-    let recovered = inspect_offsets(&storage, &config, namespace)
+    let recovered = inspect_offsets(&storage, &config, namespace, |_| false)
         .await
         .expect("recovered");
     assert_eq!(recovered.emptied_op, 0);

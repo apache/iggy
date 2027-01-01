@@ -18,13 +18,14 @@
 import { EventEmitter } from 'node:events';
 import type {
   ClientConfig, ClientConfigOrString, ClientCredentials, CommandResponse, ConnectionInfo,
-  PasswordCredentials, RawClient, SendCommandOptions, TokenCredentials
+  PasswordCredentials, RawClient, SendCommandOptions, SessionChange, SessionState, TokenCredentials
 } from './client.type.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
 import { IggyConnection, endpointKey, type Endpoint } from './client.connection.js';
 import { DEFAULT_MAX_RESPONSE_FRAME_SIZE, normalizeClientConfig } from './client.config.js';
 import {
-  ChangeSignal, FetchProgressUncertainError, MutationLanes, NotConnectedError, OperationUncertainError, OperationNotRetainedError,
+  ChangeSignal, FetchProgressUncertainError, FetchSessionChangedError, MutationLanes, NotConnectedError,
+  OperationUncertainError, OperationNotRetainedError, PartitionCountChangedError,
   OPERATION_TIMEOUT_MS, PermitPool, VsrResponseTimeoutError, pause, waitWithin, type ClientOperation
 } from './client.operation.js';
 import { LOGIN, LOGIN_WITH_TOKEN, LOGOUT, PING } from '../wire/index.js';
@@ -45,7 +46,7 @@ import {
 } from '../wire/message/deferred-poll.utils.js';
 import {
   FETCH_MESSAGES, FETCH_MESSAGES_FIELD, FETCH_MESSAGES_FIELDS_SIZE, FETCH_SECTION_FIELD, FETCH_SECTION_SIZE, FETCH_TARGET_FIELD,
-  FETCH_TARGET_SIZE, fetchReplyHeadSize
+  FETCH_TARGET_SIZE, fetchReplyHeadSize, type FetchMessagesSection
 } from '../wire/message/fetch-messages.command.js';
 import {
   EvictionReason, HEADER_SIZE, REPLY_OFFSET, hasCommittedResult, type PartitionContext,
@@ -53,28 +54,35 @@ import {
 } from '../wire/vsr/header.js';
 import { Operation, isMetadata, operationForCode } from '../wire/vsr/operation.js';
 import {
-  decodeVsrResponse, prepareVsrCommand, readRegisteredResponse,
+  decodeVsrResponse, hasHeaderHeadroom, prepareVsrCommand, readRegisteredResponse,
   readWireName, VsrEvictionError, VsrSession
 } from '../wire/vsr/index.js';
 import { IGGY_PROTOCOL_VERSION_MIN, negotiatedProtocolVersion, ROUTES_BY_EPOCH } from '../wire/vsr/register.js';
 import { validateReplyForRequest } from '../wire/vsr/reply.js';
 import { debug } from './client.debug.js';
+import { RACKS_REFRESH_BUDGET_MS, RACKS_TTL_MS, RackCache, deserializeNodeRacks } from './client.racks.js';
+import { GET_PARTITIONS } from '../wire/partition/get-partitions.command.js';
+import { MAX_PAGE_LIMIT, serializePageQuery, type PageCursor } from '../wire/page.utils.js';
 
 export {
-  FETCH_PROGRESS_UNCERTAIN, FetchProgressUncertainError, LANE_BLOCKED, LaneBlockedError, NotConnectedError,
-  OperationNotRetainedError, OperationUncertainError, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+  FETCH_PROGRESS_UNCERTAIN, FetchProgressUncertainError, FetchSessionChangedError, LANE_BLOCKED, LaneBlockedError,
+  NotConnectedError, OperationNotRetainedError, OperationUncertainError, PARTITION_LANE_BLOCKED,
+  VsrResponseTimeoutError
 } from './client.operation.js';
 
 const RETRY_INTERVAL_MS = 50;
 const MAX_RETRY_INTERVAL_MS = 1_000;
+const SECOND_OPINION_TIMEOUT_MS = 2_000;
 const MAX_LIFECYCLE_INTERVAL_MS = 1_000;
 const MAX_RECONNECT_INTERVAL_MS = 10_000;
+const LINK_SILENCE_TIMEOUT_MS = OPERATION_TIMEOUT_MS;
 const MAX_REPLICAS = 256;
 const MAX_CONCURRENT_DIALS = 4;
 const MAX_PARTITION_ROUTES = 4096;
 const TRANSIENT_NOT_COMMITTED = 57;
 const TRANSIENT_NOT_ACCEPTED = 58;
 const UNAUTHENTICATED = 40;
+const UNAUTHORIZED = 41;
 const STALE_CLIENT = 30;
 const OPERATION_NOT_RETAINED = 85;
 const HISTORY_UNAVAILABLE = 87;
@@ -99,20 +107,43 @@ const REPLICA_REFUSED_CODES = new Set<number>([
   COMMAND_CODE.PollMessages,
   COMMAND_CODE.PollMessagesDeferred,
   COMMAND_CODE.FetchMessages,
+  COMMAND_CODE.FetchMessagesFromReplica,
   COMMAND_CODE.GetOffset,
 ]);
 const EPOCH_ROUTES_REQUIRED = 98;
 const INCOMPATIBLE_PROTOCOL_VERSION = 14003;
 const INVALID_SESSION_BINDING = 14004;
+const INVALID_FORMAT = 4;
+const INVALID_CREDENTIALS = 42;
+const INVALID_USERNAME = 43;
+const INVALID_PASSWORD = 44;
+const USER_INACTIVE = 47;
+const INVALID_PERSONAL_ACCESS_TOKEN = 53;
+const PERSONAL_ACCESS_TOKEN_EXPIRED = 54;
+// Matches rejects_credentials in core/sdk/src/links/replicas.rs.
+const CREDENTIAL_REFUSALS = new Set([
+  INVALID_FORMAT, UNAUTHENTICATED, INVALID_CREDENTIALS, INVALID_USERNAME,
+  INVALID_PASSWORD, USER_INACTIVE, INVALID_PERSONAL_ACCESS_TOKEN, PERSONAL_ACCESS_TOKEN_EXPIRED
+]);
 const ROUTE_NAMESPACE_MISSING = new Set([1009, 1010, 2010, 2011, 3007]);
+/**
+ * The refusals of a read for its user or a missing stream or topic. The
+ * primary answers them alike, so they tell nothing about a replica.
+ */
+const TOPIC_REFUSALS = new Set([UNAUTHORIZED, 1009, 1010, 2010, 2011]);
 const POLL_OPTIONS_SIZE = 9 + 4 + 1;
 const POLL_COUNT_SIZE = 4;
 const POLL_AUTOCOMMIT_SIZE = 1;
 // Deferred polls and fetches together, as MAX_DEFERRED_REQUESTS
 // in core/sdk/src/driver.rs. The server parks as many per session and shard.
 const MAX_DEFERRED_REQUESTS = 64;
+// A fetch leaves this long before its deadline for the reply, as
+// MIN_DEFERRED_POLL_REPLY_MARGIN_US. A replica read that starts within it of
+// the deadline may carry no request, so the replica is not paused for it.
+const REPLY_MARGIN_MS = Number(MIN_DEFERRED_POLL_REPLY_MARGIN_US / US_PER_MS);
 const MAX_ROUTE_LOOKUPS_IN_FLIGHT = 16;
 const IDENTIFIER_PREFIX_SIZE = 2;
+const NUMERIC_IDENTIFIER = 1;
 const SEND_METADATA_LENGTH_SIZE = 4;
 const PARTITION_ID_SIZE = 4;
 const STORE_OFFSET_SUFFIX_SIZE = 8 + 1;
@@ -121,7 +152,7 @@ const RAW_SEND_NEEDS_PARTITION =
   'Raw sends need an explicit partition id. Use the typed send API for Balanced or MessageKey partitioning.';
 
 const TOPIC_DISCOVERY_RESETS = new Set<number>([
-  COMMAND_CODE.DeleteStream, COMMAND_CODE.DeleteTopic,
+  COMMAND_CODE.DeleteStream, COMMAND_CODE.CreateTopic, COMMAND_CODE.DeleteTopic,
   COMMAND_CODE.CreatePartitions, COMMAND_CODE.DeletePartitions
 ]);
 const READ_COMMANDS = new Set<number>([
@@ -132,7 +163,7 @@ const READ_COMMANDS = new Set<number>([
   COMMAND_CODE.GetClusterMembers, COMMAND_CODE.GetClusterOperation,
   COMMAND_CODE.GetStream, COMMAND_CODE.GetStreams, COMMAND_CODE.GetTopic,
   COMMAND_CODE.GetTopics, COMMAND_CODE.GetPartitions, COMMAND_CODE.GetGroup, COMMAND_CODE.GetGroups,
-  COMMAND_CODE.SyncGroup,
+  COMMAND_CODE.SyncGroup, COMMAND_CODE.GetNodeRacks,
 ]);
 const OFFSET_COMMANDS = new Set<number>([
   COMMAND_CODE.GetOffset, COMMAND_CODE.StoreOffset, COMMAND_CODE.DeleteConsumerOffset
@@ -151,6 +182,8 @@ type ReplicaSlot = {
   dialFailed?: boolean,
   heartbeat: boolean,
   restartable: boolean,
+  restartFailures?: number,
+  restartAfter?: number,
   failure?: unknown
 };
 type CachedRoute = {
@@ -159,7 +192,15 @@ type CachedRoute = {
   minimum: PartitionRoute,
   refusedAt?: number,
   generation: number,
-  stale: boolean
+  stale: boolean,
+  /**
+   * When the route was looked up, or its primary last answered a request of
+   * its partition. A balanced send counts an older primary as unknown.
+   */
+  confirmedAt: number,
+  /** The stream and topic as the caller encoded them, in hex, and the partition, which key `routesByTopic`. */
+  topic: string,
+  partition: number
 };
 type Attempt = {
   response?: CommandResponse,
@@ -195,13 +236,25 @@ export class CommandResponseStream extends EventEmitter {
   private readonly lanes: MutationLanes;
   private readonly replicas = new Map<number, ReplicaSlot>();
   private readonly linkProtocols = new WeakMap<IggyConnection, number>();
+  private readonly connections = new Set<IggyConnection>();
+  private connecting = false;
   private readonly partitionRoutes = new Map<string, CachedRoute>();
+  /**
+   * The entries of `partitionRoutes` by topic, then by partition, so a
+   * balanced send reads the primaries of a topic without a key per partition.
+   */
+  private readonly routesByTopic = new Map<string, Map<number, CachedRoute>>();
+  private readonly racks = new RackCache();
   private readonly deferredRequests = new PermitPool(MAX_DEFERRED_REQUESTS);
   private readonly changed = new ChangeSignal();
   private readonly lifetime = new AbortController();
   private sessionLifetime = new AbortController();
+  private sessionOrLifetimeSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
   private bootstrap?: IggyConnection;
   private bootstrapPromise?: Promise<IggyConnection>;
+  private bootstrapAbort?: AbortController;
+  private bootstrapWaiters = 0;
+  private bootstrapPinned = false;
   /**
    * What the running bootstrap reports when it gives up: the bind failure of
    * the last endpoint that accepted a dial, else NotConnectedError with the
@@ -210,8 +263,12 @@ export class CommandResponseStream extends EventEmitter {
   private bootstrapFailure?: unknown;
   private authenticationPromise?: Promise<boolean>;
   private sessionAction: Promise<unknown> = Promise.resolve();
+  private sessionActions = 0;
   private recoveryPromise?: Promise<void>;
+  private pendingRecoveryGeneration?: number;
   private rosterPromise?: Promise<void>;
+  private rosterInstalled = false;
+  private readonly rosterCommits = new Map<number, bigint>();
   private clustered = false;
   /**
    * Whom the client signs in as by itself: the caller's last sign-in, else the
@@ -236,11 +293,16 @@ export class CommandResponseStream extends EventEmitter {
   private activeDials = 0;
   private pendingSubmissions = 0;
   private heartbeatIntervalHandler?: NodeJS.Timeout;
+  private _sessionState: SessionState = 'idle';
   isAuthenticated = false;
   userId?: number;
+  /** Settles once `destroy()` has closed every link and emitted `end`, whatever the `end` listeners do. */
+  readonly ended: Promise<void>;
+  private resolveEnded!: () => void;
 
   constructor(config: ClientConfigOrString) {
     super();
+    this.ended = new Promise<void>((resolve) => { this.resolveEnded = resolve; });
     this.options = normalizeClientConfig(config);
     this.signInCredentials = this.options.credentials;
     this.configuredEndpoint = { host: this.options.options.host ?? '127.0.0.1', port: this.options.options.port };
@@ -248,6 +310,13 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   get lineage(): number { return this.sessionLineage; }
+
+  get sessionState(): SessionState { return this._sessionState; }
+
+  get canAuthenticate(): boolean {
+    return !this.lifetime.signal.aborted && (this.isAuthenticated || this.authenticationPromise !== undefined ||
+      this.recoveryPromise !== undefined || this.signInCredentials !== undefined);
+  }
 
   get busy(): boolean { return this.pendingSubmissions > 0; }
 
@@ -259,9 +328,12 @@ export class CommandResponseStream extends EventEmitter {
       throw responseError(command, INVALID_COMMAND);
     if (options.replica !== undefined && !(Number.isInteger(options.replica) && options.replica >= 0 && options.replica < MAX_REPLICAS))
       throw responseError(command, INVALID_IDENTIFIER);
+    // The client picks the node of every fetch itself, a replica in its rack or the primary.
+    if (command === COMMAND_CODE.FetchMessagesFromReplica)
+      return this.sendCommand(COMMAND_CODE.FetchMessages, payload, options);
     if (isLoginCommand(command)) return this.loginByCaller(command, () => Buffer.from(payload), options);
     const lineage = options.lineage ?? this.lineage;
-    payload = Buffer.from(payload);
+    if (!hasHeaderHeadroom(payload)) payload = Buffer.from(payload);
     const budget = deferredBudget(command, payload,
       (this.options.maxResponseFrameSize ?? DEFAULT_MAX_RESPONSE_FRAME_SIZE) - HEADER_SIZE);
     const release = this.hold();
@@ -269,21 +341,27 @@ export class CommandResponseStream extends EventEmitter {
     const deadline = budget
       ? Math.min(options.deadline ?? Number.POSITIVE_INFINITY, budget.started + Number(budget.timeout / US_PER_MS))
       : options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
-    const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    const signal = options.signal ? AbortSignal.any([this.lifetime.signal, options.signal]) : this.lifetime.signal;
     try {
       if (command === LOGOUT.code) {
         const signedOut = ++this.sessionLineage;
         this.signInCredentials = undefined;
         return await this.serializeSession(async () => {
           this.ensureLineage(signedOut, command);
+          const generation = this.routingGeneration;
+          let confirmed = false;
           try {
             if (!this.isAuthenticated)
               throw responseError(command, UNAUTHENTICATED);
-            return await this.drive(command, payload, options, deadline, signal, signedOut);
+            const response = await this.drive(command, payload, options, deadline, signal, signedOut);
+            confirmed = true;
+            return response;
           } finally {
             if (signedOut === this.lineage) {
               this.signInCredentials = undefined;
-              this.resetSession();
+              this.resetSession('loggedOut');
+            } else if (confirmed && generation === this.routingGeneration) {
+              this.resetSession('loggedOut');
             }
           }
         });
@@ -318,7 +396,9 @@ export class CommandResponseStream extends EventEmitter {
    * The partitions of a topic grouped by their primary, in replica id order,
    * and split to fit one fetch each. Each group keeps the order of
    * `partitions`. The routes come from the cache, so only the partitions
-   * without a fresh route are looked up.
+   * without a fresh route are looked up. A client with a rack also groups
+   * them by the node that reads them, the primary or an in-sync replica in
+   * the rack, so every group still shares one primary.
    */
   async readinessGroups(streamId: Id, topicId: Id, partitions: number[],
     options: SendCommandOptions = {}): Promise<number[][]> {
@@ -344,9 +424,11 @@ export class CommandResponseStream extends EventEmitter {
   /** Waits for a session of `lineage` and for the roster that routes a call of it. */
   private async ready(command: number, lineage: number, deadline: number, signal: AbortSignal): Promise<void> {
     if (lineage !== this.lineage) throw responseError(command, UNAUTHENTICATED);
-    if (!this.isAuthenticated && command !== PING.code) {
-      void this.signIn();
+    if (command !== PING.code && (!this.isAuthenticated || this.sessionActions > 0 || this.authenticationPromise !== undefined)) {
+      if (!this.isAuthenticated && this.authenticationPromise === undefined && this.signInCredentials)
+        void this.signIn();
       await this.nextSession(command, lineage, deadline, signal);
+      if (lineage !== this.lineage) throw responseError(command, UNAUTHENTICATED);
     }
     if (this.isAuthenticated && this.replicas.size === 0) {
       const generation = this.routingGeneration;
@@ -357,6 +439,14 @@ export class CommandResponseStream extends EventEmitter {
         throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
       });
     }
+    if (this.isAuthenticated && this.rosterInstalled && !this.authenticationPromise)
+      this.activateSession();
+  }
+
+  private activateSession(): void {
+    if (this._sessionState === 'active') return;
+    this._sessionState = 'active';
+    this.emit('session', { state: 'active', signedIn: true } satisfies SessionChange);
   }
 
   async resolveOperation(operationId: bigint, options: SendCommandOptions = {}): Promise<void> {
@@ -473,7 +563,9 @@ export class CommandResponseStream extends EventEmitter {
             staleFrame = true;
           }
         }
-        const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
+        const sessionSignal = signal === this.lifetime.signal
+          ? this.sessionOrLifetimeSignal
+          : AbortSignal.any([signal, this.sessionLifetime.signal]);
         const roster = { refreshed: false };
         if (target && !selected) {
           try {
@@ -490,7 +582,8 @@ export class CommandResponseStream extends EventEmitter {
               selected = undefined;
               lastRefusal = responseError(command, TRANSIENT_NOT_ACCEPTED);
               lastRefusal.fromServer = true;
-              retryDelay = await backOff(retryDelay, deadline, signal);
+              try { retryDelay = await backOff(retryDelay, deadline, sessionSignal); }
+              catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
               continue;
             }
             if (callerContext) {
@@ -499,6 +592,10 @@ export class CommandResponseStream extends EventEmitter {
             }
           }
           context ??= { ...selected.route.context };
+          if (!operation && options.expectedPartitionCount !== undefined &&
+              selected.route.partitionsCount > 0 &&
+              selected.route.partitionsCount !== options.expectedPartitionCount)
+            throw new PartitionCountChangedError(selected.route.partitionsCount);
         }
         context ??= { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark };
         // Raised here, past the sign-in of a new session, whose Register installs the owners again at its op.
@@ -551,19 +648,20 @@ export class CommandResponseStream extends EventEmitter {
           operation.frame.retain();
           frameLease = true;
         }
-        const attemptSignal = operation
+        const attemptSignal = operation?.resolving
           ? AbortSignal.any([sessionSignal, operation.lifetime.signal]) : sessionSignal;
         let attempt: Attempt;
         let exchanged = false;
         let lookupFence = 0;
         try {
+          const forcedRoute = refresh && target !== undefined;
           if (refresh && target)
             selected = await this.routeFor(target, deadline, attemptSignal, generation, true, roster);
           else if (refresh && options.replica === undefined)
             await this.refreshRoster(deadline, attemptSignal);
           refresh = false;
           const link = target
-            ? await this.primaryLink(selected!, deadline, attemptSignal, roster.refreshed)
+            ? await this.primaryLink(selected!, deadline, attemptSignal, roster.refreshed, forcedRoute)
             : options.replica !== undefined
               ? await this.replicaLink(command, options.replica, deadline, attemptSignal)
               : await this.readyLink(deadline, attemptSignal, safeRead ? previousLink : undefined);
@@ -576,8 +674,9 @@ export class CommandResponseStream extends EventEmitter {
             const bytes = operation?.frame.buffer ?? (frame ??= this.vsrSession.encode(command, body, context));
             return options.budget ? deferredFrame(command, bytes, options.budget, deadline) : bytes;
           }, deadline, attemptSignal, operation, commits
-            ? AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal,
-              ...(operation ? [operation.lifetime.signal] : [])]) : undefined);
+            ? (operation?.resolving
+              ? AbortSignal.any([this.sessionOrLifetimeSignal, operation.lifetime.signal])
+              : this.sessionOrLifetimeSignal) : undefined);
           exchanged = true;
         } catch (error) {
           attempt = { error, committed: false, started: false };
@@ -591,14 +690,7 @@ export class CommandResponseStream extends EventEmitter {
           mayHaveCommitted = !(attempt.error instanceof ResponseError && attempt.error.fromServer &&
             provesNothingStored(CommitErrorScope.Request, attempt.error.errorCode));
         if (fetch?.commits && operation && !attempt.error) {
-          const sections = FETCH_MESSAGES.deserialize(attempt.response!);
-          const requested = new Set(fetch.targets.map((target) => target.readUInt32LE(FETCH_TARGET_FIELD.partitionId)));
-          const seen = new Set<number>();
-          for (const section of sections) {
-            if (!requested.has(section.partitionId) || seen.has(section.partitionId))
-              throw new DeserializeError('fetch reply names a duplicate or unrequested partition');
-            seen.add(section.partitionId);
-          }
+          const sections = fetchReplySections(attempt.response!, fetch.targets);
           const uncertain = new Set(sections.filter(({ status }) =>
             status !== 0 && !provesNothingStored(CommitErrorScope.Section, status))
             .map(({ partitionId }) => partitionId));
@@ -607,7 +699,14 @@ export class CommandResponseStream extends EventEmitter {
             attempt.response!.fetchProgress = { operationId: operation.id, partitions: uncertain };
           }
           mayHaveCommitted = false;
-          this.ensureLineage(lineage, command);
+          if (lineage !== this.lineage) {
+            const progress = new Set(uncertain);
+            for (const section of sections)
+              if (section.status === 0 && section.messagesCount > 0) progress.add(section.partitionId);
+            const interrupted = new FetchSessionChangedError(progress);
+            if (uncertain.size > 0) throw new FetchProgressUncertainError(operation.id, interrupted);
+            throw interrupted;
+          }
         } else if (commits && !attempt.error) {
           mayHaveCommitted = false;
         }
@@ -644,17 +743,20 @@ export class CommandResponseStream extends EventEmitter {
             throw new OperationUncertainError(operation.id, new Error('reply does not prove the retained result'));
           if (isRouteCommand(command) &&
               !this.rememberRoute({ query: body, key: body.toString('hex') }, attempt.response!, command, generation, previousLink!, lookupFence)) {
-            retryDelay = await backOff(retryDelay, deadline, signal);
+            try { retryDelay = await backOff(retryDelay, deadline, sessionSignal); }
+            catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
             continue;
           }
           if (lineage === this.lineage) this._rememberCredentials(command, body);
-          if (command === GET_CLUSTER_METADATA.code)
-            this.installRoster(attempt.response!);
-          if (TOPIC_DISCOVERY_RESETS.has(command)) {
+          if (command === GET_CLUSTER_METADATA.code && options.replica === undefined)
+            this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit), previousLink);
+          if (TOPIC_DISCOVERY_RESETS.has(command) ||
+              (command === COMMAND_CODE.UpdateResource && body.length > 0 && body[0] !== OptionsScope.User)) {
             for (const route of this.partitionRoutes.values()) route.stale = true;
             this.emit('topicDiscoveryReset');
           }
           if (operation) this.lanes.prove(operation);
+          if (selected) selected.confirmedAt = Date.now();
           return options.handleResponse === false ? attempt.raw as unknown as CommandResponse : attempt.response!;
         }
         const error = attempt.error;
@@ -685,7 +787,8 @@ export class CommandResponseStream extends EventEmitter {
           if (code === NOT_PRIMARY && !repeatedNotPrimary) continue;
         } else if (code === HISTORY_UNAVAILABLE && !operation?.uncertain) {
           if (selected) this.invalidateRoute(selected, false);
-          if (target && command === COMMAND_CODE.SendMessages && !callerContext && !historyRefreshed) {
+          if (target && command === COMMAND_CODE.SendMessages && !callerContext &&
+              !options.skipHistoryRetry && !historyRefreshed) {
             historyRefreshed = true;
             if (operation) {
               this.lanes.complete(operation);
@@ -709,7 +812,8 @@ export class CommandResponseStream extends EventEmitter {
           frame = undefined;
           selected = undefined;
           context = callerContext ? { ...callerContext } : undefined;
-          await waitWithin(pause(lifecycleDelay, signal), deadline, signal);
+          try { await waitWithin(pause(lifecycleDelay, sessionSignal), deadline, sessionSignal); }
+          catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
           lifecycleDelay = Math.min(lifecycleDelay * 2, MAX_LIFECYCLE_INTERVAL_MS);
           continue;
         } else if (code !== undefined && ROUTE_NAMESPACE_MISSING.has(code) && attempt.started &&
@@ -745,7 +849,8 @@ export class CommandResponseStream extends EventEmitter {
             throw error;
           refresh = true;
         }
-        retryDelay = await backOff(retryDelay, deadline, signal);
+        try { retryDelay = await backOff(retryDelay, deadline, sessionSignal); }
+        catch (error) { if (generation !== this.routingGeneration && !signal.aborted) continue; throw error; }
       }
     } catch (error) {
       if (operation?.fetchProgress && mayHaveCommitted) {
@@ -786,24 +891,35 @@ export class CommandResponseStream extends EventEmitter {
   private async fetchMessages(body: Buffer, options: DriveOptions, deadline: number,
     signal: AbortSignal, lineage: number): Promise<CommandResponse> {
     const command = COMMAND_CODE.FetchMessages;
-    const { topic, targets } = readFetch(body);
+    const { topic, targets, needsPrimary } = readFetch(body);
     const unfenced = targets.filter((target) => target.readBigUInt64LE(FETCH_TARGET_FIELD.incarnation) === 0n);
-    let retryDelay = RETRY_INTERVAL_MS;
-    for (;;) {
-      const routes = await this.routesOf(command, topic, unfenced, deadline, signal, lineage);
-      const historyless = routes.filter(({ route }) => route.context.incarnation === 0n);
-      if (historyless.length === 0) {
-        unfenced.forEach((target, index) =>
-          target.writeBigUInt64LE(routes[index].route.context.incarnation, FETCH_TARGET_FIELD.incarnation));
-        break;
+    if (unfenced.length > 0) {
+      let retryDelay = RETRY_INTERVAL_MS;
+      for (;;) {
+        const routes = await this.routesOf(command, topic, unfenced, deadline, signal, lineage);
+        const historyless = routes.filter(({ route }) => route.context.incarnation === 0n);
+        if (historyless.length === 0) {
+          unfenced.forEach((target, index) =>
+            target.writeBigUInt64LE(routes[index].route.context.incarnation, FETCH_TARGET_FIELD.incarnation));
+          break;
+        }
+        for (const route of historyless) this.invalidateRoute(route, false);
+        const sessionAbort = this.sessionLifetime.signal;
+        try {
+          retryDelay = await backOff(retryDelay, deadline, AbortSignal.any([signal, sessionAbort]));
+        } catch (error) {
+          if (sessionAbort.aborted && !signal.aborted) continue;
+          // No request of these targets went out.
+          throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
+        }
       }
-      for (const route of historyless) this.invalidateRoute(route, false);
-      try {
-        retryDelay = await backOff(retryDelay, deadline, signal);
-      } catch (error) {
-        // No request of these targets went out.
-        throw error instanceof VsrResponseTimeoutError ? responseError(command, TRANSIENT_NOT_ACCEPTED) : error;
-      }
+    }
+    const generation = this.routingGeneration;
+    const replica = await this.replicaFor(topic, targets, needsPrimary, { deadline, signal, lineage });
+    if (replica !== undefined) {
+      const served = await this.fetchFromReplica(replica, generation, topic, targets, body, options, deadline, signal,
+        lineage);
+      if (served) return served;
     }
     let response: CommandResponse;
     try {
@@ -817,8 +933,20 @@ export class CommandResponseStream extends EventEmitter {
     }
     const data = options.handleResponse === false
       ? (response as unknown as Buffer).subarray(HEADER_SIZE) : response.data;
-    this.staleRoutes(topic, fetchSections(data)
-      .filter((section) => STALE_ROUTE_CODES.has(section.readUInt32LE(FETCH_SECTION_FIELD.status))));
+    // Fast scan without allocating section slices when all sections succeeded.
+    if (data.length >= 4) {
+      const count = data.readUInt32LE(0);
+      if (count > 0 && count <= MAX_PARTITIONS_PER_REQUEST && data.length >= fetchReplyHeadSize(count)) {
+        let stale: Buffer[] | undefined;
+        for (let index = 0; index < count; index += 1) {
+          const offset = fetchReplyHeadSize(0) + index * FETCH_SECTION_SIZE;
+          if (STALE_ROUTE_CODES.has(data.readUInt32LE(offset + FETCH_SECTION_FIELD.status))) {
+            (stale ??= []).push(data.subarray(offset, offset + FETCH_SECTION_SIZE));
+          }
+        }
+        if (stale !== undefined) this.staleRoutes(topic, stale);
+      }
+    }
     return response;
   }
 
@@ -838,12 +966,14 @@ export class CommandResponseStream extends EventEmitter {
   private async primaryGroups(command: number, topic: Buffer, targets: Buffer[], deadline: number,
     signal: AbortSignal, lineage: number): Promise<Buffer[][]> {
     const routes = await this.routesOf(command, topic, targets, deadline, signal, lineage);
+    const primaries = routes.map(({ route }) => route.primaryReplica);
+    const readers = await this.readNodes(topic, targets, primaries, { deadline, signal, lineage });
     const groups = new Map<number, Buffer[]>();
     targets.forEach((target, index) => {
-      const primary = routes[index].route.primaryReplica;
-      const group = groups.get(primary);
+      const key = primaries[index] * MAX_REPLICAS + readers[index];
+      const group = groups.get(key);
       if (group) group.push(target);
-      else groups.set(primary, [target]);
+      else groups.set(key, [target]);
     });
     return [...groups].sort(([left], [right]) => left - right).map(([, group]) => group);
   }
@@ -889,6 +1019,209 @@ export class CommandResponseStream extends EventEmitter {
     }
   }
 
+  /**
+   * The partitions of a topic of `count` that a balanced send prefers: those
+   * whose primary, as the client saw it within RACKS_TTL_MS, is in the rack of
+   * the client, and those whose primary it has not seen in that time. Empty
+   * without a rack, or when no primary it saw is in the rack, so the sends
+   * spread over every partition. A send to a primary that it has not seen
+   * learns it, also one that moved into the rack meanwhile.
+   */
+  async balancedPartitions(streamId: Id, topicId: Id, count: number,
+    options: SendCommandOptions = {}): Promise<number[]> {
+    const rack = this.options.clientRack;
+    if (rack === undefined) return [];
+    const topic = Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex');
+    await this.refreshNodeRacks(rackLookupOptions(options));
+    const now = Date.now();
+    const routes = this.routesByTopic.get(topic);
+    return this.racks.balancedPartitions(rack, topic, count, now, (partition) => {
+      const cached = routes?.get(partition);
+      return cached && this.usableRoute(cached, this.routingGeneration) && now - cached.confirmedAt <= RACKS_TTL_MS
+        ? cached.route.primaryReplica : undefined;
+    });
+  }
+
+  /**
+   * A generation of the nodes that read the partitions of a topic. It moves
+   * when one of them may have changed without a refusal: the racks of the
+   * nodes or the in-sync replicas of the topic changed, or the partitions of
+   * one fetch no longer read on one node. A reader groups its partitions
+   * again when it moves. It stays 0 for a client without a rack.
+   */
+  destinationsGeneration(streamId: Id, topicId: Id): number {
+    if (this.options.clientRack === undefined) return 0;
+    return this.racks.destinations(
+      Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId)]).toString('hex'));
+  }
+
+  /** The node that reads each of `targets`, whose primaries are `primaries`. */
+  private async readNodes(topic: Buffer, targets: Buffer[], primaries: number[],
+    options: SendCommandOptions): Promise<number[]> {
+    const rack = this.options.clientRack;
+    if (rack === undefined) return primaries;
+    await this.refreshRacks(rack, topic, options);
+    return this.racks.readNodes(rack, topic.toString('hex'),
+      targets.map((target) => target.readUInt32LE(0)), primaries, Date.now());
+  }
+
+  /**
+   * The replica in the rack of the client that reads every target, unless a
+   * target reads from its primary or has no cached route, or the fetch needs
+   * the primaries: they alone hold the stored offsets and the owners of a
+   * consumer group. Targets that no longer read on one node move the
+   * destinations of the topic, so a reader that grouped them groups its
+   * partitions again.
+   */
+  private async replicaFor(topic: Buffer, targets: Buffer[], needsPrimary: boolean,
+    options: SendCommandOptions): Promise<number | undefined> {
+    if (this.options.clientRack === undefined || needsPrimary) return undefined;
+    const primaries: number[] = [];
+    for (const target of targets) {
+      const route = this.partitionRoutes.get(readinessTarget(topic, target).key);
+      if (!route) return undefined;
+      primaries.push(route.route.primaryReplica);
+    }
+    const readers = await this.readNodes(topic, targets, primaries, options);
+    if (readers.some((reader) => reader !== readers[0])) {
+      this.racks.moveDestinations(topic.toString('hex'));
+      return undefined;
+    }
+    return readers.some((reader, index) => reader !== primaries[index]) ? readers[0] : undefined;
+  }
+
+  /**
+   * Sends a fetch once to `replica` as a FetchMessagesFromReplica. A section
+   * that the replica refuses pauses only its partition, and its route stays,
+   * because the primary did not move. Undefined when the whole read failed,
+   * so the caller reads from the primary. A refusal for the topic or the user
+   * then pauses the partitions of the fetch, and any other failure the
+   * replica, also a read that it took and never answered. A refused or
+   * changed session pauses nothing, as the primary path recovers it, and
+   * neither does a read that began within the reply margin of its deadline.
+   * `generation` is the routing generation in which the caller chose the
+   * replica.
+   */
+  private async fetchFromReplica(replica: number, generation: number, topic: Buffer, targets: Buffer[], body: Buffer,
+    options: DriveOptions, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse | undefined> {
+    const command = COMMAND_CODE.FetchMessagesFromReplica;
+    // A session reset while the replica was chosen also dropped its link,
+    // which says nothing of the replica.
+    if (generation !== this.routingGeneration || !this.isAuthenticated) return undefined;
+    const started = Date.now();
+    let attempt: Attempt;
+    let sections: FetchMessagesSection[] = [];
+    try {
+      this.ensureLineage(lineage, command);
+      const link = this.replicas.get(replica);
+      // The primary reads at once rather than wait for the replica to reconnect.
+      if (!link?.attached || !link.connection?.connected) throw new Error(`replica ${replica} has no link up`);
+      attempt = await this.exchange(link.connection, command, () => {
+        this.ensureGeneration(generation, command);
+        const frame = this.vsrSession.encode(command, body,
+          { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark });
+        return options.budget ? deferredFrame(command, frame, options.budget, deadline) : frame;
+      }, deadline, AbortSignal.any([signal, this.sessionLifetime.signal]));
+      if (!attempt.error) sections = fetchReplySections(attempt.response!, targets);
+    } catch (error) {
+      attempt = { error, committed: false, started: false };
+    }
+    signal.throwIfAborted();
+    const key = topic.toString('hex');
+    if (!attempt.error) {
+      const refused = sections.filter(({ status }) => status !== 0).map(({ partitionId }) => partitionId);
+      if (refused.length > 0) this.racks.pausePartitions(key, refused, Date.now());
+      return options.handleResponse === false ? attempt.raw as unknown as CommandResponse : attempt.response!;
+    }
+    if (attempt.error instanceof NotConnectedError) throw attempt.error;
+    // A sign-in, sign-out or disconnect of the caller ends the call, as on the primary path.
+    this.ensureLineage(lineage, COMMAND_CODE.FetchMessages);
+    if (isSessionFailure(attempt.error)) this.recoverSession(generation);
+    if (isSessionRefusal(attempt.error) || generation !== this.routingGeneration ||
+        started >= deadline - REPLY_MARGIN_MS)
+      return undefined;
+    if (refusesTopic(attempt.error)) {
+      debug('replica %d refused a read of a topic in the rack of the client, so its partitions read from the primary ' +
+        'for a while', replica, attempt.error);
+      this.racks.pausePartitions(key,
+        targets.map((target) => target.readUInt32LE(FETCH_TARGET_FIELD.partitionId)), Date.now());
+    } else {
+      this.pauseReplica(replica, attempt.error);
+    }
+    return undefined;
+  }
+
+  /**
+   * Looks the racks of the nodes and the in-sync replicas of the topic up
+   * again once their cache expired, within one RACKS_REFRESH_BUDGET_MS. A
+   * failed lookup keeps the last racks and asks again after RACKS_RETRY_MS,
+   * and the reads go on with what the client knows. A caller that cancels
+   * hands the lookup to the next one.
+   */
+  private async refreshRacks(rack: string, topic: Buffer, options: SendCommandOptions): Promise<void> {
+    const lookup = rackLookupOptions(options);
+    await this.refreshNodeRacks(lookup);
+    // No node sits in the rack of the client, so every read goes to a primary
+    // and the in-sync replicas never decide one.
+    if (!this.racks.hasRack(rack)) return;
+    const key = topic.toString('hex');
+    if (!this.racks.claimTopic(key, Date.now())) return;
+    try {
+      this.racks.setTopic(key, await this.inSyncReplicas(topic, lookup));
+    } catch (error) {
+      if (lookup.signal?.aborted) {
+        this.racks.releaseTopic(key);
+        lookup.signal.throwIfAborted();
+      }
+      // A missing permission is not transient, so it keeps the full interval.
+      if (error instanceof ResponseError && error.fromServer && error.errorCode === UNAUTHORIZED) {
+        process.emitWarning(`A client with a rack cannot list the in-sync replicas of ${topicName(topic)}: ` +
+          'Unauthorized. clientRack needs the read_topic permission, so the reads of the topic go to the primaries.');
+        return;
+      }
+      debug('in-sync replica lookup failed, so the last in-sync replicas stay', error);
+      this.racks.retryTopic(key, Date.now());
+    }
+  }
+
+  /** The in-sync replicas of each partition of a topic, page by page. */
+  private async inSyncReplicas(topic: Buffer, options: SendCommandOptions): Promise<Map<number, number[]>> {
+    const inSync = new Map<number, number[]>();
+    let cursor: PageCursor | undefined;
+    for (;;) {
+      const page = GET_PARTITIONS.deserialize(await this.sendCommand(COMMAND_CODE.GetPartitions, Buffer.concat([
+        topic, serializePageQuery(COMMAND_CODE.GetPartitions, { limit: MAX_PAGE_LIMIT, cursor })]), options));
+      for (const partition of page.items) inSync.set(partition.id, partition.inSyncMembers);
+      if (!page.next) return inSync;
+      // A cursor that does not move would ask for the same page forever.
+      if (cursor !== undefined && page.next.toString() === cursor.toString())
+        throw new DeserializeError('in-sync replica page answered the cursor it was sent');
+      cursor = page.next;
+    }
+  }
+
+  /** Looks the racks of the nodes up again once they expired, as `refreshRacks`. */
+  private async refreshNodeRacks(lookup: SendCommandOptions): Promise<void> {
+    if (!this.racks.claimNodes(Date.now())) return;
+    try {
+      this.racks.setNodes(deserializeNodeRacks(
+        (await this.sendCommand(COMMAND_CODE.GetNodeRacks, Buffer.alloc(0), lookup)).data));
+    } catch (error) {
+      if (lookup.signal?.aborted) {
+        this.racks.releaseNodes();
+        lookup.signal.throwIfAborted();
+      }
+      debug('node rack lookup failed, so the last racks stay', error);
+      this.racks.retryNodes(Date.now());
+    }
+  }
+
+  private pauseReplica(replica: number, error?: unknown): void {
+    debug('replica %d failed a read in the rack of the client, so the reads go to the primaries for a while',
+      replica, error);
+    this.racks.pauseNode(replica, Date.now());
+  }
+
   /** A deferred request waits for one of the MAX_DEFERRED_REQUESTS leases within its deadline. */
   private async deferredLease(command: number, deadline: number, signal: AbortSignal): Promise<() => void> {
     try {
@@ -924,6 +1257,8 @@ export class CommandResponseStream extends EventEmitter {
         link._destroy();
         const refusal = responseError(command, TRANSIENT_NOT_ACCEPTED);
         refusal.fromServer = true;
+        // A read from a replica in the rack tells this session refusal apart from a refusal of the replica.
+        refusal.cause = error;
         return { error: refusal, committed: false, started: attempt.started };
       }
       if (error instanceof ResponseError && error.committed)
@@ -933,13 +1268,13 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private async control(link: IggyConnection, command: number, body: Buffer,
-    deadline: number, signal: AbortSignal): Promise<CommandResponse> {
+    deadline: number, signal: AbortSignal): Promise<{ response: CommandResponse, raw: Buffer }> {
     let frame: Buffer | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
       const attempt = await this.exchange(link, command, () => frame ??= this.vsrSession.encode(command, body,
         { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
-      if (!attempt.error) return attempt.response!;
+      if (!attempt.error) return { response: attempt.response!, raw: attempt.raw! };
       if (!(attempt.error instanceof ResponseError) || !attempt.error.fromServer ||
           !isTransient(attempt.error.errorCode))
         throw attempt.error;
@@ -956,8 +1291,7 @@ export class CommandResponseStream extends EventEmitter {
   private async routeFor(target: PartitionTarget, deadline: number, signal: AbortSignal,
     generation: number, force = false, roster = { refreshed: false }): Promise<CachedRoute> {
     const cached = this.partitionRoutes.get(target.key);
-    if (!force && cached && cached.generation === generation && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark)
-      return cached;
+    if (!force && cached && this.usableRoute(cached, generation)) return cached;
     let lastRefusal: ResponseError | undefined;
     let previous: IggyConnection | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
@@ -975,6 +1309,7 @@ export class CommandResponseStream extends EventEmitter {
         previous = undefined;
         try { retryDelay = await backOff(retryDelay, deadline, signal); }
         catch (error) { throw error instanceof VsrResponseTimeoutError && lastRefusal ? lastRefusal : error; }
+        roster.refreshed = false;
         continue;
       }
       visited.add(link);
@@ -1028,9 +1363,8 @@ export class CommandResponseStream extends EventEmitter {
   /**
    * Whether the replica that answered a namespace miss on `link` is the
    * metadata primary. The belief can predate a view change, so one roster read
-   * on `link`, without a retry or another link, must still name that replica.
-   * No lookup reaches a believed metadata primary without a link, so then that
-   * roster also moves the belief.
+   * on `link` must still name that replica, and when another connected replica
+   * exists it must agree on that leader without installing that second roster.
    */
   private async isMetadataPrimary(link: IggyConnection, generation: number, deadline: number,
     signal: AbortSignal): Promise<boolean> {
@@ -1038,18 +1372,46 @@ export class CommandResponseStream extends EventEmitter {
     const believed = this.metadataReplica === undefined ? undefined : this.replicas.get(this.metadataReplica);
     if (replica !== this.metadataReplica && believed?.attached && believed.connection?.connected)
       return false;
+    let firstLeader: number | undefined;
     try {
       const attempt = await this.exchange(link, GET_CLUSTER_METADATA.code, () => this.vsrSession.encode(
         GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
         { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), deadline, signal);
       if (attempt.error) throw attempt.error;
       this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
-      this.installRoster(attempt.response!);
+      const metadata = GET_CLUSTER_METADATA.deserialize(attempt.response!);
+      firstLeader = metadata.nodes.find((node) =>
+        node.endpoints.tcp !== 0 && node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
+      this.installRoster(attempt.response!, attempt.raw!.readBigUInt64LE(REPLY_OFFSET.commit), link);
     } catch (error) {
       debug('roster read after a namespace miss failed', error);
       return false;
     }
-    return replica !== undefined && replica === this.metadataReplica;
+    if (replica === undefined || firstLeader !== replica) return false;
+    const other = [...this.replicas.values()].find((slot) =>
+      slot.attached && slot.connection?.connected && slot.connection !== link)?.connection;
+    if (!other) return true;
+    try {
+      const secondDeadline = Math.min(deadline, Date.now() + SECOND_OPINION_TIMEOUT_MS);
+      const second = await this.exchange(other, GET_CLUSTER_METADATA.code, () => this.vsrSession.encode(
+        GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
+        { ...EMPTY_PARTITION_CONTEXT, metadataOp: this.metadataWatermark }), secondDeadline, signal);
+      if (signal.aborted) return false;
+      this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
+      if (second.error) {
+        debug('second-opinion roster read after a namespace miss failed', second.error);
+        return true;
+      }
+      const metadata = GET_CLUSTER_METADATA.deserialize(second.response!);
+      const leader = metadata.nodes.find((node) =>
+        node.endpoints.tcp !== 0 && node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
+      return leader === replica;
+    } catch (error) {
+      if (signal.aborted || generation !== this.routingGeneration || this.lifetime.signal.aborted)
+        return false;
+      debug('second-opinion roster read after a namespace miss failed', error);
+      return true;
+    }
   }
 
   private rememberRoute(target: PartitionTarget, response: CommandResponse, command: number,
@@ -1083,7 +1445,9 @@ export class CommandResponseStream extends EventEmitter {
         route.partitionsCount = minimum.partitionsCount;
       }
     }
-    const entry = { route, group, generation, minimum: route, stale: false };
+    const topic = target.query.subarray(0, -PARTITION_ID_SIZE).toString('hex');
+    const partition = target.query.readUInt32LE(target.query.length - PARTITION_ID_SIZE);
+    const entry = { route, group, generation, minimum: route, stale: false, confirmedAt: Date.now(), topic, partition };
     for (const alias of this.partitionRoutes.values()) {
       if (alias.group !== group || alias.generation !== generation) continue;
       alias.minimum = route;
@@ -1092,11 +1456,28 @@ export class CommandResponseStream extends EventEmitter {
         alias.stale = true;
     }
     this.partitionRoutes.delete(target.key);
-    if (this.partitionRoutes.size >= MAX_PARTITION_ROUTES)
-      this.partitionRoutes.delete(this.partitionRoutes.keys().next().value!);
+    if (this.partitionRoutes.size >= MAX_PARTITION_ROUTES) this.forgetRoute(this.partitionRoutes.keys().next().value!);
     this.partitionRoutes.set(target.key, entry);
-    this.emit('partitionRoute', { topic: target.query.subarray(0, -PARTITION_ID_SIZE).toString('hex'), count: route.partitionsCount });
+    let routes = this.routesByTopic.get(topic);
+    if (!routes) this.routesByTopic.set(topic, routes = new Map());
+    routes.set(partition, entry);
+    this.emit('partitionRoute', { topic, count: route.partitionsCount, metadataOp: route.context.metadataOp });
     return entry;
+  }
+
+  /** Whether a cached route serves the calls of the session of `generation`: not stale, and no older than its metadata. */
+  private usableRoute(cached: CachedRoute, generation: number): boolean {
+    return cached.generation === generation && !cached.stale && cached.route.context.metadataOp >= this.metadataWatermark;
+  }
+
+  /** Drops the cached route of `key`, also from the routes of its topic. */
+  private forgetRoute(key: string): void {
+    const cached = this.partitionRoutes.get(key);
+    if (!cached) return;
+    this.partitionRoutes.delete(key);
+    const routes = this.routesByTopic.get(cached.topic);
+    routes?.delete(cached.partition);
+    if (routes?.size === 0) this.routesByTopic.delete(cached.topic);
   }
 
   private invalidateRoute(refused: CachedRoute, advanceView: boolean): void {
@@ -1110,20 +1491,24 @@ export class CommandResponseStream extends EventEmitter {
     }
   }
 
-  private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal, refreshed: boolean): Promise<IggyConnection> {
+  private async primaryLink(route: CachedRoute, deadline: number, signal: AbortSignal,
+    refreshed: boolean, forced = false): Promise<IggyConnection> {
     for (;;) {
       const slot = this.replicas.get(route.route.primaryReplica);
       if (slot?.attached && slot.connection?.connected) return slot.connection;
-      if (slot?.failure instanceof ResponseError) throw slot.failure;
-      if (slot?.failure instanceof TypeError) throw slot.failure;
+      if (slot?.failure instanceof ResponseError || slot?.failure instanceof TypeError) {
+        route.stale = true;
+        throw slot.failure;
+      }
       if (!slot || !slot.initial) {
-        if (!refreshed && (!slot || slot.dialFailed)) {
+        if (!refreshed && (!slot || slot.dialFailed || slot.failure instanceof ReconnectExhaustedError)) {
           refreshed = true;
           await this.refreshRoster(deadline, signal);
           this.ensureGeneration(route.generation, COMMAND_CODE.GetPartitionRoute);
           continue;
         }
         route.stale = true;
+        if (forced && slot?.failure instanceof ReconnectExhaustedError) throw slot.failure;
         const error = responseError(COMMAND_CODE.GetPartitionRoute, TRANSIENT_NOT_ACCEPTED);
         error.fromServer = true;
         throw error;
@@ -1144,14 +1529,14 @@ export class CommandResponseStream extends EventEmitter {
     for (;;) {
       const slot = this.replicas.get(replica);
       if (slot?.attached && slot.connection?.connected) return slot.connection;
-      if (slot?.failure instanceof ResponseError) throw slot.failure;
-      if (slot?.failure instanceof TypeError) throw slot.failure;
-      if (!slot || (slot.dialFailed && !rosterRead)) {
+      if (slot?.failure instanceof ResponseError || slot?.failure instanceof TypeError) throw slot.failure;
+      if (!slot || ((slot.dialFailed || slot.failure instanceof ReconnectExhaustedError) && !rosterRead)) {
         if (rosterRead) throw responseError(command, INVALID_IDENTIFIER);
         rosterRead = true;
         await this.refreshRoster(deadline, signal);
         continue;
       }
+      if (slot.failure instanceof ReconnectExhaustedError) throw slot.failure;
       try { await waitWithin(this.changed.promise, deadline, signal); }
       catch (error) {
         if (!(error instanceof VsrResponseTimeoutError)) throw error;
@@ -1162,7 +1547,8 @@ export class CommandResponseStream extends EventEmitter {
     }
   }
 
-  private async readyLink(deadline: number, signal: AbortSignal, avoid?: IggyConnection): Promise<IggyConnection> {
+  private async readyLink(deadline: number, signal: AbortSignal, avoid?: IggyConnection,
+    pinBootstrap = false): Promise<IggyConnection> {
     for (;;) {
       if (avoid) {
         const ready = [...this.replicas.values()].filter((slot) => slot.attached && slot.connection?.connected);
@@ -1174,7 +1560,8 @@ export class CommandResponseStream extends EventEmitter {
       for (const slot of this.replicas.values())
         if (slot.attached && slot.connection?.connected && slot.connection !== avoid) return slot.connection;
       if (this.bootstrap?.connected && !this.bootstrapPromise) return this.bootstrap;
-      if (!this.isAuthenticated || this.replicas.size === 0) return await this.connectBootstrap(deadline, signal);
+      if (!this.isAuthenticated || this.replicas.size === 0)
+        return await this.connectBootstrap(deadline, signal, !pinBootstrap);
       if ([...this.replicas.values()].every((slot) => slot.failure))
         throw [...this.replicas.values()][0]?.failure ?? new Error('no replica endpoints');
       await waitWithin(this.changed.promise, deadline, signal);
@@ -1186,23 +1573,43 @@ export class CommandResponseStream extends EventEmitter {
       const generation = this.routingGeneration;
       const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
       const pending = (async () => {
-        const link = await this.readyLink(Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
-        const response = await this.control(link, GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
+        const link = await this.readyLink(Date.now() + OPERATION_TIMEOUT_MS, ownerSignal, undefined, true);
+        const { response, raw } = await this.control(link, GET_CLUSTER_METADATA.code, GET_CLUSTER_METADATA.serialize(),
           Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
         this.ensureGeneration(generation, GET_CLUSTER_METADATA.code);
-        this.installRoster(response);
+        this.installRoster(response, raw.readBigUInt64LE(REPLY_OFFSET.commit), link);
       })().finally(() => { if (this.rosterPromise === pending) this.rosterPromise = undefined; });
       this.rosterPromise = pending;
     }
     await waitWithin(this.rosterPromise, deadline, signal);
   }
 
-  private installRoster(response: CommandResponse): void {
+  private installRoster(response: CommandResponse, commit: bigint, source?: IggyConnection): void {
+    const sourceReplica = source
+      ? [...this.replicas.values()].find((slot) => slot.connection === source)?.replica
+      : undefined;
+    if (sourceReplica !== undefined) {
+      const previous = this.rosterCommits.get(sourceReplica);
+      if (previous !== undefined && commit < previous) return;
+    }
     const metadata = GET_CLUSTER_METADATA.deserialize(response);
     if (metadata.nodes.length === 0 || metadata.nodes.length > MAX_REPLICAS || new Set(metadata.nodes.map((node) => node.replicaId)).size !== metadata.nodes.length)
       throw responseError(GET_CLUSTER_METADATA.code, INVALID_COMMAND, 'invalid replica roster');
-    this.clustered ||= metadata.nodes.length > 1 || (this.replicas.size > 0 && !this.replicas.has(metadata.nodes[0].replicaId));
-    metadata.nodes = metadata.nodes.filter((node) => node.endpoints.tcp !== 0);
+    const clustered = this.clustered || metadata.nodes.length > 1 ||
+      (this.replicas.size > 0 && !this.replicas.has(metadata.nodes[0].replicaId));
+    const tcpNodes = metadata.nodes.filter((node) => node.endpoints.tcp !== 0);
+    const single = !clustered && tcpNodes.length === 1;
+    const answering = sourceReplica ?? (single
+      ? tcpNodes[0]?.replicaId
+      : tcpNodes.find((node) => source?.isConnectedTo(node.ip, node.endpoints.tcp))?.replicaId);
+    if (answering !== undefined) {
+      const previous = this.rosterCommits.get(answering);
+      if (previous !== undefined && commit < previous) return;
+      this.rosterCommits.set(answering, commit);
+    }
+    this.rosterInstalled = true;
+    this.clustered = clustered;
+    metadata.nodes = tcpNodes;
     this.metadataReplica = metadata.nodes.find((node) => node.role === 'Leader' && node.status === 'Healthy')?.replicaId;
     this.knownEndpoints = metadata.nodes.map((node) => ({ host: node.ip, port: node.endpoints.tcp }));
     const present = new Set(metadata.nodes.map((node) => node.replicaId));
@@ -1219,7 +1626,6 @@ export class CommandResponseStream extends EventEmitter {
     // A single node can advertise an address the client cannot reach, such as
     // one behind a port mapping or a port-forward, so its slot dials the
     // configured endpoint.
-    const single = !this.clustered && metadata.nodes.length === 1;
     for (const node of metadata.nodes) {
       if (this.replicas.has(node.replicaId)) continue;
       const endpoint = { host: node.ip, port: node.endpoints.tcp };
@@ -1253,6 +1659,7 @@ export class CommandResponseStream extends EventEmitter {
         signal.throwIfAborted();
         if (!slot.connection) {
           let permit = false;
+          let bound = false;
           try {
             while (this.activeDials >= MAX_CONCURRENT_DIALS)
               await waitWithin(this.changed.promise, Date.now() + OPERATION_TIMEOUT_MS, signal);
@@ -1262,17 +1669,23 @@ export class CommandResponseStream extends EventEmitter {
             const connection = this.connectionFor(slot.dialEndpoint);
             slot.connection = connection;
             await connection.connect(signal);
-            slot.dialFailed = false;
             this.activeDials -= 1;
             permit = false;
             this.changed.pulse();
             await this.bindSession(connection, slot.generation, Date.now() + OPERATION_TIMEOUT_MS, signal);
+            bound = true;
+            slot.dialFailed = false;
+            slot.failure = undefined;
+            slot.restartFailures = 0;
+            slot.restartAfter = undefined;
             slot.attached = true;
             failures = 0;
             this.changed.pulse();
           } catch (error) {
             if (permit) slot.dialFailed = true;
+            else if (!bound) slot.dialFailed = !(error instanceof ResponseError);
             slot.connection?._destroy();
+            slot.connection = undefined;
             if (isSessionFailure(error, true)) {
               this.recoverSession(slot.generation);
               return;
@@ -1281,8 +1694,17 @@ export class CommandResponseStream extends EventEmitter {
             if (error instanceof TypeError || (error instanceof ResponseError &&
                 !isTransient(error.errorCode) && error.errorCode !== STALE_CLIENT)) {
               slot.failure = error;
+              slot.restartable = reconnect.enabled;
+              if (reconnect.enabled) {
+                const count = slot.restartFailures ?? 0;
+                const delay = Math.min(reconnect.interval * 2 ** Math.min(count, 16), MAX_RECONNECT_INTERVAL_MS);
+                slot.restartFailures = count + 1;
+                slot.restartAfter = Date.now() + delay;
+              }
               return;
             }
+            // This dial failed another way, so an earlier refusal is outdated and calls wait for the reconnect.
+            slot.failure = undefined;
           } finally {
             if (permit) this.activeDials -= 1;
             slot.initial = false;
@@ -1314,6 +1736,7 @@ export class CommandResponseStream extends EventEmitter {
     } finally {
       slot.attached = false;
       slot.connection?._destroy();
+      slot.connection = undefined;
       this.changed.pulse();
     }
   }
@@ -1327,21 +1750,71 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private connectionFor(endpoint: Endpoint): IggyConnection {
+    this.lifetime.signal.throwIfAborted();
     const connection = new IggyConnection({ ...this.options, options: { ...this.options.options, ...endpoint } });
-    connection.on('eviction', (error) => this.emit('eviction', error));
+    this.connections.add(connection);
+    void connection.socketClosed.then(() => this.connections.delete(connection));
+    connection.on('connecting', () => {
+      if (!this.lifetime.signal.aborted && !this.connecting) {
+        this.connecting = true;
+        this.emit('connecting');
+      }
+    });
+    connection.on('connect', () => {
+      if (!this.lifetime.signal.aborted) {
+        this.connecting = false;
+        // Listener exceptions must not enter the dial's transport retry path. A microtask runs
+        // before the continuations of the connect() that is about to resolve, so no caller
+        // can close the socket first.
+        queueMicrotask(() => {
+          if (!this.lifetime.signal.aborted)
+            this.emit('connected');
+        });
+      }
+    });
+    // The link reports failures and evictions from inside its socket handlers,
+    // whose catch blocks would take a listener exception for a transport
+    // failure, so public listeners run in a microtask instead, which still precedes
+    // the caller's continuation of a connect() that this failure rejects.
+    connection.on('error', (error: unknown) => {
+      if (connection.ending || this.lifetime.signal.aborted) return;
+      // A custom DNS lookup can fail with a value that is not an Error.
+      const reported = error instanceof Error ? error : new Error('connection failed', { cause: error });
+      queueMicrotask(() => {
+        // Keep diagnostic link errors separate from EventEmitter's special
+        // 'error' event: internal events.once waits must survive link recovery.
+        if (!this.lifetime.signal.aborted)
+          this.emit('connectionError', reported);
+      });
+    });
+    connection.on('eviction', (error) => {
+      if (this.lifetime.signal.aborted) return;
+      process.nextTick(() => {
+        if (!this.lifetime.signal.aborted)
+          this.emit('eviction', error);
+      });
+    });
     return connection;
   }
 
-  private async connectBootstrap(deadline: number, signal: AbortSignal): Promise<IggyConnection> {
+  private async connectBootstrap(deadline: number, signal: AbortSignal, cancellable = true): Promise<IggyConnection> {
     // A caller that already gave up must not start a dial that nobody waits for.
     signal.throwIfAborted();
     if (deadline <= Date.now()) throw new VsrResponseTimeoutError(0);
     if (this.bootstrap?.connected && !this.bootstrapPromise) return this.bootstrap;
     if (!this.bootstrapPromise) {
       const generation = this.routingGeneration;
-      const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
+      const cancel = new AbortController();
+      this.bootstrapAbort = cancel;
+      this.bootstrapPinned = !cancellable;
+      const ownerSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal, cancel.signal]);
       this.bootstrapFailure = undefined;
       const pending = (async () => {
+        // A synchronous custom lookup runs inside the first dial. Waiting a tick lets
+        // `bootstrapPromise` exist by then, so a call made from the lookup shares this dial.
+        await Promise.resolve();
+        // A disconnect in the same turn must not leave a new link to report its cancellation.
+        ownerSignal.throwIfAborted();
         const endpoints = [...new Map([this.configuredEndpoint, ...this.knownEndpoints].map((endpoint) => [endpointKey(endpoint), endpoint])).values()];
         const reconnect = this.options.reconnect ?? { enabled: true, interval: 5_000, maxRetries: 12 };
         let dialed = false;
@@ -1356,9 +1829,11 @@ export class CommandResponseStream extends EventEmitter {
               this.bootstrapFailure = undefined;
               if (this.isAuthenticated)
                 await this.bindSession(link, generation, Date.now() + OPERATION_TIMEOUT_MS, ownerSignal);
+              if (ownerSignal.aborted) throw ownerSignal.reason;
               return link;
             } catch (error) {
               link._destroy();
+              if (this.bootstrap === link) this.bootstrap = undefined;
               if (this.isAuthenticated && isSessionFailure(error, true)) {
                 this.recoverSession(generation);
                 throw error;
@@ -1373,23 +1848,45 @@ export class CommandResponseStream extends EventEmitter {
           const base = Math.min(reconnect.interval * 2 ** Math.min(pass, 16), MAX_RECONNECT_INTERVAL_MS);
           await pause(Math.floor(Math.random() * (base + 1)), ownerSignal, true);
         }
-      })().finally(() => { if (this.bootstrapPromise === pending) this.bootstrapPromise = undefined; });
+      })().finally(() => {
+        if (this.bootstrapPromise === pending) {
+          this.bootstrapPromise = undefined;
+          this.bootstrapAbort = undefined;
+          this.bootstrapPinned = false;
+        }
+      });
+      void pending.catch(() => undefined);
       this.bootstrapPromise = pending;
+    } else if (!cancellable) {
+      this.bootstrapPinned = true;
     }
+    const pending = this.bootstrapPromise;
+    const cancel = this.bootstrapAbort;
+    this.bootstrapWaiters += 1;
     try {
-      return await waitWithin(this.bootstrapPromise, deadline, signal);
+      return await waitWithin(pending, deadline, signal);
     } catch (error) {
+      // Read the last dial/bind failure before cancelling the shared attempt.
+      const failure = this.bootstrapFailure;
       // With the default reconnect values the deadline usually ends the dials
       // before the retry budget does, so it reports the last failure the same way.
-      if (error instanceof VsrResponseTimeoutError && this.bootstrapFailure !== undefined)
-        throw this.bootstrapFailure;
+      if (error instanceof VsrResponseTimeoutError && failure !== undefined)
+        throw failure;
       throw error;
+    } finally {
+      this.bootstrapWaiters -= 1;
+      if (this.bootstrapWaiters === 0 && !this.bootstrapPinned && this.bootstrapPromise === pending) {
+        this.bootstrapPromise = undefined;
+        this.bootstrapAbort = undefined;
+        cancel?.abort();
+      }
     }
   }
 
   private serializeSession<T>(action: () => Promise<T>): Promise<T> {
+    this.sessionActions += 1;
     const pending = this.sessionAction.then(action, action);
-    this.sessionAction = pending.catch(() => undefined);
+    this.sessionAction = pending.catch(() => undefined).finally(() => { this.sessionActions -= 1; });
     return pending;
   }
 
@@ -1399,7 +1896,7 @@ export class CommandResponseStream extends EventEmitter {
       this.ensureGeneration(generation, COMMAND_CODE.BindSession);
       const body = this.vsrSession.resumePayload(this.metadataWatermark, version);
       if (!body) throw responseError(COMMAND_CODE.BindSession, UNAUTHENTICATED);
-      const reply = readRegisteredResponse(await this.control(link, COMMAND_CODE.BindSession, body, deadline, signal));
+      const reply = readRegisteredResponse((await this.control(link, COMMAND_CODE.BindSession, body, deadline, signal)).response);
       this.ensureGeneration(generation, COMMAND_CODE.BindSession);
       if (reply.session !== this.vsrSession.sessionId)
         throw responseError(COMMAND_CODE.BindSession, INVALID_SESSION_BINDING);
@@ -1432,22 +1929,38 @@ export class CommandResponseStream extends EventEmitter {
     if (registeredVersion !== undefined) this.vsrSession.setProtocolVersion(declared);
   }
 
-  private async login(command: number, body: Buffer, deadline: number, signal: AbortSignal, lineage: number): Promise<CommandResponse> {
+  private async login(command: number, body: Buffer, deadline: number, signal: AbortSignal,
+    lineage: number, automatic = false): Promise<CommandResponse> {
     this.ensureLineage(lineage, command);
     signal.throwIfAborted();
-    if (this.isAuthenticated)
-      await this.drive(LOGOUT.code, LOGOUT.serialize(), {}, deadline,
-        AbortSignal.any([signal, this.sessionLifetime.signal]), lineage);
+    if (this.isAuthenticated) {
+      const logoutGeneration = this.routingGeneration;
+      let confirmed = false;
+      try {
+        await this.drive(LOGOUT.code, LOGOUT.serialize(), {}, deadline,
+          AbortSignal.any([signal, this.sessionLifetime.signal]), lineage);
+        confirmed = true;
+      } finally {
+        if (confirmed && logoutGeneration === this.routingGeneration) this.resetSession('loggedOut');
+      }
+    }
     this.ensureLineage(lineage, command);
     // A client without a session signs in on the link that `connect` dialed.
-    if (this.isAuthenticated || this.vsrSession.hasActivity) this.resetSession();
+    if (this.isAuthenticated || this.vsrSession.hasActivity) this.resetSession(automatic ? 'lost' : 'loggedOut');
     const generation = this.routingGeneration;
     const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
     const prepared = prepareVsrCommand(command, body, this.vsrSession.bindSecret);
     let frame: Buffer | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
-      const link = await this.connectBootstrap(deadline, sessionSignal);
+      let link: IggyConnection;
+      try {
+        link = await this.connectBootstrap(deadline, sessionSignal);
+      } catch (error) {
+        if (automatic && lineage === this.lineage && error instanceof TypeError)
+          this.signInCredentials = undefined;
+        throw error;
+      }
       this.ensureLineage(lineage, command);
       const attempt = await this.exchange(link, prepared.command,
         () => frame ??= this.vsrSession.encode(prepared.command, prepared.payload), deadline, sessionSignal);
@@ -1456,33 +1969,88 @@ export class CommandResponseStream extends EventEmitter {
       if (!attempt.error) {
         const registered = readRegisteredResponse(attempt.response!);
         this.vsrSession.bind(registered.session);
-        await this.bindSession(link, generation, deadline, sessionSignal,
-          negotiatedProtocolVersion(registered.serverProtocolVersion));
+        try {
+          await this.bindSession(link, generation, deadline, sessionSignal,
+            negotiatedProtocolVersion(registered.serverProtocolVersion));
+        } catch (error) {
+          if (automatic && lineage === this.lineage && generation === this.routingGeneration)
+            this.resetSession('lost');
+          throw error;
+        }
         this.ensureLineage(lineage, command);
         this.ensureGeneration(generation, command);
         this.userId = registered.userId;
         this.isAuthenticated = true;
         this.heartbeat(this.options.heartbeatInterval);
-        await this.refreshRoster(deadline, sessionSignal);
+        try {
+          await this.refreshRoster(deadline, sessionSignal);
+        } catch (error) {
+          if (automatic && (error instanceof ResponseError || error instanceof VsrEvictionError) &&
+              lineage === this.lineage && generation === this.routingGeneration) {
+            if (this.recoveryPromise && isSessionFailure(error))
+              this.pendingRecoveryGeneration = generation;
+            this.resetSession('lost');
+          }
+          throw error;
+        }
         this.ensureLineage(lineage, command);
         this._rememberCredentials(command, body);
+        this.activateSession();
         return attempt.response!;
       }
       if (attempt.error instanceof ResponseError && !isTransient(attempt.error.errorCode)) {
+        if (automatic && lineage === this.lineage && CREDENTIAL_REFUSALS.has(attempt.error.errorCode))
+          this.signInCredentials = undefined;
         throw attempt.error;
       }
-      if (attempt.error instanceof VsrEvictionError || attempt.error instanceof TypeError) throw attempt.error;
+      if (attempt.error instanceof VsrEvictionError || attempt.error instanceof TypeError) {
+        if (automatic && lineage === this.lineage) this.signInCredentials = undefined;
+        throw attempt.error;
+      }
       retryDelay = await backOff(retryDelay, deadline, sessionSignal);
     }
   }
 
   private recoverSession(generation: number): void {
-    if (generation !== this.routingGeneration || this.recoveryPromise || this.lifetime.signal.aborted) return;
-    this.resetSession();
+    if (generation !== this.routingGeneration || this.lifetime.signal.aborted) return;
+    if (this.recoveryPromise) {
+      this.pendingRecoveryGeneration = generation;
+      return;
+    }
+    const lineage = this.lineage;
+    this.pendingRecoveryGeneration = undefined;
+    this.resetSession('lost');
     this.authenticationPromise = undefined;
-    this.recoveryPromise = this.signIn().then(() => undefined)
-      .catch((error) => { debug('session recovery failed', error); })
-      .finally(() => { this.recoveryPromise = undefined; });
+    let delay = RETRY_INTERVAL_MS;
+    const recovery = (async () => {
+      for (;;) {
+        try {
+          await this.signIn();
+        } catch (error) {
+          debug('session recovery failed', error);
+        }
+        const pending = this.pendingRecoveryGeneration;
+        this.pendingRecoveryGeneration = undefined;
+        if (pending === undefined || lineage !== this.lineage ||
+            this.lifetime.signal.aborted || !this.signInCredentials)
+          return;
+        if (pending === this.routingGeneration) {
+          this.resetSession('lost');
+          this.authenticationPromise = undefined;
+        } else if (this.isAuthenticated) {
+          return;
+        }
+        try {
+          await pause(Math.floor(Math.random() * (delay + 1)), this.lifetime.signal);
+        } catch {
+          return;
+        }
+        if (lineage !== this.lineage || this.lifetime.signal.aborted || !this.signInCredentials)
+          return;
+        delay = Math.min(delay * 2, MAX_RETRY_INTERVAL_MS);
+      }
+    })().finally(() => { if (this.recoveryPromise === recovery) this.recoveryPromise = undefined; });
+    this.recoveryPromise = recovery;
   }
 
   /**
@@ -1510,15 +2078,20 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   /**
-   * The `sessionReset` event says whether the reset ended a signed-in session.
-   * A reset after a refused sign-in ends none.
+   * Emits a `session` event with the new state and whether it ended a
+   * signed-in session. `disconnected` and `destroyed` always emit so open
+   * readers pause or stop even when no session was bound yet.
    */
-  private resetSession(): void {
+  private resetSession(state: Exclude<SessionState, 'idle' | 'active'> = 'lost'): void {
+    if (this._sessionState === 'destroyed') return;
+    const nextState = this.lifetime.signal.aborted ? 'destroyed' : state;
     const signedIn = this.isAuthenticated;
     const hadActivity = signedIn || this.vsrSession.hasActivity;
+    this._sessionState = nextState;
     this.routingGeneration += 1;
     this.sessionLifetime.abort(responseError(0, TRANSIENT_NOT_ACCEPTED));
     this.sessionLifetime = new AbortController();
+    this.sessionOrLifetimeSignal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal]);
     this.lanes.reset();
     for (const slot of this.replicas.values()) {
       slot.lifetime.abort();
@@ -1527,9 +2100,15 @@ export class CommandResponseStream extends EventEmitter {
     this.replicas.clear();
     this.bootstrap?._destroy();
     this.bootstrap = undefined;
+    this.bootstrapAbort?.abort();
+    this.bootstrapAbort = undefined;
     this.bootstrapPromise = undefined;
+    this.bootstrapPinned = false;
     this.rosterPromise = undefined;
+    this.rosterInstalled = false;
+    this.rosterCommits.clear();
     this.partitionRoutes.clear();
+    this.routesByTopic.clear();
     this.groupAssignments.clear();
     this.metadataReplica = undefined;
     this.isAuthenticated = false;
@@ -1538,7 +2117,8 @@ export class CommandResponseStream extends EventEmitter {
     clearInterval(this.heartbeatIntervalHandler);
     this.heartbeatIntervalHandler = undefined;
     this.changed.pulse();
-    if (hadActivity) this.emit('sessionReset', signedIn);
+    if (hadActivity || nextState === 'disconnected' || nextState === 'destroyed')
+      this.emit('session', { state: nextState, signedIn } satisfies SessionChange);
   }
 
   private ensureLineage(lineage: number, command: number): void {
@@ -1635,13 +2215,24 @@ export class CommandResponseStream extends EventEmitter {
     const release = this.hold();
     const deadline = options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
     const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    let bumped = false;
     try {
       const body = payload();
       let admit!: () => void;
       const admitted = new Promise<void>((resolve) => { admit = resolve; });
-      const pending = this.serializeSession(() => {
+      const pending = this.serializeSession(async () => {
         admit();
-        return this.login(command, body, deadline, signal, lineage);
+        try {
+          return await this.login(command, body, deadline, signal, lineage);
+        } catch (error) {
+          if (lineage === this.lineage) {
+            bumped = true;
+            this.sessionLineage += 1;
+            this.signInCredentials = undefined;
+            this.resetSession('loggedOut');
+          }
+          throw error;
+        }
       });
       const authentication = pending.then(() => true)
         .finally(() => { if (this.authenticationPromise === authentication) this.authenticationPromise = undefined; });
@@ -1652,10 +2243,12 @@ export class CommandResponseStream extends EventEmitter {
       return await pending;
     } catch (error) {
       // A later sign-in, sign-out or disconnect of the caller ends this one with 40, whatever stage it waits at.
-      this.ensureLineage(lineage, command);
-      this.sessionLineage += 1;
-      this.signInCredentials = undefined;
-      this.resetSession();
+      if (!bumped) {
+        this.ensureLineage(lineage, command);
+        this.sessionLineage += 1;
+        this.signInCredentials = undefined;
+        this.resetSession('loggedOut');
+      }
       if (error instanceof VsrResponseTimeoutError)
         throw responseError(command, TRANSIENT_NOT_ACCEPTED);
       throw error;
@@ -1673,16 +2266,16 @@ export class CommandResponseStream extends EventEmitter {
         if (this.isAuthenticated) return true;
         if (!identity) return false;
         const command = 'token' in identity ? LOGIN_WITH_TOKEN : LOGIN;
+        let body: Buffer;
         try {
-          const body = 'token' in identity ? LOGIN_WITH_TOKEN.serialize(identity) : LOGIN.serialize(identity);
-          await this.login(command.code, body, Date.now() + OPERATION_TIMEOUT_MS, this.lifetime.signal, lineage);
-          return this.isAuthenticated;
+          body = 'token' in identity ? LOGIN_WITH_TOKEN.serialize(identity) : LOGIN.serialize(identity);
         } catch (error) {
-          if (lineage === this.lineage && (error instanceof TypeError || error instanceof VsrEvictionError ||
-              (error instanceof ResponseError && !isTransient(error.errorCode))))
+          if (lineage === this.lineage && error instanceof TypeError)
             this.signInCredentials = undefined;
           throw error;
         }
+        await this.login(command.code, body, Date.now() + OPERATION_TIMEOUT_MS, this.lifetime.signal, lineage, true);
+        return this.isAuthenticated;
       }).finally(() => { if (this.authenticationPromise === pending) this.authenticationPromise = undefined; });
       this.authenticationPromise = pending;
     }
@@ -1705,31 +2298,51 @@ export class CommandResponseStream extends EventEmitter {
     clearInterval(this.heartbeatIntervalHandler);
     this.heartbeatIntervalHandler = undefined;
     if (interval && this.isAuthenticated) {
+      let readings = new Map<IggyConnection, { heard: number, at: number }>();
       this.heartbeatIntervalHandler = setInterval(() => {
+        const now = Date.now();
+        const nextReadings = new Map<IggyConnection, { heard: number, at: number }>();
         for (const slot of this.replicas.values()) {
           // A retry budget limits one reconnect burst, not the life of the
           // session, so a long outage cannot leave the client down for good.
-          if (slot.restartable) {
+          if (slot.restartable && (slot.restartAfter === undefined || now >= slot.restartAfter)) {
             slot.restartable = false;
-            slot.failure = undefined;
+            slot.restartAfter = undefined;
+            if (slot.failure instanceof NotConnectedError || slot.failure instanceof ReconnectExhaustedError)
+              slot.failure = undefined;
             void this.runReplica(slot);
           }
-          if (!slot.attached || !slot.connection?.connected || slot.heartbeat) continue;
+          if (!slot.attached || !slot.connection?.connected) continue;
+          const connection = slot.connection;
+          const previous = readings.get(connection);
+          const reading = !previous || previous.heard !== connection.received
+            ? { heard: connection.received, at: now } : previous;
+          if (now - reading.at >= LINK_SILENCE_TIMEOUT_MS) {
+            connection._destroy();
+            continue;
+          }
+          nextReadings.set(connection, reading);
+          if (slot.heartbeat) continue;
           slot.heartbeat = true;
           const signal = AbortSignal.any([this.lifetime.signal, this.sessionLifetime.signal, slot.lifetime.signal]);
-          void this.control(slot.connection, PING.code, PING.serialize(), Date.now() + OPERATION_TIMEOUT_MS, signal)
+          void this.control(connection, PING.code, PING.serialize(), now + OPERATION_TIMEOUT_MS, signal)
             .then(() => { this.emit('heartbeat'); })
             .catch((error) => {
               if (isSessionFailure(error)) this.recoverSession(slot.generation);
+              else if (error instanceof VsrResponseTimeoutError && connection.connected &&
+                  connection.received === reading.heard && Date.now() - reading.at >= LINK_SILENCE_TIMEOUT_MS)
+                connection._destroy();
               debug('replica heartbeat failed', error);
             }).finally(() => { slot.heartbeat = false; });
         }
+        readings = nextReadings;
       }, interval);
       this.heartbeatIntervalHandler.unref();
     }
     // A link that used its budget reports whether a heartbeat restarts it.
     for (const slot of this.replicas.values())
-      if (slot.restartable) slot.failure = this.budgetFailure(slot);
+      if (slot.restartable && (slot.failure instanceof NotConnectedError || slot.failure instanceof ReconnectExhaustedError))
+        slot.failure = this.budgetFailure(slot);
   }
 
   /**
@@ -1759,10 +2372,11 @@ export class CommandResponseStream extends EventEmitter {
    * outcome is unknown blocks its partition until it is abandoned.
    */
   disconnect(): void {
+    if (this.lifetime.signal.aborted) return;
     this.sessionLineage += 1;
     // A later call starts a sign-in of its own and does not wait for an ended one.
     this.authenticationPromise = undefined;
-    this.resetSession();
+    this.resetSession('disconnected');
   }
 
   /**
@@ -1783,9 +2397,23 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   destroy(): void {
+    if (this.lifetime.signal.aborted) return;
+    const closed = Array.from(this.connections, (connection) => connection.socketClosed);
+    void Promise.all(closed).then(() => {
+      // Listener exceptions follow EventEmitter semantics, outside a promise chain.
+      process.nextTick(() => {
+        try {
+          this.emit('end');
+        } finally {
+          this.resolveEnded();
+        }
+      });
+    });
+    this.sessionLineage += 1;
+    this.authenticationPromise = undefined;
     this.signInCredentials = undefined;
     this.lifetime.abort(new Error('client destroyed'));
-    this.resetSession();
+    this.resetSession('destroyed');
   }
 }
 
@@ -1822,6 +2450,30 @@ const isSessionFailure = (error: unknown, binding = false): boolean =>
   (error instanceof ResponseError && error.fromServer &&
     ((error.errorCode === UNAUTHENTICATED && (binding || error.committed)) ||
       (error.errorCode === STALE_CLIENT && error.committed)));
+/** A refusal of the session, also of a link that it no longer binds, rather than of the node that answered. */
+const isSessionRefusal = (error: unknown): boolean => {
+  const refusal = error instanceof Error && isDetachedFailure(error.cause) ? error.cause : error;
+  return refusal instanceof VsrEvictionError || (refusal instanceof ResponseError && refusal.fromServer &&
+    (refusal.errorCode === UNAUTHENTICATED || refusal.errorCode === STALE_CLIENT));
+};
+const refusesTopic = (error: unknown): boolean =>
+  error instanceof ResponseError && error.fromServer && TOPIC_REFUSALS.has(error.errorCode);
+/**
+ * The options of the rack lookups of a call with `options`. They share one
+ * RACKS_REFRESH_BUDGET_MS from now, and end with the call.
+ */
+const rackLookupOptions = ({ deadline, signal, lineage }: SendCommandOptions): SendCommandOptions => ({
+  deadline: Math.min(deadline ?? Number.POSITIVE_INFINITY, Date.now() + RACKS_REFRESH_BUDGET_MS), signal, lineage
+});
+/** The stream and the topic that two encoded identifiers name, as `stream: 1, topic: orders`. */
+const topicName = (topic: Buffer): string => {
+  const names: string[] = [];
+  for (let at = 0; at < topic.length; at += IDENTIFIER_PREFIX_SIZE + topic[at + 1]) {
+    const value = topic.subarray(at + IDENTIFIER_PREFIX_SIZE, at + IDENTIFIER_PREFIX_SIZE + topic[at + 1]);
+    names.push(topic[at] === NUMERIC_IDENTIFIER ? String(value.readUInt32LE(0)) : value.toString());
+  }
+  return `stream: ${names[0]}, topic: ${names[1]}`;
+};
 const laneKey = (incarnation: bigint, partitionId: number): string => `${incarnation}:${partitionId}`;
 const groupKey = (context: PartitionContext, target: PartitionTarget): string =>
   laneKey(context.incarnation, target.query.readUInt32LE(target.query.length - PARTITION_ID_SIZE));
@@ -1892,6 +2544,11 @@ type Fetch = {
   targets: Buffer[],
   /** The fetch commits on read, or a target starts at the stored offset. */
   progress: boolean,
+  /**
+   * The fetch is a progress fetch or names a consumer group, so only the
+   * primaries serve it: they alone hold the stored offsets and the owners.
+   */
+  needsPrimary: boolean,
   commits: boolean
 };
 
@@ -1920,23 +2577,25 @@ const readFetch = (payload: Buffer): Fetch => {
       kinds.some((kind) => kind !== PollingStrategyKind.Offset && kind !== PollingStrategyKind.Next) ||
       limits.some((limit) => limit < MIN_DEFERRED_POLL_MAX_BYTES || limit > maxBytes))
     throw responseError(command, INVALID_COMMAND);
+  const commits = payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0;
+  const progress = commits || kinds.includes(PollingStrategyKind.Next);
   return {
-    fieldsAt: topicEnd, topic: payload.subarray(consumerEnd, topicEnd), targets,
-    progress: payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0 || kinds.includes(PollingStrategyKind.Next),
-    commits: payload[topicEnd + FETCH_MESSAGES_FIELD.autoCommit] !== 0
+    fieldsAt: topicEnd, topic: payload.subarray(consumerEnd, topicEnd), targets, progress,
+    needsPrimary: progress || payload[0] !== ConsumerKind.Single, commits
   };
 };
 
-/**
- * The section headers of a fetch reply, each led by its partition id. A reply
- * whose table does not fit is left to the decoder of the caller.
- */
-const fetchSections = (data: Buffer): Buffer[] => {
-  const count = data.length >= POLL_COUNT_SIZE ? data.readUInt32LE(0) : 0;
-  if (data.length < fetchReplyHeadSize(count))
-    return [];
-  return Array.from({ length: count }, (_, index) => data.subarray(
-    POLL_COUNT_SIZE + index * FETCH_SECTION_SIZE, POLL_COUNT_SIZE + (index + 1) * FETCH_SECTION_SIZE));
+/** The sections of a fetch reply, after the checks that every section names one of `targets`, and only once. */
+const fetchReplySections = (response: CommandResponse, targets: Buffer[]): FetchMessagesSection[] => {
+  const sections = FETCH_MESSAGES.deserialize(response);
+  const requested = new Set(targets.map((target) => target.readUInt32LE(FETCH_TARGET_FIELD.partitionId)));
+  const seen = new Set<number>();
+  for (const section of sections) {
+    if (!requested.has(section.partitionId) || seen.has(section.partitionId))
+      throw new DeserializeError('fetch reply names a duplicate or unrequested partition');
+    seen.add(section.partitionId);
+  }
+  return sections;
 };
 
 /** The route lookup of a target partition. */
@@ -1999,7 +2658,8 @@ const deferredFrame = (command: number, frame: Buffer, budget: DeferredBudget, d
   const now = Date.now();
   const elapsed = BigInt(Math.max(0, now - budget.started)) * US_PER_MS;
   const timeout = smaller(budget.timeout - elapsed, BigInt(Math.floor(deadline - now)) * US_PER_MS);
-  if (timeout <= 0n || (command === COMMAND_CODE.FetchMessages && timeout < MIN_DEFERRED_POLL_REPLY_MARGIN_US))
+  if (timeout <= 0n || ((command === COMMAND_CODE.FetchMessages || command === COMMAND_CODE.FetchMessagesFromReplica) &&
+      timeout < MIN_DEFERRED_POLL_REPLY_MARGIN_US))
     throw responseError(command, TRANSIENT_NOT_ACCEPTED);
   const wait = smaller(budget.wait - elapsed, timeout - MIN_DEFERRED_POLL_REPLY_MARGIN_US);
   const bytes = Buffer.from(frame);

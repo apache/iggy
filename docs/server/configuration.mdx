@@ -49,6 +49,8 @@ export IGGY_LOGGING_LEVEL=debug              # [logging] level
 export IGGY_SHARDING_CPU_ALLOCATION=4        # [sharding] cpu_allocation
 ```
 
+A text setting keeps the value as written, so `IGGY_CLUSTER_NAME=2024` sets the name `2024`. The elements of a bracketed list do not, even in quotes: `IGGY_HTTP_JWT_VALID_ISSUERS=[2024,b]` stops the server at startup, because `2024` becomes a number. Set such a list in the config file.
+
 Two variables live outside the config schema: `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` set the root credentials, always as a pair. They initialize the root user **only at first creation**. On an existing data directory the stored root user is recovered unchanged, but supplied environment credentials must still pass validation.
 
 ### Secrets
@@ -179,8 +181,9 @@ Enabling an issuer opens an outbound JWKS fetch that is reachable before a token
 |-----|---------|-------------|
 | `enabled` | `true` | Expose Prometheus metrics. |
 | `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. |
+| `topic_gauges` | `true` | On master (edge builds). Export the series for each topic: `topic_size_bytes`, `topic_messages`, `topic_max_size_bytes`, and the `topic_partition_long_term_lag_*` series of geo topics. `false` drops them and keeps the node totals, which makes a scrape cheaper on a node with many topics. |
 
-The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. There's no extra RBAC rule. Scrapers present a JWT or a personal access token as the bearer:
+The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. The series for each topic and those about the server's disk are only in the reply to a user with the `read_servers` or `manage_servers` permission. Scrapers present a JWT or a personal access token as the bearer:
 
 ```yaml
 scrape_configs:
@@ -192,6 +195,8 @@ scrape_configs:
     static_configs:
       - targets: ["localhost:3000"]
 ```
+
+On master (edge builds), while metrics are enabled, `GET /cluster/nodes/{replica_id}/metrics` answers for the node it names, whichever node gets the request. See [Scrape one node of a cluster](/docs/server/monitoring#scrape-one-node-of-a-cluster).
 
 ### `[http.tls]`
 
@@ -220,6 +225,15 @@ TCP is the highest-throughput transport. These two keys, plus the TLS block belo
 | `self_signed` | `true` | Generate an ephemeral loopback certificate, but only while `cert_file` does not exist on disk. An existing PEM pair is loaded instead (the server logs which way it went). `false` requires both files to exist. |
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
 | `key_file` | `"core/certs/iggy_key.pem"` | PEM key path. |
+
+#### `[tcp.tls.client_auth]`
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `mode` | `"disabled"` | `disabled` asks clients for no certificate. `optional` lets a client present one: a certificate that does not verify ends the connection, and a client without one connects as before. `required` refuses a client that has no verifying certificate. Any mode other than `disabled` needs `tcp.enabled = true`, `tcp.tls.enabled = true` and a `ca_file`. |
+| `ca_file` | `""` | PEM file with the CA certificates that client certificates must chain to. |
+
+A client certificate verifies when its chain ends in a certificate of `ca_file`, it is inside its validity period, and it may be used for client authentication. A certificate that carries a Key Usage extension must include `digitalSignature`. Revocation is not checked. See [Client certificates](/docs/server/security#client-certificates) for how to stop trusting a CA.
 
 ### `[quic]`
 
@@ -331,12 +345,13 @@ See [Stream options](/docs/server/stream-options) for the rotation procedure. En
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `enabled` | `false` | Forward logins for unknown local usernames to an HTTP service. |
+| `enabled` | `false` | Forward logins of the types in `credential_types` to an HTTP service when the credential is not valid locally. |
 | `url` | Empty | HTTP or HTTPS endpoint. Required when enabled and omitted from the effective configuration output. |
 | `timeout` | `"5 s"` | Positive callout timeout. |
-| `max_concurrent_callouts` | `64` | Positive per-shard limit. |
+| `max_concurrent_callouts` | `64` | Positive limit per shard and per credential type. |
+| `credential_types` | `["username_password"]` | Credential types to forward: `username_password` and `personal_access_token`. Must not be empty when enabled. |
 
-The service maps a caller to an existing active, non-root account. Local usernames never use the callout. See [External authentication](/docs/server/external-authentication) for the JSON contract and failure behavior.
+The service maps a caller to an existing active, non-root account. Local usernames and valid local personal access tokens never use the callout. See [External authentication](/docs/server/external-authentication) for the JSON contract and failure behavior.
 
 ### `[memory_pool]`
 
@@ -352,7 +367,7 @@ The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. |
+| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. On each pass, a voter whose own retention trimmed a partition past its committed deletion floor reports the first offset it still holds, including for a topic that no longer has a retention policy. It reports before the pass removes anything, once no earlier removal of the partition is still in progress, so a voter that removes a segment on every pass reports the start that the previous pass left. The floor rises once every voter of the partition has reported and then repeated its start on a later pass. Learners do not report, and neither do partitions of tiered, long-term or `geo_link` topics, of a sealed migration source or of an import that has not opened. |
 | `interval` | `"1 m"` | Cleaner run interval. |
 
 ### `[heartbeat]`
@@ -454,12 +469,24 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | `repair_memory_bytes_max` | `"1 GiB"` | Node-wide budget shared by unproven repair walks and snapshot repair tails. |
 | `wal_group_commit_delay_micros` | `0` | Delay before a persisted partition WAL barrier, at most 10000 microseconds. Zero disables the delay. |
 | `dedup_clients_max` | `4096` | Initial slots for session-qualified retry protection per partition. A full table rejects new writers with `TransientNotAccepted`. Ordered session retirement releases slots. The first committed operation fixes this capacity, from 1 through 65536. |
-| `consumer_offsets_max` | `4096` | Durable offset keys admitted per partition, counted separately for standalone consumers and groups. Existing keys remain writable at the limit. New keys are rejected with `TooManyConsumerOffsets`. Between 1 and 262144. |
+| `consumer_offsets_max` | `4096` | Durable offset keys admitted per partition, counted separately for standalone consumers and groups. Existing keys remain writable at the limit. New keys are rejected with `TooManyConsumerOffsets` (3024). Values range from 1 to 262144. Raising this setting does not change the separate limit of 4,096 positions per consumer kind on geo and shadow partitions. |
 | `offset_reservation_lease` | `65536` | Offsets reserved ahead in the superblock for single-replica partitions. Crash recovery skips the unused reservation to avoid reusing acknowledged offsets. Multi-replica groups ignore it. Between 1 and 16777216. |
 | `evicted_ring_capacity` | `65536` | Maximum entries per repair ring, up to 65536. Single-replica partitions in direct mode use a separate ring for recent polls only. |
 | `evicted_ring_bytes_max` | `"64 MiB"` | Byte ceiling for the repair ring. Older batches can leave memory and be read from disk. At most 256 MiB. |
 | `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. Before boot-time lowering, the default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot logs the effective cap and warns when it drops below two. At most `"64 GiB"`. |
 | `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. All shards share the node's receive limit. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. If you raise `message_bus.max_message_size`, raise this value by the same amount in the same edit. At most `"64 GiB"`. |
+
+#### Unreadable offset files
+
+At boot the server reads one offset file per consumer and per consumer group of each partition. A file it cannot read, or whose checksum does not match, does not load. The server logs its path, keeps the file and does not know the position of that consumer or group, which polls as if it had stored no offset. A deleted offset whose file could not be removed is in the same state.
+
+Until that consumer or group stores or deletes its offset:
+
+- The file keeps its key under `consumer_offsets_max`, across restarts too.
+- On a topic with tiered storage, the primary deletes no segment object of the partition from the store, since a replica may keep a segment for that consumer. Removed segments wait in a bounded queue, and later ones wait for another listing of the store.
+- On a topic with tiered storage, no replica serves a state transfer of the partition, so a replica that needs one waits.
+
+To recover, store an offset for that consumer or group, or delete its offset. Boot removes the files of consumer groups that a checkpoint of the partition retired, which frees their keys. `iggy-server --storage-preflight` lists the files of a tiered partition that do not load under `Repairable by boot`.
 
 #### Direct I/O
 
@@ -491,7 +518,7 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 | `max_message_size` | `"64 MiB"` | Wire-level cap on a single framed message, at most `"256 MiB"`. Topic creation fails with `TooBigMessagePayload` if the replicated request, including the header, resolved options and partition assignments, exceeds this limit. Values above `"64 MiB"` exceed the Go SDK's frame limit. Coupled to `partition.transfer_artifact_bytes_max` and `websocket.max_message_size` (see those keys). |
 | `peer_queue_capacity` | `4096` | Per-peer message queue capacity. `cluster.repair_chunk_max` must stay below it. |
 | `replica_read_buffer_size` | `"32 KiB"` | Replica socket read buffer for batching small frames. |
-| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. One shared memory link counts as 15 connections, because the server holds 15 file descriptors for each link. |
+| `connections_max` | Half the open-file limit | Node-wide client connection cap when omitted. An explicit positive value overrides it. Each shared memory link counts as one connection. |
 | `client_queue_capacity` | `256` | Queue capacity for client traffic. |
 | `client_write_stall_timeout` | `"30 s"` | Deadline for a stalled client write. |
 | `client_request_queue_bytes_max` | `"256 MiB"` | Byte budget for queued client requests. |
@@ -519,25 +546,45 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 
 Tiered storage keeps sealed segments in an object store. It is off until `backend` is set. The backend, the bucket and the credentials are described in the server README, and the server's embedded `config.toml` lists every key of the section.
 
-The keys below bound and retry the calls that each shard sends to the store. A create-only put whose body the node holds in memory (fresh objects and long-term segments) is sent again after a transient failure. Every attempt of one put carries the same `put-id` entry in the object's user metadata, so a create-only put that the store refuses because an earlier attempt stored the object counts as stored. An overwrite (a manifest, a positions object or a topic object) is sent again only when its request never left the node, for example when the connection was refused: an attempt that may have reached the store can land after a later overwrite of the same key and roll it back, so any other failure goes to the caller. A put that streams a sealed segment from its file is sent once.
+The keys below bound and retry the calls that each shard sends to the store. A create-only put whose body
+the node holds in memory (fresh objects and long-term segments) is sent again after a transient failure.
+Every attempt of one put carries the same `put-id` entry in the object's user metadata, so a create-only
+put that the store refuses because an earlier attempt stored the object counts as stored. An overwrite (a
+topic object) or a conditional replace (a manifest or a positions object) is sent again at the transport
+layer only when its request never left the node, for example when the connection was refused: an attempt
+that may have reached the store can land after a later put of the same key and roll it back, so any other
+failure goes to the caller. Positions objects upload conditionally with `IfAbsent` when the node knows no
+etag yet and `IfMatch` over the last stored etag otherwise. After a failed condition, the publisher runs
+a separate read of the object, merges hosted partitions that the node neither leads nor refreshes in this
+round (dropping unhosted partitions on full rounds), and retries the conditional put up to three
+attempts. A put that streams a sealed segment from its file is sent once.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `request_timeout` | `"30 s"` | Longest wait for one attempt at a head, a read, a listing or a delete. From 1 s to 1 h. |
-| `progress_timeout` | `"30 s"` | A put that streams from a file fails when the store takes no piece of its body, or gives no answer after the last piece, for this long. It has no total deadline. Each attempt at an overwrite held in memory, such as a manifest, waits the same. From 1 s to 1 h. |
-| `max_attempts` | `3` | Attempts at a call that keeps failing for a transient reason, the first one included: heads, reads, listings, deletes and the create-only puts whose body the node holds in memory. Every request of a put counts, a second attempt too. An overwrite is sent again only when its request never left the node. |
+| `request_timeout` | `"30 s"` | Time limit for one attempt at a head, read, listing or delete, from 1 s to 1 h. The filesystem verification checks below add a scan allowance. |
+| `progress_timeout` | `"30 s"` | A put that streams from a file fails when the store takes no piece of its body, or gives no answer after the last piece, for this long. It has no total deadline. Each attempt at an overwrite or conditional replace held in memory, such as a manifest or a positions object, waits the same. From 1 s to 1 h. |
+| `max_attempts` | `3` | Attempts at a call that keeps failing for a transient reason, the first one included: heads, reads, listings, deletes and the create-only puts whose body the node holds in memory. Every request of a put counts, a second attempt too. An overwrite or conditional replace is sent again only when its request never left the node. |
 | `retry_delay` | `"200 ms"` | Wait before the first retry, doubled for each retry after it. From 1 ms to 1 h. |
 | `max_retry_delay` | `"5 s"` | Longest wait between two attempts. From 1 ms to 1 h. |
-| `put_attempt_stall_timeout` | `"1 s"` | An attempt at a create-only put whose body the node holds in memory (a fresh object or a long-term segment) is given up and sent again when the store takes no 64 KiB piece of its body for this long. A late create finds the object and stores nothing. An overwrite waits `progress_timeout` instead, because an attempt cut early could land after a later put of other bytes, and so does every put on the `fs` backend. From 100 ms to 1 h. |
+| `put_attempt_stall_timeout` | `"1 s"` | An attempt at a create-only put whose body the node holds in memory (a fresh object or a long-term segment) is given up and sent again when the store takes no 64 KiB piece of its body for this long. A late create finds the object and stores nothing. An overwrite or conditional replace waits `progress_timeout` instead, because an attempt cut early could land after a later put of other bytes, and so does every put on the `fs` backend. From 100 ms to 1 h. |
 | `put_attempt_answer_timeout` | `"5 s"` | The same for a create-only put, when the store gives no answer for this long after the last piece. From 100 ms to 1 h. |
 | `second_attempt_after` | `"300 ms"` | A create-only put whose body the node holds in memory, such as the upload of a fresh object, gets a second attempt on another connection once it has run this long plus `second_attempt_after_per_mib` for each MiB. The first attempt to store the object wins and the other is dropped. The `fs` backend sends none, since a slow put there means a busy volume. `"disabled"` sends none. Otherwise from 1 ms to 1 h. |
 | `second_attempt_after_per_mib` | `"60 ms"` | What each MiB of the body adds to `second_attempt_after`. With it, about the 99th percentile of a put of each size measured on GCS, so about one put in a hundred costs a second request. Up to 1 h. |
 | `jobs.uploads` | `2` | Uploads of sealed segments, manifests and geo copies that stream through the node that run at once on one shard. Sealed segments take one slot less than there are, at least one and at most 8, and leave 64 MiB of `jobs.upload_bytes`, so the other puts do not wait behind them: keep it at 2 or more, and `jobs.upload_bytes` at least 64 MiB above the largest segment. That one is larger than the segment size, by up to `message_bus.max_message_size`, because a segment ends with the whole batch that fills it. A larger segment still uploads, but other puts may wait until it ends. A shard reads sealed segments from the disk a quarter faster than its partitions fill new ones, twice that for a partition with more than one segment waiting, and at least 16 MiB/s in all. At least 1. |
+| `jobs.deletes` | `2` | Per-shard limit for object delete jobs and, independently, for segment verification jobs. At the default, two deletes and two verifications can run at the same time. |
+| `jobs.fresh_uploads` | `16` | Uploads of fresh objects, which producers of geo topics wait for, that run at once on one shard. They have slots of their own and never wait behind `jobs.uploads`. The puts of the consumer positions of geo topics, which consumer offset stores wait for, have as many slots again, apart from these, on the shard that runs the position rounds. So that shard runs up to 16 fresh uploads and 16 position puts at once by default, and a round that stores many logs does not delay producers. At least 1. |
 | `jobs.second_attempts` | `4` | Second attempts that run at once on one shard. They take no slot of `jobs.fresh_uploads`, and a slow put that finds none free waits for its first attempt. At least 1. |
 | `part_size` | `"8 MiB"` | A long-term segment of at least twice this goes up in parts on `s3` and `gcs`, and one request then creates the object whole and create-only, with a CRC32C of all of it that the store checks: a multipart upload with a full object CRC32C on S3, temporary objects under `<prefix>/meta/uploads/` and a compose on GCS, through a temporary composite whose CRC32C the node checks first. Only an `https` endpoint of Google takes uploads in parts. Every other put goes whole, such as a fresh object that producers wait for. GCS composes at most 32 parts, so a part takes at least a 32nd of its object there. On GCS, a bucket with soft delete on keeps deleted objects billable for its retention, 7 days by default, so each long-term segment stored in parts is billed about twice for that time. Turning soft delete off on the bucket, or `part_size = "0"`, avoids it. A store that refuses multipart uploads makes the node put every object whole from then on. `"0"` puts every object whole. Otherwise from 5 MiB to 5 GiB. |
 | `jobs.parts_in_flight` | `8` | Parts of uploads in parts that run at once on one shard, and the part copies of the merged segments that the node builds from its copy of a geo peer with `keep_copy`. An upload or a build with no part in flight sends one even when they are all taken. At least 1. |
 | `jobs.peer_copies` | `8` | Jobs of the copies of geo peers with `keep_copy` that run at once in each tier service of a shard: its service of this cluster's store and its service of each peer's store have this many each. In this cluster's store a job is one copy inside the store, a GCS rewrite or an S3 `CopyObject`, or the build of one merged segment from the copy, whose part copies also count in `jobs.parts_in_flight`. It holds no byte of the node and keeps its slot until the store answers, so these slots are their own and never wait behind segment uploads. In a peer's store a job is one object that streams through the node, with all the reads of it, and its put also takes a slot of `jobs.uploads`. The setting caps jobs, not requests: the small reads and the manifest writes of the copies have a few slots of their own, and a slow manifest write can send a second request that counts in `jobs.second_attempts`. At least 1. |
 | `abandoned_upload_grace` | `"1 h"` | How old an upload in parts that never completed must be before shard 0 of the metadata primary removes it, every hour or every grace when that is shorter, while the store identity check passes. An upload in parts gives up at half the grace, so the sweep never meets a live one. `"disabled"` turns the sweep off and leaves uploads in parts without a deadline. Otherwise at least 30 min, so the half that covers clock skew takes the 15 minutes that S3 accepts. On S3 the sweep needs `s3:ListBucketMultipartUploads` on the bucket (`arn:aws:s3:::<bucket>`) and `s3:AbortMultipartUpload` on its objects (`arn:aws:s3:::<bucket>/*`). Without them it removes nothing, and S3 keeps charging for the parts of every abandoned upload unless a bucket lifecycle rule aborts incomplete multipart uploads. |
+
+The filesystem backend adds one second per 64 MiB, rounded up, for verified reads.
+A 1 GiB log gets 16 seconds of scan allowance on its own. The combined log and index check
+uses the maximum supported index size and gets 18 seconds for the same log.
+The store attempt gets `request_timeout` plus the allowance. The caller separately gets
+5 seconds plus the allowance starting at submission. Queue time counts toward the caller's
+window. Verified log progress renews the windows.
 
 The keys below control each shard's reads from its own object store, its geo peers' stores and local segments in direct mode.
 

@@ -36,7 +36,7 @@ use crate::client::SimClient;
 use crate::packet::PacketSimulatorOptions;
 
 const CLIENT: u128 = 1;
-/// Leads view 0.
+/// A grouped fetch serves local primaries only.
 const PRIMARY: u8 = 0;
 const REPLICAS: u8 = 3;
 const SEED: u64 = 0x4D49_5252;
@@ -59,6 +59,12 @@ fn given_records_on_partitions_of_two_shards_when_fetched_each_round_should_retu
         for namespace in partitions {
             produce(&mut sim, &client, namespace, round);
         }
+        assert!(
+            partitions
+                .iter()
+                .all(|&namespace| sim.primary_index(namespace) == Some(PRIMARY)),
+            "round {round}: the fetch replica must lead both partitions"
+        );
         let request = client.fetch_messages(
             &partitions,
             &WirePollingStrategy::offset(round),
@@ -100,6 +106,8 @@ fn cluster() -> (Simulator, SimClient, [IggyNamespace; 2]) {
         node_count: REPLICAS,
         client_count: 1,
         seed: SEED,
+        // Keep both primaries here for all rounds before placement rebalances them.
+        ordered: true,
         ..PacketSimulatorOptions::default()
     };
     let mut sim = Simulator::with_shards_shell(

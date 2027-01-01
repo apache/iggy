@@ -46,6 +46,7 @@ async fn state_transfer_rejects_corrupted_checkpoint_payload_with_zero_body_chec
     prepare.as_mut_slice()
         [size_of::<PrepareHeader>() + COMMAND_HEADER_SIZE + BATCH_MESSAGE_HEADER_SIZE] ^= 1;
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -55,6 +56,7 @@ async fn state_transfer_rejects_corrupted_checkpoint_payload_with_zero_body_chec
         prepare_checksum: Some(checksum),
         checkpoint_prepare: prepare.as_slice().to_vec(),
         next_offset: 1,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -176,6 +178,7 @@ async fn given_barrier_above_the_offer_when_state_transfer_publishes_should_serv
         .await
         .unwrap();
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     let read = poll_read_result(
         &partition,
         PollingConsumer::ConsumerGroup(usize::try_from(GROUP_ID).unwrap(), 0),
@@ -476,6 +479,7 @@ async fn given_queued_requests_when_primary_transfer_drains_should_refuse_them_a
         crate::largest_legal_job_charge().unwrap(),
     );
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     for (client_id, consumer_id) in [(ADMITTED_CLIENT, 7), (QUEUED_CLIENT, 9)] {
         let store = store_offset_request(
             client_id,
@@ -731,6 +735,7 @@ async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_
     let (mut partition, replies) = recording_partition_at(0, 3);
     set_offset_dirs_under(&mut partition, directory.path());
     partition.stats.increment_messages_count(1);
+    partition.note_committed_seeded();
     partition.set_io_notifier(
         Rc::new(|_, _| {}),
         crate::largest_legal_job_charge().unwrap(),
@@ -749,6 +754,7 @@ async fn given_accepted_no_ack_write_when_primary_transfer_drains_should_finish_
             ConsumerKind::Consumer,
             CONSUMER,
             Some(0),
+            None,
             None,
         )
         .await;
@@ -883,12 +889,14 @@ async fn given_an_index_sync_failure_when_installing_state_transfer_should_refus
     let active = partition.log.index_writers().len() - 1;
     partition.log.index_writers_mut()[active] = Some(Rc::new(writer));
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         dedup_capacity: partition.dedup().capacity(),
         required_metadata_frontier: 0,
         prepare_checksum: Some(prepare.header().checksum),
         checkpoint_prepare: prepare.as_slice().to_vec(),
         next_offset: 1,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),
@@ -984,6 +992,7 @@ async fn given_multi_segment_transfer_when_installing_should_keep_writers_on_the
     }
     let last = prepares.last().unwrap();
     let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -993,6 +1002,7 @@ async fn given_multi_segment_transfer_when_installing_should_keep_writers_on_the
         prepare_checksum: Some(last.header().checksum),
         checkpoint_prepare: last.as_slice().to_vec(),
         next_offset: 3,
+        reserved_append_offset: None,
         emptied_at: 0,
         consumers: Vec::new(),
         groups: Vec::new(),

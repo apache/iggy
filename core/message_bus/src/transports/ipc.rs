@@ -60,6 +60,7 @@ use std::collections::VecDeque;
 use std::future;
 use std::io;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Instant;
 use thiserror::Error;
@@ -429,6 +430,7 @@ impl TransportConn for IpcTransportConn {
             in_tx,
             max_message_size,
             None,
+            "ipc",
             label,
             peer.clone(),
         ));
@@ -565,7 +567,7 @@ async fn writer_loop(
     let mut packer = ChunkPacker::new(chunk);
     let mut cursor = FragmentCursor::default();
     let mut queue: VecDeque<(NonZeroUsize, BusMessage)> = VecDeque::with_capacity(max_batch);
-    let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+    let mut shutdown_fut = pin!(shutdown.wait().fuse());
     let mut budget = WRITE_BUDGET;
 
     while !shutdown.is_triggered() {
@@ -706,7 +708,7 @@ fn write_pass(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::framing;
+    use crate::transports::test_support::drive as drive_conn;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use iggy_ipc::config::ClientService;
     use iggy_ipc::iceoryx2::prelude::{FileName, Path as IceoryxPath, SemanticString};
@@ -843,20 +845,7 @@ pub(crate) mod tests {
     }
 
     fn drive(conn: IpcTransportConn) -> Driven {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size: framing::MAX_MESSAGE_SIZE,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
+        let (out_tx, in_rx, shutdown, handle) = drive_conn(conn);
         Driven {
             out_tx,
             in_rx,

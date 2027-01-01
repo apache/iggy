@@ -16,8 +16,11 @@
 // under the License.
 
 use crate::diagnostic_events::diagnostic_event_channel;
-use crate::driver::{DeferredLease, MAX_DEFERRED_REQUESTS, fetch_error_is_uncertain};
+use crate::driver::{
+    DeferredLease, MAX_DEFERRED_REQUESTS, OperationDriver, fetch_error_is_uncertain,
+};
 use crate::http::http_transport::HttpTransport;
+use crate::links::{committing_cancel_requested, committing_cancelled, mark_committing_cancelled};
 use crate::prelude::{Client, HttpClientConfig, IggyError, NonZeroIggyDuration};
 use crate::vsr::REFUSAL_RETRY_MAX_INTERVAL;
 use async_broadcast::{Receiver, Sender};
@@ -29,25 +32,101 @@ use iggy_common::poll_messages::DEFAULT_PARTITION_ID;
 use iggy_common::{
     ConnectionString, ConnectionStringUtils, ConsumerGroupClientState, DecodeError,
     DeferredPollOptions, DiagnosticEvent, HttpConnectionStringOptions, HttpMethod, Identifier,
-    IdentityInfo, PartitionContext, PollMessages, PolledMessages, PollingKind, TransportProtocol,
-    UndecodedRecord, validate_api_url,
+    IdentityInfo, MIN_DEFERRED_POLL_REPLY_MARGIN_US, PartitionContext, PollMessages,
+    PolledMessages, PollingKind, SendMessagesResponse, TransportProtocol, UndecodedRecord,
+    validate_api_url,
 };
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, RequestBuilder};
 use reqwest_retry::{
-    DefaultRetryableStrategy, RetryTransientMiddleware, Retryable, RetryableStrategy,
-    policies::ExponentialBackoff,
+    DefaultRetryableStrategy, RetryDecision, RetryPolicy, RetryTransientMiddleware, Retryable,
+    RetryableStrategy, policies::ExponentialBackoff,
 };
 use reqwest_tracing::{SpanBackendWithUrl, TracingMiddleware};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+#[cfg(all(test, target_os = "macos"))]
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::{Instant, sleep, timeout_at};
+
+#[derive(Clone, Copy)]
+enum DeadlineMode {
+    /// Only stops refusal retries at the deadline; leaves the reqwest middleware intact.
+    RefusalRetriesOnly,
+    /// Enforces any active caller deadline across the HTTP request, retries, and response handling.
+    BoundRequest,
+}
+
+#[derive(Clone, Copy, Default)]
+enum WriteState {
+    #[default]
+    Unsent,
+    InFlight,
+    Committed,
+    Cancelled,
+}
+
+tokio::task_local! {
+    static HTTP_WRITE: Arc<Mutex<WriteState>>;
+    static HTTP_ATTEMPT: Arc<()>;
+}
+
+/// Runs an HTTP message write under `deadline`, tracking whether the request body has left the
+/// client. A 201 Created response confirms the write even if reading or decoding the
+/// confirmations fails.
+pub(crate) async fn track_http_write(
+    send: impl Future<Output = Result<SendMessagesResponse, IggyError>>,
+    deadline: impl Future<Output = ()>,
+) -> Result<SendMessagesResponse, IggyError> {
+    if iggy_common::binary_deadline_in_force().is_some_and(|limit| Instant::now() >= limit) {
+        return Err(IggyError::TransientNotAccepted);
+    }
+    let state = Arc::<Mutex<WriteState>>::default();
+    tokio::select! {
+        biased;
+        result = HTTP_WRITE.scope(Arc::clone(&state), send) => match result {
+            Err(_) if matches!(*state.lock().unwrap_or_else(PoisonError::into_inner), WriteState::Committed) => {
+                Ok(crate::clients::producer::no_confirmations())
+            }
+            result => result,
+        },
+        () = deadline => {
+            let previous = std::mem::replace(&mut *state.lock().unwrap_or_else(PoisonError::into_inner), WriteState::Cancelled);
+            match previous {
+                WriteState::Committed => Ok(crate::clients::producer::no_confirmations()),
+                WriteState::InFlight => Err(IggyError::TransientNotCommitted),
+                WriteState::Unsent | WriteState::Cancelled => Err(IggyError::TransientNotAccepted),
+            }
+        }
+    }
+}
+
+fn with_json_body(request: RequestBuilder, body: Bytes) -> RequestBuilder {
+    let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let Ok(state) = HTTP_WRITE.try_with(Arc::clone) else {
+        return request.body(body);
+    };
+    let attempt = HTTP_ATTEMPT.with(Arc::downgrade);
+    let length = body.len();
+    let stream = futures::stream::once(async move {
+        let mut current = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if attempt.strong_count() == 0 || !matches!(*current, WriteState::Unsent) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        *current = WriteState::InFlight;
+        drop(current);
+        Ok(body)
+    });
+    request
+        .header(CONTENT_LENGTH, length)
+        .body(reqwest::Body::wrap_stream(stream))
+}
 
 /// The first pause before a request refused with [`IggyError::LifecycleBusy`] or
 /// [`IggyError::FreeSpaceReserveReached`] is sent again.
@@ -81,19 +160,13 @@ const PUBLIC_PATHS: &[&str] = &[
     "/personal-access-tokens/login",
 ];
 
-/// HTTP client for interacting with the Iggy API.
-/// It requires a valid API URL.
+/// Heap-allocated internal state of [`HttpClient`], kept out of line so `ClientWrapper::Http`
+/// stays compact across platforms where `std::sync::Mutex` is large.
 #[derive(Debug)]
-pub struct HttpClient {
-    /// The URL of the Iggy API.
-    pub api_url: Url,
-    pub(crate) heartbeat_interval: NonZeroIggyDuration,
-    client: reqwest::Client,
+struct HttpClientState {
     retry_policy: ExponentialBackoff,
     deferred_leases: tokio::sync::Semaphore,
     access_token: IggyRwLock<String>,
-    /// The contexts that fence sends to an explicit partition, read from the topic details.
-    pub(super) send_contexts: ConsumerGroupClientState,
     /// The partitions blocked by a poll with `auto_commit` whose outcome is unknown, by the
     /// local operation id that `abandon_operation` takes.
     progress_blocks: Mutex<BTreeMap<u64, ProgressKey>>,
@@ -105,6 +178,19 @@ pub struct HttpClient {
     /// channel exists only because the `Client` trait requires
     /// `subscribe_events`.
     events: (Sender<DiagnosticEvent>, Receiver<DiagnosticEvent>),
+}
+
+/// HTTP client for interacting with the Iggy API.
+/// It requires a valid API URL.
+#[derive(Debug)]
+pub struct HttpClient {
+    /// The URL of the Iggy API.
+    pub api_url: Url,
+    pub(crate) heartbeat_interval: NonZeroIggyDuration,
+    client: reqwest::Client,
+    /// The contexts that fence sends to an explicit partition, read from the topic details.
+    pub(super) send_contexts: ConsumerGroupClientState,
+    state: Box<HttpClientState>,
 }
 
 #[async_trait]
@@ -122,7 +208,7 @@ impl Client for HttpClient {
     }
 
     async fn subscribe_events(&self) -> Receiver<DiagnosticEvent> {
-        self.events.1.clone()
+        self.state.events.1.clone()
     }
 
     async fn abandon_operation(&self, op: u64) -> Result<(), IggyError> {
@@ -242,13 +328,13 @@ impl HttpTransport for HttpClient {
 
     /// Returns true if the client is authenticated.
     async fn is_authenticated(&self) -> bool {
-        let token = self.access_token.read().await;
+        let token = self.state.access_token.read().await;
         !token.is_empty()
     }
 
     /// Set the access token.
     async fn set_access_token(&self, token: Option<String>) {
-        let mut current_token = self.access_token.write().await;
+        let mut current_token = self.state.access_token.write().await;
         if let Some(token) = token {
             *current_token = token;
         } else {
@@ -280,6 +366,10 @@ impl HttpClient {
     /// stays blocked until `abandon_operation`. A failure after the connect proves the outcome
     /// only as a 503 or a 404, or as another 4xx whose error id [`fetch_error_is_uncertain`]
     /// takes as proof, as on binary.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deferred HTTP poll loop keeps lane, lease, cancellation, and retry checks together"
+    )]
     pub(super) async fn get_deferred_poll(
         &self,
         path: &str,
@@ -304,35 +394,63 @@ impl HttpClient {
         }
         let limit = deferred_reply_limit(options.max_bytes);
         let started = Instant::now();
-        let deadline = started + options.request_timeout.get_duration();
+        let mut deadline = started + options.request_timeout.get_duration();
+        if let Some(caller_limit) = caller_deadline() {
+            deadline = deadline.min(caller_limit);
+        }
+        if poll.auto_commit && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+        }
         let _lane = if progress {
-            Some(
-                self.progress_lane(&key, deadline)
-                    .await
-                    .map_err(DecodeError::without_record)?,
-            )
+            Some(tokio::select! {
+                biased;
+                () = committing_cancelled(), if poll.auto_commit => {
+                    mark_committing_cancelled();
+                    return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+                }
+                lane = self.progress_lane(&key, deadline) => {
+                    lane.map_err(DecodeError::without_record)?
+                }
+            })
         } else {
             None
         };
-        let _permit = DeferredLease::acquire(&self.deferred_leases, deadline)
-            .await
-            .map_err(DecodeError::without_record)?;
+        let _permit =
+            DeferredLease::acquire(&self.state.deferred_leases, deadline, poll.auto_commit)
+                .await
+                .map_err(DecodeError::without_record)?;
         let url = self.get_url(path).map_err(DecodeError::without_record)?;
         self.fail_if_not_authenticated(path)
             .await
             .map_err(DecodeError::without_record)?;
         let mut retry_interval = REFUSAL_RETRY_INTERVAL;
         loop {
+            if poll.auto_commit && committing_cancel_requested() {
+                mark_committing_cancelled();
+                return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+            }
             // Another call can block the partition during the lane wait or a retry pause.
             if progress {
                 self.fail_if_progress_blocked(&key)
                     .map_err(DecodeError::without_record)?;
             }
+            let Some(budget_left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| *remaining >= Duration::from_micros(1))
+            else {
+                return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+            };
             let request = {
-                let token = self.access_token.read().await;
-                let remaining = options
+                let token = self.state.access_token.read().await;
+                let mut remaining = options
                     .remaining(started.elapsed())
                     .map_err(DecodeError::without_record)?;
+                let clamped_timeout = remaining.request_timeout.get_duration().min(budget_left);
+                let max_wait_cap = clamped_timeout
+                    .saturating_sub(Duration::from_micros(MIN_DEFERRED_POLL_REPLY_MARGIN_US));
+                remaining.request_timeout = clamped_timeout.into();
+                remaining.max_wait = remaining.max_wait.get_duration().min(max_wait_cap).into();
                 // Deferred auto-commits cannot replay an ambiguous transport failure. A proxy may
                 // send a GET again, so a poll that stores its offset is a POST.
                 let request = if poll.auto_commit {
@@ -351,6 +469,10 @@ impl HttpClient {
                     ])
                     .timeout(remaining.request_timeout.get_duration())
             };
+            if poll.auto_commit && committing_cancel_requested() {
+                mark_committing_cancelled();
+                return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+            }
             // Armed before the send, because HTTP cannot tell when the request leaves.
             let attempt = self.poll_attempt(&key, poll.auto_commit);
             let error = match Self::deferred_reply(request, poll, limit, deadline).await {
@@ -385,7 +507,14 @@ impl HttpClient {
             if Instant::now() + retry_interval >= deadline {
                 return Err(DecodeError::without_record(error));
             }
-            sleep(retry_interval).await;
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if poll.auto_commit => {
+                    mark_committing_cancelled();
+                    return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
+                }
+                () = sleep(retry_interval) => {}
+            }
             retry_interval = (retry_interval * 2).min(REFUSAL_RETRY_MAX_INTERVAL);
         }
     }
@@ -398,14 +527,26 @@ impl HttpClient {
         limit: usize,
         deadline: Instant,
     ) -> Result<PolledMessages, PollFailure> {
-        let sent = request
-            .send()
-            .await
-            .map_err(reqwest_middleware::Error::Reqwest);
+        let sent = match timeout_at(deadline, request.send()).await {
+            Ok(result) => result.map_err(reqwest_middleware::Error::Reqwest),
+            Err(_) => {
+                return Err(if poll.auto_commit {
+                    PollFailure::Unknown(IggyError::TransientNotCommitted)
+                } else {
+                    PollFailure::Refused(IggyError::TransientNotAccepted)
+                });
+            }
+        };
         let uncertain = may_have_committed(&sent);
-        let mut response = sent.map_err(|_| {
+        let mut response = sent.map_err(|error| {
             if uncertain {
-                PollFailure::Unknown(IggyError::TransientNotCommitted)
+                if !poll.auto_commit
+                    && matches!(error, reqwest_middleware::Error::Reqwest(ref req) if req.is_timeout())
+                {
+                    PollFailure::Refused(IggyError::TransientNotAccepted)
+                } else {
+                    PollFailure::Unknown(IggyError::TransientNotCommitted)
+                }
             } else {
                 PollFailure::Refused(IggyError::InvalidHttpRequest)
             }
@@ -502,18 +643,21 @@ impl HttpClient {
         PollAttempt {
             client: self,
             key: key.clone(),
-            commit: auto_commit.then(|| self.next_operation_id.fetch_add(1, Ordering::Relaxed)),
+            commit: auto_commit
+                .then(|| self.state.next_operation_id.fetch_add(1, Ordering::Relaxed)),
         }
     }
 
     fn progress_blocks(&self) -> MutexGuard<'_, BTreeMap<u64, ProgressKey>> {
-        self.progress_blocks
+        self.state
+            .progress_blocks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn progress_lanes(&self) -> MutexGuard<'_, HashMap<ProgressKey, Arc<tokio::sync::Mutex<()>>>> {
-        self.progress_lanes
+        self.state
+            .progress_lanes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -550,16 +694,24 @@ impl HttpClient {
         Ok(Self {
             api_url,
             client: reqwest::Client::new(),
-            retry_policy,
-            deferred_leases: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
             heartbeat_interval: config.heartbeat_interval,
-            access_token: IggyRwLock::new(access_token),
             send_contexts: ConsumerGroupClientState::new(),
-            progress_blocks: Mutex::default(),
-            progress_lanes: Mutex::default(),
-            next_operation_id: AtomicU64::new(FIRST_OPERATION_ID),
-            events: diagnostic_event_channel(),
+            state: Box::new(HttpClientState {
+                retry_policy,
+                deferred_leases: tokio::sync::Semaphore::new(MAX_DEFERRED_REQUESTS),
+                access_token: IggyRwLock::new(access_token),
+                progress_blocks: Mutex::default(),
+                progress_lanes: Mutex::default(),
+                next_operation_id: AtomicU64::new(FIRST_OPERATION_ID),
+                events: diagnostic_event_channel(),
+            }),
         })
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn with_unix_socket(mut self, socket: PathBuf) -> Result<Self, reqwest::Error> {
+        self.client = reqwest::Client::builder().unix_socket(socket).build()?;
+        Ok(self)
     }
 
     /// Create a new `HttpClient` from a connection string.
@@ -600,7 +752,7 @@ impl HttpClient {
         // Release the read guard before `set_token_from_identity` takes the
         // write guard on the same lock, otherwise the reissue self-deadlocks.
         let current_token = {
-            let token = self.access_token.read().await;
+            let token = self.state.access_token.read().await;
             if token.is_empty() {
                 return Err(IggyError::AccessTokenMissing);
             }
@@ -650,6 +802,68 @@ impl HttpClient {
             decorate,
             Self::handle_response,
             refusal_retry_deadline(),
+            DeadlineMode::RefusalRetriesOnly,
+        )
+        .await
+    }
+
+    /// HTTP PUT for consumer-offset writes bounded by any active caller deadline.
+    pub(super) async fn put_bounded<T: Serialize + Sync + ?Sized>(
+        &self,
+        path: &str,
+        payload: &T,
+    ) -> Result<Response, IggyError> {
+        let body = json_body(payload)?;
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::PUT,
+            url,
+            true,
+            |request| with_json_body(request, body.clone()),
+            Self::handle_response,
+            refusal_retry_deadline(),
+            DeadlineMode::BoundRequest,
+        )
+        .await
+    }
+
+    /// HTTP GET with query for consumer-offset reads bounded by any active caller deadline.
+    pub(super) async fn get_with_query_bounded<T: Serialize + Sync + ?Sized>(
+        &self,
+        path: &str,
+        query: &T,
+    ) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::GET,
+            url,
+            false,
+            |request| request.query(query),
+            Self::handle_response,
+            refusal_retry_deadline(),
+            DeadlineMode::BoundRequest,
+        )
+        .await
+    }
+
+    /// HTTP DELETE with query for consumer-offset deletes bounded by any active caller deadline.
+    pub(super) async fn delete_with_query_bounded<T: Serialize + Sync + ?Sized>(
+        &self,
+        path: &str,
+        query: &T,
+    ) -> Result<Response, IggyError> {
+        let url = self.get_url(path)?;
+        self.fail_if_not_authenticated(path).await?;
+        self.execute_with(
+            Method::DELETE,
+            url,
+            true,
+            |request| request.query(query),
+            Self::handle_response,
+            refusal_retry_deadline(),
+            DeadlineMode::BoundRequest,
         )
         .await
     }
@@ -670,13 +884,10 @@ impl HttpClient {
             method,
             url,
             true,
-            |request| {
-                request
-                    .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-                    .body(body.clone())
-            },
+            |request| with_json_body(request, body.clone()),
             Self::handle_response,
             deadline,
+            DeadlineMode::RefusalRetriesOnly,
         )
         .await
     }
@@ -693,12 +904,18 @@ impl HttpClient {
             |request| request,
             Self::handle_session_response,
             refusal_retry_deadline(),
+            DeadlineMode::RefusalRetriesOnly,
         )
         .await
     }
 
     /// [`Self::execute`] with `handle` mapping each response, and no retry of a refusal past
-    /// `deadline`. The resends of the middleware follow the retry count instead.
+    /// `deadline`. The resends of the middleware follow the retry count instead unless
+    /// `deadline_mode` is [`DeadlineMode::BoundRequest`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper consolidating request decoration, handling, deadline and bound mode"
+    )]
     async fn execute_with<F, H, R>(
         &self,
         method: Method,
@@ -707,26 +924,61 @@ impl HttpClient {
         decorate: F,
         handle: H,
         deadline: Instant,
+        deadline_mode: DeadlineMode,
     ) -> Result<Response, IggyError>
     where
         F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
         H: Fn(Response) -> R + Send + Sync,
         R: Future<Output = Result<Response, IggyError>> + Send,
     {
+        let caller_limit = caller_deadline();
+        let deadline = caller_limit.map_or(deadline, |limit| deadline.min(limit));
         let outcome_unknown = Arc::new(AtomicBool::new(false));
-        let client = self.retrying_client(may_commit, &outcome_unknown);
+        let in_flight = may_commit
+            .then(|| HTTP_WRITE.try_with(Arc::clone).ok())
+            .flatten();
+        // Tracked producer writes (`HTTP_WRITE`) manage their own outer deadline and
+        // `WriteState` (`Unsent` vs `InFlight`); only explicitly bounded operations (consumer
+        // offset reads/writes) enforce the caller deadline across the HTTP request itself.
+        let request_deadline =
+            if in_flight.is_none() && matches!(deadline_mode, DeadlineMode::BoundRequest) {
+                caller_limit.map(|_| deadline)
+            } else {
+                None
+            };
+        let client = if in_flight.is_some() || request_deadline.is_some() {
+            ClientBuilder::new(self.client.clone())
+                .with(TracingMiddleware::<SpanBackendWithUrl>::new())
+                .build()
+        } else {
+            self.retrying_client(may_commit, &outcome_unknown)
+        };
         let mut pause = REFUSAL_RETRY_INTERVAL;
         loop {
-            // The token is copied into the request, so no pause or slow reply holds its lock.
-            let request = {
-                let token = self.access_token.read().await;
-                decorate(
-                    client
-                        .request(method.clone(), url.clone())
-                        .bearer_auth(token.as_str()),
+            let response = if in_flight.is_some() || request_deadline.is_some() {
+                self.send_bounded_request(
+                    &client,
+                    &method,
+                    &url,
+                    &decorate,
+                    may_commit,
+                    &outcome_unknown,
+                    in_flight.as_deref(),
+                    request_deadline,
                 )
+                .await?
+            } else {
+                // The token is copied into the request, so no pause or slow reply holds its lock.
+                let request = {
+                    let token = self.state.access_token.read().await;
+                    decorate(
+                        client
+                            .request(method.clone(), url.clone())
+                            .bearer_auth(token.as_str()),
+                    )
+                };
+                request.send().await
             };
-            let response = request.send().await;
             // The middleware stops at such an attempt, so it was the last one.
             if outcome_unknown.load(Ordering::Relaxed) {
                 return Err(IggyError::TransientNotCommitted);
@@ -739,10 +991,24 @@ impl HttpClient {
                 if !body.as_deref().is_some_and(is_free_space_refusal) {
                     return Err(IggyError::TransientNotCommitted);
                 }
+                if let Some(flag) = &in_flight {
+                    *flag.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
+                }
                 IggyError::FreeSpaceReserveReached
             } else {
-                match handle(response).await {
-                    Ok(response) => return Ok(response),
+                let handled = if let Some(limit) = request_deadline {
+                    timeout_at(limit, handle(response)).await.map_err(|_| {
+                        if may_commit {
+                            IggyError::TransientNotCommitted
+                        } else {
+                            IggyError::TransientNotAccepted
+                        }
+                    })?
+                } else {
+                    handle(response).await
+                };
+                match handled {
+                    Ok(ok_response) => return Ok(ok_response),
                     Err(error) => error,
                 }
             };
@@ -765,6 +1031,101 @@ impl HttpClient {
         }
     }
 
+    /// Executes an HTTP request with the same retry policy and safety strategy as
+    /// [`Self::retrying_client`], optionally updating `state` and bounding every attempt and
+    /// retry wait by `request_deadline`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threading the request, retry strategy, tracking state, and deadline"
+    )]
+    async fn send_bounded_request<F>(
+        &self,
+        client: &ClientWithMiddleware,
+        method: &Method,
+        url: &Url,
+        decorate: &F,
+        may_commit: bool,
+        outcome_unknown: &Arc<AtomicBool>,
+        state: Option<&Mutex<WriteState>>,
+        request_deadline: Option<Instant>,
+    ) -> Result<Result<Response, reqwest_middleware::Error>, IggyError>
+    where
+        F: Fn(RequestBuilder) -> RequestBuilder + Send + Sync,
+    {
+        let strategy = SafeResends {
+            may_commit,
+            outcome_unknown: Arc::clone(outcome_unknown),
+        };
+        let mut past_retries = 0_u32;
+        loop {
+            if let Some(limit) = request_deadline
+                && Instant::now() >= limit
+            {
+                return Err(IggyError::TransientNotAccepted);
+            }
+            let attempt = state.map(|_| Arc::new(()));
+            let request = {
+                let token = self.state.access_token.read().await;
+                let build = || {
+                    decorate(
+                        client
+                            .request(method.clone(), url.clone())
+                            .bearer_auth(token.as_str()),
+                    )
+                };
+                attempt.as_ref().map_or_else(build, |attempt| {
+                    HTTP_ATTEMPT.sync_scope(Arc::clone(attempt), build)
+                })
+            };
+            let result = if let Some(limit) = request_deadline {
+                if let Ok(result) = timeout_at(limit, request.send()).await {
+                    result
+                } else {
+                    drop(attempt);
+                    if may_commit {
+                        outcome_unknown.store(true, Ordering::Relaxed);
+                        return Err(IggyError::TransientNotCommitted);
+                    }
+                    return Err(IggyError::TransientNotAccepted);
+                }
+            } else {
+                request.send().await
+            };
+            drop(attempt);
+            if let Some(state) = state {
+                let status = result.as_ref().ok().map(Response::status);
+                let is_507 = status == Some(StatusCode::INSUFFICIENT_STORAGE);
+                let is_other_2xx =
+                    status.is_some_and(|s| s.is_success() && s != StatusCode::CREATED);
+                if status == Some(StatusCode::CREATED) {
+                    *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Committed;
+                } else if !is_507 && !is_other_2xx && !may_have_committed(&result) {
+                    *state.lock().unwrap_or_else(PoisonError::into_inner) = WriteState::Unsent;
+                }
+            }
+            if !matches!(strategy.handle(&result), Some(Retryable::Transient)) {
+                return Ok(result);
+            }
+            let now = SystemTime::now();
+            match self.state.retry_policy.should_retry(now, past_retries) {
+                RetryDecision::Retry { execute_after } => {
+                    let wait = execute_after.duration_since(now).unwrap_or_default();
+                    if request_deadline.is_some_and(|limit| Instant::now() + wait >= limit) {
+                        if let Ok(response) = &result
+                            && response.status() == StatusCode::SERVICE_UNAVAILABLE
+                        {
+                            return Ok(result);
+                        }
+                        return Err(IggyError::TransientNotAccepted);
+                    }
+                    sleep(wait).await;
+                    past_retries = past_retries.saturating_add(1);
+                }
+                RetryDecision::DoNotRetry => return Ok(result),
+            }
+        }
+    }
+
     /// The retry middleware resends transient failures. It stops at an attempt of a write whose
     /// outcome is unknown and reports it to `outcome_unknown`, and at a 507 of a write, which
     /// [`Self::execute_with`] tells apart by its body.
@@ -776,7 +1137,7 @@ impl HttpClient {
         ClientBuilder::new(self.client.clone())
             .with(TracingMiddleware::<SpanBackendWithUrl>::new())
             .with(RetryTransientMiddleware::new_with_policy_and_strategy(
-                self.retry_policy,
+                self.state.retry_policy,
                 SafeResends {
                     may_commit,
                     outcome_unknown: Arc::clone(outcome_unknown),
@@ -1011,9 +1372,21 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
         .max(MAX_RECORD_JSON_SIZE)
 }
 
-/// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends.
+/// Earlier of the caller's binary/blocking deadline and any active store drain deadline.
+fn caller_deadline() -> Option<Instant> {
+    let binary = iggy_common::binary_deadline_in_force();
+    let store = OperationDriver::current_store_deadline();
+    match (binary, store) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// When the [`REFUSAL_RETRY_BUDGET`] of a request that starts now ends, capped by any caller
+/// deadline in force.
 pub(super) fn refusal_retry_deadline() -> Instant {
-    Instant::now() + REFUSAL_RETRY_BUDGET
+    let default_deadline = Instant::now() + REFUSAL_RETRY_BUDGET;
+    caller_deadline().map_or(default_deadline, |limit| default_deadline.min(limit))
 }
 
 /// The JSON body of a write.
@@ -1054,6 +1427,7 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterImportNotEmpty,
         IggyError::ClusterMigrationReceiptMismatch,
         IggyError::ClusterImportSignatureInvalid,
+        IggyError::ClusterOriginRecoveryPending,
         IggyError::ClusterOperationNotFound,
         IggyError::ClusterNodeConflict,
         IggyError::ClusterHistoryFull,
@@ -1149,6 +1523,17 @@ mod tests {
     /// more than the retries that fit before it.
     const REFUSALS_PAST_THE_DEADLINE: usize = 40;
 
+    #[tokio::test(start_paused = true)]
+    async fn given_an_expired_write_deadline_when_sending_should_never_poll_the_http_request() {
+        let send = async { panic!("expired HTTP write started") };
+        let result = iggy_common::with_binary_deadline(
+            Instant::now(),
+            track_http_write(send, std::future::pending()),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), IggyError::TransientNotAccepted);
+    }
+
     #[tokio::test]
     async fn given_an_unanswered_http_heartbeat_when_the_interval_passes_should_ping_again() {
         let server = ScriptedServer::start(vec![Reply::stall(), Reply::empty(200)]).await;
@@ -1168,6 +1553,79 @@ mod tests {
             requests
                 .iter()
                 .all(|request| request.line == "GET /ping HTTP/1.1")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_non_offset_http_call_under_binary_deadline_should_not_abort_in_flight_request()
+    {
+        let server = ScriptedServer::start(vec![Reply::stall()]).await;
+        let client = IggyClient::new(ClientWrapper::Http(server.client()));
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let stream = stream_id();
+        let call = iggy_common::with_binary_deadline(deadline, client.delete_stream(&stream));
+        let timed_out = tokio::time::timeout(Duration::from_millis(200), call).await;
+        assert!(
+            timed_out.is_err(),
+            "non-offset HTTP calls must not be aborted by the binary operation deadline"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_short_caller_deadline_when_sending_deferred_http_poll_should_preserve_reply_margin()
+     {
+        let body = serde_json::to_string(&PolledMessages::empty()).unwrap();
+        let server = ScriptedServer::start(vec![Reply::text(200, &body)]).await;
+        let http = server.client();
+        let poll = PollMessages {
+            stream_id: Identifier::numeric(1).unwrap(),
+            topic_id: Identifier::numeric(1).unwrap(),
+            partition_id: Some(0),
+            consumer: iggy_common::Consumer::default(),
+            strategy: iggy_common::PollingStrategy::offset(0),
+            count: 10,
+            auto_commit: false,
+        };
+        let options = DeferredPollOptions {
+            max_wait: Duration::from_secs(5).into(),
+            request_timeout: Duration::from_secs(10).into(),
+            ..DeferredPollOptions::default()
+        };
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let _polled = iggy_common::with_binary_deadline(
+            deadline,
+            http.get_deferred_poll("streams/1/topics/1/messages/deferred", &poll, options),
+        )
+        .await
+        .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let line = &requests[0].line;
+        let query = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|path| path.split_once('?'))
+            .map(|(_, q)| q)
+            .unwrap();
+        let mut wait_us = None;
+        let mut request_timeout_us = None;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "wait_us" {
+                    wait_us = Some(v.parse::<u64>().unwrap());
+                } else if k == "request_timeout_us" {
+                    request_timeout_us = Some(v.parse::<u64>().unwrap());
+                }
+            }
+        }
+        let wait_us = wait_us.unwrap();
+        let request_timeout_us = request_timeout_us.unwrap();
+        assert!(
+            wait_us == 0
+                || request_timeout_us >= wait_us.saturating_add(MIN_DEFERRED_POLL_REPLY_MARGIN_US),
+            "HTTP deferred poll must preserve reply margin: wait_us={wait_us}, request_timeout_us={request_timeout_us}"
         );
     }
 
@@ -1399,6 +1857,7 @@ mod tests {
             IggyError::ClusterImportNotEmpty,
             IggyError::ClusterMigrationReceiptMismatch,
             IggyError::ClusterImportSignatureInvalid,
+            IggyError::ClusterOriginRecoveryPending,
             IggyError::ClusterOperationNotFound,
             IggyError::ClusterNodeConflict,
             IggyError::ClusterHistoryFull,
@@ -1453,6 +1912,7 @@ mod tests {
                     | IggyError::ClusterImportNotEmpty
                     | IggyError::ClusterMigrationReceiptMismatch
                     | IggyError::ClusterImportSignatureInvalid
+                    | IggyError::ClusterOriginRecoveryPending
             ) {
                 StatusCode::CONFLICT
             } else {

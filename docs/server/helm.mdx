@@ -24,7 +24,7 @@ Helm pulls the latest stable chart by default. To pin a release, add `--version 
 | Component image | Server image | Client protocol |
 | --- | --- | --- |
 | Kafka gateway `0.2.0` | `0.10.0` | `0.12.2` |
-| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.16` from the same checkout | `0.12.7` |
+| Kafka gateway `0.2.1-edge.3` from this checkout | `0.10.1-edge.20` from the same checkout | `0.12.8` |
 | Connectors `0.7.0-edge.1` | `0.10.1-edge.4` with support for protocol `0.12.4` | `0.12.4` |
 
 Development images can change under the same tag. Check the protocol of the exact build before combining images. Server `0.10.0` cannot run the cluster examples below.
@@ -53,6 +53,7 @@ In another terminal, run `curl http://localhost:3000/ping`. The default credenti
 | `server.advertisedAddress` | Address clients use to reconnect to a standalone server. Defaults to the in-cluster Service name. For a LoadBalancer, set this to a host your external clients can reach. |
 | `server.ports` | HTTP 3000, TCP 8090, QUIC 8080/UDP and WebSocket 8092. |
 | `ui.enabled` | Run the Web UI as a separate Deployment and Service on port 3050. Enabled by default. |
+| `ui.env` | Extra environment variables of the Web UI, as a list of `name` and `value`. On master, set `PUBLIC_IGGY_METRICS_PATH` and `PUBLIC_IGGY_METRICS_ENABLED` here when `[http.metrics]` of the server differs from its defaults. See [Metrics page](/docs/web_ui/start#metrics-page). |
 | `server.serviceMonitor.enabled` | Enable [Prometheus scraping](/docs/server/monitoring). Set `server.serviceMonitor.authorization.credentials.name` to the bearer token Secret and `server.serviceMonitor.authorization.credentials.key` to its token key. |
 
 Run `helm show values ./helm/charts/iggy` to list the available values. To supply your own values, add `-f my-values.yaml` to the install command.
@@ -214,7 +215,7 @@ server:
 
 For production, use `server.affinity.podAntiAffinity` to spread voters across nodes. Match the server's `app.kubernetes.io/instance` label and use `kubernetes.io/hostname` as the topology key. The chart allows co-location, so a single node failure can otherwise remove quorum. On shared nodes, size `resources` and the shard allocation for each Pod and avoid pinning multiple voters to the same CPUs.
 
-Keep the StatefulSet name within 52 characters to leave space for the Pod's revision label. Choose a nonblank, literal `server.cluster.name` such as `iggy-2026`. Iggy interprets numbers, booleans and bracketed lists as non-string settings even when quoted in YAML. Avoid variable references so every voter derives the same cluster ID. Give the five listeners distinct ports, including QUIC. Set `server.statefulSet.clusterDomain` before installing if your DNS suffix differs from `cluster.local`. For offline renders pass the target version, for example `--kube-version 1.32.0`.
+Keep the StatefulSet name within 52 characters to leave space for the Pod's revision label. Choose a nonblank, literal `server.cluster.name` such as `iggy-2026`. The chart rejects numbers, booleans and bracketed lists, because older server images read them as non-string settings even when quoted in YAML. Avoid variable references so every voter derives the same cluster ID. Give the five listeners distinct ports, including QUIC. Set `server.statefulSet.clusterDomain` before installing if your DNS suffix differs from `cluster.local`. For offline renders pass the target version, for example `--kube-version 1.32.0`.
 
 ```bash
 chart=./helm/charts/iggy
@@ -555,11 +556,41 @@ Check reachability on the metadata primary and verify that a test write and read
 
 ## Upgrade a cluster to replica wire revision 22
 
-[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with a revision 22 image.
+[Revisions 21 and 22](/docs/server/upgrading#upgrade-from-replica-wire-revision-21-to-22) refuse each other's replica links. With a revision 22 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
 
 ## Upgrade a cluster to replica wire revision 23
 
-[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 23 image. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+[Revision 23](/docs/server/upgrading#upgrade-from-replica-wire-revision-22-to-23) refuses replica links from revisions 17 through 22. Verify that the 0.10.1-edge.16 image reports revision 23 because earlier builds use revision 22. Use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore every stopped replica and all object-store roots from the same backup before starting the old image.
+
+## Upgrade a cluster to replica wire revision 27
+
+[Revision 27](/docs/server/upgrading#upgrade-from-replica-wire-revision-26-to-27) requires a coordinated restart. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup. Earlier images cannot replay the new sealed message batches.
+
+## Upgrade a cluster to replica wire revision 28
+
+[Revision 28](/docs/server/upgrading#upgrade-from-replica-wire-revision-27-to-28) requires a coordinated restart. Verify that the 0.10.1-edge.17 image reports revision 28. Follow the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup. Earlier images cannot replay versioned geo notes, adoptions or marked offset prepares and cannot read `IGGYPOS3` or `IGGYRPL2`.
+
+<a id="upgrade-a-cluster-to-replica-wire-revision-30" />
+
+<a id="upgrade-a-cluster-to-replica-wire-revision-31" />
+
+## Upgrade a cluster to replica wire revision 32
+
+Verify that the target image reports server `0.10.1-edge.17` and replica wire revision `32` with `iggy-server --build-identity`. Earlier builds of the same release report revisions 27, 28, 30 or 31. Finish active moves and stop all voters and learners using the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) procedure.
+
+Follow the [revision 32 backup and storage preflight procedure](/docs/server/upgrading#upgrade-to-replica-wire-revision-32) before starting any Pod with the target image. To roll back, restore every stopped replica and object-store root from the coordinated backup before starting the original image.
+
+## Upgrade a cluster to replica wire revision 33
+
+[Revision 33](/docs/server/upgrading#upgrade-from-replica-wire-revision-32-to-33) refuses replica links from revisions 17 through 32. Verify that the target image reports server `0.10.1-edge.18` and replica wire revision `33` with `iggy-server --build-identity`. Follow the [coordinated restart for revision 17](#upgrade-a-cluster-to-replica-wire-revision-17) with the revision 33 image.
+
+## Upgrade a cluster to replica wire revision 34
+
+[Revision 34](/docs/server/upgrading#upgrade-from-replica-wire-revision-33-to-34) refuses replica links from revisions 17 through 33. Verify that the target image reports server `0.10.1-edge.19` and replica wire revision `34` with `iggy-server --build-identity`. With the revision 34 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure.
+
+## Upgrade a cluster to replica wire revision 35
+
+[Revision 35](/docs/server/upgrading#upgrade-from-replica-wire-revision-34-to-35) refuses replica links from revisions 17 through 34. Verify that the target image reports server `0.10.1-edge.20` and replica wire revision `35` with `iggy-server --build-identity`. With the revision 35 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup.
 
 ## Kafka gateway
 

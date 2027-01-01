@@ -22,35 +22,36 @@
 //! the shard's read cache when it has one (see [`ReadCache`]). The cache
 //! also holds the fresh objects the shard uploaded, until the long-term
 //! floors of their partitions pass them.
-//! The segment's sparse index is the local `.index` while one is usable, and
-//! otherwise the `.index` object, fetched once and kept on disk. The fetch
-//! runs in a task of its own (see [`IndexFetch`]), apart from the polls that
-//! wait for it.
+//! Without a usable local sparse index, a poll fetches the remote hint or
+//! rebuilds it from the log. The task (see [`IndexFetch`]) keeps the result
+//! on disk and runs independently of the polls waiting for it.
 //!
 //! The shard hands its partitions one [`RemoteSegments`] over the tier
 //! service, see [`ExecutorObjects`].
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Either, LocalBoxFuture, Shared};
-use futures::{Stream, StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader};
 use iggy_object_store::{
-    ErrorClass, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
-    ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass, TierJobRequest,
-    TierScope,
+    ErrorClass, IndexedLogCheck, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange,
+    ObjectStore, ObjectStoreError, SegmentKey, SegmentMetadata, SegmentObject, TierExecutor,
+    TierJobClass, TierJobRequest, TierScope, TierScopeToken, VerificationProgress,
 };
+use server_common::disk_io::ByteBudget;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
 use tracing::{error, warn};
 
-use crate::PartitionLeft;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::index_files::{DiskIndexFiles, IndexFiles};
 use crate::io::PartitionIoQuiescence;
@@ -63,9 +64,22 @@ use crate::remote_blocks::{
     StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
-use crate::segment_chain::SegmentRecord;
-use crate::segment_upload::{is_recorded_log, is_whole_index};
+use crate::segment_chain::{HASH_STEP_LEN, SegmentRecord};
+use crate::segment_upload::{MAX_SPARSE_INDEX_BYTES, is_recorded_log, is_whole_index};
 use crate::state_transfer::STAGING_SUFFIX;
+use crate::{PartitionLeft, WalStorage};
+
+mod eviction;
+mod handover_checks;
+mod rebuild_index;
+
+#[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
+mod verification_tests;
 
 /// Bytes of an index object that one GET asks for: a whole number of entries,
 /// so every response can be checked on its own.
@@ -86,17 +100,85 @@ const STORED_SEGMENT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// time.
 const STORED_SEGMENT_CHECKS: usize = 4;
 
+fn version_pass_budget(missing_indexes: impl ExactSizeIterator<Item = bool>) -> Duration {
+    let pairs = missing_indexes.len();
+    let batches = pairs.div_ceil(STORED_SEGMENT_CHECKS);
+    // Each batch can take a full HEAD window. A missing hint needs another
+    // window for the log alone. Count at most one fallback window per batch.
+    let fallback_batches = missing_indexes
+        .filter(|missing| *missing)
+        .count()
+        .min(batches);
+    let windows = (batches + fallback_batches).max(1);
+    STORED_SEGMENT_HEAD_TIMEOUT * u32::try_from(windows).unwrap_or(u32::MAX)
+        + Duration::from_millis(100) * u32::try_from(pairs).unwrap_or(u32::MAX)
+}
+
+#[derive(Clone, Copy)]
+enum SegmentVerification<'a> {
+    Offer(Option<(&'a str, &'a WalStorage)>),
+    Transfer,
+    Eviction(Option<(&'a str, &'a WalStorage)>),
+    Replacement,
+}
+
 type SegmentRead = Result<Frozen<4096>, DiskFault>;
 
 /// The reads of an [`ObjectStore`], behind a pointer, so a partition does not
 /// carry the provider's type.
 pub trait RemoteObjects {
+    /// The configured capacity for checks that start on this job class.
+    fn job_capacity(&self, _class: TierJobClass) -> usize {
+        usize::MAX
+    }
+
     /// See [`ObjectStore::get_range`].
     fn get_range<'a>(
         &'a self,
         key: &'a str,
         range: Range<u64>,
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>>;
+
+    /// As [`Self::get_range`], for a caller that must be able to cancel the
+    /// queued or running fetch instead of letting it finish in the background.
+    fn get_range_scoped<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        self.get_range(key, range)
+    }
+
+    /// Recheck previously validated object versions without rereading their
+    /// bodies. Both HEADs are tied to the caller's short-lived scope.
+    fn replacement_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        future::try_join(self.head(log_key), self.head(index_key)).boxed_local()
+    }
+
+    /// Recheck the canonical log when the sparse index was absent.
+    fn log_version<'a>(
+        &'a self,
+        key: &'a str,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        self.head(key)
+    }
+
+    /// Cheap metadata rechecks before a handover cut.
+    fn handover_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.replacement_heads(log_key, index_key, scope)
+    }
 
     /// As [`Self::get_range`], if `wanted` still says so when the read
     /// starts. `None` when it does not, and the store is not asked.
@@ -123,6 +205,48 @@ pub trait RemoteObjects {
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
         future::ready(Err(ObjectStoreError::Unsupported("head".to_owned()))).boxed_local()
     }
+
+    /// Confirm both objects for an eviction or install preflight. Providers
+    /// that need to verify the log body do so under this scope.
+    fn eviction_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        _size: u64,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        future::try_join(self.head(log_key), self.head(index_key)).boxed_local()
+    }
+
+    /// Verify both objects together when the provider can stream the index
+    /// through the checksum scan.
+    fn indexed_segment_heads<'a>(
+        &'a self,
+        _log: &'a str,
+        _index: &'a str,
+        _record: &SegmentRecord,
+        _progress: VerificationProgress,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        future::ready(Ok(None)).boxed_local()
+    }
+
+    /// Confirm both objects for an offer or a handoff. An executor may
+    /// separate these reads from the quota for deletes and eviction checks.
+    fn transfer_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        size: u64,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.eviction_heads(log_key, index_key, size, scope)
+    }
+
+    /// Extra time to check the log when its provider must read the body.
+    fn verification_read_budget(&self, _size: u64) -> Duration {
+        Duration::ZERO
+    }
 }
 
 impl<S: ObjectStore> RemoteObjects for S {
@@ -139,6 +263,40 @@ impl<S: ObjectStore> RemoteObjects for S {
         key: &'a str,
     ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
         ObjectStore::head(self, key).boxed_local()
+    }
+
+    fn eviction_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        size: u64,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        future::try_join(
+            ObjectStore::head_verified(self, log_key, size),
+            ObjectStore::head(self, index_key),
+        )
+        .boxed_local()
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        ObjectStore::verification_read_budget(self, size)
+    }
+
+    fn indexed_segment_heads<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        record: &SegmentRecord,
+        progress: VerificationProgress,
+        _scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        let check = SegmentIndexCheck::from(record);
+        let size = record.size;
+        async move {
+            ObjectStore::head_verified_indexed(self, log, index, size, &check, &progress).await
+        }
+        .boxed_local()
     }
 }
 
@@ -172,15 +330,45 @@ impl<E> ExecutorObjects<E> {
 }
 
 impl<E: TierExecutor> RemoteObjects for ExecutorObjects<E> {
+    fn job_capacity(&self, class: TierJobClass) -> usize {
+        self.executor.job_capacity(class)
+    }
+
     fn get_range<'a>(
         &'a self,
         key: &'a str,
         range: Range<u64>,
     ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
-        let request = self.request(&range);
+        self.range_job(key, range, self.class, self.scope.token())
+    }
+
+    fn get_range_scoped<'a>(
+        &'a self,
+        key: &'a str,
+        range: Range<u64>,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<ObjectRange, ObjectStoreError>> {
+        self.range_job(key, range, TierJobClass::SegmentVerification, scope)
+    }
+
+    fn replacement_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.pair_heads(TierJobClass::SegmentVersion, log_key, index_key, scope)
+    }
+
+    fn log_version<'a>(
+        &'a self,
+        key: &'a str,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        let request = TierJobRequest::new(TierJobClass::SegmentVersion, scope);
         let key = key.to_owned();
         let job = self.executor.submit(request, move |store| async move {
-            ObjectStore::get_range(&*store, &key, range).await
+            ObjectStore::head(&*store, &key).await
         });
         async move {
             job.await
@@ -227,9 +415,128 @@ impl<E: TierExecutor> RemoteObjects for ExecutorObjects<E> {
         }
         .boxed_local()
     }
+
+    fn eviction_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        size: u64,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        // One slot and deadline for the pair. As with remote deletes, cleanup
+        // must make progress even while fetches or uploads are queued.
+        let request = TierJobRequest::new(TierJobClass::Delete, scope);
+        self.verified_heads(request, log_key, index_key, size)
+    }
+
+    fn transfer_heads<'a>(
+        &'a self,
+        log_key: &'a str,
+        index_key: &'a str,
+        size: u64,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        self.verified_heads(
+            TierJobRequest::new(TierJobClass::SegmentVerification, scope),
+            log_key,
+            index_key,
+            size,
+        )
+    }
+
+    fn indexed_segment_heads<'a>(
+        &'a self,
+        log: &'a str,
+        index: &'a str,
+        record: &SegmentRecord,
+        progress: VerificationProgress,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<Option<(ObjectMeta, ObjectMeta)>, ObjectStoreError>> {
+        let request = TierJobRequest::new(TierJobClass::SegmentVerification, scope);
+        let (log, index) = (log.to_owned(), index.to_owned());
+        let check = SegmentIndexCheck::from(record);
+        let size = record.size;
+        let job = self.executor.submit(request, move |store| async move {
+            ObjectStore::head_verified_indexed(&*store, &log, &index, size, &check, &progress).await
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(ObjectStoreError::Transport(cancelled.to_string())))
+        }
+        .boxed_local()
+    }
+
+    fn verification_read_budget(&self, size: u64) -> Duration {
+        self.executor.verification_read_budget(size)
+    }
 }
 
-impl<E> ExecutorObjects<E> {
+impl<E: TierExecutor> ExecutorObjects<E> {
+    fn range_job(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        class: TierJobClass,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'_, Result<ObjectRange, ObjectStoreError>> {
+        let request =
+            TierJobRequest::new(class, scope).with_bytes(range.end.saturating_sub(range.start));
+        let key = key.to_owned();
+        let job = self.executor.submit(request, move |store| async move {
+            ObjectStore::get_range(&*store, &key, range).await
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(ObjectStoreError::Transport(cancelled.to_string())))
+        }
+        .boxed_local()
+    }
+
+    fn pair_heads(
+        &self,
+        class: TierJobClass,
+        log_key: &str,
+        index_key: &str,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'_, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        let request = TierJobRequest::new(class, scope);
+        let (log_key, index_key) = (log_key.to_owned(), index_key.to_owned());
+        let job = self.executor.submit(request, move |store| async move {
+            future::try_join(
+                ObjectStore::head(&*store, &log_key),
+                ObjectStore::head(&*store, &index_key),
+            )
+            .await
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(ObjectStoreError::Transport(cancelled.to_string())))
+        }
+        .boxed_local()
+    }
+
+    fn verified_heads(
+        &self,
+        request: TierJobRequest,
+        log_key: &str,
+        index_key: &str,
+        size: u64,
+    ) -> LocalBoxFuture<'_, Result<(ObjectMeta, ObjectMeta), ObjectStoreError>> {
+        let (log_key, index_key) = (log_key.to_owned(), index_key.to_owned());
+        let job = self.executor.submit(request, move |store| async move {
+            future::try_join(
+                ObjectStore::head_verified(&*store, &log_key, size),
+                ObjectStore::head(&*store, &index_key),
+            )
+            .await
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(ObjectStoreError::Transport(cancelled.to_string())))
+        }
+        .boxed_local()
+    }
+
     fn request(&self, range: &Range<u64>) -> TierJobRequest {
         TierJobRequest::new(self.class, self.scope.token())
             .with_bytes(range.end.saturating_sub(range.start))
@@ -410,6 +717,8 @@ pub struct RemoteSegments {
     layout: KeyLayout,
     runtime: Rc<dyn ReadRuntime>,
     index_files: Rc<dyn IndexFiles>,
+    local_eviction_reads: ByteBudget,
+    rebuild_budget: ByteBudget,
     /// See [`INDEX_GET_TIMEOUT`].
     pub(crate) index_get_timeout: Duration,
     /// The reads through the shard's cache, `None` for reads that go to the
@@ -424,11 +733,24 @@ impl RemoteSegments {
     /// gives them another place.
     #[must_use]
     pub fn new(objects: Rc<dyn RemoteObjects>, layout: KeyLayout) -> Self {
+        Self::uncached(objects, layout, None)
+    }
+
+    /// Read exact ranges from the store. Index rebuilds share the retained-byte
+    /// budget of `cache`, or the shard thread's default budget without one.
+    #[must_use]
+    pub fn uncached(
+        objects: Rc<dyn RemoteObjects>,
+        layout: KeyLayout,
+        cache: Option<&ReadCache>,
+    ) -> Self {
         Self {
             objects,
             layout,
             runtime: Rc::new(CompioRuntime),
-            index_files: Rc::new(DiskIndexFiles),
+            index_files: Rc::new(DiskIndexFiles::default()),
+            local_eviction_reads: ByteBudget::new((STORED_SEGMENT_CHECKS * HASH_STEP_LEN) as u64),
+            rebuild_budget: ReadCache::rebuild_budget(cache),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }
@@ -491,7 +813,7 @@ impl RemoteSegments {
         store: StoreSlot,
         gate: Rc<dyn ReadGate>,
     ) -> Self {
-        let mut remote = Self::new(Rc::clone(&demand), layout);
+        let mut remote = Self::uncached(Rc::clone(&demand), layout, Some(cache));
         remote.blocks = Some(RemoteBlocks::new(
             Rc::clone(cache),
             store,
@@ -521,7 +843,7 @@ impl RemoteSegments {
     {
         let demand: Rc<dyn RemoteObjects> = Rc::new(ExecutorObjects::new(executor.clone()));
         let Some(cache) = cache.filter(|cache| cache.keeps_fetched()) else {
-            return Self::new(demand, layout);
+            return Self::uncached(demand, layout, cache.map(Rc::as_ref));
         };
         let ahead = Rc::new(ExecutorObjects::with_class(
             executor,
@@ -537,6 +859,7 @@ impl RemoteSegments {
     /// `ahead`.
     #[must_use]
     pub fn with_cache(mut self, ahead: Rc<dyn RemoteObjects>, cache: &Rc<ReadCache>) -> Self {
+        self.rebuild_budget = ReadCache::rebuild_budget(Some(cache));
         self.blocks = Some(RemoteBlocks::own(
             Rc::clone(cache),
             Rc::clone(&self.objects),
@@ -931,103 +1254,371 @@ impl RemoteSegments {
         })
     }
 
-    /// The leading run of `segments` whose `.log` and `.index` the store holds
-    /// under `prefix` as their records describe. The run ends at the first
-    /// segment the store lacks, holds otherwise, or does not answer for in
-    /// [`STORED_SEGMENT_HEAD_TIMEOUT`].
+    /// The leading run of `segments` whose recorded log is readable under
+    /// `prefix`, including one whose hint a cold reader needs to rebuild.
+    /// The run ends at the first segment the store lacks, holds otherwise,
+    /// or does not verify before its deadline.
     pub(crate) async fn stored_front(
         &self,
         prefix: ObjectPrefix,
-        segments: Vec<SegmentRecord>,
-    ) -> Vec<SegmentRecord> {
-        self.check_segments(prefix, segments)
-            .take_while(|(_, held)| future::ready(*held))
-            .map(|(record, _)| record)
+        segments: &[(SegmentRecord, Option<String>)],
+        storage: &WalStorage,
+    ) -> Vec<ReplacementVersion> {
+        stream::iter(segments)
+            .map(|(record, path)| {
+                let local = path.as_deref().map(|path| (path, storage));
+                self.checked_segment_objects(prefix, record, SegmentVerification::Offer(local))
+            })
+            .buffered(self.concurrent_segment_checks(TierJobClass::SegmentVerification))
+            .take_while(|version| future::ready(version.is_some()))
+            .filter_map(future::ready)
             .collect()
             .await
     }
 
-    pub(crate) async fn unreadable_segment(
+    pub(crate) async fn confirms_eviction(
         &self,
         prefix: ObjectPrefix,
-        segments: Vec<SegmentRecord>,
-    ) -> Option<u64> {
-        self.check_segments(prefix, segments)
-            .filter_map(|(record, held)| future::ready((!held).then_some(record.start_offset)))
-            .next()
+        record: &SegmentRecord,
+        local: Option<(&str, &WalStorage)>,
+    ) -> bool {
+        self.checked_segment_objects(prefix, record, SegmentVerification::Eviction(local))
+            .await
+            .is_some()
+    }
+
+    /// Verify the sealed log and recheck its version and the index's absence.
+    ///
+    /// # Errors
+    /// The log is unreadable, differs from its record, or either object changed.
+    pub(crate) async fn verify_indexless_segment(
+        &self,
+        prefix: ObjectPrefix,
+        record: &SegmentRecord,
+    ) -> Result<(), DiskFault> {
+        let version = self.check_rebuildable_log(prefix, record).await?;
+        self.check_segment_version(prefix, &version, true)
+            .await?
+            .then_some(())
+            .ok_or(DiskFault::Retryable)
+    }
+
+    /// Validate the bodies under individual I/O deadlines. The versions
+    /// must still be rechecked before the local backup is retired.
+    pub(crate) async fn validate_replacements<'a>(
+        &self,
+        prefix: ObjectPrefix,
+        replacements: impl ExactSizeIterator<Item = &'a SegmentRecord>,
+    ) -> Result<Vec<ReplacementVersion>, u64> {
+        stream::iter(replacements)
+            .map(|record| async move {
+                self.checked_segment_objects(prefix, record, SegmentVerification::Replacement)
+                    .await
+                    .ok_or(record.start_offset)
+            })
+            .buffered(self.concurrent_segment_checks(TierJobClass::Delete))
+            .try_collect()
             .await
     }
 
-    fn check_segments(
+    /// Recheck the versions as a batch. Charge wall-clock age from before
+    /// the first HEAD, independently of the short handoff after completion.
+    pub(crate) async fn recheck_replacements(
         &self,
         prefix: ObjectPrefix,
-        segments: Vec<SegmentRecord>,
-    ) -> impl Stream<Item = (SegmentRecord, bool)> {
-        stream::iter(segments)
-            .map(move |record| async move {
-                let held = self.holds_segment(prefix, &record).await;
-                (record, held)
+        first_offset: u64,
+        versions: Vec<ReplacementVersion>,
+    ) -> Result<Instant, u64> {
+        let budget = version_pass_budget(versions.iter().map(|version| version.index.is_none()));
+        let started = self.runtime().now();
+        let recheck = stream::iter(versions)
+            .map(|version| async move {
+                if matches!(
+                    self.check_segment_version(prefix, &version, false).await,
+                    Ok(true)
+                ) {
+                    Ok(())
+                } else {
+                    Err(version.start_offset)
+                }
             })
-            .buffered(STORED_SEGMENT_CHECKS)
+            .buffer_unordered(STORED_SEGMENT_CHECKS)
+            .try_for_each(|()| future::ready(Ok(())));
+        self.runtime()
+            .timeout(budget, recheck)
+            .await
+            .ok_or(first_offset)??;
+        let completed = self.runtime().now();
+        if completed.saturating_duration_since(started) >= budget {
+            return Err(first_offset);
+        }
+        Ok(completed)
     }
 
-    async fn holds_segment(&self, prefix: ObjectPrefix, record: &SegmentRecord) -> bool {
+    /// Verify the pair with the provider's body scan and progress deadline.
+    pub(crate) async fn check_indexed_segment(
+        &self,
+        log: &str,
+        index: &str,
+        record: &SegmentRecord,
+        scope: &TierScope,
+    ) -> Result<(ObjectMeta, ObjectMeta), ObjectStoreError> {
+        let read = record
+            .size
+            .saturating_add(SegmentIndexCheck::from(record).index_read_bound(record.size));
+        let window =
+            STORED_SEGMENT_HEAD_TIMEOUT.saturating_add(self.objects.verification_read_budget(read));
+        let progress = VerificationProgress::default();
+        let check =
+            self.objects
+                .indexed_segment_heads(log, index, record, progress.clone(), scope.token());
+        progress
+            .while_progressing(check, || self.runtime().sleep(window))
+            .await
+            .ok_or_else(|| {
+                ObjectStoreError::Transport(format!(
+                    "verification of {log:?} made no progress within {window:?}"
+                ))
+            })??
+            .ok_or_else(|| {
+                ObjectStoreError::Unsupported("filesystem log and index verification".to_owned())
+            })
+    }
+
+    async fn check_segment_version(
+        &self,
+        prefix: ObjectPrefix,
+        version: &ReplacementVersion,
+        for_handover: bool,
+    ) -> Result<bool, DiskFault> {
+        let scope = TierScope::new();
+        let (log_key, index_key) = self.segment_keys(prefix, version.start_offset);
+        let heads = || {
+            if for_handover {
+                self.objects
+                    .handover_heads(&log_key, &index_key, scope.token())
+            } else {
+                self.objects
+                    .replacement_heads(&log_key, &index_key, scope.token())
+            }
+        };
+        match self
+            .timed_store_read(STORED_SEGMENT_HEAD_TIMEOUT, heads)
+            .await
+        {
+            Ok((log, index)) => Ok(version.log == log && version.index.as_ref() == Some(&index)),
+            Err(ObjectStoreError::NotFound { key })
+                if key == index_key && (for_handover || version.index.is_none()) =>
+            {
+                if version.index.is_some() {
+                    // A subsequent body scan may prove this same log can supply its lost hint.
+                    return Ok(false);
+                }
+                self.timed_store_read(STORED_SEGMENT_HEAD_TIMEOUT, || {
+                    self.objects.log_version(&log_key, scope.token())
+                })
+                .await
+                .map(|log| version.log == log)
+                .map_err(|error| fault(&log_key, &error))
+            }
+            Err(error) => Err(fault(&log_key, &error)),
+        }
+    }
+
+    /// Charge queueing and execution against the same deadline. A completed
+    /// call may win the timer poll even if the deadline has already elapsed.
+    async fn timed_store_read<T, F>(
+        &self,
+        timeout: Duration,
+        submit: impl FnOnce() -> F,
+    ) -> Result<T, ObjectStoreError>
+    where
+        F: Future<Output = Result<T, ObjectStoreError>>,
+    {
+        let started = self.runtime().now();
+        let result = self.runtime().timeout(timeout, submit()).await;
+        if let Some(result) = result
+            && self.runtime().now().saturating_duration_since(started) < timeout
+        {
+            return result;
+        }
+        Err(ObjectStoreError::Transport(
+            "the store did not answer the verification read in time".to_owned(),
+        ))
+    }
+
+    pub(crate) fn segment_keys(&self, prefix: ObjectPrefix, start_offset: u64) -> (String, String) {
         let key = |object| {
             self.layout.segment_key(&SegmentKey {
                 prefix,
-                start_offset: record.start_offset,
+                start_offset,
                 object,
             })
         };
-        let (log_key, index_key) = (key(SegmentObject::Log), key(SegmentObject::Index));
-        let heads = future::join(self.objects.head(&log_key), self.objects.head(&index_key));
-        let reason = match self
-            .runtime()
-            .timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads)
+        (key(SegmentObject::Log), key(SegmentObject::Index))
+    }
+
+    async fn checked_segment_objects(
+        &self,
+        prefix: ObjectPrefix,
+        record: &SegmentRecord,
+        verification: SegmentVerification<'_>,
+    ) -> Option<ReplacementVersion> {
+        let (log_key, index_key) = self.segment_keys(prefix, record.start_offset);
+        let scope = TierScope::new();
+        let scans_locally = self.scans_log_locally();
+        let result = if scans_locally {
+            self.check_indexed_segment(&log_key, &index_key, record, &scope)
+                .await
+        } else {
+            self.timed_store_read(STORED_SEGMENT_HEAD_TIMEOUT, || match verification {
+                SegmentVerification::Offer(_) | SegmentVerification::Transfer => self
+                    .objects
+                    .transfer_heads(&log_key, &index_key, record.size, scope.token()),
+                SegmentVerification::Eviction(_) | SegmentVerification::Replacement => self
+                    .objects
+                    .eviction_heads(&log_key, &index_key, record.size, scope.token()),
+            })
             .await
-        {
-            Some((Ok(log), Ok(index))) => {
-                if is_recorded_log(&log, record) && is_whole_index(&index) {
-                    return true;
-                }
-                "the store holds other objects than the record describes".to_owned()
-            }
-            Some((Err(error), _) | (_, Err(error))) => error.to_string(),
-            None => "the store did not answer in time".to_owned(),
         };
-        warn!(
-            target: "iggy.partitions.diag",
-            plane = "partitions",
-            key = log_key,
-            reason,
-            "state transfer: a stored segment is not confirmed in the store, so its bytes travel"
-        );
-        false
+        match result {
+            Ok((log, index))
+                if is_recorded_log(&log, record)
+                    && is_whole_index(&index)
+                    && !log.etag.is_empty()
+                    && !index.etag.is_empty() =>
+            {
+                if !scans_locally {
+                    let verified = self
+                        .check_ranges(
+                            verification,
+                            (&log_key, &log),
+                            (&index_key, &index),
+                            record,
+                            async |key, range| {
+                                self.timed_store_read(self.index_get_timeout, || {
+                                    self.objects.get_range_scoped(key, range, scope.token())
+                                })
+                                .await
+                            },
+                        )
+                        .await;
+                    if let Err((stage, error)) = verified {
+                        warn!(target: "iggy.partitions.diag", plane = "partitions",
+                            log_key, index_key, stage, %error, "stored segment could not be verified");
+                        return None;
+                    }
+                }
+                let version = ReplacementVersion {
+                    start_offset: record.start_offset,
+                    log,
+                    index: Some(index),
+                };
+                // The filesystem scan resolves both names again itself. Installs
+                // and offers recheck when they are ready to publish.
+                if !scans_locally
+                    && matches!(
+                        verification,
+                        SegmentVerification::Eviction(_) | SegmentVerification::Transfer
+                    )
+                    && !matches!(
+                        self.check_segment_version(prefix, &version, true).await,
+                        Ok(true)
+                    )
+                {
+                    return None;
+                }
+                Some(version)
+            }
+            Err(ObjectStoreError::NotFound { key }) if key == index_key => {
+                let version = self.check_rebuildable_log(prefix, record).await.ok()?;
+                if matches!(
+                    verification,
+                    SegmentVerification::Eviction(_) | SegmentVerification::Transfer
+                ) {
+                    return self
+                        .check_segment_version(prefix, &version, true)
+                        .await
+                        .ok()?
+                        .then_some(version);
+                }
+                Some(version)
+            }
+            other => {
+                let reason = other.err().map_or_else(
+                    || "the store holds other objects than the record describes".to_owned(),
+                    |error| error.to_string(),
+                );
+                warn!(target: "iggy.partitions.diag", plane = "partitions", key = log_key, reason,
+                    "stored segment could not be confirmed in the object store");
+                None
+            }
+        }
+    }
+
+    /// Validate the exact log a cold reader would use to rebuild a missing
+    /// index. Offers and installs defer the version check to publication.
+    async fn check_rebuildable_log(
+        &self,
+        prefix: ObjectPrefix,
+        record: &SegmentRecord,
+    ) -> Result<ReplacementVersion, DiskFault> {
+        let scope = TierScope::new();
+        let (log_key, _) = self.segment_keys(prefix, record.start_offset);
+        let log = self
+            .timed_store_read(STORED_SEGMENT_HEAD_TIMEOUT, || {
+                self.objects.log_version(&log_key, scope.token())
+            })
+            .await
+            .map_err(|error| fault(&log_key, &error))?;
+        if log.etag.is_empty() || !is_recorded_log(&log, record) {
+            return Err(DiskFault::Tiered);
+        }
+        let source = RemoteRange {
+            key: SegmentKey {
+                prefix,
+                start_offset: record.start_offset,
+                object: SegmentObject::Log,
+            },
+            keyed_end_offset: None,
+            range: 0..record.size,
+        };
+        let _index = self
+            .scan_log(
+                &source,
+                IndexRead::Verify {
+                    record,
+                    scope: &scope,
+                },
+                Some((log.etag.clone(), log.size)),
+            )
+            .await?;
+        Ok(ReplacementVersion {
+            start_offset: record.start_offset,
+            log,
+            index: None,
+        })
     }
 
     /// Fetch the `.index` object next to the `.log` in `log` and put it at
     /// `index_path`, whole or not at all.
     ///
-    /// The object's own size says how long the index is. Every entry has to
-    /// sit inside the segment and none may step back, so an index that would
-    /// send a walk outside the segment's bytes is refused and nothing is
-    /// written.
+    /// For keys that can be reused at the same start, a missing or unbound
+    /// index is rebuilt from the canonical log. A bound index is fetched at
+    /// the etag checked with its binding and its entries must ascend inside
+    /// the segment.
     ///
     /// Nothing is kept either once `fetch` no longer stands for the segment
     /// the plan saw: the path then belongs to another segment or to nothing.
     pub(crate) async fn fetch_index(
         &self,
         log: &RemoteRange,
-        start_offset: u64,
         partition_dir: &str,
         index_path: &str,
         fetch: &IndexFetchTask,
     ) -> Result<(), DiskFault> {
-        let key = self.object_key(log, SegmentObject::Index);
         let staging = format!("{index_path}.fetch{STAGING_SUFFIX}");
-        let written = self
-            .stage_index(&key, log.len(), start_offset, &staging)
-            .await;
+        let written = self.stage_segment_index(log, fetch, &staging).await;
         let files = self.index_files();
         if written.is_err() {
             // Best effort: the staging sweeps remove what this leaves behind.
@@ -1039,6 +1630,7 @@ impl RemoteSegments {
             let _: Option<()> = files.remove(&staging).await.ok();
             return Err(DiskFault::Retryable);
         }
+        let _publishing = fetch.begin_publication();
         let renamed = files.rename(&staging, index_path).await;
         if renamed.is_ok() && fetch.segment_retired() {
             // Retention unlinked the segment's files while the rename was in
@@ -1063,45 +1655,98 @@ impl RemoteSegments {
         })
     }
 
+    async fn stage_segment_index(
+        &self,
+        log: &RemoteRange,
+        fetch: &IndexFetchTask,
+        staging: &str,
+    ) -> Result<(), DiskFault> {
+        if !fetch.may_publish() {
+            return Err(DiskFault::Retryable);
+        }
+        let index_key = self.object_key(log, SegmentObject::Index);
+        // Long-term keys already include both bounds and are retired separately.
+        if log.keyed_end_offset.is_some() {
+            return self
+                .stage_index(&index_key, log.len(), fetch, staging, None)
+                .await;
+        }
+
+        let log_key = self.object_key(log, SegmentObject::Log);
+        let heads = future::join(self.objects.head(&log_key), self.objects.head(&index_key));
+        let (object, hint) = self
+            .runtime()
+            .timeout(self.index_get_timeout, heads)
+            .await
+            .ok_or(DiskFault::Retryable)?;
+        if !fetch.may_publish() {
+            return Err(DiskFault::Retryable);
+        }
+        // Range-only readers can still recover an index from the log.
+        let object = match object {
+            Ok(object) if object.size == log.len() => object,
+            Ok(_) => return Err(DiskFault::Tiered),
+            Err(ObjectStoreError::Unsupported(_)) => {
+                return self.rebuild_index(log, fetch, staging, None).await;
+            }
+            Err(error) => return Err(fault(&log_key, &error)),
+        };
+        match hint {
+            Ok(hint) => {
+                // An old uploader may finish its index PUT after this start
+                // has been reused. Length and index etag do not identify its log.
+                if let Ok(segment) = SegmentMetadata::try_from(&object.metadata)
+                    && hint.size <= MAX_SPARSE_INDEX_BYTES
+                    && segment.size == object.size
+                    && segment.start_offset == fetch.start_offset
+                    && SegmentMetadata::try_from(&hint.metadata) == Ok(segment)
+                {
+                    let result = self
+                        .stage_index(
+                            &index_key,
+                            log.len(),
+                            fetch,
+                            staging,
+                            Some((hint.etag, hint.size)),
+                        )
+                        .await;
+                    if result != Err(DiskFault::TieredMissing) {
+                        return result;
+                    }
+                }
+            }
+            Err(ObjectStoreError::NotFound { .. } | ObjectStoreError::Unsupported(_)) => {}
+            Err(error) => return Err(fault(&index_key, &error)),
+        }
+        self.rebuild_index(log, fetch, staging, Some((object.etag, object.size)))
+            .await
+    }
+
     async fn stage_index(
         &self,
         key: &str,
         segment_size: u64,
-        start_offset: u64,
+        fetch: &IndexFetchTask,
         staging: &str,
+        mut whole: Option<(String, u64)>,
     ) -> Result<(), DiskFault> {
         let mut file = self
             .index_files()
             .create(staging)
             .await
             .map_err(|error| local_fault(staging, &error))?;
-        let mut check = IndexCheck::new(start_offset, segment_size);
-        let mut at = 0;
-        let mut whole: Option<(String, u64)> = None;
+        let mut check = IndexCheck::new(fetch.start_offset, segment_size);
+        let mut at: u64 = 0;
         loop {
-            let get = self.objects.get_range(key, at..at + INDEX_FETCH_CHUNK);
             let object = self
-                .runtime()
-                .timeout(self.index_get_timeout, get)
-                .await
-                .ok_or_else(|| {
-                    warn!(
-                        target: "iggy.partitions.diag",
-                        plane = "partitions",
-                        key,
-                        at,
-                        "remote poll: the store did not answer a read of an index in time"
-                    );
-                    DiskFault::Retryable
-                })?
-                .map_err(|error| fault(key, &error))?;
-            let (etag, size) = whole.get_or_insert_with(|| (object.etag.clone(), object.size));
-            if *etag != object.etag || *size != object.size {
-                // Another uploader replaced the object between two GETs. The
-                // next poll fetches the new one whole.
-                return Err(DiskFault::Retryable);
-            }
-            let size = *size;
+                .index_range(
+                    &IndexRead::Fetch(fetch),
+                    key,
+                    at..at.saturating_add(INDEX_FETCH_CHUNK),
+                    &mut whole,
+                )
+                .await?;
+            let size = object.size;
             let expected = (size - at).min(INDEX_FETCH_CHUNK);
             if object.bytes.len() as u64 != expected || !check.accept(&object.bytes) {
                 error!(
@@ -1126,6 +1771,87 @@ impl RemoteSegments {
             .await
             .map_err(|error| local_fault(staging, &error))
     }
+
+    /// Read the next piece of an index fetch or rebuild from the same object version.
+    async fn index_range(
+        &self,
+        reader: &IndexRead<'_>,
+        key: &str,
+        range: Range<u64>,
+        whole: &mut Option<(String, u64)>,
+    ) -> Result<ObjectRange, DiskFault> {
+        let start = range.start;
+        let result = match reader {
+            IndexRead::Fetch(fetch) => {
+                if !fetch.may_publish() {
+                    return Err(DiskFault::Retryable);
+                }
+                let result = self
+                    .runtime()
+                    .timeout(self.index_get_timeout, self.objects.get_range(key, range))
+                    .await
+                    .ok_or_else(|| {
+                        warn!(
+                            target: "iggy.partitions.diag",
+                            plane = "partitions",
+                            key,
+                            start,
+                            "remote poll: the store did not answer an index fetch in time"
+                        );
+                        DiskFault::Retryable
+                    })?;
+                if !fetch.may_publish() {
+                    return Err(DiskFault::Retryable);
+                }
+                result
+            }
+            IndexRead::Verify { scope, .. } => {
+                self.timed_store_read(self.index_get_timeout, || {
+                    self.objects.get_range_scoped(key, range, scope.token())
+                })
+                .await
+            }
+        };
+        let object = result.map_err(|error| {
+            // A HEAD or earlier GET covered this position. The object has since shrunk.
+            if matches!(error, ObjectStoreError::InvalidRange { .. })
+                && whole.as_ref().is_some_and(|(_, size)| start < *size)
+            {
+                DiskFault::Retryable
+            } else {
+                fault(key, &error)
+            }
+        })?;
+        let (etag, size) = whole.get_or_insert_with(|| (object.etag.clone(), object.size));
+        if *etag != object.etag || *size != object.size {
+            return Err(DiskFault::Retryable);
+        }
+        Ok(object)
+    }
+}
+
+/// Successfully verified log/index pairs, reusable only on their own remote
+/// source, for the same sealed record and matching versions of both objects.
+#[derive(Debug, Default)]
+pub struct HandoverVersions {
+    source: Option<(Weak<dyn RemoteObjects>, KeyLayout, ObjectPrefix)>,
+    segments: HashMap<u64, (SegmentRecord, Rc<ReplacementVersion>)>,
+}
+
+/// The versions of a validated replacement's log and index.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReplacementVersion {
+    start_offset: u64,
+    log: ObjectMeta,
+    index: Option<ObjectMeta>,
+}
+
+enum IndexRead<'a> {
+    Fetch(&'a IndexFetchTask),
+    Verify {
+        record: &'a SegmentRecord,
+        scope: &'a TierScope,
+    },
 }
 
 /// Checks index entries as they arrive: offsets and positions never step
@@ -1168,6 +1894,64 @@ fn field(entry: &[u8; IGGY_INDEX_SIZE], slot: usize) -> u64 {
     let mut bytes = [0; size_of::<u64>()];
     bytes.copy_from_slice(&entry[at..at + size_of::<u64>()]);
     u64::from_le_bytes(bytes)
+}
+
+/// Checks sparse index entries against the batch chain named by a sealed record.
+pub struct SegmentIndexCheck {
+    start: u64,
+    end: u64,
+}
+
+impl From<&SegmentRecord> for SegmentIndexCheck {
+    fn from(record: &SegmentRecord) -> Self {
+        Self {
+            start: record.start_offset,
+            end: record.end_offset,
+        }
+    }
+}
+
+impl IndexedLogCheck for SegmentIndexCheck {
+    fn entry_len(&self) -> usize {
+        IGGY_INDEX_SIZE
+    }
+
+    fn header_len(&self) -> usize {
+        BATCH_HEADER_SIZE
+    }
+
+    fn index_read_bound(&self, _log_size: u64) -> u64 {
+        // Historical hints can repeat the same batch even on a short log.
+        MAX_SPARSE_INDEX_BYTES
+    }
+
+    fn position(&self, previous: Option<&[u8]>, entry: &[u8]) -> Option<u64> {
+        let entry = entry.try_into().ok()?;
+        let (last_offset, last_position) = previous
+            .and_then(|previous| previous.try_into().ok())
+            .map_or((self.start, 0), |previous| {
+                (field(previous, 0), field(previous, 2))
+            });
+        let position = field(entry, 2);
+        (field(entry, 0) >= last_offset && position >= last_position).then_some(position)
+    }
+
+    fn batch_len(&self, header: &[u8], entry: Option<&[u8]>) -> Option<u64> {
+        let batch = BatchHeader::decode(header).ok()?;
+        if !(self.start..=self.end).contains(&batch.base_offset)
+            || batch.message_count == 0
+            || u64::from(batch.message_count - 1) > self.end - batch.base_offset
+        {
+            return None;
+        }
+        if let Some(entry) = entry {
+            let entry = entry.try_into().ok()?;
+            if field(entry, 0) != batch.base_offset || field(entry, 1) != batch.base_timestamp {
+                return None;
+            }
+        }
+        Some(batch.batch_length)
+    }
 }
 
 /// What a store that failed a read of `key` with `error` means for the poll,
@@ -1231,12 +2015,20 @@ pub struct IndexFetches {
     /// The segments whose fetch task has not ended, by the offsets that
     /// name their index file (see [`RemoteRange::index_file_name`]), so no
     /// second task writes the same file under the first.
-    running: RefCell<Vec<(u64, Option<u64>)>>,
+    running: RefCell<Vec<RunningIndexFetch>>,
     /// The fetches of `history` that polls can join, by start offset and store.
     /// They live here and not in a segment's read state, which the read cache
     /// replaces while a fetch still runs.
     joinable: RefCell<Vec<(u64, RemoteStoreKind, IndexFetch)>>,
 }
+
+struct RunningIndexFetch {
+    file: (u64, Option<u64>),
+    state: Rc<IndexFetchState>,
+}
+
+/// Ready when an in-flight index publication gives up the final path.
+pub type IndexPublication = Shared<oneshot::Receiver<()>>;
 
 impl IndexFetches {
     pub(crate) fn new(io: Rc<PartitionIoQuiescence>, history: PollHistoryId) -> Self {
@@ -1280,6 +2072,19 @@ impl IndexFetches {
     pub(crate) fn retire_through(&self, end_offset: u64) {
         self.retired_through
             .set(self.retired_through.get().max(Some(end_offset)));
+        self.joinable
+            .borrow_mut()
+            .retain(|(start, _, _)| *start > end_offset);
+    }
+
+    /// Only a publisher can still touch the retired log's canonical index.
+    /// Fetches that are still staging must pass their fence before renaming.
+    pub(crate) fn publishing_index(&self, start_offset: u64) -> Option<IndexPublication> {
+        self.running
+            .borrow()
+            .iter()
+            .find(|fetch| fetch.file == (start_offset, None))
+            .and_then(|fetch| fetch.state.publishing.borrow().clone())
     }
 
     /// One segment took the place of the segments that start in `starts`.
@@ -1383,17 +2188,25 @@ impl IndexFetchFence {
         let fetches = &*self.fetches;
         let file = (start_offset, keyed_end_offset);
         if !self.serves(start_offset)
-            || fetches.running.borrow().contains(&file)
+            || fetches
+                .running
+                .borrow()
+                .iter()
+                .any(|fetch| fetch.file == file)
             || !fetches.io.begin_local_work()
         {
             return None;
         }
-        fetches.running.borrow_mut().push(file);
+        let state = Rc::new(IndexFetchState::default());
+        fetches.running.borrow_mut().push(RunningIndexFetch {
+            file,
+            state: Rc::clone(&state),
+        });
         Some(IndexFetchTask {
             fence: self.clone(),
             start_offset,
             keyed_end_offset,
-            state: Rc::default(),
+            state,
         })
     }
 
@@ -1436,6 +2249,7 @@ struct IndexFetchState {
     cancelled: Cell<bool>,
     /// The task put the index in place.
     succeeded: Cell<bool>,
+    publishing: RefCell<Option<IndexPublication>>,
 }
 
 impl IndexFetchTask {
@@ -1443,6 +2257,14 @@ impl IndexFetchTask {
     /// directory.
     fn may_publish(&self) -> bool {
         !self.state.cancelled.get() && self.fence.serves(self.start_offset)
+    }
+
+    fn begin_publication(&self) -> oneshot::Sender<()> {
+        let (publishing, settled) = oneshot::channel();
+        *self.state.publishing.borrow_mut() = Some(settled.shared());
+        // Dropping the sender signals that no more writes or unlinks of the
+        // final path can come from this fetch.
+        publishing
     }
 
     /// Whether retention retired the segment from the history the plan saw.
@@ -1459,7 +2281,7 @@ impl Drop for IndexFetchTask {
         fetches
             .running
             .borrow_mut()
-            .retain(|file| *file != (self.start_offset, self.keyed_end_offset));
+            .retain(|fetch| fetch.file != (self.start_offset, self.keyed_end_offset));
         fetches.io.settle_local_work();
     }
 }
@@ -1499,7 +2321,7 @@ impl IndexFetch {
         runtime.spawn(
             async move {
                 let result = remote
-                    .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
+                    .fetch_index(&log, &partition_dir, &index_path, &task)
                     .await;
                 task.state.succeeded.set(result.is_ok());
                 // Teardown may go on as soon as the waiters hear of the end.
@@ -1558,7 +2380,9 @@ mod tests {
     use iggy_object_store::{InlineTierExecutor, MemoryStore, ObjectPrefix, PutBody, PutOptions};
     use std::cell::RefCell;
 
-    const START_OFFSET: u64 = 100;
+    use crate::ReadCacheSettings;
+
+    pub(super) const START_OFFSET: u64 = 100;
     /// Enough entries that the index takes three GETs.
     const ENTRIES: u64 = 2 * INDEX_FETCH_CHUNK / IGGY_INDEX_SIZE as u64 + 7;
     const SEGMENT_SIZE: u64 = ENTRIES * 10;
@@ -1598,7 +2422,7 @@ mod tests {
             .into()
     }
 
-    fn log() -> RemoteRange {
+    pub(super) fn log() -> RemoteRange {
         RemoteRange {
             key: SegmentKey {
                 prefix: ObjectPrefix {
@@ -1610,7 +2434,7 @@ mod tests {
                 start_offset: START_OFFSET,
                 object: SegmentObject::Log,
             },
-            keyed_end_offset: None,
+            keyed_end_offset: Some(START_OFFSET + ENTRIES - 1),
             range: 0..SEGMENT_SIZE,
         }
     }
@@ -1630,7 +2454,7 @@ mod tests {
         let fence = IndexFetchFence::detached();
         let fetch = fence.begin(START_OFFSET).unwrap();
         let fetched = remote
-            .fetch_index(&log(), START_OFFSET, &partition_dir, &index_path, &fetch)
+            .fetch_index(&log(), &partition_dir, &index_path, &fetch)
             .await;
         let left = std::fs::read_dir(directory.path()).unwrap().count();
         let written = std::fs::read(&index_path).ok();
@@ -1673,8 +2497,7 @@ mod tests {
         let fence = fetches.fence();
         let fetch = fence.begin(START_OFFSET).unwrap();
         let log = log();
-        let mut fetching =
-            Box::pin(remote.fetch_index(&log, START_OFFSET, &partition_dir, &index_path, &fetch));
+        let mut fetching = Box::pin(remote.fetch_index(&log, &partition_dir, &index_path, &fetch));
 
         // The file is in place before the fetch learns that its rename ended,
         // which is where retention can find nothing to unlink and move on.
@@ -1688,7 +2511,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
-    fn entries(entries: &[[u64; 3]]) -> Vec<u8> {
+    pub(super) fn entries(entries: &[[u64; 3]]) -> Vec<u8> {
         entries
             .iter()
             .flatten()
@@ -1938,6 +2761,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_one_shard_when_stores_rebuild_should_share_the_retained_budget() {
+        for cache_bytes in [0, 4096] {
+            let cache = ReadCache::with_demand_limit(
+                ReadCacheSettings {
+                    cache_bytes,
+                    block_bytes: 512,
+                    read_ahead: 0,
+                    read_ahead_fetches: 0,
+                    read_ahead_fetch_bytes: 0,
+                },
+                7,
+            );
+            let layout = KeyLayout::new("iggy").unwrap();
+            let own = RemoteSegments::new(Rc::new(Silent), layout.clone())
+                .with_cache(Rc::new(Silent), &cache);
+            let peer = |slot| {
+                if cache.keeps_fetched() {
+                    RemoteSegments::through_cache(
+                        Rc::new(Silent),
+                        Rc::new(Silent),
+                        layout.clone(),
+                        &cache,
+                        StoreSlot(slot),
+                        Rc::new(OwnStoreGate),
+                    )
+                } else {
+                    RemoteSegments::uncached(Rc::new(Silent), layout.clone(), Some(&cache))
+                }
+            };
+            let first = peer(1);
+            let second = peer(2);
+            assert_eq!(first.blocks.is_some(), cache_bytes > 0);
+
+            let permit = first.rebuild_budget.try_acquire(7).unwrap();
+            assert_eq!(cache.take_metrics().block_bytes_in_flight, 7);
+            assert!(second.rebuild_budget.try_acquire(1).is_none());
+            assert!(own.rebuild_budget.try_acquire(1).is_none());
+            drop(permit);
+            assert!(own.rebuild_budget.try_acquire(8).is_none());
+            assert!(second.rebuild_budget.try_acquire(7).is_some());
+        }
+    }
+
+    #[test]
+    fn given_no_cache_when_stores_rebuild_should_share_only_within_the_shard_thread() {
+        let remote = || RemoteSegments::new(Rc::new(Silent), KeyLayout::new("iggy").unwrap());
+        let first = remote();
+        let permit = first.rebuild_budget.try_acquire(1).unwrap();
+        let second = remote();
+        assert_eq!(second.rebuild_budget.used(), 1);
+        let other = std::thread::spawn(move || remote().rebuild_budget.used());
+        assert_eq!(other.join().unwrap(), 0);
+        drop(permit);
+        assert_eq!(second.rebuild_budget.used(), 0);
+    }
+
     /// A store that never answers.
     struct Silent;
 
@@ -1962,7 +2842,7 @@ mod tests {
         let fence = IndexFetchFence::detached();
         let fetch = fence.begin(START_OFFSET).unwrap();
         let fetched = remote
-            .fetch_index(&log(), START_OFFSET, &partition_dir, &index_path, &fetch)
+            .fetch_index(&log(), &partition_dir, &index_path, &fetch)
             .await;
 
         assert_eq!(fetched, Err(DiskFault::Retryable));

@@ -18,8 +18,8 @@
 use super::{IggyPartition, PendingConsumerOffsetCommit, walked_segments};
 use crate::journal::MessageLookup;
 use crate::poll_plan::{
-    DiskReadPlan, DiskSegment, PeerSegmentRun, PollContext, PollPlan, PollTier, REPLY_TARGET,
-    ResidentTailSnapshot, SegmentSource,
+    DiskReadPlan, DiskSegment, LocalReads, PeerSegmentRun, PollContext, PollPlan, PollTier,
+    REPLY_TARGET, ResidentTailSnapshot, SegmentSource,
 };
 use crate::remote_blocks::LocalSegment;
 use crate::remote_segments::RemoteRange;
@@ -30,6 +30,7 @@ use iggy_object_store::{SegmentKey, SegmentObject};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::disk_io::DiskIo;
+use server_common::poll::PollHistoryId;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -173,7 +174,13 @@ where
         // is fully synchronous, so the single load cannot drift mid-plan.
         let commit_offset = self.offsets().commit_offset;
         let mut context = self.poll_context(consumer, args.auto_commit);
-        if !self.offset_space.committed_seeded || args.count == 0 {
+        let awaiting_peer = self.peer_log_awaiting_replay();
+        if !self.offset_space.committed_seeded || args.count == 0 || awaiting_peer {
+            if awaiting_peer {
+                // This read has no serviceable history, even if replay catches
+                // up before completion. Keep the owner's live I/O identity.
+                context.history = PollHistoryId::default();
+            }
             return PollPlan {
                 commit_offset,
                 context,
@@ -184,7 +191,7 @@ where
         let query = match args.kind {
             PollingKind::Timestamp => MessageLookup::Timestamp {
                 timestamp: args.value,
-                first_offset: self.first_retained_offset(),
+                first_offset: self.first_readable_offset(),
                 count: args.count,
                 ceiling: commit_offset,
             },
@@ -203,10 +210,11 @@ where
                         .map_or(0, |offset| offset + 1),
                     PollingKind::Timestamp => unreachable!(),
                 };
-                // A trim of the long-term log deletes the offsets up to its
-                // trim point, and the local segment it ends in still holds
-                // them on disk until a later trim passes its end.
-                let start_offset = start_offset.max(self.first_retained_offset());
+                // A trim deletes the offsets up to its trim point, which a
+                // local file can still hold: the segment a trim of the
+                // long-term log ends in, until a later trim passes its end,
+                // or a removed segment whose unlink did not last.
+                let start_offset = start_offset.max(self.first_readable_offset());
                 if start_offset > commit_offset {
                     return PollPlan {
                         commit_offset,
@@ -432,7 +440,7 @@ where
             crate::remote_segments::RemoteStoreKind::Primary
         };
         let disk = DiskReadPlan {
-            disk_io: self.disk_io(),
+            local: self.local_reads(),
             cache: self.log.read_cache(),
             partition_dir: self.partition_dir_resolution(),
             remote: remote.or_else(|| self.remote_segments.clone()),
@@ -489,22 +497,36 @@ where
         }
     }
 
-    /// The first offset a poll may read: past the trim point of the
-    /// long-term log on a partition that keeps one, the first offset
-    /// otherwise.
-    fn first_retained_offset(&self) -> u64 {
-        if !self.keeps_long_term_log() {
-            // A deleted segment can still have bodies in the repair ring.
-            return if self.disk_io() == DiskIo::Direct {
-                self.log
-                    .segments()
-                    .first()
-                    .map_or(0, |segment| segment.start_offset)
-            } else {
-                0
-            };
+    /// The first offset that retention kept: past the trim point of the
+    /// long-term log on a partition that keeps one. Otherwise the start of
+    /// the first segment, and past the trim point of the chain.
+    #[must_use]
+    pub fn first_retained_offset(&self) -> u64 {
+        if self.keeps_long_term_log() {
+            return self
+                .long_term_trim_point()
+                .map_or(0, |trim_point| trim_point.saturating_add(1));
         }
-        self.long_term_trim_point()
+        self.log
+            .segments()
+            .first()
+            .map_or(0, |segment| segment.start_offset)
+            .max(self.past_chain_trim_point())
+    }
+
+    /// The first offset a poll may read: [`Self::first_retained_offset`],
+    /// except that with buffered I/O a deleted segment can still have
+    /// bodies in the repair ring, and only the trim point of the chain
+    /// removes them from reads.
+    fn first_readable_offset(&self) -> u64 {
+        if self.keeps_long_term_log() || self.disk_io() == DiskIo::Direct {
+            return self.first_retained_offset();
+        }
+        self.past_chain_trim_point()
+    }
+
+    fn past_chain_trim_point(&self) -> u64 {
+        self.chain_trim_point()
             .map_or(0, |trim_point| trim_point.saturating_add(1))
     }
 
@@ -616,7 +638,7 @@ where
             .resident_message_snapshot(poll.filter(|_| self.disk_io() == DiskIo::Direct));
         crate::placed_read::PlacedReadPlan {
             cache: self.log.read_cache(),
-            disk_io: self.disk_io(),
+            local: self.local_reads(),
             partition_dir: self.partition_dir_resolution(),
             segments,
             resident,
@@ -630,6 +652,15 @@ where
             long_term_floor: self.long_term_floor(),
             long_term_next,
             read_settings: self.read_policy.clone(),
+        }
+    }
+
+    fn local_reads(&self) -> LocalReads {
+        LocalReads {
+            storage: self.storage(),
+            disk_io: self.disk_io(),
+            #[cfg(feature = "simulator")]
+            runtime: None,
         }
     }
 

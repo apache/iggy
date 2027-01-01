@@ -20,10 +20,11 @@ use crate::assessment::{
     GroupEvidence, GroupRevision, SlotHealth, SlotObservation, SlotRole, Supervision,
     VolumeCapacity,
 };
-use crate::catalog::{candidate_identity, compiled_matrix, historical_identities};
+use crate::catalog::{compiled_matrix, historical_identities};
+use crate::cluster_control::ReleaseState;
 use crate::ids::{ClusterLifetime, DiskIncarnation};
 use crate::matrix::DeploymentProfile;
-use crate::release::ActivationLevel;
+use crate::release::{ActivationLevel, ReleaseKey};
 use crate::selection::Contradiction;
 use crate::staging::{self, StagingRequest};
 use crate::supervisor::{ExecutorRefusal, KernelBoot, ProcessId, StartTicks};
@@ -32,8 +33,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
+mod activation;
+mod preflight_resume;
 #[cfg(target_os = "linux")]
 mod scaling;
+mod selectors;
 mod start_gate;
 
 const SLOTS: u8 = 3;
@@ -470,8 +474,12 @@ struct WorldState {
     forced_stop: bool,
     missing_history: bool,
     evidence_fault: Option<EvidenceFault>,
+    /// The only slot whose report carries `evidence_fault`, every slot when `None`.
+    evidence_fault_slot: Option<NodeSlot>,
     frontier: Option<u64>,
     pending_boot_log: BTreeMap<NodeSlot, usize>,
+    release: Option<ReleaseState>,
+    activation: Option<(usize, Moment, ReleaseState)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,6 +538,7 @@ impl World {
             let mut state = self.state();
             let index = state.calls.len();
             state.calls.push(call.clone());
+            state.activate(Moment::Before);
             let crash = state
                 .crash
                 .filter(|(at, _)| *at == index)
@@ -554,6 +563,7 @@ impl World {
     }
 
     async fn leave(&self, crash: Option<Moment>) {
+        self.state().activate(Moment::After);
         if crash == Some(Moment::After) {
             self.crash().await;
         }
@@ -648,6 +658,16 @@ impl RestartExecutor for FakeExecutor {
         }
         drop(state);
         Ok(())
+    }
+
+    async fn release_state(
+        &mut self,
+        _plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError> {
+        let crash = self.world.enter("release".to_owned()).await?;
+        let release = self.world.state().release();
+        self.world.leave(crash).await;
+        Ok(release)
     }
 
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
@@ -812,6 +832,7 @@ impl RestartExecutor for FakeExecutor {
             cutoff,
             metadata: MetadataPosition(frontier),
             growth: 0,
+            release: Some(self.world.state().release()),
         })
     }
 
@@ -838,7 +859,7 @@ impl RestartExecutor for FakeExecutor {
     async fn preflight(
         &mut self,
         slot: NodeSlot,
-        _build: &PinnedBuild,
+        build: &PinnedBuild,
         _planned_copies: usize,
     ) -> Result<String, ExecutorError> {
         let crash = self.world.enter(format!("preflight {}", slot.0)).await?;
@@ -846,8 +867,15 @@ impl RestartExecutor for FakeExecutor {
         if self.world.state().missing_history {
             return Ok("Local storage preflight passed.\nAwaiting history: 1.\n  stream 1 topic 1 partition 0 needs history from a peer.".to_owned());
         }
-        let key = target().identity.key;
-        let fault = self.world.state().evidence_fault;
+        let key = &build.identity.key;
+        let fault = {
+            let state = self.world.state();
+            state.evidence_fault.filter(|_| {
+                state
+                    .evidence_fault_slot
+                    .is_none_or(|faulty| faulty == slot)
+            })
+        };
         let applied = match fault {
             Some(EvidenceFault::ZeroCheckpoint) => 0,
             Some(EvidenceFault::BelowFrontier) => 4,
@@ -908,6 +936,36 @@ impl RestartExecutor for FakeExecutor {
         Ok(reconciliation)
     }
 
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let Some((slot, epoch)) = self.world.state().foreign_selector else {
+            return Ok(());
+        };
+        match selection {
+            Some(selection) if epoch > selection.epoch => Err(Contradiction::NewerSelector {
+                slot,
+                found: epoch.0,
+                recorded: selection.epoch.0,
+            }
+            .into()),
+            Some(selection) if epoch == selection.epoch => {
+                Err(Contradiction::ConflictingSelector {
+                    slot,
+                    epoch: epoch.0,
+                }
+                .into())
+            }
+            Some(_) => Ok(()),
+            None => Err(Contradiction::SelectorWithoutRecord {
+                slot,
+                path: PathBuf::from("selector"),
+            }
+            .into()),
+        }
+    }
+
     async fn start(
         &mut self,
         slot: NodeSlot,
@@ -963,6 +1021,7 @@ impl RestartExecutor for FakeExecutor {
             wire: build.identity.key.wire.0,
             additional_messages: ledger.beyond(expected).len(),
             ledger: expected.clone(),
+            release: Some(self.world.state().release()),
         })
     }
 
@@ -1145,11 +1204,12 @@ fn plan(
 }
 
 fn source() -> PinnedBuild {
+    let key = ReleaseKey::parse("0.10.1-edge.15", 21).expect("source release");
     let identity = historical_identities()
         .expect("catalog")
         .into_iter()
-        .max_by_key(|identity| identity.key.wire)
-        .expect("a historical build");
+        .find(|identity| identity.key == key)
+        .expect("source identity");
     PinnedBuild {
         executable: PathBuf::from("/fake/source"),
         digest: Digest::of(b"source"),
@@ -1160,10 +1220,16 @@ fn source() -> PinnedBuild {
 }
 
 fn target() -> PinnedBuild {
+    let key = ReleaseKey::parse("0.10.1-edge.16", 23).expect("target release");
+    let identity = historical_identities()
+        .expect("catalog")
+        .into_iter()
+        .find(|identity| identity.key == key)
+        .expect("target identity");
     PinnedBuild {
         executable: PathBuf::from("/fake/target"),
         digest: Digest::of(b"target"),
-        identity: candidate_identity().expect("candidate"),
+        identity,
         proof: IdentityProof::Reported,
         configuration: None,
     }

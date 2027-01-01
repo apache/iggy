@@ -24,9 +24,10 @@
 pub mod lease;
 pub mod liveness;
 
-use crate::namespace::resolve_offset_group_id;
+use crate::namespace::resolve_offset_write_group_id;
 use crate::shell::{ShellBus, ShellShard};
 use crate::wire::{request_body, rewrite_request_body};
+use bytes::BytesMut;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
@@ -104,7 +105,9 @@ pub fn maybe_rewrite_consumer_group_request(
 /// The group is that of the topic of `namespace`, which the caller resolved
 /// before its waits. The owner of that partition keys the offset by the id,
 /// and a rename during a wait can give the name of the topic to another one,
-/// whose group of the same name has another id.
+/// whose group of the same name has another id. A delete of the group can
+/// begin during a wait too, and an HTTP request resolved its namespace before
+/// it took its metadata watermark, so the write is refused here as well.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "the `matches!` at the top returns every `Operation` other than the two offset ops, so the catch-all arm never runs"
@@ -139,14 +142,15 @@ where
     // in the group-offset directory.
     macro_rules! rewrite_group_offset {
         ($ty:ty) => {{
-            let mut wire = <$ty>::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
+            let (mut wire, consumed) =
+                <$ty>::decode(body).map_err(|_| IggyError::InvalidCommand)?;
             if !matches!(
                 wire.consumer.kind,
                 KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP
             ) {
                 return Ok(request);
             }
-            let group_id = resolve_offset_group_id(
+            let group_id = resolve_offset_write_group_id(
                 shard.plane.metadata().mux_stm.streams(),
                 &numeric(namespace.stream_id()),
                 &numeric(namespace.topic_id()),
@@ -157,7 +161,12 @@ where
             // ~4-billion-creates overflow rather than panic this live
             // client-driven path, matching `iggy_partition/polls.rs`'s identical cast.
             wire.consumer.id = WireIdentifier::Numeric(u32::try_from(group_id).unwrap_or(u32::MAX));
-            wire.to_bytes()
+            let trailing = &body[consumed..];
+            let mut rewritten = BytesMut::with_capacity(wire.encoded_size() + trailing.len());
+            wire.encode(&mut rewritten);
+            // A link's store ends with the revision of its shadow partition.
+            rewritten.extend_from_slice(trailing);
+            rewritten.freeze()
         }};
     }
     let rewritten = match operation {

@@ -281,7 +281,7 @@ where
         };
         let planes = self.plane.inner();
         let sender = msg.header().replica;
-        let handing_off = self.primary_handoff_pending();
+        let answers_wanted = self.heartbeat_answers_wanted();
         for entry in &entries {
             if entry.validate().is_err() {
                 continue;
@@ -321,7 +321,7 @@ where
                 if awaits_lease && consensus.has_quorum_lease() {
                     self.release_settled_reads(namespace);
                 }
-                if handing_off
+                if answers_wanted
                     && consensus.is_primary()
                     && consensus.is_normal()
                     && entry.view == consensus.view()
@@ -354,7 +354,7 @@ where
         let frame_entries =
             commit_batch::entries_per_frame::<CommitEntry>(self.bus_max_message_size.get());
         for (peer, peer_queue) in batches.peers {
-            self.note_heartbeats_sent(&peer_queue);
+            self.note_heartbeats_sent(peer, &peer_queue);
             for frame in peer_queue.chunks(frame_entries) {
                 let entries: Vec<CommitEntry> = frame.iter().map(|queued| queued.entry).collect();
                 let Some(message) =
@@ -423,7 +423,8 @@ where
 
     /// `RequestStartView` probe from a restarted peer: the probed group's
     /// current primary answers with a `StartView`; a probe from the replica
-    /// that IS the current primary-by-index makes backups elect immediately
+    /// that IS the current primary-by-index makes backups elect immediately,
+    /// and one from a newer view makes the primary lead the group up to it
     /// (the consensus handler decides; everyone else stays silent).
     pub(super) async fn on_request_start_view(&self, msg: &Message<RequestStartViewHeader>)
     where
@@ -467,9 +468,12 @@ where
             return;
         }
         let probed = partition.consensus();
+        // A probe from a newer view moves the group, so it waits for the
+        // history like any other view change.
         let serving_primary = probed.is_primary()
             && probed.is_normal()
             && probed.log_view() == probed.view()
+            && header.view <= probed.view()
             && !partition.read_history_is_changing();
         if partition.history_is_busy() && !serving_primary {
             partition.defer_view_transition(MessageBag::RequestStartView(msg.clone()));

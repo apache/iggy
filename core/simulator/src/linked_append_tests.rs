@@ -22,12 +22,8 @@
 //! and checksums, each batch once, whatever the link delivers twice and
 //! whichever replica leads.
 //!
-//! Nothing in a topic's metadata says that a link feeds its partitions yet,
-//! so the simulator is told which ones it feeds and builds them so each
-//! time, as boot does from a topic's options.
-//!
-//! No scenario ends in a state transfer: the simulator's partitions keep
-//! their log in memory, and a transfer copies segment files.
+//! The fixture bypasses topic creation. [`Simulator::link_partition`] keeps
+//! the partition linked across replica restarts.
 
 use std::cell::Cell;
 use std::rc::Rc;

@@ -33,7 +33,9 @@ use metadata::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopic};
 use partitions::{ExecutorTopicObjects, PollingConsumer, TopicObjects};
 
 const ORIGIN: &str = "dc-a";
-const GROUP: u32 = 5;
+pub(super) const GROUP: u32 = 5;
+/// The offset that the stores here store, see [`store`].
+pub(super) const STORED_OFFSET: u64 = 3;
 const DELETED_AT: u64 = 1_000_000;
 
 /// The peer's partition incarnation that the shadow partition follows.
@@ -125,7 +127,7 @@ fn shadow_metadata(
 
 /// A `StoreConsumerOffset` that the group [`GROUP`] sends itself, with a
 /// quorum ack.
-fn group_store() -> Message<RoutedRequestHeader> {
+pub(super) fn group_store() -> Message<RoutedRequestHeader> {
     store(
         ConsumerKind::ConsumerGroup,
         WireIdentifier::Numeric(GROUP),
@@ -144,7 +146,7 @@ fn store(kind: ConsumerKind, id: WireIdentifier, ack: AckLevel) -> Message<Route
         stream_id: WireIdentifier::Numeric(0),
         topic_id: WireIdentifier::Numeric(0),
         partition_id: Some(0),
-        offset: 3,
+        offset: STORED_OFFSET,
         ack,
     }
     .to_bytes();
@@ -167,19 +169,19 @@ fn store(kind: ConsumerKind, id: WireIdentifier, ack: AckLevel) -> Message<Route
 fn given_a_detached_shadow_topic_when_a_group_stores_its_offset_should_not_hold_the_reply() {
     let mut owner = shadow_owner();
     assert!(
-        owner.geo_commit_hold(&group_store()).is_some(),
+        owner.geo_commit_hold(&group_store()).unwrap().is_some(),
         "a round stores the positions of a shadow topic its origin holds"
     );
 
     owner.plane.inner_mut().0 = shadow_metadata(Some(DELETED_AT));
 
-    assert!(owner.geo_commit_hold(&group_store()).is_none());
+    assert!(owner.geo_commit_hold(&group_store()).unwrap().is_none());
 }
 
 #[test]
 fn given_a_held_store_when_its_shadow_topic_detaches_should_answer_it_as_committed() {
     let mut owner = shadow_owner();
-    let hold = owner.geo_commit_hold(&group_store()).unwrap();
+    let hold = owner.geo_commit_hold(&group_store()).unwrap().unwrap();
     let committed = build_reply_message_with(
         &PrepareHeader {
             operation: Operation::StoreConsumerOffset,
@@ -236,11 +238,13 @@ fn given_an_external_group_or_a_plain_consumer_when_it_stores_its_offset_should_
     ] {
         let hold = owner
             .geo_commit_hold(&store(kind, id.clone(), AckLevel::Quorum))
+            .unwrap()
             .unwrap_or_else(|| panic!("a store of {kind:?} {id:?} waits for its position"));
         assert_eq!(hold.reader(), HeldReader { kind, id: held });
         assert!(
             owner
                 .geo_commit_hold(&store(kind, id, AckLevel::NoAck))
+                .unwrap()
                 .is_none(),
             "only a quorum ack waits"
         );
@@ -257,6 +261,7 @@ fn given_a_held_store_of_a_plain_consumer_when_no_group_has_its_id_should_keep_w
             WireIdentifier::Numeric(77),
             AckLevel::Quorum,
         ))
+        .unwrap()
         .unwrap();
     let committed = build_reply_message_with(
         &PrepareHeader {
@@ -297,7 +302,7 @@ fn given_a_shadow_partition_while_the_node_waits_for_its_peers_when_a_plain_cons
         Some(IggyError::TransientNotAccepted)
     );
     assert_eq!(
-        owner.geo_missing_reader_refusal(namespace()),
+        owner.geo_missing_reader_refusal(namespace(), "billing"),
         Some(IggyError::TransientNotAccepted)
     );
 }
@@ -324,5 +329,8 @@ fn given_a_shadow_partition_once_the_wait_ended_when_a_plain_consumer_or_the_gat
         owner.geo_reader_refusal(namespace(), ConsumerKind::ExternalGroup, GROUP),
         None
     );
-    assert_eq!(owner.geo_missing_reader_refusal(namespace()), None);
+    assert_eq!(
+        owner.geo_missing_reader_refusal(namespace(), "billing"),
+        None
+    );
 }

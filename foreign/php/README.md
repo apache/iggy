@@ -483,6 +483,10 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   TCP, QUIC and WebSocket connection strings accept `max_pending_operations` and
   `max_pending_operation_bytes`, for example
   `iggy+quic://iggy:iggy@localhost:8080?max_pending_operations=256&max_pending_operation_bytes=67108864`.
+- `new Iggy\Client($address, client_rack: 'eu-west-1a')` names the rack, or zone, of the
+  client, as `client_rack=eu-west-1a` does in a connection string. A partition reader and a
+  consumer without a group then read from an in-sync replica in this rack, and balanced sends
+  prefer the partitions whose primary is in it. A blank rack throws.
 - `Iggy\Exception\PendingOperationException` preserves the read-only `operation_id`
   decimal string and `kind` (`uncertain`, `lane_blocked`, `fetch_progress_uncertain`,
   or `not_retained`).
@@ -504,7 +508,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `resolveOperation()` of a proved operation returns the same outcome without a request.
 - Unknown committing fetch progress raises code 14010 with kind `fetch_progress_uncertain`. Its local recovery ID and affected progress blocks survive reconnect and session replacement.
 
-  `resolveOperation()` returns that error without I/O. `abandonOperation()` explicitly releases all its local blocks while accepting the unknown outcome. Abandonment does not stop the old request.
+  `resolveOperation()` returns that error without I/O. A definitive late binary reply releases the block. Otherwise `abandonOperation()` releases all affected partitions without stopping the server request. If the reply arrived first, abandonment throws `OperationNotRetained` (14008).
 
   GetOffset and stateless reads remain available for inspection. Raw partial replies keep wire statuses. A later affected progress call raises code 14009 with the partition and recovery ID. Fetch retention uses a separate bounded pool with the configured operation/byte limits and stores target metadata only.
 - Receipt access follows the server's [session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
@@ -531,9 +535,9 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   throws it. In the callback, `commit()`, `storeOffset()`, `deleteOffset()` and the
   getters work. `seek()`, `shutdown()`, `iterMessages()` and `consumeMessages()` throw
   there.
-- `iterMessages()` returns a PHP `Iterator` and can be used with `foreach`.
-  Break out of the loop when the caller's processing limit or shutdown signal is reached.
-  A new `foreach` over the same iterator reads on after the last message it yielded.
+- Use `iterMessages()` with `foreach` or `LimitIterator`. For both ordinary and geo consumers, `valid()` waits for a message without marking it delivered. After `valid()` returns true, `next()` skips the message if you omit `current()`. Neither `next()` nor `rewind()` reads ahead. A new `foreach` resumes after the last message the iterator returned.
+- `current()` takes a message from the shared stream. Repeated calls return the same item. A seek, rebalance or another iterator can change the next message after `valid()` returns true. In that case `current()` waits for a message at the new position and can return `null` on idle timeout or shutdown.
+- Iterators on one consumer share a stream. With automatic commits, `CommitAfter::Delivery` counts the message at `current()`. With `CommitAfter::Processing`, advancing the iterator, taking the next message through another iterator or calling `shutdown()` counts the previous message. A nested `consumeMessages()` counts its own successful callbacks. Committing a later message in the same partition also covers earlier messages, so finish the outer message first.
 - `pollMessages()` returns an `Iggy\PolledMessages` batch with `partition_id`,
   `current_offset`, `count` and `messages`. `Iggy\PollOptions` sets `count`,
   `max_wait_micros`, `min_count`, `max_bytes` and `commit`, and refuses
@@ -545,7 +549,7 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   shutdown. A message counts as its `CommitAfter` says: after processing (the default),
   at delivery, or when `mark($checkpoint)` marks it. `AutoCommit::default()` stores every
   10,000 messages or 5 seconds after processing. `pollMessages()` refuses `auto()`.
-- With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, also to a `disconnect()` while the poll waits, then throws `FetchProgressUncertain` (14010), and the partition stays blocked until `abandonOperation()`. `disconnect()` closes the connection until the next `connect()`, after which `loginUser()` signs in again.
+- With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, including a disconnect while the poll waits, throws `FetchProgressUncertain` (14010). Progress on that partition stays blocked until a definitive late binary reply or `abandonOperation()` releases it. After `disconnect()`, call `connect()` and `loginUser()` to sign in again.
 - `createConsumerGroup()`, `getConsumerGroup()` and `deleteConsumerGroup()` manage the
   consumer groups of a topic. `getConsumerGroup()` lists the members with their partitions.
 - `consumerGroup()` builds a member of a consumer group, and creates a missing group
@@ -562,11 +566,9 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
 - `PartitionReader::next()` waits until a batch arrives. Give `timeout_micros` to
   limit the wait. At the timeout, `next()` returns `null`, and the script gets control
   back. A batch that arrives later stays in the reader for the next call.
-- `startPollMessages()` runs the poll of `pollMessages()` in the background and
-  returns a `PendingPoll` at once. `wait($timeout_micros)` returns its batch, or
-  `null` while the poll still runs, and `cancel()` drops the request, which cancels
-  a parked deferred poll on the server. A parked poll holds its connection, so start
-  it on a client that sends nothing else meanwhile.
+- `startPollMessages()` returns a `PendingPoll`. Its `wait($timeout_micros)` returns a batch or `null` while the poll runs. A binary connection can carry other requests, including sends, while a poll waits. Calls that move the same partition's offset can wait behind a committing poll.
+- `cancel()` keeps an already completed batch or error for one `wait()`. On binary transports a parked `CommitPolicy::onRead()` poll that accepts cancellation stores nothing. In that case `wait()` throws `the poll already ended`. If the server can still commit, `cancel()` waits up to two seconds for the reply. Call `wait()` to collect the result even if the reply arrives later. The original request deadline still applies. Destroying the poll discards any result you did not collect.
+- HTTP cancellation stops the local wait. The server can still store the offset. If an unresolved committing poll blocks progress, check the stored offset and use `abandonOperation()` with the operation ID before you resume.
 - The default options of a reader or a consumer wait 5 seconds for up to 1000
   messages. A wait of 0 polls an idle topic in a busy loop. `prefetch_bytes`
   (16 MiB) and `prefetch_messages` (16000) are the requested budgets for the
@@ -574,19 +576,23 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   least 32 full batches: 32 MiB and 32000 messages with the default options.
 - With `CommitPolicy::manual()`, the consumer stores no offset. Commit checkpoints
   after processing, or each restart reads the same messages again.
-- Under `CommitPolicy::auto()`, `consumeMessages()` counts a message after its callback
-  returns with `CommitAfter::Processing`, and before it with `CommitAfter::Delivery`. An
-  exception of the callback ends the run, and under `CommitAfter::Processing` its message
-  stays uncounted, so the next run reads it again.
+- With `CommitPolicy::auto()`, `consumeMessages()` counts a message before calling the callback under `CommitAfter::Delivery` and after it returns under `CommitAfter::Processing`. A callback exception ends the run. Under `CommitAfter::Processing` the message stays uncounted, but the same consumer can commit past it. To replay it, seek to its offset or start a new consumer with `Next` in the same group before any later commit.
 - Every received message has a `checkpoint()`: the position after the message, with
   the partition incarnation, which changes when the partition is deleted and recreated,
   and the consumer group owner generation. Commit it with `Iggy\Consumer::commit()` or
   `Iggy\PartitionReader::commit()`, on the consumer or the reader that delivered it. A
-  commit after a recreation or an owner change is refused instead of landing on the newer
-  partition. `storeOffset()` commits under the context of the latest message consumed
-  from that partition. `PolledMessages::checkpoint()` covers the whole batch.
+  commit after a recreation is refused instead of landing on the newer partition. After
+  an owner change, the consumer or reader checks whether the partition history and
+  stored offset still match its known and possible progress and retries under the new
+  owner if they do; otherwise it refuses the commit and ends the assignment.
+  `storeOffset()` commits under the context of the latest message consumed from that
+  partition. `PolledMessages::checkpoint()` covers the whole batch.
 - PHP cannot cancel `commit()` and `seek()` of a reader or a consumer, or `storeOffset()`
   and `deleteOffset()` of a consumer, so each one ends at a deadline 10 s after its start.
+- When `commit()`, `seek()`, `PartitionReader::close()` or `Consumer::shutdown()` abandons an
+  offset write with an unknown outcome, it throws `TransientNotCommitted` (57) without an
+  operation ID, and a later write of the partition can go out. The offset calls of
+  `Iggy\Client` still throw `PendingOperationException` with kind `uncertain`.
 - `PolledMessages::continuation()` continues a poll after the batch, under the
   partition context of the batch. A read after a recreation fails with
   `HistoryUnavailable` (87). A continuation cannot move to another process: store a
@@ -599,20 +605,26 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   `getCode()` is the error code, `getPrevious()` the typed exception that a direct call
   would throw, `partition_id` the partition or `null`, and `skip` the continuation after
   a message that does not decode. The reader retries by itself. `HistoryUnavailable`
-  (87) stops the partition until `seek()`. A lost read can commit messages that the
-  reader cannot read again. Then the reader throws `FetchProgressUncertain` (14010)
-  once. Its `lost` holds the first and last offset of those messages as `[first, last]`.
-  This error stops nothing and needs no seek. A seek after it drops the batch that
-  follows the range. If the reader stopped the partition, the error that stopped it
-  comes after that batch. Earlier versions gave this error a `skip` after the range.
-  Code that handles `FetchProgressUncertain` with `abandonOperation()` and a `seek()`
-  must now check `lost` first and do neither for this error.
-- Call `close()` on a reader and `shutdown()` on a consumer before the script ends.
-  Under `CommitPolicy::auto()`, they store the latest counted position first. Under
-  `CommitPolicy::onRead()`, they move the offset back to the last delivered
-  message, so the next run reads the prefetched messages again. Destroying the object
-  without them, or a crash, skips those messages. The loss is at most the effective
-  budget, which holds at least 32 batches.
+  (87) stops the partition until `seek()`.
+- After a lost poll, `FetchProgressUncertain` (14010) can report the inclusive skipped range in `lost` as `[first, last]`. The gap can include offsets lost to retention or a refusal and offsets another member processed. If `revoked` is also true, the lost poll committed the range before a rebalance moved the partition and no member delivers it automatically. Read again without abandoning or seeking to receive any retained batch and then any error that stopped the partition.
+- If `revoked` is true, the unresolved read belongs to an assignment that ended.
+  Resume consumption without abandoning or seeking. `first_missing` gives the first
+  potentially missing offset when known. For a stopped partition with `first_missing`,
+  after any needed `abandonOperation()`, call
+  `seek($partitionId, PollingStrategy::offset($firstMissing))` to read the range again
+  or `seek($partitionId, PollingStrategy::next())` to skip it. For a blocked partition
+  (`PartitionLaneBlocked`), the operation ID can name an offset store or delete rather
+  than a committing read, and `abandonOperation()` discards an unresolved write without
+  proving its outcome. Call `resolveOperation()` first to prove an offset write and
+  release the block (for a committing read it throws `FetchProgressUncertain` without
+  I/O; over HTTP it throws `FeatureUnavailable`). Call `abandonOperation()` only for a
+  committing read or when you accept dropping an unresolved write, and then call
+  `seek()`. If a late binary reply or resolution released the block first, abandonment
+  throws `PendingOperationException` with kind `not_retained`. Still call `seek()`.
+- `PartitionReader::close()` waits for started seek writes and in-flight committing reads to settle. Final owner checks, offset writes and group leave then share ten seconds.
+- `Consumer::shutdown()` starts its ten-second budget at the call. Draining queued offsets, settling seek writes and waiting for committing reads all use time from that budget.
+- Both calls reserve the last quarter of the budget for leaving a consumer group. With `CommitPolicy::onRead()`, different partitions can rewind concurrently to their last delivered positions so the next run can read the remaining messages.
+- When the last `Consumer` or iterator reference disappears without `shutdown()`, cleanup tries for two seconds to flush counted automatic offsets and leave the group. It skips unfinished work and does not rewind `onRead()` prefetches. A failed leave can keep the member in its group until the session expires. Destroying a reader without `close()` or losing the process can also skip prefetched `onRead()` messages up to the effective budget, which holds at least 32 batches.
 - A poll with a fresh strategy, or an offset write without a checkpoint, uses the
   context of its route. It can fail once with `HistoryUnavailable` (87), or
   `ConsumerGroupPartitionNotOwned` (5009) for a consumer group, after another client

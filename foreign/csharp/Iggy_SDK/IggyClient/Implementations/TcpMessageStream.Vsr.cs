@@ -96,7 +96,13 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
 
     private readonly ConsensusSession _consensusSession = new();
     private uint _sessionProtocol = LoginRegister.PROTOCOL_VERSION_MIN;
+    private ulong? _rosterCommit;
+    private byte? _rosterLeader;
+    private UInt128? _clusterId;
+    private string? _clusterName;
+    private ulong _lastBoundSession;
     private readonly ConsumerGroupClientState _groupState = new();
+    private readonly Dictionary<TopicKey, (ulong Generation, Task<(uint Count, ulong MetadataOp)> Task)> _partitionCountLookups = [];
 
     /// <inheritdoc />
     ulong ISessionGenerationProvider.SessionGeneration => _consensusSession.Generation;
@@ -113,17 +119,62 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         }
     }
 
-    private ulong BeginExplicitSignIn()
+    async Task<ulong?> IConsumerGroupAssignmentProvider.JoinConsumerGroupForSessionAsync(IIggyClient client,
+        Identifier streamId, Identifier topicId, Identifier groupId, CancellationToken token)
     {
+        var message = TcpContracts.JoinGroup(streamId, topicId, groupId);
+        ulong joinedGeneration = 0;
+        using var response = await RunClientOperationAsync(CommandCodes.JOIN_CONSUMER_GROUP_CODE, message, null, null,
+            token, onCompletedGeneration: generation => joinedGeneration = generation);
+        _groupState.InvalidateAssignment(new GroupKey(streamId, topicId, groupId));
+        return joinedGeneration;
+    }
+
+    private sealed class SignInOwner(ulong generation)
+    {
+        internal ulong Generation = generation;
+        internal bool DialRetriesExhausted;
+    }
+
+    private (ulong Owner, CancellationToken DisconnectToken, CancellationToken SignInConnectToken) BeginExplicitSignIn(
+        bool authenticating = false)
+    {
+        ulong owner;
+        CancellationToken disconnectToken;
+        CancellationToken signInConnectToken;
+        CancellationTokenSource signInConnectToCancel;
+        CancellationTokenSource? recoveryToCancel;
         lock (_pollRoutingGate)
         {
-            var owner = _consensusSession.BeginCallerSession();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (authenticating)
+            {
+                if (!_isOpen)
+                {
+                    throw new NotConnectedException();
+                }
+                _activeConnects++;
+            }
+
+            owner = _consensusSession.BeginCallerSession();
             _signInWithdrawn = true;
             _rememberedLogin = null;
             _rememberedUserId = null;
-            _sessionRecoveryCancellation?.Cancel();
-            return owner;
+            _rosterCommit = null;
+            signInConnectToCancel = SwapSignInConnectCancellationLocked();
+            recoveryToCancel = _sessionRecoveryCancellation;
+            if (authenticating)
+            {
+                SetConnectionState(ConnectionState.Authenticating, ConnectionState.Authenticated);
+            }
+
+            disconnectToken = _disconnectCancellation.Token;
+            signInConnectToken = _signInConnectCancellation.Token;
         }
+        signInConnectToCancel.Cancel();
+        recoveryToCancel?.Cancel();
+
+        return (owner, disconnectToken, signInConnectToken);
     }
 
     private void EnsureSignInOwner(ulong owner)
@@ -138,27 +189,34 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     private async Task<AuthResponse?> LoginRegisterAsync(AutoLoginSettings credentials, bool personalAccessToken,
         CancellationToken token)
     {
-        var owner = BeginExplicitSignIn();
+        var (ownerGeneration, disconnectToken, signInConnectToken) = BeginExplicitSignIn(authenticating: true);
+        var owner = new SignInOwner(ownerGeneration);
         var acquired = false;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token,
+            disconnectToken, signInConnectToken);
         deadline.CancelAfter(VsrRequestTimeoutMs);
         try
         {
             var message = SerializeSignIn(credentials, personalAccessToken);
-            if (!personalAccessToken && State == ConnectionState.Disconnected)
-            {
-                throw new NotConnectedException();
-            }
             await _connectGate.WaitAsync(deadline.Token);
             acquired = true;
-            EnsureSignInOwner(owner);
+            EnsureSignInOwner(owner.Generation);
             var code = personalAccessToken ? CommandCodes.LOGIN_REGISTER_WITH_PAT_CODE : CommandCodes.LOGIN_REGISTER_CODE;
-            return await LoginRegisterCoreAsync(code, message, credentials, deadline.Token, owner, continues: true,
+            return await LoginRegisterCoreAsync(code, message, credentials, deadline.Token, owner, continues: false,
                 explicitSignIn: true);
         }
         catch (Exception error)
         {
-            await ResetConsensusSessionAsync(error, owner: owner, interrupt: true);
+            await ResetConsensusSessionAsync(error, owner: owner.Generation, interrupt: true);
+            if ((disconnectToken.IsCancellationRequested || signInConnectToken.IsCancellationRequested)
+                && !token.IsCancellationRequested && !_clientLifetime.IsCancellationRequested)
+            {
+                if (_consensusSession.Ended(owner.Generation) is { } ended)
+                {
+                    ExceptionDispatchInfo.Throw(ended);
+                }
+                throw new NotConnectedException();
+            }
             if (deadline.IsCancellationRequested && !token.IsCancellationRequested
                 && !_clientLifetime.IsCancellationRequested
                 && error is VsrRequestOutcomeUnknownException or OperationCanceledException)
@@ -174,50 +232,58 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             {
                 _connectGate.Release();
             }
+            lock (_pollRoutingGate)
+            {
+                _activeConnects--;
+            }
         }
     }
 
     private async Task<AuthResponse?> LoginRegisterCoreAsync(int code, byte[] message, AutoLoginSettings credentials,
-        CancellationToken token, ulong owner, bool continues, bool explicitSignIn = false)
+        CancellationToken token, SignInOwner owner, bool continues, bool explicitSignIn = false)
     {
-        EnsureSignInOwner(owner);
+        EnsureSignInOwner(owner.Generation);
         if (_consensusSession.IsBound)
         {
-            await LogoutCoreAsync(token, owner);
+            await LogoutCoreAsync(token, owner.Generation);
         }
         else if (explicitSignIn && _consensusSession.RegisterPending)
         {
-            await ResetConsensusSessionAsync(owner: owner, continues: true, interrupt: true);
+            await ResetConsensusSessionAsync(owner: owner.Generation, continues: true, interrupt: true);
         }
         if (ReadyReplicaLinks().Length == 0)
         {
             await TryEstablishConnectionAsync(false, token, owner);
         }
-        EnsureSignInOwner(owner);
+        EnsureSignInOwner(owner.Generation);
         SetConnectionState(ConnectionState.Authenticating);
         var bound = false;
         try
         {
-            using var responseBuffer = await SendWithResponseAsync(code, message, token: token, startedUnder: owner);
+            using var responseBuffer = await SendWithResponseAsync(code, message, token: token,
+                startedUnder: owner.Generation);
             var response = LoginRegister.Deserialize(responseBuffer.Memory.Span);
+            var replyCluster = responseBuffer is RegisterReply registerReply ? registerReply.Cluster : default;
             lock (_pollRoutingGate)
             {
-                EnsureSignInOwner(owner);
+                EnsureSignInOwner(owner.Generation);
+                ObserveClusterIdentityLocked(replyCluster, null, response.Session);
                 _consensusSession.Bind(response.Session, LoginRegister.ReadBindSecret(message), continues);
                 _sessionProtocol = LoginRegister.Negotiate(response.ServerProtocolVersion);
-                owner = _consensusSession.Generation;
+                _lastBoundSession = response.Session;
+                owner.Generation = _consensusSession.Generation;
                 bound = true;
-                SetConnectionState(ConnectionState.Authenticated);
             }
             try
             {
+                var rosterGeneration = owner.Generation;
                 var metadata = await ReadClusterMetadataOnReadyLinkAsync(token);
                 lock (_pollRoutingGate)
                 {
-                    EnsureSignInOwner(owner);
-                    if (metadata is not null)
+                    EnsureSignInOwner(owner.Generation);
+                    if (metadata is { } discovered)
                     {
-                        RememberRoster(metadata);
+                        RememberRoster(discovered.Metadata, discovered.Commit, rosterGeneration, discovered.Cluster);
                     }
                 }
             }
@@ -226,7 +292,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             }
             lock (_pollRoutingGate)
             {
-                EnsureSignInOwner(owner);
+                EnsureSignInOwner(owner.Generation);
                 // A committed password update can replace the snapshot used by this automatic attempt.
                 if (explicitSignIn || _rememberedLogin is null || ReferenceEquals(_rememberedLogin, credentials))
                 {
@@ -235,6 +301,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
                 _rememberedUserId = response.UserId;
                 _signInWithdrawn = false;
                 StartHeartbeat();
+                SetConnectionState(ConnectionState.Authenticated);
             }
             return new AuthResponse(response.UserId, null);
         }
@@ -244,7 +311,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             var updated = false;
             lock (_pollRoutingGate)
             {
-                if (_consensusSession.Ended(owner) is null)
+                if (_consensusSession.Ended(owner.Generation) is null)
                 {
                     updated = refused && _rememberedLogin is { } latest && !ReferenceEquals(credentials, latest);
                     if (refused && !updated)
@@ -269,7 +336,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             var retryable = continues && !bound && (IsTransientFailure(error)
                 || error is VsrRequestOutcomeUnknownException or OperationCanceledException);
             await ResetConsensusSessionAsync(canceled ? null : error,
-                stops: continues && !canceled && !refused && !retryable, owner: owner,
+                stops: continues && !canceled && !refused && !retryable, owner: owner.Generation,
                 continues: updated || retryable);
             throw;
         }
@@ -280,11 +347,12 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         await _sendingSemaphore.WaitAsync(token);
         try
         {
-            if (_consensusSession.Session is not { } session || _connection is not { } connection)
+            if (_consensusSession.BindSnapshot() is not { } credentials || _connection is not { } connection)
             {
                 return false;
             }
-            var attempt = await BindSessionAsync(connection, _consensusSession.ClientId, session, token);
+            var attempt = await BindSessionAsync(connection, credentials.ClientId, credentials.Session, token,
+                secret: credentials.BindSecret);
             if (attempt.Error is IggyInvalidStatusCodeException
                 {
                     FromServer: true,
@@ -370,6 +438,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
                     continue;
                 }
                 connection.Protocol = protocol;
+                connection.SessionBound = true;
                 return attempt;
             }
             catch
@@ -389,23 +458,45 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         return partitioning.Kind != Enums.Partitioning.PartitionId;
     }
 
+    private sealed class SendSelection(Partitioning partitioning)
+    {
+        internal readonly uint? KeyHash = partitioning.Kind switch
+        {
+            Enums.Partitioning.Balanced => null,
+            Enums.Partitioning.MessageKey => XxHash32.HashToUInt32(partitioning.Bytes),
+            _ => throw VsrError.Exception(VsrError.FEATURE_UNAVAILABLE,
+                $"Partitioning kind {partitioning.Kind} cannot be resolved to a partition id.")
+        };
+
+        internal uint PartitionCount;
+        internal ulong PartitionCountOp;
+        internal Dictionary<VsrConnection, (bool IsPrimary, ulong? RosterCommit)>? PrimaryChecks;
+        internal Memory<byte> EncodedPartition;
+    }
+
     private async Task<SendMessagesResponse> SendMessagesResolvedAsync(Identifier streamId, Identifier topicId,
         Partitioning partitioning, IList<Message> messages, CancellationToken token)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
         var generation = _consensusSession.Generation;
-        using var selection = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var selection = CancellationTokenSource.CreateLinkedTokenSource(token, _clientLifetime.Token);
         selection.CancelAfter(VsrRequestTimeoutMs);
+        IggyInvalidStatusCodeException? refusal = null;
+        var destination = new SendSelection(partitioning);
+        var retriedNotFound = false;
+        var retriedHistory = false;
         try
         {
-            for (var attempt = 0; ; attempt++)
+            while (true)
             {
                 // The send takes the session it starts under, so a sign-in or sign-out by the caller while the
                 // partition resolves ends the call, whatever the resolution came to.
                 Partitioning resolved;
                 try
                 {
-                    resolved = await ResolvePartitioningAsync(streamId, topicId, partitioning, selection.Token);
+                    resolved = await ResolvePartitioningAsync(streamId, topicId, destination, deadline,
+                        selection.Token);
                 }
                 catch (Exception) when (!token.IsCancellationRequested
                     && _consensusSession.Ended(generation) is { } endedWhileResolving)
@@ -416,20 +507,40 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
                 {
                     throw ended;
                 }
+                if (refusal is not null && Environment.TickCount64 >= deadline)
+                {
+                    ExceptionDispatchInfo.Throw(refusal);
+                }
                 try
                 {
                     return await SendMessagesCoreAsync(streamId, topicId, resolved, AsSpan(messages), token, deadline,
-                        generation);
+                        generation, destination);
                 }
-                catch (IggyInvalidStatusCodeException error) when (attempt == 0 && error.FromServer
+                catch (IggyInvalidStatusCodeException error) when (!retriedNotFound && error.FromServer
                     && error.StatusCode == VsrError.PARTITION_NOT_FOUND)
                 {
+                    retriedNotFound = true;
+                    refusal = error;
+                    InvalidateTopicRoutes(streamId, topicId);
+                    _groupState.InvalidateTopic(new TopicKey(streamId, topicId));
+                }
+                catch (IggyInvalidStatusCodeException error) when (!retriedHistory && error.FromServer
+                    && error.StatusCode == VsrError.HISTORY_UNAVAILABLE)
+                {
+                    retriedHistory = true;
+                    refusal = error;
+                    InvalidateTopicRoutes(streamId, topicId);
                     _groupState.InvalidateTopic(new TopicKey(streamId, topicId));
                 }
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (refusal is not null)
+            {
+                ExceptionDispatchInfo.Throw(refusal);
+            }
             throw PollNotAccepted();
         }
     }
@@ -439,51 +550,117 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     ///     <c>core/common/src/traits/binary_impls/messages.rs</c> and retaining the client's routing cursor.
     /// </summary>
     private async ValueTask<Partitioning> ResolvePartitioningAsync(Identifier streamId, Identifier topicId,
-        Partitioning partitioning, CancellationToken token)
+        SendSelection destination, long deadline, CancellationToken token)
     {
-        var partitionCount = await TopicPartitionCountAsync(streamId, topicId, token);
+        var (partitionCount, metadataOp) = await TopicPartitionCountAsync(streamId, topicId, destination, token);
         if (partitionCount == 0)
         {
             throw VsrError.Exception(VsrError.TOPIC_ID_NOT_FOUND,
                 $"Topic {topicId} in stream {streamId} has no partitions to resolve the message to.");
         }
 
-        var partition = partitioning.Kind switch
-        {
-            Enums.Partitioning.Balanced => _groupState.NextBalancedPartition(new TopicKey(streamId, topicId),
-                partitionCount),
-            Enums.Partitioning.MessageKey => XxHash32.HashToUInt32(partitioning.Value) % partitionCount,
-            _ => throw VsrError.Exception(VsrError.FEATURE_UNAVAILABLE,
-                $"Partitioning kind {partitioning.Kind} cannot be resolved to a partition id.")
-        };
-
+        destination.PartitionCount = partitionCount;
+        destination.PartitionCountOp = metadataOp;
+        var partition = destination.KeyHash is { } hash
+            ? hash % partitionCount
+            : _groupState.NextBalancedPartition(new TopicKey(streamId, topicId), partitionCount,
+                _configuration.ClientRack is { } rack
+                    ? await BalancedPartitionsAsync(rack, streamId, topicId, partitionCount, deadline, token)
+                    : []);
         return Partitioning.PartitionId(partition);
     }
 
-    private async ValueTask<uint> TopicPartitionCountAsync(Identifier streamId, Identifier topicId,
-        CancellationToken token)
+    private ValueTask<(uint Count, ulong MetadataOp)> TopicPartitionCountAsync(Identifier streamId, Identifier topicId,
+        SendSelection destination, CancellationToken token)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var key = new TopicKey(streamId, topicId);
-        if (_groupState.PartitionCount(key) is { } cached)
+        ulong generation;
+        lock (_pollRoutingGate)
         {
-            return cached;
+            if (_signInWithdrawn)
+            {
+                throw _consensusSession.Ended(_consensusSession.Generation)
+                    ?? VsrError.Exception(VsrError.UNAUTHENTICATED, "An explicit sign-in is required.");
+            }
+            generation = _consensusSession.Generation;
+        }
+        if (_groupState.PartitionCountWithOp(key) is { } cached)
+        {
+            return ValueTask.FromResult(cached);
         }
 
-        var routeKey = new PartitionRouteKey(streamId, topicId, 0);
-        RemovePartitionRoute(routeKey);
-        var query = RouteQuery(routeKey);
-        var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
-        while (true)
+        Task<(uint Count, ulong MetadataOp)> lookup;
+        lock (_pollRoutingGate)
         {
+            if (_groupState.PartitionCountWithOp(key) is { } rechecked)
+            {
+                return ValueTask.FromResult(rechecked);
+            }
+            if (_partitionCountLookups.TryGetValue(key, out var existing)
+                && existing.Generation == generation && !existing.Task.IsCompleted)
+            {
+                lookup = existing.Task;
+            }
+            else
+            {
+                var started = LookupTopicPartitionCountSingleFlightAsync(key, streamId, topicId, generation,
+                    destination);
+                _partitionCountLookups[key] = (generation, started);
+                lookup = started;
+            }
+        }
+
+        return new ValueTask<(uint Count, ulong MetadataOp)>(lookup.WaitAsync(token));
+    }
+
+    private async Task<(uint Count, ulong MetadataOp)> LookupTopicPartitionCountSingleFlightAsync(TopicKey key,
+        Identifier streamId, Identifier topicId, ulong generation, SendSelection destination)
+    {
+        try
+        {
+            var routeKey = new PartitionRouteKey(streamId, topicId, 0);
+            RemovePartitionRoute(routeKey);
+            var query = RouteQuery(routeKey);
+            var deadline = Environment.TickCount64 + VsrRequestTimeoutMs;
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_clientLifetime.Token);
+            timeoutCts.CancelAfter(VsrRequestTimeoutMs);
+            var checks = destination.PrimaryChecks;
             try
             {
-                var route = await GetPartitionRouteAsync(routeKey, query, deadline, token);
-                return route.Route.PartitionsCount;
+                while (true)
+                {
+                    try
+                    {
+                        var route = await GetPartitionRouteAsync(routeKey, query, deadline, timeoutCts.Token,
+                            ref checks);
+                        lock (_pollRoutingGate)
+                        {
+                            EnsureSignInOwner(route.Generation);
+                            return _groupState.SetPartitionCountWithOp(key, route.Route.PartitionsCount,
+                                route.Route.MetadataOp);
+                        }
+                    }
+                    catch (IggyInvalidStatusCodeException error) when (error.StatusCode == VsrError.TRANSIENT_NOT_ACCEPTED
+                        && Environment.TickCount64 + PollRoutingRetryIntervalMs < deadline)
+                    {
+                        await Task.Delay(PollRoutingRetryIntervalMs, timeoutCts.Token);
+                    }
+                }
             }
-            catch (IggyInvalidStatusCodeException error) when (error.StatusCode == VsrError.TRANSIENT_NOT_ACCEPTED
-                && Environment.TickCount64 + PollRoutingRetryIntervalMs < deadline)
+            finally
             {
-                await Task.Delay(PollRoutingRetryIntervalMs, token);
+                destination.PrimaryChecks = checks;
+            }
+        }
+        finally
+        {
+            lock (_pollRoutingGate)
+            {
+                if (_partitionCountLookups.TryGetValue(key, out var entry) && entry.Generation == generation)
+                {
+                    _partitionCountLookups.Remove(key);
+                }
             }
         }
     }
@@ -574,7 +751,16 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
 
         if (!_groupState.HasAssignment(key))
         {
-            await SyncGroupAssignmentAsync(streamId, topicId, groupId, token, startedUnder: generation);
+            var outcome = await SyncGroupAssignmentAsync(streamId, topicId, groupId, token, startedUnder: generation);
+            if (outcome == ConsumerGroupClientState.SyncApplyOutcome.StaleEpoch && !_groupState.HasAssignment(key))
+            {
+                outcome = await SyncGroupAssignmentAsync(streamId, topicId, groupId, token, startedUnder: generation);
+                if (outcome == ConsumerGroupClientState.SyncApplyOutcome.StaleEpoch && !_groupState.HasAssignment(key))
+                {
+                    throw VsrError.Exception(VsrError.TRANSIENT_NOT_ACCEPTED,
+                        "Consumer group assignment sync was superseded by a newer membership change.");
+                }
+            }
         }
 
         // An empty list would read as a member that owns nothing, so the caller would never join again.
@@ -592,10 +778,13 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     ///     client is not a member: the coordinator answers with an assignment header for any member, including
     ///     one holding zero partitions.
     /// </summary>
-    private async Task SyncGroupAssignmentAsync(Identifier streamId, Identifier topicId, Identifier groupId,
-        CancellationToken token, long? deadline = null, ulong? startedUnder = null)
+    private async Task<ConsumerGroupClientState.SyncApplyOutcome> SyncGroupAssignmentAsync(Identifier streamId,
+        Identifier topicId, Identifier groupId, CancellationToken token, long? deadline = null,
+        ulong? startedUnder = null)
     {
         var generation = startedUnder ?? _consensusSession.Generation;
+        var key = new GroupKey(streamId, topicId, groupId);
+        var syncEpoch = _groupState.GroupSyncEpoch(key);
         var message = TcpContracts.GetGroup(streamId, topicId, groupId);
         using IMemoryOwner<byte> responseBuffer =
             await SendWithResponseAsync(CommandCodes.SYNC_CONSUMER_GROUP_CODE, message, token: token,
@@ -604,24 +793,20 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         lock (_pollRoutingGate)
         {
             EnsureSignInOwner(generation);
-            var key = new GroupKey(streamId, topicId, groupId);
-            if (responseBuffer.Memory.Length == 0)
-            {
-                // Deregistering is the only thing that observes a server-side removal (group deleted, member
-                // evicted). Without it membership latches true and every later poll returns empty.
-                _groupState.DeregisterGroup(key);
-
-                return;
-            }
-
-            var assignment = SyncConsumerGroupAssignment.Decode(responseBuffer.Memory.Span);
-            _groupState.RegisterGroup(key, streamId, topicId, groupId);
+            var reply = responseBuffer as SyncConsumerGroupReply;
+            var commit = reply?.Commit ?? 0;
+            SyncConsumerGroupAssignment? assignment = responseBuffer.Memory.Length == 0
+                ? null
+                : SyncConsumerGroupAssignment.Decode(responseBuffer.Memory.Span);
             // A handover installs each owner in a later op than the join, and a reply lists only what its node has
             // installed. So reads of a changed assignment wait for its commit. An unchanged one raises nothing.
-            if (_groupState.SetAssignment(key, assignment.Generation, assignment.Partitions))
+            var outcome = _groupState.TryApplySyncAssignment(key, streamId, topicId, groupId, syncEpoch, commit,
+                assignment);
+            if (outcome == ConsumerGroupClientState.SyncApplyOutcome.Changed)
             {
-                (responseBuffer as SyncConsumerGroupReply)?.RaiseWatermark();
+                reply?.RaiseWatermark();
             }
+            return outcome;
         }
     }
 
@@ -654,14 +839,51 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     }
 
 
+    private static ulong RosterCommit(IMemoryOwner<byte> response) =>
+        response is ClusterMetadataReply roster ? roster.Commit : 0;
+
+    private static UInt128 RosterCluster(IMemoryOwner<byte> response) =>
+        response is ClusterMetadataReply roster ? roster.Cluster : default;
+
+    private void ObserveClusterIdentityLocked(UInt128 cluster, string? clusterName, ulong? registeredSession = null)
+    {
+        var changed = false;
+        if (cluster != UInt128.Zero)
+        {
+            if (_clusterId is { } previousCluster && previousCluster != cluster)
+            {
+                changed = true;
+            }
+            _clusterId = cluster;
+        }
+        if (!string.IsNullOrEmpty(clusterName))
+        {
+            if (_clusterName is { } previousName && !string.Equals(previousName, clusterName, StringComparison.Ordinal))
+            {
+                changed = true;
+            }
+            _clusterName = clusterName;
+        }
+        if (registeredSession is { } session && _lastBoundSession > 0 && session < _lastBoundSession)
+        {
+            changed = true;
+        }
+        if (changed)
+        {
+            _rosterCommit = null;
+            _metadataWatermark = 0;
+            _groupState.ClearMetadataAges();
+        }
+    }
+
     /// <summary>
-    ///     Keeps every node the roster names as a dial candidate. Replaced wholesale rather than merged: the
-    ///     roster is the cluster's own answer about where its nodes are, so a node it dropped stops being dialed.
+    ///     An accepted roster replaces the previous dial candidates so removed nodes no longer receive connections.
     ///     The configured address is kept separately and outlives it. A node that does not expose the tcp
     ///     transport reports port 0 and is skipped, since dialing it would burn an attempt on an endpoint that
     ///     cannot answer.
     /// </summary>
-    private void RememberRoster(ClusterMetadata clusterMetadata)
+    private void RememberRoster(ClusterMetadata clusterMetadata, ulong commit, ulong startedUnder,
+        UInt128 cluster = default)
     {
         var nodeCount = clusterMetadata.Nodes.Count();
         if (nodeCount == 0)
@@ -677,37 +899,59 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
                 throw new MalformedResponseException($"Duplicate replica id {node.ReplicaId} in cluster metadata.");
             }
         }
-        lock (_pollRoutingGate)
-        {
-            _replicaEndpoints.Clear();
-            foreach (var node in clusterMetadata.Nodes.Where(node => node.Endpoints.Tcp != 0))
-            {
-                _replicaEndpoints.Add(node.ReplicaId, replicas[node.ReplicaId]);
-            }
-        }
-        Volatile.Write(ref _clusterNodeCount, nodeCount);
         var endpoints = clusterMetadata.Nodes
             .Where(node => node.Endpoints.Tcp != 0)
             .Select(node => ServerAddress.HostPort(node.Ip, node.Endpoints.Tcp))
             .ToArray();
-        if (endpoints.Length > 0)
+        lock (_pollRoutingGate)
         {
-            _rosterAddresses = endpoints;
+            if (_disposed || !_consensusSession.IsBound
+                || _consensusSession.Successor(startedUnder) is not { } generation)
+            {
+                return;
+            }
+            ObserveClusterIdentityLocked(cluster, clusterMetadata.Name);
+            if (_rosterCommit is { } currentCommit && commit < currentCommit)
+            {
+                if (_replicaLinks.Count == 0)
+                {
+                    InstallReplicaLinksLocked(generation);
+                }
+                return;
+            }
+            _rosterCommit = commit;
+            _rosterLeader = clusterMetadata.Nodes.FirstOrDefault(node => node.Role == ClusterNodeRole.Leader
+                && node.Status == ClusterNodeStatus.Healthy)?.ReplicaId;
+            _clustered |= nodeCount > 1 || (endpoints.Length == 1 && _replicaLinks.Count > 0
+                && !_replicaLinks.ContainsKey(clusterMetadata.Nodes[0].ReplicaId));
+            _replicaEndpoints.Clear();
+            foreach (var node in clusterMetadata.Nodes.Where(node => node.Endpoints.Tcp != 0))
+            {
+                _replicaEndpoints.Add(node.ReplicaId, _clustered ? replicas[node.ReplicaId] : _baseAddress);
+            }
+            Volatile.Write(ref _clusterNodeCount, nodeCount);
+            if (endpoints.Length > 0)
+            {
+                _rosterAddresses = endpoints;
+            }
+            InstallReplicaLinksLocked(generation);
         }
-        InstallReplicaLinks(clusterMetadata);
     }
 
-    private async Task<ClusterMetadata?> ReadClusterMetadataOnReadyLinkAsync(CancellationToken token)
+    private async Task<(ClusterMetadata Metadata, ulong Commit, UInt128 Cluster)?> ReadClusterMetadataOnReadyLinkAsync(
+        CancellationToken token)
     {
         using IMemoryOwner<byte> responseBuffer = await SendPollControlAsync(CommandCodes.GET_CLUSTER_METADATA_CODE,
-            ReadOnlyMemory<byte>.Empty, Environment.TickCount64 + VsrRequestTimeoutMs, token);
+            ReadOnlyMemory<byte>.Empty, Environment.TickCount64 + VsrRequestTimeoutMs, token,
+            failFastWhenNoLinks: true);
 
         if (responseBuffer.Memory.Length == 0)
         {
             return null;
         }
 
-        return BinaryMapper.MapClusterMetadata(responseBuffer.Memory.Span);
+        return (BinaryMapper.MapClusterMetadata(responseBuffer.Memory.Span), RosterCommit(responseBuffer),
+            RosterCluster(responseBuffer));
     }
 
     /// <summary>
@@ -746,10 +990,22 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             }
             if (stops)
             {
-                _consensusSession.Stop();
+                _rosterCommit = null;
+                _metadataWatermark = 0;
+                _clusterId = null;
+                _clusterName = null;
+                _lastBoundSession = 0;
+                _consensusSession.Stop(cause is not null && IsConnectionConfigurationFault(cause) ? cause : null);
             }
             else
             {
+                if (!continues)
+                {
+                    _rosterCommit = null;
+                    _clusterId = null;
+                    _clusterName = null;
+                    _lastBoundSession = 0;
+                }
                 _consensusSession.Reset(continues, cause);
             }
         }
@@ -766,6 +1022,10 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         _connection = null;
         _metadataReplica = null;
         _groupState.ClearSessionScoped();
+        if (stops || !continues)
+        {
+            _groupState.ClearMetadataAges();
+        }
         ClearPollSession();
     }
 
@@ -799,7 +1059,36 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
             {
                 if (!_disposed && (owner is null || _consensusSession.Ended(owner.Value) is null))
                 {
-                    ResetConsensusSession(stops ? ConnectionState.Disconnected : ConnectionState.Connected, continues, cause, stops);
+                    ResetConsensusSession(ConnectionState.Disconnected, continues, cause, stops);
+                }
+            }
+        }
+        finally
+        {
+            _sendingSemaphore.Release();
+        }
+    }
+
+    private async ValueTask ResetConsensusSessionByIdentityAsync(UInt128 clientId, ulong session, bool continues)
+    {
+        lock (_pollRoutingGate)
+        {
+            if (_disposed || !_consensusSession.MatchesSession(clientId, session))
+            {
+                return;
+            }
+        }
+        if (!await TryEnterSendingSemaphoreAsync())
+        {
+            return;
+        }
+        try
+        {
+            lock (_pollRoutingGate)
+            {
+                if (!_disposed && _consensusSession.MatchesSession(clientId, session))
+                {
+                    ResetConsensusSession(ConnectionState.Disconnected, continues: continues);
                 }
             }
         }

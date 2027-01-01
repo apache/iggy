@@ -17,11 +17,13 @@
 
 # Standalone web UI image, published as apache/iggy-web-ui. The Helm chart
 # runs it next to the server, so it keeps the Svelte image's contract: port
-# 3050 (PORT), GET /healthz, and the API URL from PUBLIC_IGGY_API_URL.
+# 3050 (PORT), GET /healthz, and the API URL from PUBLIC_IGGY_API_URL. The
+# optional PUBLIC_IGGY_METRICS_PATH and PUBLIC_IGGY_METRICS_ENABLED mirror the
+# [http.metrics] section of the server.
 #
 # Build context is the repository root, like the other images.
 
-ARG RUST_VERSION=1.100
+ARG RUST_VERSION=1.101
 ARG NGINX_VERSION=1.30.6
 
 # The bundle is WebAssembly, the same on every platform, so it is built once

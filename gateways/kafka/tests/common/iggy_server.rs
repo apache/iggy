@@ -34,7 +34,10 @@ use std::process::{Child, Command};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use iggy::prelude::{AutoLogin, Client, Credentials, IggyClient, IggyClientBuilder};
+use iggy::prelude::{
+    AutoLogin, Client, Credentials, GlobalPermissions, IggyClient, IggyClientBuilder, Permissions,
+    UserClient, UserCreateOptions, UserStatus,
+};
 use secrecy::SecretString;
 
 use iggy_gateway_kafka::bridge::{
@@ -496,14 +499,50 @@ impl Drop for TestServer {
     }
 }
 
+/// A bridge config for a new Iggy user that may do all but read Iggy's metadata change log.
+pub async fn without_manage_servers(server: &TestServer) -> IggyBridgeConfig {
+    let username = "no-servers";
+    raw_client(server)
+        .await
+        .create_user(
+            username,
+            "no-servers-password",
+            UserStatus::Active,
+            Some(Permissions {
+                global: GlobalPermissions {
+                    manage_streams: true,
+                    read_streams: true,
+                    manage_topics: true,
+                    read_topics: true,
+                    poll_messages: true,
+                    send_messages: true,
+                    ..GlobalPermissions::default()
+                },
+                ..Permissions::default()
+            }),
+            &UserCreateOptions::default(),
+        )
+        .await
+        .expect("create the user");
+    let mut bridge = server.test_config();
+    bridge.username = username.to_string();
+    bridge.password = SecretString::from("no-servers-password");
+    bridge
+}
+
 /// Builds and connects a raw `IggyClient` against `server` - for producing test data directly,
 /// independent of the `IggyBridge` under test. Uses the fluent builder, not a hand-built
 /// `iggy://user:pass@host` string: `ConnectionString` splits on `@` then `:`, which breaks for
 /// any password containing either character.
 pub async fn raw_client(server: &TestServer) -> IggyClient {
+    raw_client_at(server.address.clone()).await
+}
+
+/// [`raw_client`] for the server at `address`, such as a node of a [`TestCluster`].
+pub async fn raw_client_at(address: String) -> IggyClient {
     let client = IggyClientBuilder::new()
         .with_tcp()
-        .with_server_address(server.address.clone())
+        .with_server_address(address)
         .with_auto_sign_in(AutoLogin::Enabled(Credentials::UsernamePassword(
             "iggy".to_string(),
             SecretString::from("iggy"),

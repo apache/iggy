@@ -34,7 +34,7 @@
 //! fills a buffer the framing layer then decodes many frames out of. The
 //! client plane keeps the bare read half.
 
-use super::{ActorContext, TransportConn, TransportListener};
+use super::{ActorContext, TransportConn, TransportListener, drain_batch};
 use crate::ReplicaReadStats;
 use crate::framing;
 use crate::lifecycle::BusMessage;
@@ -50,6 +50,7 @@ use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
+use std::pin::pin;
 use std::rc::Rc;
 use tracing::{debug, error, trace};
 
@@ -181,6 +182,7 @@ impl TransportConn for TcpTransportConn {
                 in_tx,
                 max_message_size,
                 Some(stats),
+                "tcp",
                 label,
                 reader_peer,
             )),
@@ -189,6 +191,7 @@ impl TransportConn for TcpTransportConn {
                 in_tx,
                 max_message_size,
                 None,
+                "tcp",
                 label,
                 reader_peer,
             )),
@@ -218,9 +221,8 @@ impl TransportConn for TcpTransportConn {
 /// On a natural-EOF run (peer closed first) the watchdog stays parked
 /// until the bus-wide shutdown token ultimately fires; the resulting
 /// `libc::shutdown` on a fd whose socket is already closed is benign
-/// (returns ENOTCONN). All TCP-family transports converge on this
-/// shutdown model: the reader never sits inside a `select!` against the
-/// shutdown token; the watchdog wakes the parked `io_uring` read instead.
+/// (returns ENOTCONN). Plaintext TCP relies on this watchdog so its
+/// reader never sits inside a `select!` against the shutdown token.
 #[expect(
     unsafe_code,
     reason = "`poll_fd` keeps the kernel fd open across the shutdown(2) call, and SHUT_RD \
@@ -359,10 +361,12 @@ impl<R: AsyncRead> AsyncRead for ReadAhead<R> {
 ///
 /// Generic over the read half so the replica plane can hand in a
 /// [`ReadAhead`] wrapping [`CountingRead`] while the client plane hands
-/// in the bare `TcpStream`. `stats` is `Some` on every replica link and
-/// counts decoded frames against the socket reads `CountingRead` counts.
+/// in the bare `TcpStream`, and the TCP-TLS pump its TLS read half.
+/// `stats` is `Some` on every plaintext replica link and counts decoded
+/// frames against the socket reads `CountingRead` counts. `transport`
+/// tells the transports that share this loop apart in the log.
 ///
-/// No `select!` over the TCP read. Cooperative shutdown is delivered
+/// No `select!` over the plaintext TCP read. Cooperative shutdown is delivered
 /// via [`spawn_shutdown_watchdog`], which calls `libc::shutdown(SHUT_RD)`
 /// when the bus token fires; the in-flight read returns `Ok(0)` and
 /// `framing::read_message` surfaces it as an EOF error on the next
@@ -373,6 +377,7 @@ pub(crate) async fn reader_loop<R: AsyncRead>(
     in_tx: async_channel::Sender<server_common::Message<iggy_binary_protocol::GenericHeader>>,
     max_message_size: usize,
     stats: Option<Rc<ReplicaReadStats>>,
+    transport: &'static str,
     label: &'static str,
     peer: String,
 ) {
@@ -383,12 +388,12 @@ pub(crate) async fn reader_loop<R: AsyncRead>(
                     stats.record_frame();
                 }
                 if in_tx.send(msg).await.is_err() {
-                    debug!(%label, %peer, "tcp reader: inbound queue dropped");
+                    debug!(%label, %peer, "{transport} reader: inbound queue dropped");
                     return;
                 }
             }
             Err(e) => {
-                debug!(%label, %peer, "tcp reader: read error: {e:?}");
+                debug!(%label, %peer, error = ?e, "{transport} reader: read error");
                 return;
             }
         }
@@ -422,7 +427,7 @@ async fn writer_loop(
     // Sized by the first wide batch; most connections never need it.
     let mut scratch: Vec<Frozen<MESSAGE_ALIGN>> = Vec::new();
     let mut write_receipts = Vec::new();
-    let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
+    let mut shutdown_fut = pin!(shutdown.wait().fuse());
 
     loop {
         let first = futures::select! {
@@ -440,13 +445,7 @@ async fn writer_loop(
             }
         };
 
-        batch.push(first);
-        while batch.len() < max_batch {
-            match rx.try_recv() {
-                Ok(m) => batch.push(m),
-                Err(_) => break,
-            }
-        }
+        drain_batch(&rx, first, max_batch, &mut batch);
 
         let drained = batch.len();
         trace!(%label, %peer, batch = drained, "writev batch");
@@ -527,65 +526,18 @@ mod tests {
     use super::*;
     use crate::lifecycle::{FusedShutdown, Shutdown};
     use crate::transports::batch_test_support::context_with_queued_frames;
-    use async_channel::bounded;
+    use crate::transports::test_support::{connected_pair as local_pair, drive, header_only};
     use compio::driver::SharedFd;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE, SIZE_FIELD_OFFSET};
-    use server_common::MESSAGE_ALIGN;
     use server_common::Message;
-    use server_common::iobuf::Frozen;
     use server_common::tracing_capture::{LoggedEvent, logged_events_while};
     use std::io::Read;
     use std::time::Duration;
-
-    #[expect(clippy::cast_possible_truncation, reason = "`HEADER_SIZE` is 256")]
-    fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
-        Message::<GenericHeader>::new(HEADER_SIZE)
-            .transmute_header(|_, h: &mut GenericHeader| {
-                h.command = command;
-                h.size = HEADER_SIZE as u32;
-            })
-            .into_frozen()
-    }
-
-    async fn local_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let connect = TcpStream::connect(addr);
-        let accept = listener.accept();
-        let (client_res, accept_res) = futures::join!(connect, accept);
-        let (server, _) = accept_res.unwrap();
-        (client_res.unwrap(), server)
-    }
 
     /// The shipped default, so a bump in `config.toml` is exercised here
     /// rather than pinned to a stale literal.
     fn default_replica_read_buffer() -> usize {
         crate::MessageBusConfig::default().replica_read_buffer_size
-    }
-
-    fn drive(
-        conn: TcpTransportConn,
-    ) -> (
-        async_channel::Sender<BusMessage>,
-        async_channel::Receiver<Message<GenericHeader>>,
-        Shutdown,
-        compio::runtime::JoinHandle<()>,
-    ) {
-        let (out_tx, out_rx) = bounded::<BusMessage>(16);
-        let (in_tx, in_rx) = bounded::<Message<GenericHeader>>(16);
-        let (shutdown, token) = Shutdown::new();
-        let ctx = ActorContext {
-            in_tx,
-            rx: out_rx,
-            shutdown: crate::lifecycle::FusedShutdown::single(token),
-            conn_shutdown: shutdown.clone(),
-            max_batch: 16,
-            max_message_size: framing::MAX_MESSAGE_SIZE,
-            label: "test",
-            peer: "test".to_owned(),
-        };
-        let handle = compio::runtime::spawn(async move { conn.run(ctx).await });
-        (out_tx, in_rx, shutdown, handle)
     }
 
     #[compio::test]

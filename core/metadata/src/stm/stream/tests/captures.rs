@@ -336,6 +336,17 @@ fn assert_copies_no_stream<R: StateHandler<State = StreamsInner>>(
     );
 }
 
+fn guarded_first_offset_request(expected_history: u64) -> TruncatePartitionRequest {
+    TruncatePartitionRequest {
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(0),
+        partition_id: 0,
+        up_to_offset: 0,
+        delete_first_offset: false,
+        expected_history: Some(expected_history),
+    }
+}
+
 #[test]
 fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
     let mut inner = populated_catalog();
@@ -348,13 +359,6 @@ fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
         .unwrap();
     // A client's: retention trims offset 0, which no watermark covers yet.
     inner.apply_context.client_id = 7;
-    let truncate = |expected_history| TruncatePartitionRequest {
-        stream_id: WireIdentifier::numeric(1),
-        topic_id: WireIdentifier::numeric(0),
-        partition_id: 0,
-        up_to_offset: 0,
-        expected_history: Some(expected_history),
-    };
 
     assert_copies_no_stream(
         &mut inner,
@@ -384,15 +388,28 @@ fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
         u32::from(CreatePartitionsResult::InvalidReplicationFactor),
         "a partition with members its topic does not take",
     );
+    for (expected_history, up_to_offset) in [(None, 0), (Some(created_revision), 9)] {
+        assert_copies_no_stream(
+            &mut inner,
+            &TruncatePartitionRequest {
+                delete_first_offset: true,
+                up_to_offset,
+                expected_history,
+                ..guarded_first_offset_request(created_revision)
+            },
+            iggy_common::IggyError::InvalidCommand.as_code(),
+            "a first-offset marker requires a history guard and offset zero",
+        );
+    }
     assert_copies_no_stream(
         &mut inner,
-        &truncate(created_revision + 1),
+        &guarded_first_offset_request(created_revision + 1),
         u32::from(TruncatePartitionResult::HistoryChanged),
         "a truncate of an older history",
     );
     assert_copies_no_stream(
         &mut inner,
-        &truncate(created_revision),
+        &guarded_first_offset_request(created_revision),
         0,
         "a truncate below the watermark",
     );
@@ -422,10 +439,13 @@ fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
     );
     assert_copies_no_stream(
         &mut inner,
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(1),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new("readers").unwrap(),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("readers").unwrap(),
+            },
+            created_revision: None,
         },
         u32::from(CreateConsumerGroupResult::NameAlreadyExists),
         "a group of a taken name",
@@ -971,6 +991,7 @@ fn random_truncate_partition(
             topic_id: numeric_id(topic_id),
             partition_id: u32::try_from(partition_id).unwrap(),
             up_to_offset: watermark + 1 + random % 7,
+            delete_first_offset: false,
             expected_history: Some(created_revision),
         },
         step,
@@ -1003,10 +1024,13 @@ fn random_create_group(inner: &mut StreamsInner, topic: Option<(usize, usize)>, 
     };
     commit_at(
         inner,
-        &CreateConsumerGroupRequest {
-            stream_id: numeric_id(stream_id),
-            topic_id: numeric_id(topic_id),
-            name: step_name("g", step),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: numeric_id(stream_id),
+                topic_id: numeric_id(topic_id),
+                name: step_name("g", step),
+            },
+            created_revision: None,
         },
         step,
     );

@@ -32,7 +32,9 @@ use super::{
     RestartExecutor, RestoreOutcome, StartReport, recovery_point, recovery_record_path,
 };
 use crate::assessment::{DeploymentObservation, VolumeCapacity};
-use crate::cluster_control::{ClusterControl, ClusterEndpoint, Credentials, SdkClusterControl};
+use crate::cluster_control::{
+    ClusterControl, ClusterEndpoint, Credentials, ReleaseState, SdkClusterControl,
+};
 use crate::deployment::TlsSettings;
 use crate::ids::{ClusterLifetime, Digest, MetadataPosition, NodeSlot, PlanGeneration};
 use crate::journal::{IntendedEffect, PlanState};
@@ -67,6 +69,8 @@ use tracing_subscriber::{EnvFilter, Registry};
 const DATA_PATH_VARIABLE: &str = "IGGY_PATH";
 const CONFIG_PATH_VARIABLE: &str = "IGGY_CONFIG_PATH";
 const ENV_PATH_VARIABLE: &str = "IGGY_ENV_PATH";
+const CLIENT_AUTH_MODE_VARIABLE: &str = "IGGY_TCP_TLS_CLIENT_AUTH_MODE";
+const CLIENT_AUTH_CA_FILE_VARIABLE: &str = "IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE";
 const PREFLIGHT_FLAG: &str = "--storage-preflight";
 const WIRE_LOG_FIELD: &str = "replica_wire_revision=";
 const APPLIED_OP: &str = "applied op ";
@@ -128,6 +132,14 @@ enum LedgerCheck<'ledger> {
     Stable,
     Exact(&'ledger Ledger),
     Prefix(&'ledger Ledger, &'ledger BTreeMap<NodeSlot, PlannedSlot>),
+}
+
+/// What one boot of isolated clones proved.
+struct CloneRun {
+    served: Ledger,
+    metadata: MetadataPosition,
+    growth: u64,
+    release: Option<ReleaseState>,
 }
 
 impl LocalRestartExecutor {
@@ -595,7 +607,7 @@ impl LocalRestartExecutor {
         backup: &BackupRecord,
         root: &Path,
         check: LedgerCheck<'_>,
-    ) -> Result<(Ledger, MetadataPosition, u64), ExecutorError> {
+    ) -> Result<CloneRun, ExecutorError> {
         for attempt in 1..=REHEARSAL_ATTEMPTS {
             let result = self.boot_clones(plan, build, backup, root, check).await;
             let collision = result.is_err()
@@ -633,7 +645,7 @@ impl LocalRestartExecutor {
         backup: &BackupRecord,
         root: &Path,
         check: LedgerCheck<'_>,
-    ) -> Result<(Ledger, MetadataPosition, u64), ExecutorError> {
+    ) -> Result<CloneRun, ExecutorError> {
         let templates = clone_launches(&self.settings.launches, build, root)?;
         let reserve = plan
             .backup
@@ -701,7 +713,7 @@ impl LocalRestartExecutor {
             )
             .await;
         isolated.stop_clones(&mut supervisor).await?;
-        let (served, _) = result?;
+        let (served, _, release) = result?;
         let mut growth = 0;
         for launch in &launches {
             let before = backup.slots.get(&launch.slot).map_or(0, |copy| copy.bytes);
@@ -712,7 +724,12 @@ impl LocalRestartExecutor {
             let after = staging::tree_bytes(&root.join(format!("store-{index}")))?;
             growth = growth.max(after.saturating_sub(store.bytes));
         }
-        Ok((served, metadata, growth))
+        Ok(CloneRun {
+            served,
+            metadata,
+            growth,
+            release,
+        })
     }
 
     /// Wait until every process serves, logged the build's wire revision and
@@ -725,9 +742,8 @@ impl LocalRestartExecutor {
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         canaries: &[Canary],
         check: LedgerCheck<'_>,
-    ) -> Result<(Ledger, usize), ExecutorError> {
+    ) -> Result<(Ledger, usize, Option<ReleaseState>), ExecutorError> {
         let deadline = Instant::now() + self.settings.boot_budget;
-        let wire = build.identity.key.wire.0;
         let mut previous = None;
         let mut last_failure = String::from("nothing was observed");
         let mut observed = Observations::default();
@@ -751,14 +767,17 @@ impl LocalRestartExecutor {
                 ) {
                     Ok(control) => {
                         Self::observe_set(
-                            &control, supervisor, launches, wire, processes, &observed,
+                            &control, supervisor, launches, build, processes, &observed,
                         )
                         .await
                     }
                     Err(error) => Err(Observation::Pending(error.to_string())),
                 };
                 let result = match observation {
-                    Ok(()) => self.read_ledger(canaries, &mut observed, check).await,
+                    Ok(release) => {
+                        observed.release = release;
+                        self.read_ledger(canaries, &mut observed, check).await
+                    }
                     Err(error) => Err(error),
                 };
                 if Instant::now() >= deadline {
@@ -768,7 +787,8 @@ impl LocalRestartExecutor {
                     Ok(additional) => {
                         let count = message_count(&observed.sample);
                         if !matches!(check, LedgerCheck::Stable) || previous == Some(count) {
-                            break Ok((std::mem::take(&mut observed.sample), additional));
+                            let sample = std::mem::take(&mut observed.sample);
+                            break Ok((sample, additional, observed.release));
                         }
                         previous = Some(count);
                     }
@@ -794,10 +814,11 @@ impl LocalRestartExecutor {
         control: &impl ClusterControl,
         supervisor: &mut Supervisor,
         launches: &[SlotLaunch],
-        wire: u32,
+        build: &PinnedBuild,
         processes: &BTreeMap<NodeSlot, ProcessIdentity>,
         observed: &Observations,
-    ) -> Result<(), Observation> {
+    ) -> Result<Option<ReleaseState>, Observation> {
+        let wire = build.identity.key.wire.0;
         let pending =
             |error: crate::cluster_control::ControlError| Observation::Pending(error.to_string());
         let members = control.members().await.map_err(pending)?;
@@ -845,12 +866,15 @@ impl LocalRestartExecutor {
                 )));
             }
         }
+        let release = observation::set_release_state(control, build, &members)
+            .await
+            .map_err(pending)?;
         if !members.primary || control.members().await.map_err(pending)? != members {
             return Err(Observation::Pending(
                 "metadata leadership or membership changed during verification".into(),
             ));
         }
-        Ok(())
+        Ok(release)
     }
 
     async fn stop_clones(&self, supervisor: &mut Supervisor) -> Result<(), ExecutorError> {
@@ -1017,6 +1041,26 @@ impl RestartExecutor for LocalRestartExecutor {
         }
         Ok(())
     }
+    async fn release_state(
+        &mut self,
+        plan: &CoordinatedPlan,
+    ) -> Result<ReleaseState, ExecutorError> {
+        let lifetime = plan
+            .assessment
+            .as_ref()
+            .ok_or_else(|| unavailable("no restart assessment".into()))?
+            .observation
+            .lifetime;
+        // The metadata primary may have stopped with the previous slot, so
+        // wait for the remaining voters to elect another.
+        let budget = self.settings.boot_budget;
+        let this = &*self;
+        read_release_within(Instant::now() + budget, this.settings.poll_interval, || {
+            this.live_release_state(lifetime, &plan.source)
+        })
+        .await
+    }
+
     async fn occupants(&mut self, slot: NodeSlot) -> Result<Vec<ProcessIdentity>, ExecutorError> {
         Ok(self.control.occupants(slot)?)
     }
@@ -1209,7 +1253,12 @@ impl RestartExecutor for LocalRestartExecutor {
         let source_root = root.join("source");
         let target_root = root.join("target");
         self.clear_clones(plan, generation).await?;
-        let (cutoff, metadata, _source_growth) = self
+        let CloneRun {
+            served: cutoff,
+            metadata,
+            release,
+            ..
+        } = self
             .rehearse_build(
                 plan,
                 &plan.source,
@@ -1233,7 +1282,7 @@ impl RestartExecutor for LocalRestartExecutor {
             ));
         }
 
-        let (_, _, growth) = self
+        let CloneRun { growth, .. } = self
             .rehearse_build(
                 plan,
                 &plan.target,
@@ -1258,6 +1307,7 @@ impl RestartExecutor for LocalRestartExecutor {
             cutoff,
             metadata,
             growth,
+            release,
         })
     }
 
@@ -1313,6 +1363,19 @@ impl RestartExecutor for LocalRestartExecutor {
         selection::reconcile(Some(selection), &directories, &mut FileSelectors)
     }
 
+    async fn inspect_selectors(
+        &mut self,
+        selection: Option<&Selection>,
+    ) -> Result<(), SelectionError> {
+        let directories = self
+            .settings
+            .launches
+            .iter()
+            .map(|launch| (launch.slot, launch.data_directory.clone()))
+            .collect();
+        selection::inspect(selection, &directories, &mut FileSelectors)
+    }
+
     async fn start(
         &mut self,
         slot: NodeSlot,
@@ -1361,7 +1424,7 @@ impl RestartExecutor for LocalRestartExecutor {
         }
         let launches = launches_for(&self.settings.launches, build);
         let mut supervisor = Supervisor::new(launches.clone())?;
-        let (_, additional_messages) = self
+        let (_, additional_messages, release) = self
             .await_set(
                 &mut supervisor,
                 &launches,
@@ -1376,6 +1439,7 @@ impl RestartExecutor for LocalRestartExecutor {
             wire: build.identity.key.wire.0,
             additional_messages,
             ledger: expected.clone(),
+            release,
         })
     }
 
@@ -1493,6 +1557,40 @@ fn store_recovery(
         .store(&recovery_record_path(&plan.backup.root, generation))
         .map_err(|error| refused(ExecutorRefusal::Unavailable, error.to_string()))?;
     Ok(())
+}
+
+/// Read the release state with `read` until it answers, retrying a failed
+/// request every `poll_interval`. One deadline bounds every read and every
+/// pause, so an answer that arrives after it is never accepted.
+async fn read_release_within<F>(
+    deadline: Instant,
+    poll_interval: Duration,
+    mut read: impl FnMut() -> F,
+) -> Result<ReleaseState, ExecutorError>
+where
+    F: Future<Output = Result<ReleaseState, RestartError>>,
+{
+    let mut last = None;
+    let attempts = async {
+        loop {
+            match read().await {
+                Ok(state) => return Ok(state),
+                Err(RestartError::Request(error)) => {
+                    tracing::debug!("The release state cannot be read yet: {error}");
+                    last = Some(error);
+                    sleep(poll_interval).await;
+                }
+                Err(error) => return Err(unavailable(error.to_string())),
+            }
+        }
+    };
+    let outcome = timeout_at(deadline, attempts).await;
+    outcome.unwrap_or_else(|_| {
+        Err(unavailable(last.map_or_else(
+            || "the release state read did not answer in time".to_owned(),
+            |error| format!("the release state could not be read in time: {error}"),
+        )))
+    })
 }
 
 fn worker_failure(error: &tokio::task::JoinError) -> ExecutorError {
@@ -1803,20 +1901,12 @@ fn check_transports(
     config: &toml::Table,
     endpoint: Option<&ClusterEndpoint>,
 ) -> Result<(), ExecutorError> {
+    check_client_auth(launch, config)?;
     for (transport, variable) in [
         ("http", "IGGY_HTTP_TLS_ENABLED"),
         ("tcp", "IGGY_TCP_TLS_ENABLED"),
     ] {
-        let tls = launch.environment.get(variable).map_or_else(
-            || {
-                config
-                    .get(transport)
-                    .and_then(|section| section.get("tls"))
-                    .and_then(|tls| tls.get("enabled"))
-                    .is_some_and(|value| value.as_bool() != Some(false))
-            },
-            |value| !value.eq_ignore_ascii_case("false"),
-        );
+        let tls = tls_enabled(launch, config, transport, variable)?;
         let required = endpoint.is_some_and(|endpoint| {
             if transport == "http" {
                 endpoint
@@ -1838,6 +1928,152 @@ fn check_transports(
                 }
             )));
         }
+        // The supervisor reaches every node through the Rust SDK, which cannot
+        // present a client certificate. A target that requires one passes the
+        // check above and only fails once every voter has stopped.
+        if transport == "tcp" && tls && requires_client_certificate(launch, config) {
+            return Err(unavailable(format!(
+                "cannot verify {} over TCP with TLS while it requires client certificates",
+                launch.slot
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The server refuses to boot with a checked client auth mode that has no TCP
+/// TLS listener or no readable CA bundle. Rehearsal would only find out after
+/// every voter has stopped, so the same conditions are checked up front.
+fn check_client_auth(launch: &SlotLaunch, config: &toml::Table) -> Result<(), ExecutorError> {
+    let Some(mode) = client_auth_mode(launch, config) else {
+        return Ok(());
+    };
+    match mode {
+        "disabled" => return Ok(()),
+        "optional" | "required" => {}
+        other => {
+            return Err(unavailable(format!(
+                "{} has tcp.tls.client_auth.mode = \"{other}\", which is not disabled, optional or required",
+                launch.slot
+            )));
+        }
+    }
+    let tcp_enabled = environment_flag(launch, "IGGY_TCP_ENABLED")?.unwrap_or_else(|| {
+        config
+            .get("tcp")
+            .and_then(|tcp| tcp.get("enabled"))
+            .is_none_or(|value| value.as_bool() != Some(false))
+    });
+    if !tcp_enabled || !tls_enabled(launch, config, "tcp", "IGGY_TCP_TLS_ENABLED")? {
+        return Err(unavailable(format!(
+            "{} has tcp.tls.client_auth.mode = \"{mode}\", which needs TCP and TCP TLS to be enabled",
+            launch.slot
+        )));
+    }
+    let ca_file = client_auth_ca_file(launch, config)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| {
+            unavailable(format!(
+                "{} has tcp.tls.client_auth.mode = \"{mode}\" without a tcp.tls.client_auth.ca_file",
+                launch.slot
+            ))
+        })?;
+    let path = launch.working_directory.join(ca_file);
+    if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        || fs::File::open(&path).is_err()
+    {
+        return Err(unavailable(format!(
+            "{} cannot read the client CA file {}",
+            launch.slot,
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn client_auth_ca_file<'a>(launch: &'a SlotLaunch, config: &'a toml::Table) -> Option<&'a str> {
+    environment_override(launch, CLIENT_AUTH_CA_FILE_VARIABLE)
+        .or_else(|| client_auth_setting(config, "ca_file"))
+}
+
+/// The value the server will see for `name`. It skips an empty variable, so
+/// the file value applies, and so must this check.
+fn environment_override<'a>(launch: &'a SlotLaunch, name: &str) -> Option<&'a str> {
+    launch
+        .environment
+        .get(name)
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn tls_enabled(
+    launch: &SlotLaunch,
+    config: &toml::Table,
+    transport: &str,
+    variable: &str,
+) -> Result<bool, ExecutorError> {
+    Ok(environment_flag(launch, variable)?.unwrap_or_else(|| {
+        config
+            .get(transport)
+            .and_then(|section| section.get("tls"))
+            .and_then(|tls| tls.get("enabled"))
+            .is_some_and(|value| value.as_bool() != Some(false))
+    }))
+}
+
+/// The server reads a flag only as `true` or `false` and refuses to boot on
+/// anything else, so the supervisor must not guess a meaning for it.
+fn environment_flag(launch: &SlotLaunch, name: &str) -> Result<Option<bool>, ExecutorError> {
+    match environment_override(launch, name) {
+        None => Ok(None),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        Some(value) => Err(unavailable(format!(
+            "{name} = \"{value}\" for {} must be true or false",
+            launch.slot
+        ))),
+    }
+}
+
+fn client_auth_mode<'a>(launch: &'a SlotLaunch, config: &'a toml::Table) -> Option<&'a str> {
+    environment_override(launch, CLIENT_AUTH_MODE_VARIABLE)
+        .or_else(|| client_auth_setting(config, "mode"))
+}
+
+fn requires_client_certificate(launch: &SlotLaunch, config: &toml::Table) -> bool {
+    client_auth_mode(launch, config).is_some_and(|mode| mode.eq_ignore_ascii_case("required"))
+}
+
+fn client_auth_setting<'a>(config: &'a toml::Table, key: &str) -> Option<&'a str> {
+    config
+        .get("tcp")?
+        .get("tls")?
+        .get("client_auth")?
+        .get(key)?
+        .as_str()
+}
+
+/// A clone runs in its own directory, so a relative `ca_file` would no longer
+/// find the bundle the original server reads from its working directory.
+fn absolutize_client_auth_ca_file(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
+    let config = launch_config(launch)?;
+    // A server that does not check client certificates never reads the file,
+    // and a build that predates the setting rejects the unknown variable.
+    let checks_client_certificates = tls_enabled(launch, &config, "tcp", "IGGY_TCP_TLS_ENABLED")?
+        && client_auth_mode(launch, &config)
+            .is_some_and(|mode| !mode.eq_ignore_ascii_case("disabled"));
+    if !checks_client_certificates {
+        return Ok(());
+    }
+    let absolute = client_auth_ca_file(launch, &config)
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && Path::new(path).is_relative())
+        .map(|path| launch.working_directory.join(path).display().to_string());
+    if let Some(absolute) = absolute {
+        let _: Option<String> = launch
+            .environment
+            .insert(CLIENT_AUTH_CA_FILE_VARIABLE.to_owned(), absolute);
     }
     Ok(())
 }
@@ -2024,6 +2260,7 @@ fn clone_launches(
         .into_iter()
         .map(|mut launch| {
             resolve_environment(&mut launch)?;
+            absolutize_client_auth_ca_file(&mut launch)?;
             // An absolute path prevents Figment from loading a rehearsal ancestor's config.
             let config = launch
                 .configuration

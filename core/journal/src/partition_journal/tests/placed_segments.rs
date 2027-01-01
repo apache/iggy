@@ -19,7 +19,7 @@ use super::*;
 
 /// A message prepare whose batch of `count` messages from `offset` is
 /// placed in the object store, as a partition that places its batches
-/// replicates it: a zero body checksum and the placed batch as the body.
+/// replicates it: the placed batch as the body.
 fn placed_prepare(op: u64, parent: u128, offset: u64, count: u32) -> Message<PrepareHeader> {
     let blob = vec![u8::try_from(op).unwrap(); 4096];
     let mut batch = BatchHeader::new(42, 0, (BATCH_HEADER_SIZE + blob.len()) as u64, count);
@@ -29,11 +29,7 @@ fn placed_prepare(op: u64, parent: u128, offset: u64, count: u32) -> Message<Pre
     let template = sized_prepare(op, parent, size_of::<PrepareHeader>() + PLACED_BATCH_SIZE);
     let mut bytes = Owned::copy_from_slice(template.as_slice());
     placed.encode_into(&mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..]);
-    let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
-        &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
-    );
-    header.checksum_body = 0;
-    header.checksum = header.identity_checksum();
+    seal_prepare(bytes.as_mut_slice());
     Message::try_from(bytes).unwrap()
 }
 
@@ -299,6 +295,70 @@ async fn given_segments_of_either_shape_when_the_shape_changes_should_start_the_
     for (recovered, appended) in journal.prepares().await.unwrap().iter().zip(&prepares) {
         assert_eq!(recovered.as_slice(), appended.as_slice());
     }
+}
+
+#[compio::test]
+async fn given_a_committed_shape_roll_when_pinned_should_keep_the_prepare_and_rewind_boundary() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = either_journal(partition.path()).await;
+    let first = whole_prepare(1, 0, 0);
+    let placed = placed_prepare(2, first.header().checksum, 1, 1);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    journal.append(placed.clone().into_frozen()).await.unwrap();
+    let reference = journal.segment_reference(placed.header()).unwrap();
+    assert_eq!((reference.start_offset, reference.position), (1, 0));
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert!(journal.committed_segment_successor(1).is_none());
+    assert_eq!(
+        journal
+            .pin_committed_successor(2, |_| async { Ok(()) })
+            .await
+            .unwrap(),
+        SegmentPosition {
+            start_offset: 1,
+            next_offset: 1,
+            ..Default::default()
+        }
+    );
+    drop(journal);
+
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(journal.head(), 2);
+    assert_eq!(journal.segment_reference(placed.header()), Some(reference));
+    assert_eq!(
+        journal.prepares().await.unwrap()[1].as_slice(),
+        placed.as_slice()
+    );
+    journal.truncate_from(2).await.unwrap();
+    assert_eq!(journal.segment_tail(), journal.segment_checkpoint());
+    assert_eq!(journal.segment_tail().unwrap().start_offset, 1);
+    assert!(
+        partition
+            .path()
+            .join("00000000000000000000.log")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert_eq!(
+        partition
+            .path()
+            .join("00000000000000000001.log")
+            .metadata()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[compio::test]

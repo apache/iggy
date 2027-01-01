@@ -320,7 +320,7 @@ where
         segments: &[StreamSegmentRef],
         generation: u64,
     ) -> Result<Vec<(consensus::StateArtifact, Rc<Vec<u8>>)>, StateTransferUnavailable> {
-        let io = coordinator.io;
+        let io = &coordinator.io;
         let mut artifacts = Vec::with_capacity(segments.len());
         for segment in segments {
             let path = root_path.with_file_name(segment.file_name());
@@ -370,10 +370,8 @@ where
         Ok(artifacts)
     }
 
-    /// Refuse every later state transfer offer as
-    /// [`StateTransferUnavailable::SnapshotReplaced`], as a primary whose
-    /// snapshot is replaced during each read would. Simulated snapshot reads
-    /// finish within one poll, so no replacement can land inside one.
+    /// Force every subsequent offer to return
+    /// [`StateTransferUnavailable::SnapshotReplaced`] without a snapshot read.
     #[cfg(feature = "simulator")]
     pub fn refuse_state_transfer_offers(&self) {
         self.state_transfer_offers_refused.set(true);
@@ -670,7 +668,7 @@ where
         if let Some(streams) = &mut root.streams
             && !segments.is_empty()
         {
-            let io = self.coordinator.as_ref().map(|coordinator| coordinator.io);
+            let io = self.coordinator.as_ref().map(|coordinator| &coordinator.io);
             (streams.items, segment_counts) =
                 fold_segment_payloads(&segments, segment_payloads, io).await?;
         }
@@ -1093,5 +1091,6 @@ where
             consensus.sequencer().set_sequence(snapshot_seq);
         }
         self.advance_applied_frontier(snapshot_seq);
+        self.refresh_applied_settled_primary_hint();
     }
 }

@@ -410,8 +410,9 @@ async fn call_every_partition_route(http: &HttpClient) -> u64 {
 /// node's proof of it. A backup refuses a proven relay with `NotPrimary`
 /// instead of relaying it again, naming the primary of its view so that a
 /// contacted node with an older view reaches it in one more hop. It refuses
-/// relay fields without a valid, unexpired proof, takes a malformed proven
-/// route as the caller's error, and ignores a route without the relay marker.
+/// relay fields without a valid, unexpired proof, answers a malformed proven
+/// route as retryable, since it points to a relaying node of another build,
+/// and ignores a route without the relay marker.
 #[iggy_harness(cluster_nodes = 3, server(
     metadata.journal_slots = "256",
     http.jwt.encoding_secret = "0123456789abcdef0123456789abcdef",
@@ -518,7 +519,10 @@ async fn given_split_primaries_when_a_relayed_request_reaches_a_backup_should_re
         .send()
         .await
         .expect("malformed relayed send");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(RETRY_AFTER));
+    let body: serde_json::Value = response.json().await.expect("decode the error body");
+    assert_eq!(body["id"], IggyError::TransientNotAccepted.as_code());
 
     let response = send(ROUTE_AT_FIRST_OP)
         .send()
