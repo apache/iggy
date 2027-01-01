@@ -537,12 +537,16 @@ struct DelayLine<'a> {
 }
 
 impl DelayLine<'_> {
-    /// Passes `bytes` on after the current delay. Without a delay it waits
-    /// until they are written, so a side that stops reading holds the other
-    /// back as a direct connection does. With one it waits while this
-    /// direction holds [`DELAYED_BYTES_MAX`]. A piece larger than that takes
-    /// the whole budget.
+    /// Passes `bytes` on after the delay at the time of the call. Without a
+    /// delay it waits until they are written, so a side that stops reading
+    /// holds the other back as a direct connection does. With one it waits
+    /// while this direction holds [`DELAYED_BYTES_MAX`]. A piece larger than
+    /// that takes the whole budget.
     async fn pass(&self, mut bytes: Vec<u8>) -> io::Result<()> {
+        // Before the wait for room: a delay change must leave the bytes that
+        // were read before it alone.
+        let delay = Duration::from_micros(self.delay_micros.load(Ordering::Relaxed));
+        let due = Instant::now() + delay;
         // A frame buffer keeps the allocation of a larger frame that the
         // filter dropped before it, and the queue holds all of it.
         bytes.shrink_to_fit();
@@ -551,7 +555,6 @@ impl DelayLine<'_> {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        let delay = Duration::from_micros(self.delay_micros.load(Ordering::Relaxed));
         let (written, ack) = if delay.is_zero() {
             let (written, ack) = oneshot::channel();
             (Some(written), Some(ack))
@@ -559,7 +562,7 @@ impl DelayLine<'_> {
             (None, None)
         };
         self.sender
-            .send((Instant::now() + delay, bytes, written, held))
+            .send((due, bytes, written, held))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         if let Some(ack) = ack {
             ack.await
@@ -652,7 +655,7 @@ where
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -952,5 +955,43 @@ mod tests {
             kept.capacity()
         );
         assert!(DELAYED_BYTES_MAX - budget.available_permits() >= kept.capacity());
+    }
+
+    #[tokio::test]
+    async fn given_a_full_delay_queue_when_the_delay_changes_should_keep_the_delay_of_bytes_read_before()
+     {
+        const READ_DELAY: Duration = Duration::from_millis(10);
+        const CHANGED_DELAY: Duration = Duration::from_secs(3600);
+        let delay_micros = AtomicU64::new(u64::try_from(READ_DELAY.as_micros()).unwrap());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let line = DelayLine {
+            sender,
+            delay_micros: &delay_micros,
+            budget: Arc::new(Semaphore::new(DELAYED_BYTES_MAX)),
+        };
+        line.pass(vec![0; DELAYED_BYTES_MAX])
+            .await
+            .expect("queue a full budget");
+        let read_at = Instant::now();
+        let mut waiting = std::pin::pin!(line.pass(vec![1]));
+        assert!(
+            timeout(READ_DELAY, &mut waiting).await.is_err(),
+            "the full queue holds the next piece back"
+        );
+
+        delay_micros.store(
+            u64::try_from(CHANGED_DELAY.as_micros()).unwrap(),
+            Ordering::Relaxed,
+        );
+        drop(receiver.recv().await.expect("the full budget is queued"));
+        waiting.await.expect("pass the next piece");
+
+        let (due, bytes, ..) = receiver.recv().await.expect("the next piece is queued");
+        assert_eq!(bytes, [1]);
+        assert!(
+            due < read_at + PROMPTLY,
+            "the piece read before the change waits {:?} more",
+            due - read_at
+        );
     }
 }
