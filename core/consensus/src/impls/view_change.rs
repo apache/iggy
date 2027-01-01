@@ -1125,10 +1125,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// grows, so a `StartView` of the log's own view below a known commit is
     /// a late one.
     ///
-    /// A replica that waits for a transfer holds nothing above its commit
-    /// point that the view could drop. The install replaces its log, and a
-    /// copy that lost its files never held the ops its sequencer names: that
-    /// is the head of a view it adopted without them.
+    /// A replica that waits for a transfer counts only its commit point as
+    /// held, as the install replaces its log. A copy that lost its files never
+    /// held the ops its sequencer names: that is the head of a view it adopted
+    /// without them. A lagging backup can hold journaled ops above a gap, and
+    /// this rule lets the view drop them. The drop is safe: they sit above the
+    /// commit point, so nothing applied them, and the merge of the view already
+    /// chose its log without them. Refusing the view would not bring them back,
+    /// only keep this replica out of the group.
     fn may_adopt_below_known_commit(&self, msg_view: u32, msg_op: u64) -> bool {
         let held_head = if matches!(
             self.state_transfer_stage(),
