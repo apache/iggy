@@ -108,14 +108,18 @@ async fn given_a_voter_behind_a_checkpoint_when_the_cut_lands_above_it_should_en
         "metadata state transfer installed",
     )
     .await;
-    await_output(
+    let entry = await_output(
         harness,
         returning,
         &before,
         "entered metadata configuration epoch",
     )
     .await;
-    await_output(harness, returning, &before, RECOVERY_BOUND).await;
+    // The voter probes its new configuration after the entry, and it rejoins
+    // once every other voter, the promoted ones too, answered that probe.
+    let output = harness.node(usize::from(returning)).stdout_plain();
+    let entered = output.find(&entry).expect("the entry line") + entry.len();
+    await_output(harness, returning, &output[..entered], RECOVERY_BOUND).await;
     for node in [3, 4] {
         harness.stop_node(node).expect("stop a promoted voter");
     }
