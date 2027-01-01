@@ -258,6 +258,156 @@ function read_until(callable $read, mixed $expected, float $timeoutSeconds): mix
     }
 }
 
+/**
+ * Starts a child PHP process with the extension under test loaded.
+ *
+ * @param list<string> $args
+ * @param array<string, string> $env
+ * @return array{process: resource, pid: int, stdout: resource, stderr: resource, script: string}
+ */
+function start_php_child(string $code, array $args = [], array $env = []): array
+{
+    $script = tempnam(sys_get_temp_dir(), 'iggy-php-child-');
+    if ($script === false) {
+        Assert::fail('failed to create temporary child PHP script');
+    }
+    file_put_contents($script, $code);
+
+    $command = [PHP_BINARY];
+    $extension = getenv('PHP_IGGY_EXTENSION');
+    if ($extension !== false && $extension !== '') {
+        $command[] = '-n';
+        $command[] = '-d';
+        $command[] = "extension={$extension}";
+    }
+    $command[] = '-d';
+    $command[] = 'display_errors=stderr';
+    $command[] = $script;
+    foreach ($args as $arg) {
+        $command[] = $arg;
+    }
+
+    $processEnv = array_merge(getenv(), $env);
+    $descriptors = [
+        0 => ['pipe', 'r'],
+        1 => ['pipe', 'w'],
+        2 => ['pipe', 'w'],
+    ];
+    $process = proc_open($command, $descriptors, $pipes, null, $processEnv);
+    if (!is_resource($process)) {
+        @unlink($script);
+        Assert::fail('failed to start child PHP process');
+    }
+
+    fclose($pipes[0]);
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+    $status = proc_get_status($process);
+
+    return [
+        'process' => $process,
+        'pid' => (int) $status['pid'],
+        'stdout' => $pipes[1],
+        'stderr' => $pipes[2],
+        'script' => $script,
+    ];
+}
+
+/**
+ * Waits for a child PHP process started by start_php_child() to exit, or kills it at the timeout.
+ *
+ * @param array{process: resource, pid: int, stdout: resource, stderr: resource, script: string} $child
+ * @param ?callable(string, int): void $onStdout called with accumulated stdout and child pid
+ * @return array{exit_code: int, stdout: string, stderr: string, timed_out: bool, elapsed: float}
+ */
+function finish_php_child(array $child, float $timeoutSeconds = 15.0, ?callable $onStdout = null): array
+{
+    $process = $child['process'];
+    $pid = $child['pid'];
+    $stdoutPipe = $child['stdout'];
+    $stderrPipe = $child['stderr'];
+    $stdout = '';
+    $stderr = '';
+    $started = microtime(true);
+    $deadline = $started + $timeoutSeconds;
+    $timedOut = false;
+
+    try {
+        while (true) {
+            $chunk = stream_get_contents($stdoutPipe);
+            if ($chunk !== false && $chunk !== '') {
+                $stdout .= $chunk;
+            }
+            $errChunk = stream_get_contents($stderrPipe);
+            if ($errChunk !== false && $errChunk !== '') {
+                $stderr .= $errChunk;
+            }
+            if ($onStdout !== null) {
+                $onStdout($stdout, $pid);
+            }
+
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                break;
+            }
+            if (microtime(true) >= $deadline) {
+                $timedOut = true;
+                proc_terminate($process, 9);
+                break;
+            }
+
+            $read = [$stdoutPipe, $stderrPipe];
+            $write = null;
+            $except = null;
+            @stream_select($read, $write, $except, 0, 20_000);
+        }
+
+        $rest = stream_get_contents($stdoutPipe);
+        if ($rest !== false) {
+            $stdout .= $rest;
+        }
+        $restErr = stream_get_contents($stderrPipe);
+        if ($restErr !== false) {
+            $stderr .= $restErr;
+        }
+    } catch (Throwable $error) {
+        proc_terminate($process, 9);
+        throw $error;
+    } finally {
+        fclose($stdoutPipe);
+        fclose($stderrPipe);
+        $exitCode = proc_close($process);
+        @unlink($child['script']);
+    }
+
+    return [
+        'exit_code' => $exitCode,
+        'stdout' => $stdout,
+        'stderr' => $stderr,
+        'timed_out' => $timedOut,
+        'elapsed' => microtime(true) - $started,
+    ];
+}
+
+/**
+ * Runs a child PHP script to completion and returns its exit code, output and timing.
+ *
+ * @param list<string> $args
+ * @param array<string, string> $env
+ * @return array{exit_code: int, stdout: string, stderr: string, timed_out: bool, elapsed: float}
+ */
+function run_php_child(
+    string $code,
+    array $args = [],
+    float $timeoutSeconds = 15.0,
+    array $env = [],
+    ?callable $onStdout = null,
+): array {
+    $child = start_php_child($code, $args, $env);
+
+    return finish_php_child($child, $timeoutSeconds, $onStdout);
+}
+
 if (!extension_loaded('iggy_php')) {
     Assert::fail('The iggy_php extension is not loaded.');
 }

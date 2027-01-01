@@ -60,6 +60,8 @@ Unless you need client-side encryption, a custom `Partitioner`, or other setting
 
 The `IggyClient` internally wraps its transport in an `IggyRwLock`, but the client itself does not implement `Clone`. Share an `Arc<IggyClient>` across tasks. Cloning the `Arc` keeps the same client and connection. Typically, it's a good idea to create a separate connection for producing and consuming, but it's not a requirement.
 
+The client's heartbeat task is shared with every `PartitionReader`, `IggyConsumer`, `IggyGeoConsumer`, and `IggyProducer` built from it. Dropping `IggyClient` leaves the heartbeat running while any of those handles survives, until binary `disconnect()`, `shutdown()` (including over HTTP), or the last handle drops.
+
 ## Producer
 
 The producer is a high-level abstraction that allows you to send messages to the topic. It's quite simple to use and doesn't require you to handle the offsets, partitions or any other low-level details. To begin with, you can simply invoke `client.producer()` to get the `IggyProducerBuilder` allowing you to configure the producer. Let's take a look at the basic example:
@@ -190,7 +192,13 @@ The default automatic policy stores every 10,000 messages or five seconds, after
 
 `CommitPolicy::OnRead` submits offsets with the read and can advance them before processing. The consumer refuses this policy with a client-side encryptor because decryption can fail after the store. Use manual or automatic commits instead.
 
-Always await `consumer.shutdown()` before dropping it. With `Auto`, shutdown returns an error if an offset store fails or the drain exceeds `offset_drain_timeout`. A zero timeout skips the wait. With `OnRead`, shutdown rewinds to the last delivered message. Shutdown still tries to leave the group if a store fails and logs any leave error. See [Deferred polling](/docs/sdk/deferred-polling) for the shared contract.
+Always await `consumer.shutdown()` before dropping it. With `Auto`, shutdown returns an error if an offset store fails
+or the drain exceeds `offset_drain_timeout`. A zero timeout skips the wait. With `OnRead`, shutdown rewinds to the last
+delivered message. When a reader or consumer commit, seek or shutdown abandons an offset write with an unknown outcome,
+it returns `TransientNotCommitted` (without a dead operation ID) so a later commit can proceed; raw client offset calls
+still return `OperationUncertain(id)` for `resolve_operation` or `abandon_operation`. Shutdown still tries to leave the
+group if a store fails and logs any leave error. See [Deferred polling](/docs/sdk/deferred-polling) for the shared
+contract.
 
 ### Read errors
 

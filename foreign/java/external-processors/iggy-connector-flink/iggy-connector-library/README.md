@@ -51,7 +51,7 @@ The `org.apache.iggy.connector.flink.*` packages provide Flink-specific implemen
 ```kotlin
 dependencies {
     implementation("org.apache.iggy:flink-connector:<version>")
-    compileOnly("org.apache.flink:flink-streaming-java:2.3.0")
+    compileOnly("org.apache.flink:flink-streaming-java:2.4.0")
 }
 ```
 
@@ -459,7 +459,7 @@ external-processors/iggy-connector-flink/scripts/run-e2e.sh
 With a server binary and a Flink distribution at hand, run the task directly:
 
 ```bash
-IGGY_SERVER_BINARY=/path/to/iggy-server FLINK_HOME=/path/to/flink-2.3.0 \
+IGGY_SERVER_BINARY=/path/to/iggy-server FLINK_HOME=/path/to/flink-2.4.0 \
   ./gradlew :iggy-connector-library:e2eTest
 ```
 
@@ -467,7 +467,7 @@ The script:
 
 1. Builds `iggy-server` from this checkout with `cargo build --release`,
    unless `IGGY_SERVER_BINARY` names a binary.
-2. Downloads `flink-2.3.0-bin-scala_2.12.tgz` (about 600 MB) once into
+2. Downloads `flink-2.4.0-bin-scala_2.12.tgz` (about 600 MB) once into
    `~/.cache/iggy-flink-e2e/`, from `dlcdn.apache.org` or `FLINK_MIRROR`,
    and from `archive.apache.org` when the mirror no longer has it. It checks
    the tarball against the SHA-512 that `archive.apache.org` publishes and

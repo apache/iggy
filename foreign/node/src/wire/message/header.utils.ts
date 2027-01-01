@@ -321,7 +321,7 @@ export const deserializeHeaderValue = (
  * @param p - Buffer containing serialized headers
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized header data
- * @throws Error if header key or value length is invalid (must be 1-255)
+ * @throws Error if header key or value length is invalid (must be 1-255) or exceeds the remaining buffer
  */
 export const deserializeHeader = (
   p: Buffer,
@@ -338,6 +338,11 @@ export const deserializeHeader = (
   if (keyExpected !== -1 && keyLength !== keyExpected) {
     throw new Error(
       `Invalid header key size for kind ${keyKind}: expected ${keyExpected}, got ${keyLength}`,
+    );
+  }
+  if (pos + 5 + keyLength > p.length) {
+    throw new Error(
+      `Invalid header key length: ${keyLength}, buffer has ${p.length - pos - 5} remaining bytes`,
     );
   }
   const keyValue = deserializeHeaderValue(
@@ -357,6 +362,11 @@ export const deserializeHeader = (
   if (valueExpected !== -1 && valueLength !== valueExpected) {
     throw new Error(
       `Invalid header value size for kind ${valueKind}: expected ${valueExpected}, got ${valueLength}`,
+    );
+  }
+  if (pos + 5 + valueLength > p.length) {
+    throw new Error(
+      `Invalid header value length: ${valueLength}, buffer has ${p.length - pos - 5} remaining bytes`,
     );
   }
   const value = deserializeHeaderValue(

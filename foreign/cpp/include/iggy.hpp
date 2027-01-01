@@ -34,6 +34,7 @@
 #include <optional>
 #include <ostream>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1652,8 +1653,6 @@ class IggyMessageToSend final {
     IggyMessageToSend(absl::uint128 id, std::vector<std::uint8_t> payload, std::vector<HeaderEntry> user_headers)
         : id_(id), payload_(std::move(payload)), user_headers_(std::move(user_headers)) {}
 
-    [[nodiscard]] ffi::IggyMessageToSend ToFfi() const;
-
     friend class IggyBlockingClient;
 
     absl::uint128 id_;
@@ -1721,11 +1720,31 @@ class IggyMessagePolled final {
     [[nodiscard]] std::uint64_t Reserved() const noexcept { return reserved_; }
 
     /**
-     * @brief Returns the binary message payload.
-     * @return Payload owned by this value. The reference remains valid while
-     *         this IggyMessagePolled remains alive.
+     * @brief Returns a non-owning zero-copy view of the binary message payload.
+     *
+     * Each IggyMessagePolled (and consumer ReceivedMessage) retains shared
+     * ownership of the entire backing poll batch reply (and over IPC, its
+     * iceoryx2 chunk). Applications that retain individual messages should copy
+     * the payload with PayloadCopy() rather than keeping the message alive.
+     *
+     * Avoid binding `auto p = ...Messages()[0].Payload();` on a temporary
+     * PolledMessages, because the returned span does not extend the message's
+     * lifetime. Use PayloadCopy() when you need an owning vector.
+     *
+     * @return Span viewing payload bytes owned by the backing batch or message
+     *         handle. Valid for as long as this IggyMessagePolled (or any copy
+     *         or moved-from instance of it) remains alive, even after its
+     *         PolledMessages is destroyed.
      */
-    [[nodiscard]] const std::vector<std::uint8_t> &Payload() const noexcept { return payload_; }
+    [[nodiscard]] std::span<const std::uint8_t> Payload() const noexcept { return payload_; }
+
+    /**
+     * @brief Returns an owned copy of the binary message payload.
+     *
+     * Use this when retaining payload bytes past the message's lifetime or
+     * without holding the entire backing poll batch reply (and any IPC chunk).
+     */
+    [[nodiscard]] std::vector<std::uint8_t> PayloadCopy() const { return {payload_.begin(), payload_.end()}; }
 
     /**
      * @brief Returns the decoded typed user headers.
@@ -1733,6 +1752,50 @@ class IggyMessagePolled final {
      *         remains valid while this IggyMessagePolled remains alive.
      */
     [[nodiscard]] const std::vector<HeaderEntry> &UserHeaders() const noexcept { return user_headers_; }
+
+    IggyMessagePolled(const IggyMessagePolled &)            = default;
+    IggyMessagePolled &operator=(const IggyMessagePolled &) = default;
+    ~IggyMessagePolled()                                    = default;
+
+    /**
+     * @brief Move constructor that keeps shared payload ownership in the source.
+     *
+     * Retaining the shared owner ensures any payload span previously obtained
+     * from the moved-from message remains valid even after the destination is
+     * destroyed.
+     */
+    IggyMessagePolled(IggyMessagePolled &&other) noexcept
+        : checksum_(other.checksum_),
+          id_(other.id_),
+          offset_(other.offset_),
+          timestamp_(other.timestamp_),
+          origin_timestamp_(other.origin_timestamp_),
+          user_headers_length_(other.user_headers_length_),
+          payload_length_(other.payload_length_),
+          reserved_(other.reserved_),
+          owner_(other.owner_),
+          payload_(other.payload_),
+          user_headers_(std::move(other.user_headers_)) {}
+
+    /**
+     * @brief Move assignment that keeps shared payload ownership in the source.
+     */
+    IggyMessagePolled &operator=(IggyMessagePolled &&other) noexcept {
+        if (this != &other) {
+            checksum_            = other.checksum_;
+            id_                  = other.id_;
+            offset_              = other.offset_;
+            timestamp_           = other.timestamp_;
+            origin_timestamp_    = other.origin_timestamp_;
+            user_headers_length_ = other.user_headers_length_;
+            payload_length_      = other.payload_length_;
+            reserved_            = other.reserved_;
+            owner_               = other.owner_;
+            payload_             = other.payload_;
+            user_headers_        = std::move(other.user_headers_);
+        }
+        return *this;
+    }
 
   private:
     IggyMessagePolled(std::uint64_t checksum,
@@ -1743,7 +1806,8 @@ class IggyMessagePolled final {
                       std::uint32_t user_headers_length,
                       std::uint32_t payload_length,
                       std::uint64_t reserved,
-                      std::vector<std::uint8_t> payload,
+                      std::shared_ptr<const void> owner,
+                      std::span<const std::uint8_t> payload,
                       std::vector<HeaderEntry> user_headers)
         : checksum_(checksum),
           id_(id),
@@ -1753,14 +1817,19 @@ class IggyMessagePolled final {
           user_headers_length_(user_headers_length),
           payload_length_(payload_length),
           reserved_(reserved),
-          payload_(std::move(payload)),
+          owner_(std::move(owner)),
+          payload_(payload),
           user_headers_(std::move(user_headers)) {}
 
-    static IggyMessagePolled FromFfi(ffi::IggyMessagePolled message);
+    static IggyMessagePolled FromHeaderSlice(const ffi::PolledMessageHeader &header,
+                                             std::shared_ptr<const void> owner,
+                                             rust::Slice<const std::uint8_t> payload,
+                                             rust::Vec<ffi::HeaderEntry> user_headers);
 
     friend class IggyBlockingClient;
     friend class PolledMessages;
     friend class ReceivedMessage;
+    friend class GeoReceivedMessage;
 
     std::uint64_t checksum_;
     absl::uint128 id_;
@@ -1770,7 +1839,8 @@ class IggyMessagePolled final {
     std::uint32_t user_headers_length_;
     std::uint32_t payload_length_;
     std::uint64_t reserved_;
-    std::vector<std::uint8_t> payload_;
+    std::shared_ptr<const void> owner_;
+    std::span<const std::uint8_t> payload_;
     std::vector<HeaderEntry> user_headers_;
 };
 
@@ -7999,6 +8069,7 @@ class Checkpoint final {
     friend class PolledMessages;
     friend class PartitionReader;
     friend class ReceivedMessage;
+    friend class GeoReceivedMessage;
     friend class IggyConsumer;
     friend class IggyGeoConsumer;
     friend class IggyBlockingClient;
@@ -8050,6 +8121,11 @@ class Continuation final {
  */
 class PolledMessages final {
   public:
+    PolledMessages(PolledMessages &&) noexcept            = default;
+    PolledMessages &operator=(PolledMessages &&) noexcept = default;
+    PolledMessages(const PolledMessages &)                = delete;
+    PolledMessages &operator=(const PolledMessages &)     = delete;
+
     [[nodiscard]] std::uint32_t PartitionId() const noexcept { return partition_id_; }
 
     [[nodiscard]] std::uint64_t CurrentOffset() const noexcept { return current_offset_; }
@@ -8074,7 +8150,7 @@ class PolledMessages final {
     [[nodiscard]] ::iggy::Continuation Continuation() const;
 
   private:
-    explicit PolledMessages(ffi::PolledMessages batch);
+    explicit PolledMessages(rust::Box<ffi::PolledBatch> batch);
 
     friend class PartitionReader;
     friend class PendingPoll;
@@ -8082,9 +8158,9 @@ class PolledMessages final {
 
     std::uint32_t partition_id_;
     std::uint64_t current_offset_;
+    // Shared with each IggyMessagePolled so payloads stay valid without copying.
+    std::shared_ptr<rust::Box<ffi::PolledBatch>> batch_;
     std::vector<IggyMessagePolled> messages_;
-    // Keeps the delivered positions. Its messages were moved into messages_.
-    ffi::PolledMessages batch_;
 };
 
 /**
@@ -8222,17 +8298,29 @@ class PendingPoll final {
      * @return The batch, or `std::nullopt` while the poll still runs. The
      *         batch is empty when a deferred poll found no message in its max wait.
      * @throws IggyException for a failed poll, and after the batch was
-     *         returned or the poll was cancelled.
+     *         returned or a cancelled poll ended without a reply. If Cancel()
+     *         ran after the poll finished, after an independent error such as
+     *         `transient_not_accepted` from admission timeout, or while a
+     *         committing reply was in flight, one subsequent Wait() still
+     *         returns that batch or throws its error.
      */
     std::optional<PolledMessages> Wait(std::chrono::microseconds timeout);
 
     /**
-     * @brief Drops the request, also while another thread waits for it.
+     * @brief Requests cancellation of the poll, also while another thread waits.
      *
-     * Cancellation can stop a parked deferred poll on the server. It does not
-     * undo an OnRead offset update that already happened, even if no reply was
-     * received. It returns after the local request was dropped and does
-     * nothing after the poll ended.
+     * On binary transports (TCP, QUIC, WebSocket), Cancel() aborts an unsent
+     * CommitPolicy::OnRead poll before dispatch or sends a server-side cancel
+     * frame for a parked poll so the server stores nothing if no message was
+     * read yet, waiting up to two seconds for the server's one definitive reply.
+     * Over HTTP there is no server-side cancel frame: once an OnRead HTTP
+     * request has been sent, the server may still wait up to max_wait and
+     * advance the stored offset, and Cancel() retains that in-flight HTTP task
+     * so one subsequent Wait() delivers any committed batch instead of
+     * discarding it. If the poll already finished or a committing reply was on
+     * its way, Cancel() preserves that result for one subsequent Wait() (or
+     * delivers it to a concurrent Wait()). Destroying PendingPoll without Wait()
+     * aborts immediately without blocking and discards any unread batch.
      */
     void Cancel();
 
@@ -8249,8 +8337,11 @@ class PendingPoll final {
  *        and the position of each partition inside.
  *
  * IggyBlockingClient::Reader() builds one. Its calls are safe from several
- * threads and run one at a time. Destroying it stops its work without waiting,
- * moves no offset back and does not leave a consumer group: call Close().
+ * threads: Commit() and Mark() do not wait behind Next() or Seek(), and Next()
+ * releases its handle lock while waiting so Seek(), Partitions() and Close()
+ * run without waiting for Next()'s timeout. Destroying it stops its work
+ * without waiting, moves no offset back and does not leave a consumer group:
+ * call Close().
  */
 class PartitionReader final {
   public:
@@ -8261,8 +8352,15 @@ class PartitionReader final {
 
     /**
      * @brief Waits up to `timeout` for the next batch of one partition.
-     * @return The batch, or `std::nullopt` when the time ran out. A batch that
-     *         arrives later stays in the reader.
+     * @return The batch, or `std::nullopt` when the time ran out. With
+     *         CommitPolicy::OnRead, a zero timeout checks for a ready batch
+     *         without clearing demand so a read it starts can arrive on a later
+     *         call; a positive timeout stops new reads until the next call and,
+     *         on binary transports, cancels parked committing reads on the
+     *         server (very short positive timeouts may expire before the worker
+     *         starts a read). Over HTTP there is no server-side cancel frame,
+     *         so a parked OnRead request already sent can still advance the
+     *         stored offset and deliver its late batch on a later read.
      * @throws ReadException for a failed read, IggyException after Close().
      */
     std::optional<PolledMessages> Next(std::chrono::microseconds timeout);
@@ -8271,8 +8369,12 @@ class PartitionReader final {
      * @brief Stores the offset of a checkpoint that this reader delivered.
      *
      * C++ cannot cancel the call, so it ends at a deadline 10 s after its
-     * start: after a refusal for an earlier owner (5009), the read of the new
-     * owner retries only until then, and the call throws the refusal.
+     * start, counting any wait on an in-flight Close(): after a refusal for an
+     * earlier owner (5009), the read of the new owner retries only until then,
+     * and the call throws the refusal. If the store outcome is unknown, the
+     * reader abandons the operation on the client and throws
+     * `transient_not_committed` (without an operation ID), so a later Commit()
+     * settles the offset.
      * @throws IggyException with CommitPolicy::OnRead, for a checkpoint this
      *         reader did not deliver, and for a failed store.
      */
@@ -8292,7 +8394,8 @@ class PartitionReader final {
      * offset 0 or PollingStrategy::First() deletes the stored offset, and a
      * seek to a timestamp stores the offset before the first message at the
      * timestamp, if there is one. Every other seek stores nothing. The call
-     * ends at a deadline 10 s after its start, as Commit() does.
+     * ends at a deadline 10 s after its start, including any lock or hold wait,
+     * and reports an abandoned uncertain write as `transient_not_committed`.
      * @throws IggyException for a partition this reader does not read, for a
      *         group partition that left the assignment or whose stored offset
      *         another member advanced (`consumer_group_partition_not_owned`,
@@ -8313,7 +8416,8 @@ class PartitionReader final {
      * @brief Stops the reader. With CommitPolicy::Auto it stores the latest
      *        counted positions, with CommitPolicy::OnRead it moves the offsets
      *        back to the last delivered messages, and a group reader then
-     *        leaves its group. A second call does nothing.
+     *        leaves its group. A concurrent Close() waits until the first one
+     *        finishes and returns without re-throwing its error.
      */
     void Close();
 
@@ -8341,8 +8445,15 @@ class ReceivedMessage final {
     [[nodiscard]] const ::iggy::Checkpoint &Checkpoint() const noexcept { return checkpoint_; }
 
   private:
-    // Copies the checkpoint, since a Box cannot leave a rust::Vec.
-    explicit ReceivedMessage(ffi::ReceivedMessage &received);
+    ReceivedMessage(const ffi::ReceivedMessageInfo &info, rust::Box<ffi::ReceivedMessageHandle> received);
+    ReceivedMessage(std::uint32_t partition_id,
+                    std::uint64_t current_offset,
+                    IggyMessagePolled message,
+                    ::iggy::Checkpoint checkpoint)
+        : partition_id_(partition_id),
+          current_offset_(current_offset),
+          message_(std::move(message)),
+          checkpoint_(std::move(checkpoint)) {}
 
     friend class GeoReceivedMessage;
     friend class IggyConsumer;
@@ -8430,8 +8541,10 @@ class ConsumerOptions final {
  *        PartitionReader, with the commit policy of its PollOptions.
  *
  * IggyBlockingClient::StandaloneConsumer() and GroupConsumer() build one. Its
- * calls are safe from several threads and run one at a time. Destroying it
- * stops its work without waiting and stores nothing: call Close().
+ * calls are safe from several threads: Commit() and Mark() do not wait behind
+ * Next() or Seek(), and Next() releases its handle lock while waiting.
+ * Destroying it stops its work without waiting and stores nothing: call
+ * Close().
  */
 class IggyConsumer final {
   public:
@@ -8444,6 +8557,11 @@ class IggyConsumer final {
      * @brief Waits up to `timeout` for the next message.
      *
      * Under CommitAfter::Processing it counts the message handed over before.
+     * With CommitPolicy::OnRead, a zero timeout keeps demand so a read it
+     * starts can arrive on a later call, while a positive timeout stops new
+     * reads and (on binary transports) cancels parked committing reads when it
+     * expires (very short positive timeouts may expire before the worker starts
+     * a read).
      *
      * @return The message, or `std::nullopt` when the time ran out.
      * @throws ReadException for a failed read, IggyException after Close().
@@ -8488,7 +8606,8 @@ class IggyConsumer final {
      * @brief Stops the consumer. With CommitPolicy::Auto it stores the latest
      *        counted positions, with CommitPolicy::OnRead it moves the offsets
      *        back to the last handed over messages, and a group consumer then
-     *        leaves its group. A second call does nothing.
+     *        leaves its group. A concurrent Close() waits until the first one
+     *        finishes and returns without re-throwing its error.
      * @throws IggyException if storing the final counted offsets under CommitPolicy::Auto fails or times out.
      */
     void Close();
@@ -8603,7 +8722,7 @@ class GeoReceivedMessage final {
     [[nodiscard]] const GeoOrigin &Origin() const noexcept { return origin_; }
 
   private:
-    explicit GeoReceivedMessage(ffi::GeoReceivedMessage &received);
+    explicit GeoReceivedMessage(rust::Box<ffi::GeoReceivedMessageHandle> received);
 
     friend class IggyGeoConsumer;
 
@@ -8655,8 +8774,10 @@ class GeoConsumerOptions final {
  * starts reading a shadow topic that appears and stops reading one that is gone
  * during its calls of Next().
  *
- * Its calls are safe from several threads and run one at a time. Destroying it
- * stops its work without waiting and stores nothing: call Close().
+ * Its calls are safe from several threads: Next() releases its handle lock
+ * while waiting so Commit(), Mark(), Seek() and Close() run without waiting for
+ * Next()'s timeout. Destroying it stops its work without waiting and stores
+ * nothing: call Close().
  */
 class IggyGeoConsumer final {
   public:
@@ -8667,6 +8788,13 @@ class IggyGeoConsumer final {
 
     /**
      * @brief Waits up to `timeout` for the next message of any topic, as IggyConsumer::Next() does.
+     *
+     * With CommitPolicy::OnRead, a zero timeout keeps demand across logs so a
+     * read it starts can arrive on a later call, while a positive timeout stops
+     * new reads and (on binary transports) cancels parked committing reads when
+     * it expires (very short positive timeouts may expire before the worker
+     * starts a read).
+     *
      * @return The message, or `std::nullopt` when the time ran out.
      * @throws GeoReadException for a failed read of one topic or a failed search for shadow topics, and after Close().
      */
@@ -8709,7 +8837,11 @@ class IggyGeoConsumer final {
  *
  * Create instances with Builder or FromConnectionString(). The client owns a
  * handle to the underlying Rust client. Destroying the C++ object releases that
- * handle. The Rust client aborts its heartbeat task when it is dropped.
+ * handle. Readers, consumers and producers share the client's heartbeat task,
+ * which stops once the client and every handle built from it are dropped, on
+ * Shutdown() for every transport (including HTTP), or on Disconnect() for
+ * binary transports. Over HTTP, Disconnect() leaves the heartbeat active until
+ * Shutdown() or last-owner drop.
  *
  * Builder initializes a TCP client. To use QUIC, HTTP, or WebSocket, create the
  * client with FromConnectionString().
@@ -8767,8 +8899,9 @@ class IggyBlockingClient final {
     /**
      * @brief Releases the handle to the underlying Rust client.
      *
-     * Dropping the underlying Rust client aborts its heartbeat task. Cleanup
-     * errors cannot be reported from the destructor.
+     * The heartbeat task stays alive while any reader, consumer or producer
+     * built from this client is still alive, and stops once the last one drops.
+     * Cleanup errors cannot be reported from the destructor.
      */
     ~IggyBlockingClient();
 
@@ -8904,8 +9037,9 @@ class IggyBlockingClient final {
      * @note The disconnect holds until the next Connect(): requests fail and
      *       nothing reconnects the client in the background, even with
      *       automatic login configured.
-     * @note The HTTP transport is stateless and treats this operation as a
-     *       no-op.
+     * @note The HTTP transport is stateless and leaves any active heartbeat
+     *       running until Shutdown() or until the client and every handle built
+     *       from it are dropped.
      * @throws IggyException if the client cannot disconnect cleanly.
      * @see Shutdown()
      */
@@ -8915,14 +9049,13 @@ class IggyBlockingClient final {
      * @brief Shuts down the client and its background tasks.
      *
      * Shutdown is terminal for stateful transports. It gracefully closes the
-     * active transport where supported, releases transport resources, and
-     * changes the client state to shutdown. Binary operations then fail with a
-     * client-shutdown error. The background heartbeat task stops when it next
-     * observes that error. Create a new client instead of reusing a shut-down
-     * client.
+     * active transport where supported, releases transport resources, stops the
+     * heartbeat task on every transport (including HTTP), and changes the client
+     * state to shutdown. Binary operations then fail with a client-shutdown
+     * error. Create a new client instead of reusing a shut-down client.
      *
-     * @note The HTTP transport is stateless and treats this operation as a
-     *       no-op.
+     * @note On HTTP there is no persistent socket to close, but Shutdown() still
+     *       stops the heartbeat task immediately.
      * @throws IggyException if shutdown fails.
      * @see Disconnect()
      */
