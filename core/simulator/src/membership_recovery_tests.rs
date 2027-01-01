@@ -47,6 +47,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const PROMOTED: u8 = 3;
 const LAGGING: u8 = 2;
 const UNNAMED: u8 = 4;
+/// Longer than any one-way delay of an ordered link.
+const IN_FLIGHT_STEPS: u32 = 10;
 
 /// When the backup of the promoted node's disk is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -423,6 +425,9 @@ fn given_a_voter_that_installed_past_the_cut_over_dead_entries_when_every_voter_
     let first_dead = applied(&sim, STALE) + 1;
     journal_dead_creates(&mut sim, &writers, STALE, first_dead);
     sim.replica_crash(STALE);
+    // A frame already sent still lands once its link heals, so the split
+    // holds until the prepares of the stale voter are gone.
+    settle(&mut sim, IN_FLIGHT_STEPS);
     split(&mut sim, &[STALE], &[1, 2, LEARNER], true);
 
     wait(&mut sim, |sim| target_primary(sim).is_some());
