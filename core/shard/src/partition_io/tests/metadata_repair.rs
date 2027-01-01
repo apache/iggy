@@ -265,7 +265,7 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
 #[compio::test]
 async fn given_a_superseded_view_with_ops_above_the_cut_history_when_it_lands_should_drop_them() {
     let directory = tempfile::tempdir().unwrap();
-    let (owner, _inbox, committed) = superseded_view_backup(directory.path()).await;
+    let (owner, _inbox, committed) = Box::pin(superseded_view_backup(directory.path())).await;
     let group = owner.plane.metadata().consensus.as_ref().unwrap();
     assert_eq!(group.sequencer().current_sequence(), 4);
 
@@ -291,7 +291,7 @@ async fn given_a_superseded_view_with_ops_above_the_cut_history_when_it_lands_sh
 #[compio::test]
 async fn given_a_superseded_view_when_cut_history_settles_it_should_forget_the_view_durably() {
     let directory = tempfile::tempdir().unwrap();
-    let (owner, _inbox, committed) = superseded_view_backup(directory.path()).await;
+    let (owner, _inbox, committed) = Box::pin(superseded_view_backup(directory.path())).await;
     let group = owner.plane.metadata().consensus.as_ref().unwrap();
 
     let _next = land_first_cut_op(&owner, &committed).await;
@@ -313,7 +313,7 @@ async fn given_a_superseded_view_when_cut_history_settles_it_should_forget_the_v
 #[compio::test]
 async fn given_a_superseded_view_in_a_view_change_when_cut_history_lands_should_drop_it() {
     let directory = tempfile::tempdir().unwrap();
-    let (owner, _inbox, committed) = superseded_view_backup(directory.path()).await;
+    let (owner, _inbox, committed) = Box::pin(superseded_view_backup(directory.path())).await;
     let group = owner.plane.metadata().consensus.as_ref().unwrap();
     for voter in [2, 3, 4] {
         let svc = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
