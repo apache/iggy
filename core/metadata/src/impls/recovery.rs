@@ -959,16 +959,7 @@ where
         &mut recovered_state,
     )
     .await?;
-    drop_dead_source_entries(
-        &journal,
-        dead_entries_past_cut(
-            recovered_state.as_ref(),
-            snapshot.as_ref(),
-            snapshot_op,
-            &journal,
-        ),
-    )
-    .await?;
+    drop_entries_past_cut(&journal, recovered_state.as_ref(), snapshot.as_ref()).await?;
     let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
@@ -1281,6 +1272,19 @@ fn dead_source_entries(
     bootstrap.dead_source_entries(checkpoint_op, &journal.iter_headers_from(checkpoint_op))
 }
 
+/// Truncate the WAL where [`dead_entries_past_cut`] says, for [`recover`].
+async fn drop_entries_past_cut(
+    journal: &PrepareJournal,
+    recovered_state: Option<&VsrState>,
+    snapshot: Option<&IggySnapshot>,
+) -> Result<(), RecoveryError> {
+    drop_dead_source_entries(
+        journal,
+        dead_entries_past_cut(recovered_state, snapshot, journal),
+    )
+    .await
+}
+
 /// Where the boot truncates the WAL entries of the recorded epoch, or an
 /// older one, above a checkpoint whose state passed the cut out of that
 /// epoch, for [`recover`]. No view of that epoch commits above its cut. An
@@ -1291,19 +1295,24 @@ fn dead_source_entries(
 fn dead_entries_past_cut(
     recovered_state: Option<&VsrState>,
     snapshot: Option<&IggySnapshot>,
-    checkpoint_op: u64,
     journal: &PrepareJournal,
 ) -> Option<u64> {
     let epoch = recovered_state?
         .configuration
         .as_deref()
         .map_or(0, |recorded| u64::from(recorded.configuration.epoch()));
-    let cluster = &snapshot?.snapshot().streams.as_ref()?.cluster;
-    if !cluster.passed_metadata_cut(epoch) {
+    let snapshot = snapshot?;
+    if !snapshot
+        .snapshot()
+        .streams
+        .as_ref()?
+        .cluster
+        .passed_metadata_cut(epoch)
+    {
         return None;
     }
     journal
-        .iter_headers_from(checkpoint_op.saturating_add(1))
+        .iter_headers_from(snapshot.sequence_number().saturating_add(1))
         .into_iter()
         .find(|header| header.configuration_epoch <= epoch)
         .map(|header| header.op)
