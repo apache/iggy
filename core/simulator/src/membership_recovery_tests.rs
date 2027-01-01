@@ -24,7 +24,7 @@ use crate::membership_growth_tests::{
     streams, undriven_voters, wait,
 };
 use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::ProcessId;
+use crate::packet::{PacketSimulatorOptions, ProcessId};
 use crate::replica::read_bootstrap;
 use crate::workload::ops::manage_cluster::admission;
 use crate::{Simulator, disk_incarnation};
@@ -399,6 +399,80 @@ fn given_a_learner_stopped_before_the_half_wal_checkpoint_when_it_repairs_past_a
 }
 
 #[test]
+fn given_a_voter_that_installed_past_the_cut_over_dead_entries_when_every_voter_restarts_should_start_a_view()
+ {
+    const STALE: u8 = 0;
+    const LEARNER: u8 = 3;
+    const WRITERS: usize = 24;
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client, writers) =
+        checkpointing_voters_with_writers(24_654, directory.path(), WRITERS);
+    start_learner(&mut sim, &client, LEARNER);
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("warm"),
+    );
+
+    split(&mut sim, &[STALE], &[1, 2, LEARNER], false);
+    let first_dead = applied(&sim, STALE) + 1;
+    journal_dead_creates(&mut sim, &writers, STALE, first_dead);
+    sim.replica_crash(STALE);
+    split(&mut sim, &[STALE], &[1, 2, LEARNER], true);
+
+    wait(&mut sim, |sim| target_primary(sim).is_some());
+    let promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: 1,
+        }),
+    );
+    let cut = wait_for_applied_cut(&mut sim, 1, promotion);
+    wait(&mut sim, |sim| (1..=3).all(|node| epoch(sim, node) == 1));
+    sim.set_metadata_journal_slots(80);
+    checkpoint_past(&mut sim, &client, &[1, 2, LEARNER], cut);
+
+    // The stale voter installs a checkpoint past the cut over its source
+    // entries, stores the target's record and cannot enter.
+    sim.replica_restart(STALE);
+    drive_membership(&sim, STALE);
+    wait(&mut sim, |sim| {
+        sim.replicas[usize::from(STALE)]
+            .metadata_journal
+            .snapshot_op()
+            > cut
+    });
+    settle(&mut sim, 2_000);
+
+    for node in 0..=LEARNER {
+        sim.replica_crash(node);
+    }
+    for node in 0..=LEARNER {
+        sim.replica_restart(node);
+        drive_membership(&sim, node);
+    }
+    let mut primary = None;
+    for _ in 0..60 {
+        settle(&mut sim, 1_000);
+        primary = target_primary(&sim);
+        if primary.is_some() {
+            break;
+        }
+    }
+    let primary = primary.expect("no metadata view started after the full restart");
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        primary,
+        client.create_stream("after-the-restart"),
+    );
+}
+
+#[test]
 fn given_a_learner_that_a_voter_change_does_not_name_when_it_commits_should_follow_the_new_voters()
 {
     for (primary_node, stopped_before_entry) in [(0, false), (0, true), (PROMOTED, false)] {
@@ -636,6 +710,97 @@ impl MetadataDisk {
             None => {}
         }
     }
+}
+
+/// [`checkpointing_voters`] with `count` more registered clients, each free to
+/// keep one request in flight.
+fn checkpointing_voters_with_writers(
+    seed: u64,
+    directory: &Path,
+    count: usize,
+) -> (Simulator, SimClient, Vec<SimClient>) {
+    let client = SimClient::new(4321);
+    let writers: Vec<SimClient> = (0..count)
+        .map(|index| SimClient::new(5_000 + index as u128))
+        .collect();
+    let clients =
+        std::iter::once(client.client_id()).chain(writers.iter().map(SimClient::client_id));
+    let mut sim = Simulator::with_checkpoints(
+        3,
+        clients,
+        PacketSimulatorOptions {
+            node_count: 5,
+            client_count: u8::try_from(count + 1).expect("few clients"),
+            seed,
+            ..PacketSimulatorOptions::default()
+        },
+        false,
+        directory,
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    for writer in &writers {
+        sim.register_client_with_primary(writer);
+    }
+    wait(&mut sim, |sim| {
+        (0..3).all(|node| streams(sim, 0).static_binding(node).is_some())
+    });
+    drive_voters(&sim);
+    (sim, client, writers)
+}
+
+/// Submit one create per writer to `node`, each named for the op it takes
+/// from `first`, and wait until `node` journaled them all.
+fn journal_dead_creates(sim: &mut Simulator, writers: &[SimClient], node: u8, first: u64) {
+    for (index, writer) in writers.iter().enumerate() {
+        sim.submit_request(
+            writer.client_id(),
+            node,
+            writer
+                .create_stream(&format!("dead-{index}"))
+                .into_generic(),
+        );
+    }
+    let last = first + writers.len() as u64 - 1;
+    wait(sim, |sim| {
+        sim.replicas[usize::from(node)].metadata_journal.last_op() >= Some(last)
+    });
+}
+
+/// Create streams through the normal primary until every node in `voters`
+/// checkpointed past `cut`.
+fn checkpoint_past(sim: &mut Simulator, client: &SimClient, voters: &[u8], cut: u64) {
+    let mut index = 0;
+    while voters.iter().any(|node| {
+        sim.replicas[usize::from(*node)]
+            .metadata_journal
+            .snapshot_op()
+            <= cut
+    }) {
+        let leader = target_primary(sim).expect("a target primary");
+        commit_write(
+            sim,
+            client.client_id(),
+            leader,
+            client.create_stream(&format!("filler-{index}")),
+        );
+        index += 1;
+        assert!(
+            index < 200,
+            "the target voters never checkpointed past the cut"
+        );
+    }
+}
+
+fn normal_primary(sim: &Simulator, node: u8) -> bool {
+    !sim.is_crashed(node)
+        && sim
+            .metadata_consensus(usize::from(node))
+            .is_some_and(|group| group.is_primary() && group.is_normal())
+}
+
+fn target_primary(sim: &Simulator) -> Option<u8> {
+    (0..4).find(|node| normal_primary(sim, *node))
 }
 
 /// Create streams through `leader` until it committed `op`. The op it

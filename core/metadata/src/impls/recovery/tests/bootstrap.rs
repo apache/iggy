@@ -223,10 +223,16 @@ async fn given_a_wal_past_the_cut_when_recovering_an_entering_node_should_replay
                 }
                 journal.append(next).await.expect("op 3");
             }
-            journal
-                .append(make_prepare_with_commit(4, if entered { 3 } else { 1 }, 32))
-                .await
-                .expect("op 4");
+            let mut last = make_prepare_with_commit(4, if entered { 3 } else { 1 }, 32);
+            if entered {
+                // Only the target prepares past the cut, so a source entry
+                // there is dead and the boot drops it.
+                bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                    &mut last.as_mut_slice()[..HEADER_SIZE],
+                )
+                .configuration_epoch = 2;
+            }
+            journal.append(last).await.expect("op 4");
             journal.storage_ref().fsync().await.expect("fsync");
         }
         let result = recover::<TestStm>(
