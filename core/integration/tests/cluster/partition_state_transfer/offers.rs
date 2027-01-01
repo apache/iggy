@@ -48,10 +48,9 @@ const SERVING_MARKER: &str = "serving partition state transfer";
 /// Logged by a donor that tells a puller to start again with a new offer.
 const RESTART_MARKER: &str =
     "partition chunk request for an unknown offer; telling requester to restart";
-/// A cleaner pass that lands before the pull reaches the oldest segment
-/// takes one that the pull still needs, which restarts it once. Every later
-/// pass takes segments that the pull holds already.
-const RETENTION_RESTARTS_MAX: usize = 1;
+/// Logged by a donor whose chunk read found a served segment gone, right
+/// before the restart that it sends.
+const EVICTION_MARKER: &str = "cannot serve the requested segment; evicting the offer";
 /// The served-payload budget of one sealed segment at the 1 GiB ceiling plus
 /// the bus cap: each donor shard admits one group at a time.
 const ONE_TRANSFER_SLOT: &str = "1088 MiB";
@@ -102,14 +101,24 @@ async fn given_retention_during_a_pull_when_the_donor_removes_segments_should_in
         sleep(MARKER_POLL).await;
     }
     writer.stop().await;
-    let restarts = harness.node(0).stdout_occurrences(RESTART_MARKER);
-    assert!(
-        restarts <= RETENTION_RESTARTS_MAX,
-        "the donor's cleaner restarted the pull of node 2 {restarts} time(s): node 0 built {} \
-         offer(s) for it, and node 2 scheduled {} re-arm(s)",
-        harness.node(0).stdout_occurrences(SERVING_MARKER),
-        harness.node(LAGGING_NODE).stdout_occurrences(REARM_MARKER),
-    );
+    // A pass can remove a segment that a pull still needs, and a chunk read of
+    // it restarts that pull. A restart without such a read means that a pass
+    // dropped the served offer itself.
+    let mut evictions = 0usize;
+    for line in harness.node(0).stdout_plain().lines() {
+        if line.contains(EVICTION_MARKER) {
+            evictions += 1;
+        } else if line.contains(RESTART_MARKER) {
+            assert!(
+                evictions > 0,
+                "node 0 restarted the pull of node 2 without a failed chunk read: it built {} \
+                 offer(s) for it, and node 2 scheduled {} re-arm(s)",
+                harness.node(0).stdout_occurrences(SERVING_MARKER),
+                harness.node(LAGGING_NODE).stdout_occurrences(REARM_MARKER),
+            );
+            evictions -= 1;
+        }
+    }
 }
 
 /// Node 0 serves one group at a time. Node 2 lags on one group that node 0
