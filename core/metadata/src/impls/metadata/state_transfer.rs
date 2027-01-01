@@ -1155,7 +1155,7 @@ where
         self.allocator.observe(
             self.mux_stm
                 .streams()
-                .highest_partition_consensus_group_id(),
+                .highest_committed_consensus_group_id(),
         );
         Ok(())
     }
