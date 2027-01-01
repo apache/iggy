@@ -737,18 +737,17 @@ where
     let (journal, wal_repair) =
         PrepareJournal::open_read_only(&path, snapshot_op, journal_slots).await?;
     let solo = identity.is_solo();
-    let mut dead_from = None;
-    if let Some((entered, dead)) = interrupted_entry(
+    if let Some(entered) = interrupted_entry(
         &identity,
         &restore,
         recovered_state.as_ref(),
         (snapshot_op, checksum),
         &journal,
     ) {
-        dead_from = dead;
         restore = check_recovered_identity(Some(&entered), &identity, &dir)?;
         recovered_state = Some(entered);
     }
+    let dead_from = dead_source_entries(&identity, recovered_state.as_ref(), snapshot_op, &journal);
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
@@ -949,7 +948,7 @@ where
     let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
     let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
     let journal = PrepareJournal::open_with_slots(&journal_path, watermark, journal_slots).await?;
-    if let Some((entered, dead_from)) = interrupted_entry(
+    if let Some(entered) = interrupted_entry(
         &recovery_identity,
         &restore,
         recovered_state.as_ref(),
@@ -959,8 +958,14 @@ where
         // Before anything reads or cuts the WAL under the views of the source.
         restore = finish_entry(&superblock, &entered, &recovery_identity, &metadata_dir).await?;
         recovered_state = Some(entered);
-        drop_dead_source_entries(&journal, dead_from).await?;
     }
+    let dead_from = dead_source_entries(
+        &recovery_identity,
+        recovered_state.as_ref(),
+        snapshot_op,
+        &journal,
+    );
+    drop_dead_source_entries(&journal, dead_from).await?;
     let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
@@ -1200,24 +1205,46 @@ fn journal_history(
 }
 
 /// The record of a target that this node entered before the restart while its
-/// superblock still names the source, for [`recover`], with where the boot
-/// truncates the WAL for it (see [`MetadataBootstrap::dead_source_entries`]).
-/// `None` for a node that is not entering, or whose disk does not prove the
-/// entry.
+/// superblock still names the source, for [`recover`]. `None` for a node that is
+/// not entering, or whose disk does not prove the entry.
 fn interrupted_entry(
     recovery_identity: &MetadataRecoveryIdentity,
     restore: &MetadataRestore,
     recovered_state: Option<&VsrState>,
     checkpoint: (u64, u128),
     journal: &PrepareJournal,
-) -> Option<(VsrState, Option<u64>)> {
-    let bootstrap = entering_bootstrap(recovery_identity, restore)?;
-    let headers = journal.iter_headers_from(checkpoint.0);
-    let entered = bootstrap.interrupted_entry(recovered_state, checkpoint, &headers)?;
-    Some((
-        entered,
-        bootstrap.dead_source_entries(checkpoint.0, &headers),
-    ))
+) -> Option<VsrState> {
+    entering_bootstrap(recovery_identity, restore)?.interrupted_entry(
+        recovered_state,
+        checkpoint,
+        &journal.iter_headers_from(checkpoint.0),
+    )
+}
+
+/// Where the boot truncates the WAL of a node whose record names the target
+/// of its bootstrap, for [`recover`] (see
+/// [`MetadataBootstrap::dead_source_entries`]). `None` when the WAL stays
+/// whole.
+///
+/// The record that marks the storage as recovering for these entries is
+/// durable before the cut, so a boot that stops or fails between the two
+/// finds them under a record of the target, and cuts them then.
+fn dead_source_entries(
+    recovery_identity: &MetadataRecoveryIdentity,
+    recovered_state: Option<&VsrState>,
+    checkpoint_op: u64,
+    journal: &PrepareJournal,
+) -> Option<u64> {
+    let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = recovery_identity else {
+        return None;
+    };
+    let bootstrap = &bootstrapped.bootstrap;
+    let recorded = recovered_state.filter(|state| state.storage_recovering)?;
+    let recorded_epoch = recorded.configuration.as_deref()?.configuration.epoch();
+    if u64::from(recorded_epoch) < u64::from(bootstrap.target.epoch()) {
+        return None;
+    }
+    bootstrap.dead_source_entries(checkpoint_op, &journal.iter_headers_from(checkpoint_op))
 }
 
 /// Truncate the WAL from `from`, after the record of the entry that marks the

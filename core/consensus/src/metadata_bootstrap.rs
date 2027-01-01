@@ -245,13 +245,13 @@ impl MetadataBootstrap {
         }
     }
 
-    /// Where the boot truncates the WAL when [`Self::interrupted_entry`] proves
-    /// the entry by a checkpoint past the cut: the lowest entry past the cut
-    /// from an epoch older than the target. `None` when the WAL stays whole.
+    /// Where the boot truncates the WAL when the entry is proven by a
+    /// checkpoint past the cut: the lowest entry past the cut from an epoch
+    /// older than the target. `None` when the WAL stays whole.
     ///
     /// Only the target prepares past the cut, so an entry there of an older
-    /// epoch is a source prepare that never committed. A state transfer
-    /// installs a checkpoint past the cut without removing such entries, and a
+    /// epoch is a source prepare that never committed. A state transfer can
+    /// install a checkpoint past the cut without removing such entries, and a
     /// log of the target view that holds them disagrees with the logs of the
     /// target at the same view, the entry at the checkpoint op included.
     #[must_use]
