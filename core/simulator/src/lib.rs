@@ -1516,10 +1516,11 @@ impl Simulator {
                     self.seed,
                     self.executor.schedule_hash(),
                 );
-                // A pump awaiting a held metadata sync drains nothing until the
-                // sync completes, as a process blocked in fsync does.
+                // A pump awaiting a held metadata sync or read drains nothing
+                // until it completes, as a process blocked on its disk does.
                 if shard.id == 0
                     && (replica.metadata_journal.syncs_held()
+                        || replica.metadata_journal.reads_held()
                         || replica.metadata_storage.is_paused())
                 {
                     continue;

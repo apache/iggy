@@ -693,6 +693,22 @@ where
                 warn!(target: "metadata::impls::metadata", "commit_journal: prepare body missing for op={op}, stopping");
                 return CommitWalkStop::BodyMissing { op };
             };
+            // Checked again after the read: a second walk can apply this op
+            // while it awaits, the pump's beside the tail of an in-process
+            // submit on its caller's task, and a view adopted meanwhile can
+            // fence the log or rebuild the pipeline at this op.
+            if consensus.view_log_unproven() {
+                return CommitWalkStop::ViewLogUnproven;
+            }
+            if consensus.commit_min() + 1 != op {
+                continue;
+            }
+            if consensus
+                .pipeline_head_header()
+                .is_some_and(|head| head.op == op)
+            {
+                return CommitWalkStop::PipelineHead;
+            }
 
             // SM apply + client_table mutation BEFORE `advance_commit_min`
             // (see `on_ack` for matching invariant). No await between table
