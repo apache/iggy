@@ -83,3 +83,181 @@ async fn given_a_long_re_arm_when_its_peer_starts_a_newer_view_should_make_it_du
         NEW_VIEW
     );
 }
+
+/// Op of the head that a newer view starts at after it discarded the ops of
+/// an accepted offer above it.
+const DISCARDED_HEAD: u64 = LAGGING_COMMIT_MIN + 1;
+
+/// A backup under `replicated` durability that accepted the offer of
+/// `offer_view` through [`LAGGING_COMMIT_MAX`] and pulled every byte of it.
+fn completed_pull(
+    owner: &IoTestShard,
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+    offer_view: u32,
+) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
+    const OFFSETS: &[u8] = b"offsets";
+    let mut backup = repairing_backup(bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
+    backup.set_repair(None);
+    backup.set_runtime_options(TopicRuntimeOptions {
+        durability: Durability::Replicated,
+        ..TopicRuntimeOptions::default()
+    });
+    backup.consensus().begin_state_transfer_await();
+    backup
+        .consensus()
+        .set_state_transfer_stage(StateTransferStage::Fetching);
+    backup.set_transfer(Some(PartitionTransferSession {
+        nonce: 1,
+        peer: REPAIR_PRIMARY,
+        commit_op: LAGGING_COMMIT_MAX,
+        offer_view,
+        artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
+            entry: StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, OFFSETS),
+            buf: OFFSETS.to_vec(),
+        })],
+        target_accepted: true,
+        hash_seals: false,
+        idle_ticks: 0,
+        spill: None,
+        scan: None,
+        seed: None,
+        pulled_len: 0,
+        slot: owner.plane.partitions().transfer_slot(),
+    }));
+    backup
+}
+
+/// Under `replicated` durability a view change can discard ops that the
+/// primary of an older view applied, and an offer of that view holds them.
+/// Adopting a newer view drops a pull of such an offer and pulls again from
+/// the new primary, or the install would bring the discarded ops back. An
+/// offer of the adopted view stays.
+#[compio::test]
+async fn given_an_accepted_pull_when_a_newer_view_discards_its_ops_should_pull_again_from_the_new_primary()
+ {
+    /// Led by [`REPAIR_NEXT_PEER`].
+    const NEW_VIEW: u32 = REPAIR_VIEW + 2;
+    for (offer_view, dropped) in [(REPAIR_VIEW, true), (NEW_VIEW, false)] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let prepares = primary_prepares(&bus, namespace, LAGGING_COMMIT_MAX).await;
+        let head = *prepares[usize::try_from(DISCARDED_HEAD).unwrap() - 1].header();
+        let partitions = owner.plane.partitions();
+        drop(partitions.remove(&namespace));
+        partitions.insert(
+            namespace,
+            completed_pull(&owner, &bus, namespace, offer_view),
+        );
+
+        owner
+            .on_start_view(start_view_suffix(
+                namespace,
+                NEW_VIEW,
+                DISCARDED_HEAD,
+                DISCARDED_HEAD,
+                &[head],
+            ))
+            .await;
+
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        assert_eq!(partition.consensus().log_view(), NEW_VIEW);
+        assert_eq!(
+            partition.transfer().is_none(),
+            dropped,
+            "offer of view {offer_view}: the pull through op {LAGGING_COMMIT_MAX} after a view \
+             that starts at op {DISCARDED_HEAD}"
+        );
+        if dropped {
+            assert_eq!(
+                partition.transfer_rearm.map(|rearm| rearm.peer),
+                Some(REPAIR_NEXT_PEER)
+            );
+        }
+    }
+}
+
+/// A pull that holds every byte waits only for its install. The renewal of
+/// its offer meanwhile can draw a refusal, or a new offer from a donor that
+/// rebuilt it, and neither may throw the complete pull away.
+#[compio::test]
+async fn given_a_complete_pull_when_its_donor_refuses_or_swaps_the_offer_should_keep_the_pull() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    partitions.insert(
+        namespace,
+        completed_pull(&owner, &bus, namespace, REPAIR_VIEW),
+    );
+    let (nonce, incarnation) = {
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        (
+            partition.transfer().unwrap().nonce,
+            partition.created_revision(),
+        )
+    };
+    let swapped = [
+        StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, b"segment"),
+        StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, b"rebuilt"),
+    ];
+
+    for (case, descriptor) in [
+        (
+            "a refusal",
+            renewal_answer(namespace, nonce, incarnation, None),
+        ),
+        (
+            "a swapped offer",
+            renewal_answer(namespace, nonce, incarnation, Some(&swapped)),
+        ),
+    ] {
+        owner
+            .on_message(MessageBag::StateTransferTarget(descriptor))
+            .await;
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        assert_eq!(
+            (
+                partition.transfer().map(|session| session.nonce),
+                partition.transfer_rearm.is_some(),
+            ),
+            (Some(nonce), false),
+            "{case}: (pull kept, re-arm scheduled)"
+        );
+    }
+}
+
+/// The answer of [`REPAIR_PRIMARY`] in [`REPAIR_VIEW`] to the renewal of the
+/// session `nonce`: a transient refusal without `entries`, or an offer of them.
+fn renewal_answer(
+    namespace: IggyNamespace,
+    nonce: u128,
+    incarnation: u64,
+    entries: Option<&[StateArtifact]>,
+) -> Message<StateTransferTargetHeader> {
+    let manifest = entries.map(consensus::encode_state_manifest);
+    let body_len = manifest.as_ref().map_or(0, Vec::len);
+    let size = size_of::<StateTransferTargetHeader>() + body_len;
+    let mut descriptor = Message::<StateTransferTargetHeader>::new(size);
+    if let Some(manifest) = &manifest {
+        descriptor.as_mut_slice()[size_of::<StateTransferTargetHeader>()..]
+            .copy_from_slice(manifest);
+    }
+    descriptor.transmute_header(|_, header: &mut StateTransferTargetHeader| {
+        header.command = Command::StateTransferTarget;
+        header.size = u32::try_from(size).unwrap();
+        header.cluster = 1;
+        header.replica = REPAIR_PRIMARY;
+        header.view = REPAIR_VIEW;
+        header.group = namespace.inner();
+        header.partition_incarnation = incarnation;
+        header.nonce = nonce;
+        header.commit_op = LAGGING_COMMIT_MAX;
+        header.commit_max = LAGGING_COMMIT_MAX;
+        header.available = u8::from(manifest.is_some());
+        header.unavailable_transient = u8::from(manifest.is_none());
+        header.seal();
+    })
+}

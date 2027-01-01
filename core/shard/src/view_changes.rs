@@ -446,7 +446,7 @@ where
         }
         let adopted = !actions.is_empty();
         // Ahead of the proof below, which returns while a re-arm waits.
-        wake_transfer_rearm(partition, prior_log_view, header.replica, self.ticks());
+        self.wake_transfer_rearm(partition, prior_log_view, header.replica);
         let transferring = partition.consensus().is_transferring();
         // Consumed only by an adoption that fences, so a transfer that aborts still
         // leaves the recovered suffix to the next one.
@@ -563,6 +563,33 @@ where
         let _: bool = self.maybe_request_partition_repair(partition, peer).await;
         partition.notify_io();
     }
+
+    /// Point a scheduled transfer re-arm at `primary` and make it due now once
+    /// the replica adopted a view newer than `prior_log_view`, first dropping
+    /// an accepted pull that an older view served.
+    ///
+    /// The backoff charged the failures of an older view's primary. The failure
+    /// count stays, so a local fault such as a full disk backs off again after one
+    /// attempt per view. A repeated `StartView` of the same view keeps the wait.
+    fn wake_transfer_rearm(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        prior_log_view: u32,
+        primary: u8,
+    ) {
+        if partition.consensus().log_view() <= prior_log_view {
+            return;
+        }
+        drop_transfer_of_older_view(self.id, partition, primary);
+        let now = self.ticks();
+        if let Some(rearm) = &mut partition.transfer_rearm {
+            if rearm.peer != primary {
+                rearm.peer = primary;
+                rearm.priority = false;
+            }
+            rearm.retry_at = rearm.retry_at.min(now);
+        }
+    }
 }
 
 /// Close the transfer session of a replica that the vote just made
@@ -597,31 +624,44 @@ where
     partition.set_transfer(None);
 }
 
-/// Point a scheduled transfer re-arm at `primary` and make it due at `now`
-/// once the replica adopted a view newer than `prior_log_view`.
+/// Drop an accepted pull whose offer a view older than the adopted log view
+/// served, and pull again from `primary`, the primary of the adopted view.
 ///
-/// The backoff charged the failures of an older view's primary. The failure
-/// count stays, so a local fault such as a full disk backs off again after one
-/// attempt per view. A repeated `StartView` of the same view keeps the wait.
-fn wake_transfer_rearm<B, SB>(
-    partition: &mut IggyPartition<B, SB>,
-    prior_log_view: u32,
-    primary: u8,
-    now: u64,
-) where
+/// Under `replicated` durability a view change can discard ops that the old
+/// primary applied, and the offer holds every op through its `commit_op`.
+/// Installing it would bring back ops that the adopted log discarded. An offer
+/// of the adopted view or a later one holds only ops that such a view
+/// committed, and a first offer behind the log view is refused on arrival for
+/// the same reason. The staged segments stay for the reuse scan of the next
+/// pull. Where every acknowledged prepare is on disk first, a committed op sits
+/// on the disk of a quorum and no view discards it, so the pull stays.
+fn drop_transfer_of_older_view<B, SB>(shard: u16, partition: &mut IggyPartition<B, SB>, primary: u8)
+where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    if partition.consensus().log_view() <= prior_log_view {
+    if partition.acknowledges_only_written_prepares() {
         return;
     }
-    if let Some(rearm) = &mut partition.transfer_rearm {
-        if rearm.peer != primary {
-            rearm.peer = primary;
-            rearm.priority = false;
-        }
-        rearm.retry_at = rearm.retry_at.min(now);
-    }
+    let log_view = partition.consensus().log_view();
+    let Some((offer_view, commit_op)) = partition
+        .transfer()
+        .filter(|session| session.target_accepted && session.offer_view < log_view)
+        .map(|session| (session.offer_view, session.commit_op))
+    else {
+        return;
+    };
+    tracing::info!(
+        target: "shard",
+        shard,
+        namespace_raw = partition.consensus().group(),
+        offer_view,
+        log_view,
+        commit_op,
+        peer = primary,
+        "adopted a view newer than the accepted partition offer; pulling again from its primary"
+    );
+    partition.schedule_transfer_rearm(primary, 0);
 }
 
 /// Whether a normal primary that heard its quorum refuses the vote of `voter`

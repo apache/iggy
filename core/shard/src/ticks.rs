@@ -33,8 +33,8 @@ use crate::{commit_batch, next_repair_peer};
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
-    ChunkProgress, Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind,
-    StateTransferStage, Status, VsrAction, VsrConsensus,
+    Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, StateTransferStage,
+    Status, VsrAction, VsrConsensus,
 };
 
 use crate::PARKED_VOTE_EXPIRY_TICKS;
@@ -1496,9 +1496,7 @@ where
             let install_waits = partition.history_is_busy();
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
-                let install_waits = install_waits
-                    && session.target_accepted
-                    && session.artifacts.iter().all(ChunkProgress::complete);
+                let install_waits = install_waits && session.holds_every_artifact();
                 // A nonce-preserving retry renews the same pinned offer
                 // while this node validates or syncs its local files.
                 if session.target_accepted

@@ -487,7 +487,8 @@ where
     /// Whether every prepare this replica acknowledges is on stable storage
     /// first, so a restart recovers all of them. `replicated` acknowledges once
     /// the write is queued, and either policy covers some of the log.
-    const fn acknowledges_only_written_prepares(&self) -> bool {
+    #[must_use]
+    pub const fn acknowledges_only_written_prepares(&self) -> bool {
         self.durability().is_persisted() && self.consumer_offset_durability().is_persisted()
     }
 

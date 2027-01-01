@@ -39,7 +39,9 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::{IggyPartition, PartitionsConfig};
 
-use partitions::state_transfer::{SpillError, SpilledSegment, StagedSegmentMeta, TransferArtifact};
+use partitions::state_transfer::{
+    PartitionTransferSession, SpillError, SpilledSegment, StagedSegmentMeta, TransferArtifact,
+};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
 
@@ -71,13 +73,8 @@ where
         }
         let partitions = self.plane.partitions();
         let namespace = IggyNamespace::from_raw(partition.consensus().group());
-        if partition.transfer_reads_store()
-            && !self
-                .plane
-                .metadata()
-                .applied_frontier()
-                .tiered_storage_ready()
-        {
+        let applied_frontier = self.plane.metadata().applied_frontier();
+        if partition.transfer_reads_store() && !applied_frontier.tiered_storage_ready() {
             if partition.note_transfer_waits_for_store(true) {
                 tracing::warn!(
                     target: "shard",
@@ -153,6 +150,7 @@ where
             nonce,
             peer,
             commit_op: 0,
+            offer_view: 0,
             artifacts: Vec::new(),
             target_accepted: false,
             hash_seals: false,
@@ -647,6 +645,17 @@ where
         if !session_matches {
             return;
         }
+        // A pull that holds every byte waits only for its install, and the
+        // renewal that keeps its offer meanwhile draws answers. A refusal or a
+        // rebuilt offer would throw the pull away, though the install checks
+        // each artifact against the accepted manifest. A view adoption drops a
+        // pull whose offer an older view served.
+        if partition
+            .transfer()
+            .is_some_and(PartitionTransferSession::holds_every_artifact)
+        {
+            return;
+        }
         if partition.history_is_busy() {
             partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
             return;
@@ -694,6 +703,7 @@ where
             .iter()
             .any(|entry| entry.kind == consensus::artifact_kind::SEGMENT_CHAIN);
         session.commit_op = header.commit_op;
+        session.offer_view = header.view;
         session.scan = Some(scan);
         // No reservation here: the manifest's total is bounded only by
         // `PARTITION_TRANSFER_TOTAL_LEN_MAX` (1 TiB), so reserving every

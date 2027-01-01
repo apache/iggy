@@ -268,6 +268,7 @@ fn given_contradicting_view_offered_while_transfer_fetching_when_transfer_refuse
             nonce: TRANSFER_NONCE,
             peer: 0,
             commit_op: 0,
+            offer_view: 0,
             artifacts: Vec::new(),
             target_accepted: false,
             hash_seals: false,

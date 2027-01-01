@@ -127,6 +127,7 @@ async fn given_a_recorded_start_when_a_pulled_transfer_installs_should_retract_i
             nonce: 1,
             peer: 1,
             commit_op: SEALED_SEGMENTS,
+            offer_view: 0,
             artifacts: Vec::new(),
             target_accepted: true,
             hash_seals: false,

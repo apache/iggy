@@ -493,6 +493,7 @@ async fn given_a_prefix_read_that_does_not_land_by_its_bound_when_it_lands_shoul
         nonce: NONCE,
         peer: REPAIR_PRIMARY,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![
             TransferArtifact::Pending(ArtifactProgress {
                 entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, &segment),
@@ -632,6 +633,7 @@ async fn given_a_landed_prefix_read_when_its_turn_resumes_the_pull_should_keep_t
         nonce: 1,
         peer: REPAIR_PRIMARY,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
             entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, b"segment"),
             buf: Vec::new(),
@@ -920,6 +922,7 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
                 nonce: TRANSFER_NONCE,
                 peer: REPAIR_PRIMARY,
                 commit_op: 0,
+                offer_view: 0,
                 artifacts: Vec::new(),
                 target_accepted: false,
                 hash_seals: false,
@@ -1379,6 +1382,7 @@ fn scanning_receiver() -> ScanningReceiver {
         nonce: SCANNING_NONCE,
         peer: REPAIR_PRIMARY,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![
             TransferArtifact::Pending(ArtifactProgress {
                 entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, &segment),

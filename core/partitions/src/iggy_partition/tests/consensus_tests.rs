@@ -66,6 +66,7 @@ async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle
         nonce: 1,
         peer: 1,
         commit_op: 0,
+        offer_view: 0,
         artifacts: Vec::new(),
         target_accepted: false,
         hash_seals: false,

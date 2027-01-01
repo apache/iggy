@@ -1018,6 +1018,7 @@ async fn given_stopping_owner_when_transfer_work_arrives_should_preserve_pending
                 nonce: NONCE,
                 peer: 0,
                 commit_op: offer.commit_op,
+                offer_view: 0,
                 artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
                     entry,
                     buf: bytes.clone(),

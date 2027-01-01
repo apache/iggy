@@ -1654,6 +1654,7 @@ async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_ses
                     nonce: NONCE,
                     peer: REPAIR_PRIMARY,
                     commit_op: 0,
+                    offer_view: 0,
                     artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
                         entry: StateArtifact::for_bytes(
                             artifact_kind::CONSUMER_OFFSETS,

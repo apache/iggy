@@ -215,6 +215,9 @@ pub struct PartitionTransferSession {
     /// Not a decode-budget generation: this plane keeps no such budget (see the
     /// struct doc), it counts consecutive failures on the partition instead.
     pub commit_op: u64,
+    /// The view that the accepted descriptor stamps, whose primary built the
+    /// offer. A later view can discard ops that the offer holds.
+    pub offer_view: u32,
     /// One slot per offered artifact, in manifest order. A slot moves from
     /// `Pending` to `Staged` when its segment payload is validated and
     /// spilled (freeing the buffer); the single enum makes a
@@ -244,6 +247,17 @@ pub struct PartitionTransferSession {
 }
 
 impl PartitionTransferSession {
+    /// Whether every byte of the accepted offer arrived, so the pull waits
+    /// only for its install.
+    #[must_use]
+    pub fn holds_every_artifact(&self) -> bool {
+        self.target_accepted
+            && self
+                .artifacts
+                .iter()
+                .all(consensus::ChunkProgress::complete)
+    }
+
     /// Whether `entries`, the manifest of a repeated offer, names other bytes
     /// than the accepted one for an artifact this session has not staged. A
     /// chunk request names only a position in the manifest.
