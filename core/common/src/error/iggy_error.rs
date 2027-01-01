@@ -318,7 +318,9 @@ pub enum IggyError {
     /// the request: they drop the captured context and any position read
     /// under it, route again for the current context, and send new work. A
     /// `DeleteSegments` that meets a recreated partition answers
-    /// [`Self::PartitionHistoryChanged`] instead.
+    /// [`Self::PartitionHistoryChanged`] instead. A `CreateConsumerGroup`
+    /// that names a topic revision commits this when the topic of its id is
+    /// another incarnation.
     #[error("The partition history is no longer available; this request cannot execute again")]
     HistoryUnavailable = 87,
     /// A committed lifecycle operation on the same stream or topic is still in
@@ -704,9 +706,12 @@ pub enum IggyError {
     /// path.
     #[error("Cannot open consumer offsets file for path: {0}")]
     CannotOpenConsumerOffsetsFile(String) = 3023,
-    /// The partition holds the maximum number of consumer offsets, `[partition]
-    /// consumer_offsets_max`, so a new consumer cannot store one.
-    #[error("Consumer offset limit reached for partition, raise [partition] consumer_offsets_max")]
+    /// The partition holds the maximum number of consumer offsets: either
+    /// `[partition] consumer_offsets_max` for local offsets, or the fixed
+    /// 4,096 positions per consumer kind on a geo or shadow partition.
+    #[error(
+        "Consumer offset limit reached for partition. Raise [partition] consumer_offsets_max for local offsets. Geo and shadow partitions hold at most 4096 positions per consumer kind"
+    )]
     TooManyConsumerOffsets = 3024,
     /// The server and the Rust SDK do not return it. The code stays assigned,
     /// so that the SDK error tables keep their meaning.
@@ -1383,9 +1388,10 @@ pub enum IggyError {
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,
-    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    /// Export requires supported streams and persisted three-copy topics with at
+    /// most 1000 partitions and no message expiry or size limit.
     #[error(
-        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
     )]
     ClusterMigrationUnsupportedProfile = 15061,
     /// Import requires an empty destination with no previous migration.
@@ -1397,6 +1403,11 @@ pub enum IggyError {
     /// Import signature does not verify the prepared destination and grant evidence.
     #[error("Import signature does not verify the prepared destination and grant evidence")]
     ClusterImportSignatureInvalid = 15064,
+    /// The geo topics of a lost cluster wait for their recovery from the
+    /// object store, so the metadata primary admits no placement operation
+    /// and no metadata voter change until the recovery ends.
+    #[error("The geo topics of a lost cluster wait for their origin recovery")]
+    ClusterOriginRecoveryPending = 15065,
 }
 
 impl IggyError {

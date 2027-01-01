@@ -295,7 +295,7 @@ impl DeadObjects {
     /// How many objects are queued, with a manifest that leaves them out
     /// or without one.
     #[must_use]
-    pub fn queued(&self) -> usize {
+    pub const fn queued(&self) -> usize {
         self.unpublished.len() + self.waiting.len()
     }
 }

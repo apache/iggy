@@ -19,14 +19,17 @@
 //! share on the primary, apply at commit on every replica, and the snapshot
 //! that checkpoints and state transfer carry.
 
+use std::collections::BTreeSet;
+
 use super::StateMachines;
 use super::{
     Applied, CommandEncodeError, CommandKind, MachineCommand, MachineId, PartitionStateMachine,
     RegistrationError, StateMachineError, StateMachineSnapshot, state_machine_pipeline_slots,
 };
 use crate::IggyPartition;
-use crate::geo_positions::GeoPositions;
+use crate::geo_positions::{ADOPT_GEO_POSITIONS, GeoPositions, NOTE_GEO_POSITIONS};
 use crate::handover::Handover;
+use crate::link_trim::{LinkTrim, TRIM_LINKED_SEGMENTS};
 use crate::long_term::LongTermLog;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
 use crate::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL, MigrationSeal};
@@ -53,7 +56,8 @@ impl StateMachines {
         self.register(Box::new(Handover::default()))?;
         self.register(Box::new(ReleaseActivation::default()))?;
         self.register(Box::new(MigrationSeal::default()))?;
-        self.register(Box::new(ImportFence::default()))
+        self.register(Box::new(ImportFence::default()))?;
+        self.register(Box::new(LinkTrim::default()))
     }
 }
 impl<B, SB> IggyPartition<B, SB>
@@ -117,7 +121,8 @@ where
         self.consensus().is_primary() && self.local_state_machines_current()
     }
 
-    /// Whether this replica applied its view and can report local history.
+    /// Whether this replica applied its view and recovered committed history,
+    /// and can report local history.
     #[must_use]
     pub fn local_state_machines_current(&self) -> bool {
         let consensus = self.consensus();
@@ -125,6 +130,7 @@ where
             && consensus.is_normal()
             && !consensus.is_transferring()
             && consensus.applied_view_start()
+            && consensus.commit_min() >= self.recovered_commit
     }
 
     /// A request carrying a command of `kind`, for [`Self::on_request`] on
@@ -171,16 +177,15 @@ where
     /// Why the primary refuses a command request, if it does.
     pub(crate) fn command_refusal(
         &self,
-        header: &RoutedRequestHeader,
-        body: &[u8],
+        request: &mut Message<RoutedRequestHeader>,
     ) -> Option<(IggyError, &'static str)> {
-        if !is_auto_commit_client(header.client) {
+        if !is_auto_commit_client(request.header().client) {
             return Some((
                 IggyError::InvalidCommand,
                 "state-machine commands are server-originated",
             ));
         }
-        let Ok(command) = MachineCommand::decode(body) else {
+        let Ok(command) = MachineCommand::decode(request.body()) else {
             return Some((IggyError::InvalidCommand, "malformed state-machine command"));
         };
         if !self.state_machines.owns(command.kind) {
@@ -226,6 +231,24 @@ where
             if let Some(refusal) = self.import_fence_command_refusal(command) {
                 return Some((IggyError::InvalidCommand, refusal));
             }
+        }
+        if command.kind == TRIM_LINKED_SEGMENTS
+            && let Some(refusal) = self.link_trim_refusal(command)
+        {
+            return Some(refusal);
+        }
+        if matches!(command.kind, NOTE_GEO_POSITIONS | ADOPT_GEO_POSITIONS)
+            && (self.consensus().pipeline_is_full()
+                || if command.kind == NOTE_GEO_POSITIONS {
+                    !self.retain_geo_notes(request)
+                } else {
+                    !self.retain_geo_adoptions(request, |_| None, &BTreeSet::new())
+                })
+        {
+            return Some((
+                IggyError::TransientNotAccepted,
+                "no geo positions can be prepared now",
+            ));
         }
         if !self.state_machines_current() {
             return Some((

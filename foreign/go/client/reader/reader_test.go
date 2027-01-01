@@ -164,6 +164,10 @@ type fakeClient struct {
 	// storeContexts holds the context of each store that the fake got, also of
 	// a refused one.
 	storeContexts []iggcon.PartitionContext
+
+	// destinations is the destinations generation of the topic, which a client
+	// with a rack moves when a partition reads on another node.
+	destinations uint64
 }
 
 func (f *fakeClient) ownedLocked(position iggcon.ConsumerPosition) error {
@@ -335,6 +339,12 @@ func (f *fakeClient) ReadinessGroups(_ context.Context, _, _ iggcon.Identifier, 
 		return nil, errors.New("no route to the partition yet")
 	}
 	return f.grouper(partitions), nil
+}
+
+func (f *fakeClient) DestinationsGeneration(_, _ iggcon.Identifier) uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.destinations
 }
 
 func (f *fakeClient) StoreConsumerPosition(ctx context.Context, _ iggcon.Consumer, _, _ iggcon.Identifier, position iggcon.ConsumerPosition) error {
@@ -1802,6 +1812,35 @@ func TestPartitionReader_WaitsTheRetryIntervalBeforeItGroupsAgainAfterAFailedGro
 	assert.GreaterOrEqual(t, groupings[2].Sub(groupings[1]), testRetryInterval)
 	read.answer(section(1, 0))
 	assert.Equal(t, []uint64{0}, offsets(next(t, reader)))
+}
+
+// A client with a rack moves the destinations of a topic when a partition
+// reads on another node without a refusal, as when it leaves the in-sync
+// replicas in the rack. The reader groups its partitions again, so the other
+// partitions of its group read together from the replica again.
+func TestPartitionReader_GroupsAgainWhenTheDestinationsOfTheTopicMove(t *testing.T) {
+	client := newFakeClient()
+	reader := standalone(t, client, waitOneSecond, 1, 2, 3)
+	read := client.nextRead(t)
+	require.ElementsMatch(t, []uint32{1, 2, 3}, partitionsOf(read))
+
+	client.mu.Lock()
+	client.grouper = func([]uint32) [][]uint32 { return [][]uint32{{1, 3}, {2}} }
+	client.destinations++
+	client.mu.Unlock()
+	require.Eventually(t, func() bool { return len(client.recordedGroupings()) == 2 }, testTimeout, 5*time.Millisecond,
+		"the reader groups its partitions again")
+	read.answer(section(1, 0), section(2, 0), section(3, 0))
+	for range 3 {
+		next(t, reader)
+	}
+
+	reads := [][]uint32{partitionsOf(client.nextRead(t)), partitionsOf(client.nextRead(t))}
+	for _, partitions := range reads {
+		slices.Sort(partitions)
+	}
+	assert.ElementsMatch(t, [][]uint32{{1, 3}, {2}}, reads)
+	assert.Len(t, client.recordedGroupings(), 2, "an unchanged generation groups nothing again")
 }
 
 // A failed lookup keeps the last good groups, so the partitions read on with
@@ -6203,48 +6242,29 @@ func TestPartitionReader_OnReadRewindAfterIncarnationChange(t *testing.T) {
 
 func TestPartitionReader_BackgroundFlushSkipsPartitionHeldByManualCommit(t *testing.T) {
 	client := newFakeClient()
-	store1Started := make(chan struct{}, 1)
-	releaseStore1 := make(chan struct{})
-	defer close(releaseStore1)
+	client.storeStarted, client.storeRelease = make(chan context.Context, 2), make(chan struct{})
+	release := sync.OnceFunc(func() { close(client.storeRelease) })
+	defer release()
 	auto := iggcon.AutoCommit{
-		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 1},
+		Every: iggcon.CommitEvery{Kind: iggcon.CommitEveryMessages, Messages: 2},
 		After: iggcon.CommitAfterDelivery,
 	}
 	reader := standalone(t, client, withCommit(waitOneSecond, iggcon.AutoCommitPolicy(auto)), 1, 2)
-	client.nextRead(t).answer(section(1, 0))
-	batch1 := next(t, reader)
-	require.Eventually(t, func() bool { return len(client.recordedStores()) == 1 }, testTimeout, 5*time.Millisecond)
-
-	// Hold a manual Commit on partition 1 via storeStarted/storeRelease.
-	client.mu.Lock()
-	client.storeStarted = make(chan context.Context, 4)
-	client.storeRelease = make(chan struct{})
-	client.mu.Unlock()
-	client.nextRead(t).answer(section(1, 1))
-	batch1b := next(t, reader)
-	cp1b, ok := batch1b.Checkpoint()
+	client.nextRead(t).answer(section(1, 0), section(2, 0, 1))
+	checkpoint, ok := next(t, reader).Checkpoint()
 	require.True(t, ok)
-	// Drain any auto store on partition 1 if it started first; hold the write slot on partition 1.
-	commitDone := make(chan error, 1)
-	go func() {
-		commitDone <- reader.Commit(context.Background(), cp1b)
-	}()
-	<-client.storeStarted
-	close(store1Started)
+	require.Equal(t, uint32(1), checkpoint.PartitionID())
 
-	// Now deliver partition 2 while partition 1's write is blocked.
-	_ = batch1
-	client.nextRead(t).answer(section(2, 0))
-	next(t, reader)
-	// Partition 2's store must reach storeStarted even while partition 1's Commit is still blocked.
-	select {
-	case <-client.storeStarted:
-	case <-time.After(testTimeout):
-		close(client.storeRelease)
-		t.Fatal("background flush stalled on partition 1 instead of skipping it to flush partition 2")
-	}
-	close(client.storeRelease)
+	commitDone := make(chan error, 1)
+	go func() { commitDone <- reader.Commit(t.Context(), checkpoint) }()
+	storeStarts(t, client)
+
+	require.Equal(t, uint32(2), next(t, reader).PartitionId)
+	storeStarts(t, client)
+	release()
 	require.NoError(t, <-commitDone)
+	require.NoError(t, reader.Close(t.Context()))
+	require.ElementsMatch(t, []store{{1, 0}, {2, 1}}, client.recordedStores())
 }
 
 func TestPartitionReader_CommitReturnsNotOwnedWhenPartitionLeavesDuringWait(t *testing.T) {

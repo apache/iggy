@@ -20,7 +20,8 @@ use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::poll_plan::{
-    DiskFault, PollPlan, PollReadResult, PollTier, RemoteFailure, SegmentSource,
+    DiskFault, PollPlan, PollReadResult, PollTier, REMOTE_FAILURE_WAIT_MIN, RemoteFailure,
+    SegmentSource,
 };
 use crate::{
     LIMIT_BLOCKS_MIN, PartitionReadSettings, ReadCache, ReadCacheSettings, RemoteObjects,
@@ -70,6 +71,23 @@ async fn replace_bytes(store: &MemoryStore, key: &str, bytes: Vec<u8>) {
         .put(key, PutBody::from_bytes(bytes), &options)
         .await
         .unwrap();
+}
+
+/// Store the real `.log` and `.index` files; `MemoryStore` computes their CRC32Cs.
+pub(super) async fn upload_sealed_objects(store: &MemoryStore, directory: &Path, starts: &[u64]) {
+    for &start_offset in starts {
+        for object in SegmentObject::ALL {
+            let file = directory.join(format!("{start_offset:020}.{}", object.extension()));
+            store
+                .put(
+                    &object_key(start_offset, object),
+                    PutBody::from_bytes(std::fs::read(file).unwrap()),
+                    &PutOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
+    }
 }
 
 /// Store the `.log` and the `.index` of every sealed segment, as an upload
@@ -183,8 +201,8 @@ async fn uploaded_partition() -> (
     (directory, partition, store, local)
 }
 
-pub(super) fn attach(
-    partition: &mut IggyPartition<IggyMessageBus>,
+pub(super) fn attach<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
     objects: Rc<dyn RemoteObjects>,
 ) {
     partition.set_remote_segments(Rc::new(RemoteSegments::new(objects, layout())));
@@ -423,8 +441,30 @@ async fn given_a_plan_of_a_partition_that_left_the_shard_when_it_reads_should_ke
 async fn given_evicted_segments_without_a_local_index_when_polling_should_fetch_the_index_object() {
     let (directory, mut partition, store, local) = Box::pin(uploaded_partition()).await;
     attach(&mut partition, store.clone());
+    // Either batch is a usable sparse anchor. A query below the first
+    // indexed offset starts at byte zero.
+    let mut uploaded = Vec::new();
+    for start in SEALED {
+        let key = object_key(start, SegmentObject::Log);
+        let size = partition.sealed_segment_record(start).unwrap().size;
+        let log = ObjectStore::get_range(&*store, &key, 0..size)
+            .await
+            .unwrap();
+        let second_at = BatchHeader::decode(&log.bytes).unwrap().total_size();
+        let second = BatchHeader::decode(&log.bytes[second_at..]).unwrap();
+        let sparse: Vec<u8> = [second.base_offset, second.base_timestamp, second_at as u64]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        replace_bytes(
+            &store,
+            &object_key(start, SegmentObject::Index),
+            sparse.clone(),
+        )
+        .await;
+        uploaded.push(sparse);
+    }
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
-    let uploaded = SEALED.map(|start| std::fs::read(index_path(directory.path(), start)).unwrap());
     for start_offset in SEALED {
         std::fs::remove_file(index_path(directory.path(), start_offset)).unwrap();
     }
@@ -531,10 +571,11 @@ async fn given_a_segment_evicted_after_planning_when_a_warm_walk_reaches_it_shou
     forget_descriptors(&warm);
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
 
+    let before = outage.gets.get();
     // The owner admitted the poll without a place among the cold ones, so it
     // may not wait on the store.
     let result = warm.execute().await;
-    assert_eq!(outage.gets.get(), 0, "a warm poll reached the store");
+    assert_eq!(outage.gets.get(), before, "a warm poll reached the store");
     assert_eq!(result.message_count, 0);
     assert_eq!(result.read_error, Some(IggyError::TransientNotAccepted));
 
@@ -601,8 +642,10 @@ async fn given_a_damaged_block_in_the_read_cache_when_the_object_is_whole_again_
 
 #[compio::test]
 async fn given_remote_segments_without_a_store_when_polling_should_ask_for_a_retry() {
-    let (directory, mut partition, _store, _local) = Box::pin(uploaded_partition()).await;
+    let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store);
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
+    partition.clear_remote_segments();
 
     assert_eq!(
         Box::pin(failed(&mut partition, PollingStrategy::offset(0))).await,
@@ -666,9 +709,10 @@ async fn given_a_failing_store_when_polling_should_map_the_error_to_its_class() 
         ),
     ];
     for (error, expected) in cases {
-        let (directory, mut partition, _store, _local) = Box::pin(uploaded_partition()).await;
-        attach(&mut partition, Rc::new(Failing(error)));
+        let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+        attach(&mut partition, store);
         Box::pin(evict_sealed(&mut partition, directory.path())).await;
+        attach(&mut partition, Rc::new(Failing(error)));
 
         // Only a failure for good is shown to a poll whose reply has no status.
         let result = plan(&mut partition, PollingStrategy::offset(0))
@@ -700,14 +744,15 @@ async fn read_failed_for_good(partition: &mut IggyPartition<IggyMessageBus>) -> 
 
 #[compio::test]
 async fn given_a_read_the_store_failed_for_good_when_completing_should_check_its_history_first() {
-    let (directory, mut partition, _store, _local) = Box::pin(uploaded_partition()).await;
+    let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store);
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     attach(
         &mut partition,
         Rc::new(Failing(|key| ObjectStoreError::NotFound {
             key: key.to_owned(),
         })),
     );
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     // The history the read captured is still served, so its failure stands.
     let current = Box::pin(read_failed_for_good(&mut partition)).await;
     assert_eq!(
@@ -794,6 +839,7 @@ async fn partition_on_outage() -> (
     confirm(&mut partition, &SEALED);
     attach(&mut partition, outage.clone());
     Box::pin(evict_sealed(&mut partition, directory.path())).await;
+    outage.gets.set(0);
     (directory, partition, outage, local)
 }
 
@@ -950,6 +996,68 @@ async fn given_a_stalled_store_when_the_deadline_passes_should_return_what_the_p
             .get()
             .is_none()
     );
+}
+
+/// How long the store of the deadline tests takes to answer a read of a
+/// `.log` object: longer than a poll that starts its wait late has left.
+const SLOW_LOG: Duration = Duration::from_millis(100);
+
+#[compio::test]
+async fn given_a_store_wait_that_starts_just_before_the_deadline_when_the_next_poll_reads_should_ask_the_store()
+ {
+    let (_directory, mut partition, outage, local) = Box::pin(partition_on_outage()).await;
+    *outage.slow.borrow_mut() = Some((object_key(SEALED[1], SegmentObject::Log), SLOW_LOG));
+    let late = plan(&mut partition, PollingStrategy::offset(3))
+        .with_deadline(Instant::now() + Duration::from_millis(5))
+        .execute()
+        .await;
+    assert_eq!(late.read_error, Some(IggyError::TransientNotAccepted));
+    assert!(
+        partition.log.sealed_read_state()[1]
+            .remote_failure
+            .get()
+            .is_none(),
+        "a store without the time to answer has not failed"
+    );
+
+    let gets = outage.gets.get();
+    assert_eq!(
+        Box::pin(polled(&mut partition, PollingStrategy::offset(3))).await,
+        local[2]
+    );
+    assert_eq!(outage.gets.get(), gets + 1);
+}
+
+#[compio::test]
+async fn given_a_stalled_store_when_the_deadline_ends_a_long_wait_should_remember_the_failure() {
+    let (_directory, mut partition, outage, _local) = Box::pin(partition_on_outage()).await;
+    outage
+        .stalled
+        .borrow_mut()
+        .push(object_key(SEALED[1], SegmentObject::Log));
+    let deadline = || Instant::now() + REMOTE_FAILURE_WAIT_MIN + Duration::from_millis(100);
+    let stalled = plan(&mut partition, PollingStrategy::offset(3))
+        .with_deadline(deadline())
+        .execute()
+        .await;
+    assert_eq!(stalled.read_error, Some(IggyError::TransientNotAccepted));
+    assert!(
+        partition.log.sealed_read_state()[1]
+            .remote_failure
+            .get()
+            .is_some()
+    );
+
+    // The retries of clients reply at once while the store hangs.
+    let gets = outage.gets.get();
+    let started = Instant::now();
+    let retried = plan(&mut partition, PollingStrategy::offset(3))
+        .with_deadline(deadline())
+        .execute()
+        .await;
+    assert_eq!(retried.read_error, Some(IggyError::TransientNotAccepted));
+    assert!(started.elapsed() < REMOTE_FAILURE_WAIT_MIN);
+    assert_eq!(outage.gets.get(), gets);
 }
 
 /// How long the store of [`partition_with_a_slow_index`] takes to answer a
@@ -1153,6 +1261,8 @@ async fn given_a_bound_index_starting_at_the_second_batch_when_polling_the_first
 async fn given_a_legacy_index_that_names_a_later_batch_when_polling_cold_should_rebuild_it_from_the_log()
  {
     let (directory, mut partition, store, local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store.clone());
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let first = stored_batch(&store, 0).await;
     let entry = IggyIndex::new(first.base_offset, first.base_timestamp, 0);
     let stale = IggyIndex {
@@ -1169,8 +1279,6 @@ async fn given_a_legacy_index_that_names_a_later_batch_when_polling_cold_should_
         .await
         .unwrap();
 
-    attach(&mut partition, store);
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let path = index_path(directory.path(), 0);
     std::fs::remove_file(&path).unwrap();
     partition.log.storages_mut()[0] = SegmentStorage::without_messages(None);
@@ -1263,6 +1371,8 @@ impl RemoteObjects for Gated {
 async fn given_an_object_replaced_during_index_fetch_when_polling_should_retry_from_its_head() {
     for object in SegmentObject::ALL {
         let (directory, mut partition, store, local) = Box::pin(uploaded_partition()).await;
+        attach(&mut partition, store.clone());
+        Box::pin(evict_sealed(&mut partition, directory.path())).await;
         let key = object_key(0, object);
         let original = ObjectStore::get_range(&*store, &key, 0..u64::MAX)
             .await
@@ -1291,7 +1401,6 @@ async fn given_an_object_replaced_during_index_fetch_when_polling_should_retry_f
             waiting: Cell::new(false),
         });
         attach(&mut partition, gated.clone());
-        Box::pin(evict_sealed(&mut partition, directory.path())).await;
         let path = index_path(directory.path(), 0);
         std::fs::remove_file(&path).unwrap();
         let strategy = PollingStrategy::offset(0);
@@ -1327,6 +1436,8 @@ async fn fetching_partition() -> (
     oneshot::Sender<()>,
 ) {
     let (directory, mut partition, store, _local) = Box::pin(uploaded_partition()).await;
+    attach(&mut partition, store.clone());
+    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     let (release, gate) = oneshot::channel();
     let gated = Rc::new(Gated {
         store,
@@ -1336,7 +1447,6 @@ async fn fetching_partition() -> (
         waiting: Cell::new(false),
     });
     attach(&mut partition, gated.clone());
-    Box::pin(evict_sealed(&mut partition, directory.path())).await;
     std::fs::remove_file(index_path(directory.path(), 0)).unwrap();
     let mut poll: InFlight = Box::pin(plan(&mut partition, PollingStrategy::offset(0)).execute());
     while !gated.waiting.get() {

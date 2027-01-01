@@ -538,6 +538,7 @@ where
                 | ObjectStoreError::BucketNotFound(_)
                 | ObjectStoreError::Archived { .. }
                 | ObjectStoreError::Malformed(_)
+                | ObjectStoreError::IndexMismatch { .. }
                 | ObjectStoreError::InvalidRange { .. }
                 | ObjectStoreError::InvalidKey { .. }
                 | ObjectStoreError::InvalidRequest(_)

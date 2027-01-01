@@ -343,6 +343,7 @@ struct Planned<'a> {
     incarnation: Option<u64>,
     /// The incarnation of the partition for the store in Iggy. A zero context names none.
     context: PartitionContext,
+    geo: bool,
 }
 
 impl Planned<'_> {
@@ -351,6 +352,7 @@ impl Planned<'_> {
         Some(Self {
             incarnation: topic.incarnation,
             context: topic.partition(self.index)?,
+            geo: topic.geo,
             ..self
         })
     }
@@ -600,6 +602,7 @@ fn plan<'a>(
                         index,
                         incarnation: None,
                         context: PartitionContext::default(),
+                        geo: false,
                     });
                     continue;
                 }
@@ -630,6 +633,7 @@ async fn store_in_iggy(
                 partition: planned.index,
                 offset: request.topics[topic_at].partitions[partition_at].committed_offset,
                 context: planned.context,
+                geo: planned.geo,
             }
         })
         .collect();

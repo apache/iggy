@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::cluster_control::{ControlError, ControlFailure};
+use crate::release::ActivationLevel;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -672,4 +674,57 @@ fn given_a_relative_client_auth_ca_file_when_cloning_should_pass_an_absolute_pat
         clones_from_absolute[0].environment["IGGY_TCP_TLS_CLIENT_AUTH_CA_FILE"],
         "/etc/iggy/ca.pem"
     );
+}
+
+const LEVEL_ONE: ReleaseState = ReleaseState {
+    activation_level: ActivationLevel(1),
+    pending_activation: None,
+    replica_auth: false,
+};
+
+/// A failed read must not sleep a poll interval past the budget and then
+/// accept the answer that arrives after it.
+#[tokio::test(start_paused = true)]
+async fn given_a_failed_release_read_when_the_poll_interval_outlasts_the_budget_should_refuse_the_late_answer()
+ {
+    let started = Instant::now();
+    let reads = AtomicUsize::new(0);
+
+    let read = read_release_within(
+        started + Duration::from_secs(1),
+        Duration::from_secs(30),
+        || {
+            let attempt = reads.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Err(RestartError::Request(ControlError::NoPrimary(
+                        ControlFailure::NoEndpoint,
+                    )))
+                } else {
+                    Ok(LEVEL_ONE)
+                }
+            }
+        },
+    )
+    .await;
+
+    assert!(read.is_err(), "{read:?}");
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+}
+
+/// A read that never answers ends at the same deadline.
+#[tokio::test(start_paused = true)]
+async fn given_a_release_read_that_never_answers_when_reading_should_refuse_at_the_deadline() {
+    let started = Instant::now();
+
+    let read = read_release_within(
+        started + Duration::from_secs(1),
+        Duration::from_millis(100),
+        std::future::pending,
+    )
+    .await;
+
+    assert!(read.is_err(), "{read:?}");
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
 }

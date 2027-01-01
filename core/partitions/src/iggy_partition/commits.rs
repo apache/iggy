@@ -33,7 +33,8 @@ use consensus::{
 };
 use iggy_binary_protocol::placement::Placement;
 use iggy_binary_protocol::requests::consumer_offsets::{
-    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest, split_prepared_offset,
+    DeleteConsumerOffsetRequest, PREPARED_OFFSET_TAG, StoreConsumerOffsetRequest,
+    StoreLinkOffsetRequest, split_prepared_offset,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{
@@ -238,7 +239,7 @@ where
             return Ok(CommitStep::Progress);
         }
         let first_plan = self.plan_committed_offset(&next_header, commit)?;
-        if let ConsumerOffsetAction::Ready(effect) = first_plan.action {
+        if let Some(effect) = first_plan.ready_effect() {
             self.accept_committed_offset_effect(&first_plan, effect)?;
         } else {
             let mut batch = Vec::new();
@@ -337,7 +338,7 @@ where
             .offset_effects
             .iter()
             .rev()
-            .find(|effect| {
+            .find(|(_, effect)| {
                 effect.pending.kind == offset.kind
                     && effect.pending.consumer_id == offset.consumer_id
             })
@@ -346,7 +347,7 @@ where
                     self.durable_consumer_offsets
                         .get(offset.kind, offset.consumer_id)
                 },
-                |effect| effect.state,
+                |(_, effect)| effect.state,
             );
         let emptied_at = pending.emptied_at.unwrap_or(pending.initial_emptied_at);
         let mut plan = self.plan_consumer_offset_effect(offset, tracked, emptied_at);
@@ -585,7 +586,7 @@ where
         if let Some(emptied_at) = plan.emptied_at {
             pending.emptied_at = Some(emptied_at);
         }
-        pending.offset_effects.push(effect);
+        pending.offset_effects.push((header.op, effect));
         pending.next_entry += 1;
         pending.phase = CommitPhase::Offsets;
         Ok(())
@@ -625,9 +626,17 @@ where
             headers.truncate(index);
         }
         let applied_floor = self.consensus.commit_min();
+        let apply_unblocks_flush = self
+            .maintenance
+            .flush_through
+            .is_some_and(|through| through > applied_floor);
         if self.transition.is_some()
             || self.commit_waits_for_checkpoint()
-            || matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted))
+            // An offer cannot drive a parked flush, and shutdown no longer
+            // drives offers. In either case the apply walk can go first.
+            || (!self.is_shutting_down()
+                && !apply_unblocks_flush
+                && matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted)))
             || self.consensus.is_transferring()
             || self.io_active.is_retiring()
             || headers
@@ -645,10 +654,14 @@ where
         let has_sends = headers
             .iter()
             .any(|header| header.operation == Operation::SendMessages);
-        if headers
-            .last()
-            .is_some_and(|last| self.running_flush_blocks_commit(last.op, has_sends, config))
-        {
+        let flush_due = self.commit_flush_due(has_sends, config);
+        let materialize = flush_due && self.commit_materializes();
+        if headers.last().is_some_and(|last| {
+            self.running_flush_blocks_commit(last.op, has_sends, config)
+                || (materialize
+                    && self.checkpoint_staging_precedes(last.op)
+                    && self.materialization_may_rotate(self.materializable_prefix_len(last.op)))
+        }) {
             return false;
         }
         let from_pipeline = self.consensus.pipeline_head_header().as_ref() == headers.first();
@@ -661,8 +674,6 @@ where
         let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
             return false;
         };
-        let flush_due = self.commit_flush_due(has_sends, config);
-        let materialize = flush_due && self.commit_materializes();
         if !has_sends && during_checkpoint && self.control_ops_due(config) {
             // The flush would write the files that the checkpoint syncs.
             self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
@@ -808,7 +819,7 @@ where
             return None;
         };
 
-        for effect in &pending.offset_effects {
+        for (_, effect) in &pending.offset_effects {
             self.publish_consumer_offset_effect(*effect);
             self.apply_consumer_offset_commit(effect.pending);
         }
@@ -853,13 +864,8 @@ where
             };
             // After the receipt, so a commit that fences never leaves the
             // machines applied past `commit_min`.
-            if header.operation == Operation::StateMachineCommand
-                && !self.apply_committed_command(header)
-            {
+            if !self.apply_post_receipt_state(header, &pending.offset_effects) {
                 return None;
-            }
-            if header.operation == Operation::StateMachineCommand {
-                self.publish_poll_visibility();
             }
             self.consensus.advance_commit_min(header.op);
             self.log.journal().inner.mark_committed(header.op);
@@ -889,6 +895,39 @@ where
             touched.set(None);
         }
         Some(committed)
+    }
+
+    /// Apply state-machine commands and geo position resets after the receipt
+    /// of `header` is retained. Returns `false` when a command fenced the
+    /// partition.
+    fn apply_post_receipt_state(
+        &mut self,
+        header: &PrepareHeader,
+        offset_effects: &[(u64, ConsumerOffsetEffect)],
+    ) -> bool {
+        if header.operation == Operation::StateMachineCommand {
+            if !self.apply_committed_command(header) {
+                return false;
+            }
+            self.publish_poll_visibility();
+        } else if matches!(
+            header.operation,
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
+        ) && let Some((_, effect)) =
+            offset_effects.iter().find(|(op, _)| *op == header.op)
+            && effect.pending.geo_effects
+        {
+            let pending = effect.pending;
+            match pending.mutation {
+                PendingConsumerOffsetMutation::Upsert(offset) => {
+                    self.apply_geo_store(header.op, pending.kind, pending.consumer_id, offset);
+                }
+                PendingConsumerOffsetMutation::Delete => {
+                    self.apply_geo_delete(header.op, pending.kind, pending.consumer_id);
+                }
+            }
+        }
+        true
     }
 
     /// Forgets the sessions that a committed retirement ended, and raises the
@@ -1530,6 +1569,8 @@ impl PendingConsumerOffsetCommit {
             _ => return Err(IggyError::InvalidCommand),
         };
         pending.owner_generation = owner_generation;
+        pending.link_revision = link_store_revision(header.operation, kind, payload);
+        pending.geo_effects = body.first() == Some(&PREPARED_OFFSET_TAG);
         Ok(pending)
     }
 
@@ -1570,4 +1611,17 @@ impl PendingConsumerOffsetCommit {
         };
         Ok((kind, consumer_id, offset, ack))
     }
+}
+
+/// The revision that the body `body` of an `operation` of a `kind` consumer
+/// names after the request, which only a link's store of an external group's
+/// offset carries, see [`StoreLinkOffsetRequest`].
+pub(super) fn link_store_revision(
+    operation: Operation,
+    kind: ConsumerKind,
+    body: &[u8],
+) -> Option<u64> {
+    (operation == Operation::StoreConsumerOffset && kind == ConsumerKind::ExternalGroup)
+        .then(|| StoreLinkOffsetRequest::revision_of(body))
+        .flatten()
 }

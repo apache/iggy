@@ -25,6 +25,7 @@ use crate::stm::cluster::tests::{
     resolved_request,
 };
 use crate::stm::consumer_group::ConsumerGroup;
+use crate::stm::retention_floor::RetentionFloorWalk;
 use crate::stm::snapshot::{
     ACTIVATED_SNAPSHOT_FORMAT_VERSION, MIGRATION_SNAPSHOT_FORMAT_VERSION, MetadataSnapshot,
     Snapshot,
@@ -36,8 +37,8 @@ use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::{Command, PrepareHeader, WireEncode, WireName, WireOptions};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{
-    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyError,
-    TopicCreateOptions, variadic,
+    ClusterMigrationBlockerReason, ClusterMigrationStatus, Durability, IggyByteSize, IggyDuration,
+    IggyError, IggyExpiry, MaxTopicSize, TopicCreateOptions, TopicResolvedOptions, variadic,
 };
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -494,6 +495,58 @@ fn given_an_export_when_the_catalog_lacks_the_transfer_profile_should_refuse_to_
 }
 
 #[test]
+fn given_a_topic_with_a_retention_limit_when_replaying_a_legacy_begin_should_keep_its_original_result()
+ {
+    let supported = activated().0.items.get(0).expect("stream").topics[0].resolved;
+    let cases = [
+        (
+            "message expiry",
+            TopicResolvedOptions {
+                message_expiry: IggyExpiry::ExpireDuration(IggyDuration::from(60_000_000)),
+                ..supported
+            },
+        ),
+        (
+            "size limit",
+            TopicResolvedOptions {
+                max_topic_size: MaxTopicSize::Custom(IggyByteSize::from(1 << 30)),
+                ..supported
+            },
+        ),
+    ];
+    for (case, limited) in cases {
+        let (mut inner, op) = activated();
+        inner.items.make_mut(0, WITHOUT_OP).expect("stream").topics[0].resolved = limited;
+        let revision = inner.cluster.revision;
+        let untrimmed = resolved_request(1, revision, begin_action(1));
+        assert_eq!(
+            apply_at(&mut inner, &untrimmed, client(op)).code,
+            u32::from(ManageClusterResult::MigrationUnsupportedProfile),
+            "{case}"
+        );
+        assert!(inner.cluster.migration.is_empty(), "{case}");
+
+        let legacy = resolved_request(2, revision, legacy_begin_action(1));
+        let export = reply(&apply_at(&mut inner, &legacy, client(op))).operation_id;
+        assert_eq!(export, op, "{case}");
+        assert_eq!(phase(&inner, export), ExportPhase::Capturing, "{case}");
+        let partitions = inner.items.get(0).expect("stream").topics[0]
+            .partitions
+            .len();
+        assert_eq!(frozen_groups(&inner, export).len(), partitions, "{case}");
+
+        // A retry reaches the primary as a legacy begin, or as the untrimmed
+        // kind once the primary rewrites it, and matches the stored export.
+        for action in [legacy_begin_action(1), begin_action(1)] {
+            let retry = resolved_request(2, revision, action);
+            let receipt = reply(&apply_at(&mut inner, &retry, client(op + 1)));
+            assert!(receipt.existing, "{case}");
+            assert_eq!(receipt.operation_id, export, "{case}");
+        }
+    }
+}
+
+#[test]
 fn given_an_empty_topic_with_one_replica_when_exporting_should_refuse_before_freezing() {
     let (mut inner, op) = activated();
     let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
@@ -755,6 +808,42 @@ fn given_a_capturing_export_when_applying_should_refuse_a_catalog_change_and_adm
 }
 
 #[test]
+fn given_a_capturing_export_when_reading_ready_retention_floors_should_hold_every_floor() {
+    let (mut inner, op) = activated();
+    let partition = &inner.items[0].topics[0].partitions[0];
+    let (incarnation, configuration_epoch) =
+        (partition.created_revision, partition.configuration_epoch);
+    for node in 0..3 {
+        let start = ReportClusterTransitionRequest::RetentionStart {
+            namespace: IggyNamespace::new(0, 0, 0).inner(),
+            incarnation,
+            configuration_epoch,
+            node,
+            start_offset: 20,
+            metadata_op: 0,
+        };
+        assert_eq!(report(&mut inner, start, op + u64::from(node)).code, 0);
+    }
+    assert_eq!(
+        inner
+            .ready_retention_floors(3, (0, 0), usize::MAX)
+            .floors
+            .len(),
+        1
+    );
+
+    let _export = begin(&mut inner, 1, 1, op + 3);
+    assert_eq!(
+        inner.ready_retention_floors(3, (0, 0), usize::MAX),
+        RetentionFloorWalk {
+            floors: Vec::new(),
+            next: Some((0, 0)),
+            frozen: true,
+        }
+    );
+}
+
+#[test]
 fn given_an_active_export_when_changing_source_membership_should_refuse_without_change() {
     let (mut inner, mut op) = activated();
     let export = begin(&mut inner, 1, 1, op);
@@ -1006,6 +1095,19 @@ fn begin(inner: &mut StreamsInner, request_id: u128, generation: u64, op: u64) -
 }
 
 fn begin_action(generation: u64) -> WireClusterAction {
+    WireClusterAction::BeginUntrimmedMigration {
+        verifier: Some(
+            MigrationOpening::verification_key(&SIGNING_SEED)
+                .unwrap()
+                .into(),
+        ),
+        migration_id: MIGRATION_ID,
+        generation,
+        target_cluster: TARGET_CLUSTER,
+    }
+}
+
+fn legacy_begin_action(generation: u64) -> WireClusterAction {
     WireClusterAction::BeginMigration {
         verifier: Some(
             MigrationOpening::verification_key(&SIGNING_SEED)
@@ -1633,14 +1735,14 @@ fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_uns
         inner
             .cluster
             .migration
-            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 1),
+            .pending_unseal_acks_for(backup.slot, &local, 1),
         vec![(export, first_key, 40)]
     );
     assert_eq!(
         inner
             .cluster
             .migration
-            .pending_unseal_acks_for(backup.slot, backup.disk, &local, 0),
+            .pending_unseal_acks_for(backup.slot, &local, 0),
         Vec::new()
     );
 
@@ -1663,7 +1765,7 @@ fn given_aborted_export_when_copy_moves_away_or_unseals_should_clear_pending_uns
         inner
             .cluster
             .migration
-            .pending_unseal_acks_for(moved.slot, moved.disk, &local, 16),
+            .pending_unseal_acks_for(moved.slot, &local, 16),
         Vec::new()
     );
 }

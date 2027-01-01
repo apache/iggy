@@ -29,6 +29,7 @@ use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, StreamsInner, Topic};
 use metadata::stm::user::Users;
 use shard::migration_import::MigrationImportReply;
+use std::pin::pin;
 
 /// A read carries the metadata op of the client's last write, and the
 /// connection floor can be older. The read must wait for that op, or a
@@ -473,7 +474,7 @@ async fn given_a_moved_partition_when_a_connection_reads_it_should_serve_only_ep
     sessions
         .borrow_mut()
         .record_protocol_version(READER_TRANSPORT, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
-    let mut epoch_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(0)));
+    let mut epoch_poll = pin!(read(POLL_MESSAGES_CODE, poll(0)));
     assert!(futures::poll!(epoch_poll.as_mut()).is_pending());
     assert!(
         shard_inbox.try_recv().is_ok(),
@@ -1212,7 +1213,7 @@ async fn given_an_owed_trim_when_importing_a_deleted_message_should_refuse_befor
         1,
         &body,
     );
-    let mut result = Box::pin(crate::dispatch::import::import_partition(&shard, request));
+    let mut result = pin!(crate::dispatch::import::import_partition(&shard, request));
     assert!(matches!(
         futures::poll!(result.as_mut()),
         std::task::Poll::Ready(Err(IggyError::ClusterRequestMismatch))

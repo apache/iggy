@@ -396,6 +396,13 @@ pub struct RequestHeader {
     /// captured: the server binds the request to the caller's installed owner,
     /// or refuses it, and a poll reply names the bound owner in its body
     /// context.
+    ///
+    /// A store of an external group's offset may name a link generation
+    /// instead, from client protocol 0.12.8. The partition refuses one below
+    /// the generation that stored the offset, with the same error. A delete
+    /// of an external group's offset carries zero. On an offset store or
+    /// delete, `u64::MAX` is reserved for the offsets that a migration import
+    /// stores: a client request that names it is refused with the same error.
     pub owner_generation: u64,
     /// Minimum committed metadata operation needed to interpret this request.
     pub minimum_metadata_op: u64,
@@ -1840,22 +1847,27 @@ pub struct PrepareProgressHeader {
     /// Partition incarnation of the group, echoed by the reply.
     pub partition_incarnation: u64,
     /// Replication kinds: the op through which the primary sent prepares before this probe, echoed
-    /// by the reply. Recovery kinds: the high 64 bits of the challenge.
+    /// by the reply. Recovery kinds: the high 64 bits of the challenge. Learner append kinds:
+    /// the source's reserved append offset, echoed by the learner.
     pub observed_op: u64,
     /// Set by a reply: the end of the prefix that meets the prepare acknowledgment rules, at most
-    /// `held_op`. Zero in the recovery kinds.
+    /// `held_op`. A learner append frame carries the preceding segment start plus one,
+    /// or zero for an empty history. Zero in the recovery kinds.
     pub received_op: u64,
     /// Set by a reply: the end of the prefix that the backup holds with proof in the current view.
-    /// The primary finds replication gaps from it. Zero in the recovery kinds.
+    /// The primary finds replication gaps from it. A learner append frame carries the
+    /// committed offset frontier. Zero in the recovery kinds.
     pub held_op: u64,
     /// Probe: the primary's applied frontier (`commit_min`), for retention fallback. The reply
     /// echoes it. Zero in the recovery kinds.
     pub commit_op: u64,
-    /// [`Self::PROBE`], [`Self::REPLY`], [`Self::RECOVERY_PROBE`] or [`Self::RECOVERY_REPLY`].
+    /// [`Self::PROBE`], [`Self::REPLY`], [`Self::RECOVERY_PROBE`], [`Self::RECOVERY_REPLY`],
+    /// [`Self::LEARNER_APPEND_PROBE`] or [`Self::LEARNER_APPEND_REPLY`].
     /// `validate` refuses any other value.
     pub kind: u8,
     /// 0 or 1. A reply sets 1 when it certifies `received_op`, and a recovery reply when the
-    /// sender's storage is trusted. A recovery probe sends 0.
+    /// sender's storage is trusted. Recovery and learner append probes send 0. A learner append
+    /// reply sends 1 after the learner proves the challenged position on disk.
     pub ready: u8,
     /// Recovery replies only, see [`Self::NO_HISTORY_RECORD`],
     /// [`Self::HISTORY_MISSING`] and [`Self::COPY_GONE`].
@@ -1918,8 +1930,9 @@ impl ConsensusHeader for PrepareProgressHeader {
         if self.release != 0 {
             return Err(ConsensusError::InvalidField("release != 0".to_string()));
         }
-        let recovery = self.kind >= Self::RECOVERY_PROBE;
-        if self.kind > Self::RECOVERY_REPLY
+        let recovery = matches!(self.kind, Self::RECOVERY_PROBE | Self::RECOVERY_REPLY);
+        let learner_append = self.is_learner_append();
+        if self.kind > Self::LEARNER_APPEND_REPLY
             || self.ready > 1
             || (recovery
                 && ((self.nonce == 0 && self.observed_op == 0)
@@ -1933,6 +1946,13 @@ impl ConsensusHeader for PrepareProgressHeader {
                         && self.recovery_flags & Self::STORAGE_EMPTY != 0)))
             || (!recovery
                 && (self.incarnation != 0 || self.recovery_flags != 0 || self.retired_nodes != 0))
+            || (learner_append
+                && (self.group == crate::namespace::METADATA_GROUP
+                    || self.nonce == 0
+                    || self.observed_op <= self.held_op
+                    || self.received_op > self.held_op
+                    || (self.kind == Self::LEARNER_APPEND_REPLY) != (self.replica == u8::MAX)
+                    || self.ready != u8::from(self.kind == Self::LEARNER_APPEND_REPLY)))
             || self.recovery_flags
                 & !(Self::NO_HISTORY_RECORD
                     | Self::HISTORY_MISSING
@@ -1958,6 +1978,15 @@ impl PrepareProgressHeader {
     pub const RECOVERY_PROBE: u8 = 2;
     /// [`Self::kind`] of the answer to a [`Self::RECOVERY_PROBE`], which echoes its challenge.
     pub const RECOVERY_REPLY: u8 = 3;
+    /// Challenge from a singleton source primary to its partition learner.
+    /// `commit_op` is the exact durable applied op to prove, and `observed_op`
+    /// is the source's reserved append position, not an op. `nonce` binds the
+    /// reply to this cut attempt. `held_op` is the committed next offset.
+    /// `received_op` is the sealed predecessor's start plus one or zero for none.
+    pub const LEARNER_APPEND_PROBE: u8 = 4;
+    /// A learner (`replica = 255`) proved the challenged op and append position
+    /// on its own disk. Echoes the probe's witness and nonce with `ready = 1`.
+    pub const LEARNER_APPEND_REPLY: u8 = 5;
     /// [`Self::recovery_flags`] bit: the sender's copy can have acknowledged nothing.
     pub const NO_HISTORY_RECORD: u8 = 1;
     /// [`Self::recovery_flags`] bit: the sender's copy cannot serve its history yet.
@@ -1968,6 +1997,15 @@ impl PrepareProgressHeader {
     /// [`Self::recovery_flags`] bit of a metadata probe: the sender's metadata
     /// store held nothing when it booted.
     pub const STORAGE_EMPTY: u8 = 1 << 3;
+
+    /// Whether this frame is a singleton partition handover append check.
+    #[must_use]
+    pub const fn is_learner_append(&self) -> bool {
+        matches!(
+            self.kind,
+            Self::LEARNER_APPEND_PROBE | Self::LEARNER_APPEND_REPLY
+        )
+    }
 
     /// Store a 128-bit recovery challenge: the low 64 bits in `nonce`, the high 64 bits in
     /// `observed_op`. The inverse of [`Self::recovery_challenge`].

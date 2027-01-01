@@ -2807,6 +2807,9 @@ mod slow_replica_tests;
 mod slow_node_handoff_tests;
 
 #[cfg(test)]
+mod handoff_answer_freshness_tests;
+
+#[cfg(test)]
 mod stale_prepare_commit_tests;
 
 #[cfg(test)]
@@ -2822,6 +2825,12 @@ mod placed_batches_tests;
 
 #[cfg(test)]
 mod linked_append_tests;
+
+#[cfg(test)]
+mod link_hold_truncate_tests;
+
+#[cfg(test)]
+mod geo_position_tests;
 
 #[cfg(test)]
 mod geo_tests;

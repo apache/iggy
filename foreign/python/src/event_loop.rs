@@ -16,19 +16,23 @@
 // under the License.
 
 use std::any::TypeId;
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3_async_runtimes::TaskLocals;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyCFunction, PyDict};
 use pyo3_async_runtimes::generic::{self, ContextExt, Runtime};
-use pyo3_async_runtimes::tokio::{get_current_locals, get_runtime, scope};
+use pyo3_async_runtimes::tokio::{get_current_locals, get_current_loop, get_runtime, scope};
+use pyo3_async_runtimes::{TaskLocals, get_running_loop};
 use tokio::task::{JoinError, JoinHandle};
 
 /// How long Python waits at exit for the threads inside the exit gate. A thread holds its pass
@@ -38,6 +42,13 @@ use tokio::task::{JoinError, JoinHandle};
 const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 const INTERPRETER_EXITING: &str = "the Python interpreter is exiting";
+const FORKED_CHILD: &str =
+    "apache_iggy cannot be used in a forked child process after the parent started the SDK runtime";
+
+/// Process id that initialized the global SDK Tokio runtime (`0` until the first SDK call).
+/// Checked before taking any lock so a forked child never blocks on a mutex held at `fork()`.
+static RUNTIME_PID: AtomicU32 = AtomicU32::new(0);
+static CHECK_BUFFERED_PID: AtomicBool = AtomicBool::new(cfg!(unix));
 
 /// Every thread that Python did not start enters Python through this gate. Python 3.11 to 3.13
 /// end such a thread with `pthread_exit` when it takes the GIL after finalization starts, which
@@ -53,6 +64,32 @@ pub fn register_exit_gate(module: &Bound<'_, PyModule>) -> PyResult<()> {
         .py()
         .import("atexit")?
         .call_method1("register", (handler,))?;
+    let os = module.py().import("os")?;
+    if os.hasattr("register_at_fork")? {
+        let hooks = PyDict::new(module.py());
+        hooks.set_item("before", wrap_pyfunction!(before_fork, module)?)?;
+        hooks.set_item("after_in_parent", wrap_pyfunction!(after_fork, module)?)?;
+        hooks.set_item("after_in_child", wrap_pyfunction!(after_fork, module)?)?;
+        let _: Bound<'_, PyAny> = os.call_method("register_at_fork", (), Some(&hooks))?;
+        CHECK_BUFFERED_PID.store(false, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn before_fork() {
+    CHECK_BUFFERED_PID.store(true, Ordering::Release);
+}
+
+#[pyfunction]
+fn after_fork() {
+    CHECK_BUFFERED_PID.store(is_forked_child(), Ordering::Release);
+}
+
+pub fn ensure_buffered_read() -> PyResult<()> {
+    if CHECK_BUFFERED_PID.load(Ordering::Acquire) || !EXIT_GATE.is_open() {
+        return start_call();
+    }
     Ok(())
 }
 
@@ -68,6 +105,101 @@ where
     generic::future_into_py::<GatedTokio, _, _>(py, async move { future.await.map(Resolved) })
 }
 
+pub fn send_into_py<F, T>(py: Python<'_>, future: F, background: bool) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+{
+    if background {
+        ensure_buffered_read()?;
+    } else {
+        start_call()?;
+    }
+    if background && let Ok(event_loop) = get_running_loop(py) {
+        let mut pending = Box::pin(future);
+        let immediate = {
+            let _runtime = get_runtime().enter();
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        };
+        if let Poll::Ready(result) = immediate {
+            static FINISH: PyOnceLock<Py<PyCFunction>> = PyOnceLock::new();
+            let done = event_loop.call_method0(intern!(py, "create_future"))?;
+            let (value, failed) = match result {
+                Ok(response) if can_finish_inline() => {
+                    let _: Bound<'_, PyAny> =
+                        done.call_method1(intern!(py, "set_result"), (response,))?;
+                    return Ok(done);
+                }
+                Ok(response) => (response.into_bound_py_any(py)?, false),
+                Err(error) => (error.into_bound_py_any(py)?, true),
+            };
+            let finish = FINISH
+                .get_or_try_init(py, || wrap_pyfunction!(finish_send, py).map(Bound::unbind))?;
+            let _: Bound<'_, PyAny> = event_loop.call_method1(
+                intern!(py, "call_soon"),
+                (finish.bind(py), &done, value, failed),
+            )?;
+            return Ok(done);
+        }
+        return generic::future_into_py_with_locals::<GatedTokio, _, _>(
+            py,
+            TaskLocals::new(event_loop),
+            pending,
+        );
+    }
+    generic::future_into_py_with_locals::<GatedTokio, _, _>(
+        py,
+        TaskLocals::new(get_current_loop(py)?),
+        future,
+    )
+}
+
+// A done future never yields. Bound both the work and the time between yields across
+// all producers on the loop thread so switching producers cannot starve the loop.
+fn can_finish_inline() -> bool {
+    const MAX_SENDS: u8 = 128;
+    const MAX_TIME: Duration = Duration::from_micros(250);
+    thread_local! {
+        static BURST: Cell<Option<(Instant, u8)>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    if let Some((start, remaining)) = BURST.get()
+        && remaining > 0
+        && now.duration_since(start) < MAX_TIME
+    {
+        BURST.set(Some((start, remaining - 1)));
+        return true;
+    }
+    BURST.set(Some((now, MAX_SENDS - 1)));
+    false
+}
+
+#[pyfunction]
+fn finish_send(future: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>, failed: bool) -> PyResult<()> {
+    let py = future.py();
+    if !future.call_method0(intern!(py, "done"))?.is_truthy()? {
+        let setter = if failed {
+            intern!(py, "set_exception")
+        } else {
+            intern!(py, "set_result")
+        };
+        let _: Bound<'_, PyAny> = future.call_method1(setter, (value,))?;
+    }
+    Ok(())
+}
+
+pub fn completed_future<T: pyo3::PyClass>(
+    py: Python<'_>,
+    value: Py<T>,
+) -> PyResult<Bound<'_, PyAny>> {
+    ensure_open()?;
+    let future = get_current_loop(py)?.call_method0(intern!(py, "create_future"))?;
+    let _: Bound<'_, PyAny> = future.call_method1(intern!(py, "set_result"), (value,))?;
+    Ok(future)
+}
+
 /// Runs an SDK future in the coroutine of an `async fn` pymethod, which pyo3 polls on the thread
 /// of the asyncio event loop. A poll that completes hands its value to Python in the same call,
 /// and a cancel drops the future, so a cancel-safe SDK future loses nothing. Behind the closed
@@ -77,12 +209,12 @@ where
 /// the coroutine takes the GIL, so it runs on the blocking pool instead of the Tokio worker that
 /// wakes it, and through the exit gate.
 pub async fn on_event_loop<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> {
-    start_call()?;
     let mut future = pin!(future);
     poll_fn(|cx| {
-        let waker = Waker::from(Arc::new(BlockingWaker(cx.waker().clone())));
+        start_call()?;
+        let wrapped = Waker::from(Arc::new(BlockingWaker(cx.waker().clone())));
         let _runtime = get_runtime().enter();
-        future.as_mut().poll(&mut Context::from_waker(&waker))
+        future.as_mut().poll(&mut Context::from_waker(&wrapped))
     })
     .await
 }
@@ -91,6 +223,9 @@ pub async fn on_event_loop<T>(future: impl Future<Output = PyResult<T>>) -> PyRe
 pub fn attach_unless_exiting<R>(
     f: impl for<'py> FnOnce(Python<'py>) -> PyResult<R>,
 ) -> PyResult<R> {
+    if is_forked_child() {
+        return Err(PyRuntimeError::new_err(FORKED_CHILD));
+    }
     EXIT_GATE
         .run(|| Python::attach(f))
         .unwrap_or_else(|| Err(PyRuntimeError::new_err(INTERPRETER_EXITING)))
@@ -102,6 +237,9 @@ pub fn attach_unless_exiting<R>(
 pub async fn gated<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> {
     let mut future = pin!(future);
     poll_fn(|cx| {
+        if is_forked_child() {
+            return Poll::Ready(Err(PyRuntimeError::new_err(FORKED_CHILD)));
+        }
         EXIT_GATE
             .run(|| future.as_mut().poll(cx))
             .unwrap_or_else(|| Poll::Ready(Err(PyRuntimeError::new_err(INTERPRETER_EXITING))))
@@ -111,13 +249,53 @@ pub async fn gated<T>(future: impl Future<Output = PyResult<T>>) -> PyResult<T> 
 
 /// Whether the exit gate is closed, so that no thread of the SDK can call into Python.
 pub fn exit_gate_closed() -> bool {
-    EXIT_GATE.lock().closed_by.is_some()
+    is_forked_child() || !EXIT_GATE.is_open()
 }
 
 /// Admits a call that a Python thread starts. The result of a call behind the closed gate would
 /// never reach Python, so its awaitable would never complete.
+pub fn ensure_open() -> PyResult<()> {
+    start_call()
+}
+
+/// Spawns `future` on the SDK Tokio runtime when running in the process that created it.
+pub fn spawn_if_same_process<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if !is_forked_child() {
+        drop(get_runtime().spawn(future));
+    }
+}
+
+/// Returns whether this process forked after another process already started the SDK runtime.
+pub fn is_forked_child() -> bool {
+    let owner = RUNTIME_PID.load(Ordering::Acquire);
+    owner != 0 && owner != std::process::id()
+}
+
+/// Records the runtime-owning PID on the first call and rejects forked children before any lock.
+fn ensure_same_process() -> PyResult<()> {
+    let current = std::process::id();
+    let owner = RUNTIME_PID.load(Ordering::Acquire);
+    if owner == current || (owner == 0 && claim_runtime(&RUNTIME_PID, current)) {
+        return Ok(());
+    }
+    Err(PyRuntimeError::new_err(FORKED_CHILD))
+}
+
+fn claim_runtime(pid: &AtomicU32, current: u32) -> bool {
+    match pid.compare_exchange(0, current, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(owner) => owner == current,
+    }
+}
+
+/// Admits a call that a Python thread starts. Once the exit gate closes or after a fork, every
+/// call fails at once rather than hanging or re-entering Python during finalization.
 fn start_call() -> PyResult<()> {
-    if EXIT_GATE.reopen() {
+    ensure_same_process()?;
+    if EXIT_GATE.is_open() {
         Ok(())
     } else {
         Err(PyRuntimeError::new_err(INTERPRETER_EXITING))
@@ -126,6 +304,10 @@ fn start_call() -> PyResult<()> {
 
 #[pyfunction]
 fn close_exit_gate(py: Python<'_>) {
+    // A forked child inherits no SDK threads and may inherit a locked gate mutex.
+    if is_forked_child() {
+        return;
+    }
     // The threads inside wait for the GIL that this thread holds.
     py.detach(|| EXIT_GATE.close(EXIT_DRAIN_TIMEOUT));
 }
@@ -200,25 +382,23 @@ impl Wake for BlockingWaker {
     }
 }
 
-/// Counts the threads inside, so that `close` can wait for them.
-struct ExitGate {
-    state: Mutex<GateState>,
-    emptied: Condvar,
-}
+/// The high bit closes the gate permanently. The lower bits count active threads.
+const CLOSED_BIT: usize = 1 << (usize::BITS - 1);
 
-struct GateState {
-    inside: usize,
-    /// The thread that closed the gate, while the gate is closed.
-    closed_by: Option<ThreadId>,
+/// Counts the threads inside, so that `close` can wait for them.
+///
+/// Only the atomic state changes until `close()` sets `CLOSED_BIT`.
+struct ExitGate {
+    state: AtomicUsize,
+    drain_lock: Mutex<()>,
+    emptied: Condvar,
 }
 
 impl ExitGate {
     const fn new() -> Self {
         Self {
-            state: Mutex::new(GateState {
-                inside: 0,
-                closed_by: None,
-            }),
+            state: AtomicUsize::new(0),
+            drain_lock: Mutex::new(()),
             emptied: Condvar::new(),
         }
     }
@@ -229,48 +409,46 @@ impl ExitGate {
         Some(f())
     }
 
-    /// Closes the gate and waits until the threads inside leave, at most for `timeout`.
+    /// Closes the gate for good and waits until the threads inside leave, at most for `timeout`.
     fn close(&self, timeout: Duration) {
-        let current = thread::current().id();
-        let mut state = self.lock();
-        state.closed_by = Some(current);
-        let _state = self
+        let guard = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _: usize = self.state.fetch_or(CLOSED_BIT, Ordering::AcqRel);
+        let _guard = self
             .emptied
-            .wait_timeout_while(state, timeout, |state| state.inside > 0)
+            .wait_timeout_while(guard, timeout, |()| {
+                (self.state.load(Ordering::Acquire) & !CLOSED_BIT) > 0
+            })
             .unwrap_or_else(PoisonError::into_inner);
     }
 
-    /// Opens the gate again if the current thread closed it, and returns whether the gate is
-    /// open. Python runs the remaining `atexit` handlers on that thread, and a result that one of
-    /// them awaits must reach it. Python then finalizes as it would without the gate. Calls from
-    /// other threads, such as daemon threads, leave the gate closed.
-    fn reopen(&self) -> bool {
-        let mut state = self.lock();
-        if state
-            .closed_by
-            .is_some_and(|closer| closer == thread::current().id())
-        {
-            state.closed_by = None;
-        }
-        state.closed_by.is_none()
+    fn is_open(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & CLOSED_BIT) == 0
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "keep the guard through the operation it serializes"
-    )]
+    #[cfg(test)]
+    fn inside_count(&self) -> usize {
+        self.state.load(Ordering::Acquire) & !CLOSED_BIT
+    }
+
     fn enter(&self) -> Option<Pass<'_>> {
-        let mut state = self.lock();
-        if state.closed_by.is_some() {
-            return None;
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            if (current & CLOSED_BIT) != 0 {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Pass(self)),
+                Err(observed) => current = observed,
+            }
         }
-        state.inside += 1;
-        Some(Pass(self))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, GateState> {
-        // No critical section can panic halfway, so the state of a poisoned lock is consistent.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -279,9 +457,14 @@ struct Pass<'a>(&'a ExitGate);
 
 impl Drop for Pass<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.inside -= 1;
-        if state.inside == 0 {
+        let prev = self.0.state.fetch_sub(1, Ordering::AcqRel);
+        // Only the last thread leaving after `close()` set `CLOSED_BIT` needs to wake `close()`.
+        if prev == (CLOSED_BIT | 1) {
+            let _guard = self
+                .0
+                .drain_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.0.emptied.notify_all();
         }
     }
@@ -295,11 +478,20 @@ impl Drop for Pass<'_> {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
+    use std::thread;
 
     use super::*;
 
     const LONG_WAIT: Duration = Duration::from_secs(10);
     const SHORT_WAIT: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn given_concurrent_first_calls_when_another_thread_wins_should_accept_the_same_process() {
+        let pid = AtomicU32::new(0);
+        assert!(claim_runtime(&pid, 1));
+        assert!(claim_runtime(&pid, 1));
+        assert!(!claim_runtime(&pid, 2));
+    }
 
     #[test]
     fn closed_gate_refuses_entry() {
@@ -344,23 +536,21 @@ mod tests {
             });
             wait_entered.recv().unwrap();
             gate.close(SHORT_WAIT);
-            assert_eq!(gate.lock().inside, 1);
+            assert_eq!(gate.inside_count(), 1);
             release.send(()).unwrap();
         });
     }
 
     #[test]
-    fn only_the_closing_thread_reopens_the_gate() {
+    fn closed_gate_stays_closed_for_every_thread() {
         let gate = &ExitGate::new();
-        assert!(gate.reopen());
+        assert!(gate.is_open());
         gate.close(SHORT_WAIT);
 
-        let reopened_by_another_thread =
-            thread::scope(|scope| scope.spawn(|| gate.reopen()).join().unwrap());
-        assert!(!reopened_by_another_thread);
+        let open_on_other_thread =
+            thread::scope(|scope| scope.spawn(|| gate.is_open()).join().unwrap());
+        assert!(!open_on_other_thread);
+        assert!(!gate.is_open());
         assert_eq!(gate.run(|| "inside"), None);
-
-        assert!(gate.reopen());
-        assert_eq!(gate.run(|| "inside"), Some("inside"));
     }
 }

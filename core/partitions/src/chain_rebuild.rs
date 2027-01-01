@@ -46,6 +46,7 @@ use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::object_delete::{ListedSegment, list_incarnation};
 use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, HashSource, SegmentRecord};
+use crate::segment_recovery::PartitionRecoveryRefusal;
 use crate::tiered_floor::AdvanceTieredFloor;
 
 #[cfg(test)]
@@ -68,9 +69,17 @@ pub struct LocalFront<'a> {
     pub watermark: Option<u64>,
     /// The tiered floor, `None` before the first advance.
     pub floor: Option<u64>,
+    /// What the offsets that consumers and consumer groups stored bound.
+    pub consumer_barrier: ConsumerBarrier,
     /// The start offsets of the `.index` and `.anchor` files below the front
     /// that have no `.log`, ascending.
     pub stems_without_log: &'a [u64],
+    /// The replicas of the partition's consensus group.
+    pub replica_count: u8,
+    /// Where the gap before the first local segment starts, when its first
+    /// batch says that the log holds no offset between the segment before
+    /// it and the front.
+    pub front_gap_start: Option<u64>,
 }
 
 impl LocalFront<'_> {
@@ -78,6 +87,136 @@ impl LocalFront<'_> {
     #[must_use]
     pub const fn first_kept(&self) -> u64 {
         first_kept(self.watermark)
+    }
+
+    /// The offsets at or below the truncation watermark that a stored
+    /// consumer may still read and that the local log does not hold.
+    /// Retention keeps every segment that ends above the barrier, and only
+    /// the chain records which of them each replica kept off its disk.
+    #[must_use]
+    pub fn missing_for_consumers(&self) -> Option<ChainLost> {
+        let from = self.consumer_barrier.first_needed()?;
+        let to = self.watermark?.min(self.front?.checked_sub(1)?);
+        let reason = match self.consumer_barrier {
+            ConsumerBarrier::At(barrier) => ChainLostReason::BelowConsumerBarrier { barrier },
+            ConsumerBarrier::None | ConsumerBarrier::Unknown { .. } => {
+                ChainLostReason::UnknownConsumerOffset
+            }
+        };
+        (from <= to).then_some(ChainLost { from, to, reason })
+    }
+}
+
+/// What the offsets that the consumers and the consumer groups of a replica
+/// stored bound. External groups bound nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsumerBarrier {
+    /// None is stored.
+    None,
+    /// The lowest stored offset.
+    At(u64),
+    /// The offset file of a consumer or a consumer group did not load, so
+    /// the lowest offset is not known.
+    Unknown {
+        /// The lowest offset among the files that loaded, `None` while none
+        /// is stored.
+        lowest_loaded: Option<u64>,
+    },
+}
+
+impl ConsumerBarrier {
+    /// The first offset a stored consumer may still read: the one after the
+    /// lowest stored offset, or the first of all while that is not known.
+    #[must_use]
+    pub const fn first_needed(self) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::At(barrier) => Some(barrier.saturating_add(1)),
+            Self::Unknown { .. } => Some(0),
+        }
+    }
+
+    /// The offsets that the consumer with the lowest stored offset skips
+    /// when the partition serves from `resume` on, `None` when it skips
+    /// none. While an offset file did not load, the lowest offset among
+    /// those that loaded.
+    #[must_use]
+    pub const fn skipped_before(self, resume: u64) -> Option<SkippedOffsets> {
+        match self {
+            Self::At(barrier)
+            | Self::Unknown {
+                lowest_loaded: Some(barrier),
+            } if barrier.saturating_add(1) < resume => Some(SkippedOffsets {
+                barrier,
+                resume,
+                possible: false,
+            }),
+            Self::None | Self::At(_) | Self::Unknown { .. } => None,
+        }
+    }
+
+    /// The barrier once offsets that may still apply are stored too.
+    #[must_use]
+    pub fn lowered_by(self, offsets: impl IntoIterator<Item = u64>) -> Self {
+        let Some(lowest) = offsets.into_iter().min() else {
+            return self;
+        };
+        match self {
+            Self::None => Self::At(lowest),
+            Self::At(barrier) => Self::At(barrier.min(lowest)),
+            Self::Unknown { lowest_loaded } => Self::Unknown {
+                lowest_loaded: Some(lowest_loaded.map_or(lowest, |loaded| loaded.min(lowest))),
+            },
+        }
+    }
+}
+
+/// The offsets after `barrier` and before `resume`, which a consumer that
+/// stored `barrier` skips when its partition serves from `resume` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedOffsets {
+    /// The lowest offset a consumer or a consumer group stored.
+    pub barrier: u64,
+    /// The first offset the partition serves.
+    pub resume: u64,
+    /// Whether a consumer offset store that has not applied yet, one that
+    /// the partition WAL holds past its checkpoint, can replace `barrier`.
+    /// A view change can discard such a store, and a later one can move the
+    /// consumer past `barrier`, so the consumer may skip fewer offsets or
+    /// none.
+    pub possible: bool,
+}
+
+impl SkippedOffsets {
+    /// The same offsets, possibly skipped when `possible`.
+    #[must_use]
+    pub const fn possibly(self, possible: bool) -> Self {
+        Self {
+            possible: self.possible || possible,
+            ..self
+        }
+    }
+}
+
+impl fmt::Display for SkippedOffsets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (stored, skips) = if self.possible {
+            (
+                " or a later store in the partition WAL replaces it",
+                "may skip",
+            )
+        } else {
+            ("", "skips")
+        };
+        write!(
+            f,
+            "a consumer stored offset {}{stored}, so it {skips} the offsets {} to {} when the \
+             partition serves from {} on",
+            self.barrier,
+            self.barrier + 1,
+            self.resume - 1,
+            self.resume
+        )
     }
 }
 
@@ -87,6 +226,13 @@ const fn first_kept(watermark: Option<u64>) -> u64 {
         Some(last_removed) => last_removed.saturating_add(1),
         None => 0,
     }
+}
+
+/// Whether a log never held the offsets from `first_kept` up to its front:
+/// its first batch marks a gap that starts at or below `first_kept`, as a
+/// linked log that starts after a gap does.
+const fn never_held(front_gap_start: Option<u64>, first_kept: u64) -> bool {
+    matches!(front_gap_start, Some(gap_start) if gap_start <= first_kept)
 }
 
 /// What a partition whose chain is gone does about it.
@@ -198,6 +344,13 @@ pub enum ChainLostReason {
         /// The start offset in the file's name.
         start: u64,
     },
+    /// A consumer committed `barrier`, below the truncation watermark.
+    BelowConsumerBarrier {
+        /// The lowest committed consumer offset.
+        barrier: u64,
+    },
+    /// The offset file of a consumer or a consumer group did not load.
+    UnknownConsumerOffset,
 }
 
 impl fmt::Display for ChainLostReason {
@@ -273,18 +426,44 @@ impl fmt::Display for ChainLostReason {
                 "an index or anchor of a segment at {start} is on disk, and the store does not \
                  chain that segment"
             ),
+            Self::BelowConsumerBarrier { barrier } => write!(
+                f,
+                "a consumer committed {barrier}, so retention may have kept segments for it that \
+                 only the chain recorded"
+            ),
+            Self::UnknownConsumerOffset => f.write_str(
+                "the offset file of a consumer did not load, so retention may have kept segments \
+                 for it that only the chain recorded",
+            ),
         }
     }
 }
 
 /// Decide what a partition of a tiered topic does when it finds no chain.
 ///
+/// A copy with peers is refused while a stored consumer may still read
+/// offsets below its local log, see [`LocalFront::missing_for_consumers`],
+/// and a segment may have left its disk, for a state transfer from a peer
+/// that kept its chain. Without a tiered floor and without an `.index` or an
+/// `.anchor` left behind, the copy evicted nothing, so its lost chain
+/// recorded no segment that retention kept off its disk. A sole copy decides
+/// as if no consumer were stored, and such a consumer goes on past them.
+///
 /// An eviction needs an applied floor advance, and leaves the `.index` and
 /// the `.anchor` of the segment behind, so a front that starts above the
 /// first offset retention kept with neither a floor nor such a file was
 /// never evicted. Retention that ran before tiering took effect commits no
-/// watermark and leaves such a front, so the partition recovers as it would
-/// untiered, and its new chain records that front.
+/// watermark and leaves such a front, and so does a front lost with the
+/// chain. Either way the store holds nothing below it, and the partition
+/// starts a fresh chain. A copy with peers starts it without the trim point
+/// of that front, see [`untrimmed_front`]: every replica of the partition
+/// can restart after the tiering update and before its first chain write,
+/// and refusing them would leave no donor.
+///
+/// A new chain under an existing floor holds no advance for the segments at
+/// or below it. The floor repair, see
+/// [`crate::IggyPartition::begin_floor_repair`], finds them in the store
+/// once the partition serves, so boot does not wait for the store.
 #[must_use]
 pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
     let from = local.first_kept();
@@ -295,13 +474,91 @@ pub fn chain_loss(local: &LocalFront<'_>) -> ChainLoss {
             reason: ChainLostReason::NoLocalLog,
         });
     };
-    if front <= from {
-        return ChainLoss::Fresh;
+    let evicted = local.floor.is_some() || !local.stems_without_log.is_empty();
+    if local.replica_count > 1
+        && evicted
+        && let Some(lost) = local.missing_for_consumers()
+    {
+        return ChainLoss::Refuse(lost);
     }
-    if local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from) {
+    if front > from
+        && (local.floor.is_some() || local.stems_without_log.iter().any(|stem| *stem >= from))
+    {
         return ChainLoss::Rebuild;
     }
     ChainLoss::Fresh
+}
+
+/// A front above the first offset retention kept that no trim point in the
+/// chain accounts for, see [`untrimmed_front`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UntrimmedFront {
+    /// The first offset of the log.
+    pub first_start: u64,
+    /// The first offset the committed truncation kept.
+    pub first_kept: u64,
+}
+
+impl UntrimmedFront {
+    /// The trim point of the front: the last offset before it.
+    #[must_use]
+    pub const fn trim_point(&self) -> u64 {
+        self.first_start.saturating_sub(1)
+    }
+
+    /// The refusal of a copy that holds no segment at all above this front.
+    #[must_use]
+    pub const fn refusal(&self) -> PartitionRecoveryRefusal {
+        PartitionRecoveryRefusal::FrontWithoutTrimPoint {
+            first_start: self.first_start,
+            first_kept: self.first_kept,
+        }
+    }
+}
+
+/// The front that a copy with peers serves without its trim point.
+///
+/// The log starts at `front` under the truncation `watermark`, in a group of
+/// `replica_count` replicas, and the chain file records no trim point or is
+/// gone.
+///
+/// A new chain holds the trim point of a front above zero from its first
+/// write, and retention raises the trim point before it unlinks anything,
+/// and boot refuses a front above a segment the chain records. So a front
+/// above the first offset retention kept is one that retention left before
+/// the chain existed, as when every replica restarts after its topic turns
+/// tiering on and before its first chain write, unless the log never held
+/// the offsets below it: a linked log can start after a gap, which the
+/// first batch of its first segment records from `front_gap_start`, and a
+/// chain an older build created records no trim point for it.
+///
+/// Its primary would commit the trim point of that front as a truncation of
+/// every replica, which removes offsets its peers may still hold. So the
+/// copy neither records nor commits it, and sends no floor advance, until a
+/// committed truncation covers the front, see
+/// [`crate::IggyPartition::withhold_trim_point`]. A sole copy records it, as
+/// one that lost its chain does.
+#[must_use]
+pub const fn untrimmed_front(
+    front: Option<u64>,
+    front_gap_start: Option<u64>,
+    watermark: Option<u64>,
+    replica_count: u8,
+) -> Option<UntrimmedFront> {
+    let first_kept = first_kept(watermark);
+    match front {
+        Some(first_start)
+            if first_start > first_kept
+                && replica_count > 1
+                && !never_held(front_gap_start, first_kept) =>
+        {
+            Some(UntrimmedFront {
+                first_start,
+                first_kept,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// What a rebuild asks of the store.
@@ -394,10 +651,6 @@ pub struct RebuildInput<'a> {
     /// The first offset of the segment the WAL checkpoint names, which
     /// recovery keeps on disk.
     pub checkpoint_start: Option<u64>,
-    /// Where the gap before the first local segment starts, when its first
-    /// batch says that the log holds no offset between the segment before
-    /// it and the front.
-    pub front_gap_start: Option<u64>,
 }
 
 /// Why a rebuild wrote no chain.
@@ -479,7 +732,7 @@ pub fn rebuild_front(
         front,
         floor: local.floor,
         checkpoint_start: input.checkpoint_start,
-        front_gap_start: input.front_gap_start,
+        front_gap_start: local.front_gap_start,
     };
     let mut walked = walk.objects(from)?;
     walk.cross_check(&mut walked, from)?;
@@ -695,7 +948,7 @@ pub async fn head_log<S: ObjectStore>(
     (start, stored)
 }
 
-async fn read_manifest<S: ObjectStore>(
+pub async fn read_manifest<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     prefix: &ObjectPrefix,
@@ -1006,7 +1259,8 @@ impl Walk<'_> {
     }
 
     /// Check what the walk took against the manifest, and take each CRC32C
-    /// the store did not give from it.
+    /// the store did not give from it, and each largest timestamp above the
+    /// stored one.
     fn cross_check(&self, walked: &mut [Walked], from: u64) -> Result<(), ChainLost> {
         let ManifestRead::Read(manifest) = &self.view.manifest else {
             return Ok(());
@@ -1038,18 +1292,20 @@ impl Walk<'_> {
             };
             let object = &mut walked[at];
             let metadata = &object.metadata;
+            // The largest timestamp is not compared: the primary that wrote
+            // the manifest may have recovered it otherwise than the one that
+            // stored the object. Neither is above the newest batch's, so the
+            // larger one is kept below.
             let agrees = (
                 metadata.end_offset,
                 metadata.start_timestamp,
                 metadata.end_timestamp,
-                metadata.max_timestamp,
                 metadata.size,
                 metadata.hash,
             ) == (
                 segment.end_offset,
                 segment.start_timestamp,
                 segment.end_timestamp,
-                segment.max_timestamp,
                 segment.size,
                 segment.hash,
             ) && object.crc32c.is_none_or(|crc32c| crc32c == segment.crc32c);
@@ -1061,6 +1317,8 @@ impl Walk<'_> {
                 ));
             }
             let _: &mut u32 = object.crc32c.get_or_insert(segment.crc32c);
+            object.metadata.max_timestamp =
+                object.metadata.max_timestamp.max(segment.max_timestamp);
         }
         Ok(())
     }

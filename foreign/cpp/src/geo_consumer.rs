@@ -15,18 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Mutex as StdMutex, PoisonError};
+use std::task::Poll;
 
+use futures::StreamExt;
 use iggy::prelude::{
-    GeoOrigin as RustGeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources,
+    GeoOrigin as RustGeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources, GeoWaitHandle,
     IggyGeoConsumer as RustIggyGeoConsumer, PollingStrategy as RustPollingStrategy,
 };
+use iggy_common::with_binary_deadline;
+use tokio::sync::{Mutex, RwLock};
+use tokio::time::Instant;
 
 use crate::{
     RUNTIME, ffi,
-    messages::{Checkpoint, Continuation},
-    reader::block_on_write,
+    messages::{Checkpoint, Continuation, GeoReceivedMessageHandle},
+    reader::{
+        NextOutcome, NotifyingMutex, TimeoutAction, WRITE_TIMEOUT, read_lock_with_deadline,
+        wait_next,
+    },
 };
 
 const CLOSED: &str = "the geo consumer is closed";
@@ -35,6 +42,10 @@ const CLOSED: &str = "the geo consumer is closed";
 pub struct GeoOrigin(RustGeoOrigin);
 
 impl GeoOrigin {
+    pub(crate) const fn new(origin: RustGeoOrigin) -> Self {
+        Self(origin)
+    }
+
     pub const fn is_local(&self) -> bool {
         self.0.is_local()
     }
@@ -52,51 +63,74 @@ impl GeoOrigin {
     }
 }
 
-/// The C++ handle of a geo consumer. Its calls run one at a time and `close` takes the consumer
-/// out, as those of the handle of a consumer.
+/// The C++ handle of a geo consumer.
+///
+/// Uses the same lock pattern as [`crate::reader::PartitionReader`]: `next` releases `inner`
+/// while waiting and ends `OnRead` demand on timeout via `wait_handle`, `commit` keeps the
+/// close read guard across its `'static` future while releasing `inner` before network I/O,
+/// `mark` holds the close read guard through the SDK call, and `close` takes a write lock on
+/// `state` to drain admitted commits and marks and drop retained handles on exit.
 pub struct GeoConsumer {
-    inner: Mutex<Option<RustIggyGeoConsumer>>,
+    state: RwLock<Option<()>>,
+    wait_handle: StdMutex<Option<GeoWaitHandle>>,
+    read_turn: Mutex<()>,
+    inner: NotifyingMutex<Option<RustIggyGeoConsumer>>,
 }
 
-#[expect(
-    clippy::significant_drop_tightening,
-    reason = "the calls run one at a time, so each one holds the consumer until it returns"
-)]
 impl GeoConsumer {
-    pub(crate) const fn new(consumer: RustIggyGeoConsumer) -> Self {
+    pub(crate) fn new(consumer: RustIggyGeoConsumer) -> Self {
+        let wait_handle = consumer.wait_handle();
         Self {
-            inner: Mutex::new(Some(consumer)),
+            state: RwLock::new(Some(())),
+            wait_handle: StdMutex::new(Some(wait_handle)),
+            read_turn: Mutex::new(()),
+            inner: NotifyingMutex::new(Some(consumer)),
         }
-    }
-
-    fn consumer(&self) -> MutexGuard<'_, Option<RustIggyGeoConsumer>> {
-        // A panic in a call leaves the consumer as it was, so the next call can use it.
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn next(
         &self,
         timeout_micros: u64,
         error_info: &mut ffi::GeoReadErrorInfo,
-    ) -> Result<Vec<ffi::GeoReceivedMessage>, String> {
+    ) -> Result<Box<GeoReceivedMessageHandle>, String> {
         *error_info = ffi::GeoReadErrorInfo::default();
-        let mut consumer = self.consumer();
-        let consumer = consumer
-            .as_mut()
-            .ok_or_else(|| format!("Could not consume a message: {CLOSED}"))?;
-        // `timeout` is built inside `block_on`, see the reader. The stream is cancel safe, so a
-        // message that arrives after the timeout stays in the consumer.
-        let received = RUNTIME.block_on(async {
-            tokio::time::timeout(Duration::from_micros(timeout_micros), consumer.read()).await
-        });
-        match received {
-            Ok(Some(Ok(received))) => Ok(vec![received.into()]),
-            Ok(Some(Err(error))) => {
+        let outcome: Result<
+            Option<GeoReceivedMessage>,
+            NextOutcome<GeoReceivedMessage, GeoReadError>,
+        > = RUNTIME.block_on(wait_next(
+            &self.read_turn,
+            &self.inner,
+            timeout_micros,
+            |consumer, cx| match consumer.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(message))) => Poll::Ready(NextOutcome::Item(message)),
+                Poll::Ready(Some(Err(error))) => Poll::Ready(NextOutcome::ReadError(error)),
+                Poll::Ready(None) => Poll::Ready(NextOutcome::Closed),
+                Poll::Pending => Poll::Pending,
+            },
+            |action| {
+                let handle = self
+                    .wait_handle
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                let Some(handle) = handle else {
+                    return false;
+                };
+                if action == TimeoutAction::EndWait {
+                    handle.end_wait();
+                }
+                true
+            },
+        ));
+        match outcome {
+            Ok(Some(received)) => Ok(Box::new(GeoReceivedMessageHandle::new(received))),
+            Ok(None) => Ok(Box::new(GeoReceivedMessageHandle::empty())),
+            Err(NextOutcome::ReadError(error)) => {
                 error_info.record(&error);
                 Err(format!("Could not consume a message: {error}"))
             }
-            Ok(None) => Err(format!("Could not consume a message: {CLOSED}")),
-            Err(_) => Ok(Vec::new()),
+            Err(NextOutcome::Closed) => Err(format!("Could not consume a message: {CLOSED}")),
+            Err(NextOutcome::Item(_)) => unreachable!(),
         }
     }
 
@@ -106,13 +140,33 @@ impl GeoConsumer {
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<(), String> {
         *error_info = ffi::ErrorInfo::default();
-        let consumer = self.consumer();
-        let consumer = consumer
-            .as_ref()
-            .ok_or_else(|| format!("Could not commit checkpoint: {CLOSED}"))?;
-        block_on_write(consumer.commit(checkpoint.0))
-            .inspect_err(|error| error_info.record(error))
-            .map_err(|error| format!("Could not commit checkpoint: {error}"))
+        RUNTIME.block_on(async {
+            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let state = read_lock_with_deadline(&self.state, deadline)
+                .await
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not commit checkpoint: {error}"))?;
+            if state.is_none() {
+                return Err(format!("Could not commit checkpoint: {CLOSED}"));
+            }
+            let guard = self
+                .inner
+                .lock_with_deadline(deadline)
+                .await
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not commit checkpoint: {error}"))?;
+            let Some(consumer) = guard.as_ref() else {
+                return Err(format!("Could not commit checkpoint: {CLOSED}"));
+            };
+            let future = consumer.commit(checkpoint.0);
+            drop(guard);
+            // Keep `state` locked until the store completes so `close()` cannot overtake it.
+            let result = with_binary_deadline(deadline, future).await;
+            drop(state);
+            result
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not commit checkpoint: {error}"))
+        })
     }
 
     pub fn mark(
@@ -121,14 +175,41 @@ impl GeoConsumer {
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<(), String> {
         *error_info = ffi::ErrorInfo::default();
-        let consumer = self.consumer();
-        let consumer = consumer
-            .as_ref()
-            .ok_or_else(|| format!("Could not mark checkpoint: {CLOSED}"))?;
-        consumer
-            .mark(checkpoint.0)
-            .inspect_err(|error| error_info.record(error))
-            .map_err(|error| format!("Could not mark checkpoint: {error}"))
+        let state = self
+            .state
+            .try_read()
+            .unwrap_or_else(|_| RUNTIME.block_on(self.state.read()));
+        if state.is_none() {
+            return Err(format!("Could not mark checkpoint: {CLOSED}"));
+        }
+        let result = if let Ok(guard) = self.inner.try_lock() {
+            guard.as_ref().map_or_else(
+                || Err(format!("Could not mark checkpoint: {CLOSED}")),
+                |consumer| {
+                    consumer
+                        .mark(checkpoint.0)
+                        .inspect_err(|error| error_info.record(error))
+                        .map_err(|error| format!("Could not mark checkpoint: {error}"))
+                },
+            )
+        } else {
+            RUNTIME.block_on(async {
+                let guard = self.inner.lock().await;
+                let result = guard.as_ref().map_or_else(
+                    || Err(format!("Could not mark checkpoint: {CLOSED}")),
+                    |consumer| {
+                        consumer
+                            .mark(checkpoint.0)
+                            .inspect_err(|error| error_info.record(error))
+                            .map_err(|error| format!("Could not mark checkpoint: {error}"))
+                    },
+                );
+                drop(guard);
+                result
+            })
+        };
+        drop(state);
+        result
     }
 
     pub fn seek(
@@ -168,24 +249,50 @@ impl GeoConsumer {
                 origin.0
             )
         };
-        let mut consumer = self.consumer();
-        let consumer = consumer.as_mut().ok_or_else(|| fail(CLOSED.to_owned()))?;
-        block_on_write(consumer.seek(&origin.0, partition_id, start))
-            .inspect_err(|error| error_info.record(error))
-            .map_err(|error| fail(error.to_string()))
+        RUNTIME.block_on(async {
+            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let mut guard = self
+                .inner
+                .lock_with_deadline(deadline)
+                .await
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| fail(error.to_string()))?;
+            let Some(consumer) = guard.as_mut() else {
+                return Err(fail(CLOSED.to_owned()));
+            };
+            let result =
+                with_binary_deadline(deadline, consumer.seek(&origin.0, partition_id, start)).await;
+            drop(guard);
+            result
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| fail(error.to_string()))
+        })
     }
 
     pub fn close(&self, error_info: &mut ffi::ErrorInfo) -> Result<(), String> {
         *error_info = ffi::ErrorInfo::default();
-        // Held until the shutdown ends, so a concurrent close returns only after it.
-        let mut guard = self.consumer();
-        let Some(mut consumer) = guard.take() else {
-            return Ok(());
-        };
-        RUNTIME
-            .block_on(consumer.shutdown())
-            .inspect_err(|error| error_info.record(error))
-            .map_err(|error| format!("Could not close geo consumer: {error}"))
+        // Held until the shutdown ends, so admitted commits and marks finish first, retained
+        // handles drop on every exit, and a concurrent close returns only after shutdown ends.
+        RUNTIME.block_on(async {
+            let mut state = self.state.write().await;
+            let mut guard = self.inner.lock().await;
+            *state = None;
+            drop(
+                self.wait_handle
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
+            let Some(mut consumer) = guard.take() else {
+                return Ok(());
+            };
+            drop(guard);
+            let result = consumer.shutdown().await;
+            drop(state);
+            result
+                .inspect_err(|error| error_info.record(error))
+                .map_err(|error| format!("Could not close geo consumer: {error}"))
+        })
     }
 }
 
@@ -199,21 +306,6 @@ impl TryFrom<ffi::GeoSources> for GeoSources {
             ffi::GeoSources::ShadowsOnly => Ok(Self::ShadowsOnly),
             // C++ can cast any number to the enum of the bridge.
             _ => Err(format!("invalid geo sources: {}", sources.repr)),
-        }
-    }
-}
-
-impl From<GeoReceivedMessage> for ffi::GeoReceivedMessage {
-    fn from(received: GeoReceivedMessage) -> Self {
-        let checkpoint = Box::new(Checkpoint(received.checkpoint()));
-        Self {
-            origin: Box::new(GeoOrigin(received.origin)),
-            received: ffi::ReceivedMessage {
-                partition_id: received.partition_id,
-                current_offset: received.current_offset,
-                message: received.message.into(),
-                checkpoint,
-            },
         }
     }
 }

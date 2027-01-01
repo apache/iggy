@@ -691,7 +691,7 @@ async fn settle_partition_io<B: MessageBus, SB: SuperblockStore>(
 ) {
     const STEPS_MAX: usize = 64;
     for _ in 0..STEPS_MAX {
-        match partition.resume_io(config).await {
+        match Box::pin(partition.resume_io(config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, config, plan).await;
             }
@@ -717,7 +717,7 @@ async fn execute_partition_io_plan<B: MessageBus, SB: SuperblockStore>(
     plan: crate::PartitionIoPlan,
 ) {
     let captured = partition.capture_io(plan, config).unwrap().unwrap();
-    let result = captured.job.execute().await;
+    let result = Box::pin(captured.job.execute()).await;
     partition.accept_io(captured.identity, result).unwrap();
     if let Some(gate) = captured.gate {
         gate.release();
@@ -1323,7 +1323,7 @@ async fn serve_offer<SB: SuperblockStore>(
         "{first:?}"
     );
     settle_partition_io(partition, &config).await;
-    partition.state_transfer_offer(&config).await.unwrap()
+    after_store_check(partition, &config).await.unwrap()
 }
 
 /// The first offer round of `partition` that does not wait for the store.
@@ -1414,8 +1414,8 @@ fn log_inode(directory: &Path, start_offset: u64) -> u64 {
 
 /// Runs a reuse scan the way a session does: in a detached task, and then
 /// accepted on the pump. Returns what the pump accepted.
-async fn reuse_scan(
-    receiver: &mut IggyPartition<IggyMessageBus>,
+async fn reuse_scan<B: MessageBus>(
+    receiver: &mut IggyPartition<B>,
     manifest: &[consensus::StateArtifact],
 ) -> Vec<(u32, crate::state_transfer::StagedSegmentMeta)> {
     let scan = receiver.begin_reuse_scan(manifest);
@@ -1935,7 +1935,7 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
     let config = repair_config();
     for _ in 0..STEPS_MAX {
         let _ = partition.persist_superblock_if_needed().await;
-        match partition.resume_io(&config).await {
+        match Box::pin(partition.resume_io(&config)).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(partition, &config, plan).await;
             }
@@ -1946,9 +1946,9 @@ async fn finish_install_io<B: MessageBus, SB: SuperblockStore>(
                         .drain_with_timeout(compio::runtime::time::sleep)
                         .await
                         .unwrap();
-                } else {
-                    compio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
+                // The WAL can already be drained while the store check is pending.
+                compio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => return outcome,
             crate::PartitionIoStep::WireActions(_)
@@ -2215,10 +2215,13 @@ mod eviction;
 mod floor_eviction;
 mod free_space;
 mod fresh_proofs;
+mod geo_position_races;
+mod geo_position_room;
 mod geo_positions;
 mod handover_recovery;
 mod history;
 mod journal_budget;
+mod link_generation;
 mod link_hold;
 mod link_recovery;
 mod linked_append;
@@ -2235,6 +2238,7 @@ mod materialization_io;
 mod materialization_tail;
 mod migration_import;
 mod object_delete;
+mod object_delete_barrier;
 mod offset_barriers;
 mod offset_lifecycle;
 mod offset_recovery;

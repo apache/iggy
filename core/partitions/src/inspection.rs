@@ -15,25 +15,28 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::PartitionsConfig;
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::iggy_partition::{ReplicatedOperation, checked_batch_last_offset};
 use crate::install_backup::BACKUP;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
 use crate::offset_recovery::{
     load_consumer_offsets_with_storage, load_emptied_marker_with_storage,
-    load_group_offsets_with_storage,
+    load_group_offsets_with_storage, reclaim_retired_group_files,
 };
 use crate::offset_storage::{EMPTIED_MARKER_FILE, persist_emptied_marker_with_storage};
+use crate::poll_plan::DiskFault;
 use crate::segment_chain::SegmentRecord;
-use crate::segment_verify::{Finding, SEGMENT_VERIFY_BATCH_MAX, SegmentVerifyJob, finding};
-use crate::segment_verify_job::head_segments;
+use crate::segment_verify::{Finding, log_divergence};
 use crate::state_machine::{
     Applied, CommandKind, MachineCommand, PartitionStateMachine, RegistrationError, StateMachines,
 };
 use crate::tiered_floor::{ADVANCE_TIERED_FLOOR, TIERED_FLOOR_MACHINE, TieredFloor};
+use crate::{PartitionsConfig, RemoteSegments};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyError};
-use iggy_object_store::{KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError};
+use iggy_object_store::{
+    KeyLayout, ObjectPrefix, ObjectStore, ObjectStoreError, SegmentObject, TierScope,
+};
 use journal::durable_storage::DurableStorage;
 use journal::read_only_storage::ReadOnlyStorage;
 use server_common::Message;
@@ -41,9 +44,10 @@ use server_common::PartitionRuntimeOptions;
 use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-pub use crate::state_transfer::inspect_retry_checkpoint;
+pub use crate::state_transfer::{inspect_receipt_checkpoint, inspect_retry_checkpoint};
 
 /// The offsets a partition copy stores, as boot loads them.
 #[derive(Debug, Default)]
@@ -53,8 +57,45 @@ pub struct OffsetsInspection {
     pub positions: Vec<StoredPosition>,
     /// Positions of groups managed outside the server, which boot never bounds.
     pub external_groups: usize,
+    /// Consumers whose offset file did not load, so that boot does not know
+    /// their positions.
+    pub unloaded_consumers: Vec<u32>,
+    /// Consumer groups whose offset file did not load, so that boot does not
+    /// know their positions. Boot removes the files of the groups that the
+    /// checkpoint retires, so they are not among them.
+    pub unloaded_groups: Vec<u32>,
     /// The op the emptied-table marker names, `0` without one.
     pub emptied_op: u64,
+}
+
+impl OffsetsInspection {
+    /// What the stored positions bound, as `IggyPartition::committed_offset_barrier`
+    /// reads it after boot.
+    #[must_use]
+    pub fn consumer_barrier(&self) -> ConsumerBarrier {
+        let lowest_loaded = self.positions.iter().map(|position| position.offset).min();
+        if !self.unloaded_consumers.is_empty() || !self.unloaded_groups.is_empty() {
+            return ConsumerBarrier::Unknown { lowest_loaded };
+        }
+        lowest_loaded.map_or(ConsumerBarrier::None, ConsumerBarrier::At)
+    }
+}
+
+/// The lowest offset that the consumer offset stores in `prepares` past
+/// `checkpoint_op` name.
+///
+/// Boot replays them before it settles a lost chain and counts them in its
+/// consumer barrier, see `IggyPartition::staged_offset_barrier`.
+#[must_use]
+pub fn staged_offset_floor(prepares: &[Message<PrepareHeader>], checkpoint_op: u64) -> Option<u64> {
+    prepares
+        .iter()
+        .filter(|prepare| prepare.header().op > checkpoint_op)
+        .filter_map(|prepare| match ReplicatedOperation::try_from(prepare) {
+            Ok(ReplicatedOperation::Offset(pending)) => pending.barrier_offset(),
+            Ok(ReplicatedOperation::Append | ReplicatedOperation::Send) | Err(_) => None,
+        })
+        .min()
 }
 
 /// A position a consumer or a consumer group stored.
@@ -89,12 +130,20 @@ pub enum RemoteMismatch {
         /// The mismatching object and attribute.
         finding: Finding,
     },
-    /// The store could not answer the inspection.
-    #[error("remote segment {start_offset} could not be verified")]
-    Unavailable {
+    /// The index was missing and its log did not pass the rebuild check.
+    #[error("remote segment {start_offset} cannot supply its missing index: {fault:?}")]
+    IndexRebuild {
         /// First offset of the segment.
         start_offset: u64,
-        /// The store error.
+        /// Why the log could not be verified.
+        fault: DiskFault,
+    },
+    /// The indexed pair could not be validated against its record.
+    #[error("remote segment {start_offset} failed log and index verification")]
+    IndexedVerification {
+        /// First offset of the segment.
+        start_offset: u64,
+        /// The verification error.
         #[source]
         source: ObjectStoreError,
     },
@@ -253,43 +302,72 @@ pub fn prepared_data_end(
     Ok(end)
 }
 
-/// HEAD the objects of every segment in `segments` under `prefix` and
-/// compare them with their records. Returns how many matched.
+/// Verify the remote segment bodies against their records.
+///
+/// The store must support indexed body verification. If the index is absent,
+/// verify that it can be rebuilt from the stable log without writing to the store.
 ///
 /// # Errors
-/// The first segment whose objects are missing, differ, or got no answer.
-pub async fn verify_remote_segments<S: ObjectStore>(
-    store: &S,
+/// The first segment whose objects cannot be verified.
+pub async fn verify_remote_segments<S: ObjectStore + 'static>(
+    store: &Rc<S>,
     layout: &KeyLayout,
     prefix: ObjectPrefix,
     segments: &[SegmentRecord],
 ) -> Result<usize, RemoteMismatch> {
-    for batch in segments.chunks(SEGMENT_VERIFY_BATCH_MAX) {
-        let job = SegmentVerifyJob {
-            prefix,
-            segments: batch.to_vec(),
+    let remote = RemoteSegments::new(store.clone(), layout.clone());
+    for record in segments {
+        let start_offset = record.start_offset;
+        let (log_key, index_key) = remote.segment_keys(prefix, start_offset);
+        let scope = TierScope::new();
+        let different = |finding| RemoteMismatch::Different {
+            start_offset,
+            finding,
         };
-        let report = head_segments(store, layout, &job).await;
-        if let Some(mismatch) = report.answered.iter().find_map(|heads| {
-            finding(heads).map(|found| RemoteMismatch::Different {
-                start_offset: heads.record.start_offset,
-                finding: found,
-            })
-        }) {
-            return Err(mismatch);
-        }
-        if let Some(unanswered) = report.unanswered {
-            return Err(RemoteMismatch::Unavailable {
-                start_offset: unanswered.start_offset,
-                source: unanswered.error,
-            });
+        match remote
+            .check_indexed_segment(&log_key, &index_key, record, &scope)
+            .await
+        {
+            Ok((log, _)) => {
+                if let Some(divergence) = log_divergence(&log, record) {
+                    return Err(different(Finding::Diverged(SegmentObject::Log, divergence)));
+                }
+            }
+            Err(ObjectStoreError::NotFound { key }) if key == index_key => {
+                remote
+                    .verify_indexless_segment(prefix, record)
+                    .await
+                    .map_err(|fault| {
+                        if fault == DiskFault::TieredMissing {
+                            return different(Finding::Missing(SegmentObject::Log));
+                        }
+                        RemoteMismatch::IndexRebuild {
+                            start_offset,
+                            fault,
+                        }
+                    })?;
+            }
+            Err(ObjectStoreError::NotFound { key }) if key == log_key => {
+                return Err(different(Finding::Missing(SegmentObject::Log)));
+            }
+            Err(source) => {
+                return Err(RemoteMismatch::IndexedVerification {
+                    start_offset,
+                    source,
+                });
+            }
         }
     }
     Ok(segments.len())
 }
 
 /// Load the stored offsets of the partition `namespace` through `storage` as
-/// boot does. A directory boot has not created yet holds none.
+/// boot does.
+///
+/// Boot removes the offset files that did not load of the consumer groups
+/// that `retired` retires. It reads that catalog from the receipt
+/// checkpoint, see [`inspect_receipt_checkpoint`]. A directory boot has
+/// not created yet holds none.
 ///
 /// # Errors
 /// Returns the loader's error for a directory or a record that cannot be read.
@@ -297,6 +375,7 @@ pub async fn inspect_offsets(
     storage: &ReadOnlyStorage,
     config: &PartitionsConfig,
     namespace: IggyNamespace,
+    retired: impl Fn(u64) -> bool,
 ) -> Result<OffsetsInspection, IggyError> {
     let (stream_id, topic_id, partition_id) = (
         namespace.stream_id(),
@@ -310,6 +389,9 @@ pub async fn inspect_offsets(
         let recovered = load_consumer_offsets_with_storage(storage, &consumers).await?;
         has_stranded |= !recovered.stranded_ids.is_empty();
         inspection
+            .unloaded_consumers
+            .clone_from(&recovered.stranded_ids);
+        inspection
             .positions
             .extend(recovered.entries.iter().map(|offset| StoredPosition {
                 kind: ConsumerKind::Consumer,
@@ -319,9 +401,13 @@ pub async fn inspect_offsets(
     }
     let groups = config.get_consumer_group_offsets_path(stream_id, topic_id, partition_id);
     if present(storage, &groups).await? {
-        let recovered =
+        let mut recovered =
             load_group_offsets_with_storage(storage, &groups, ConsumerKind::ConsumerGroup).await?;
+        reclaim_retired_group_files(storage, &groups, &mut recovered, retired).await;
         has_stranded |= !recovered.stranded_ids.is_empty();
+        inspection
+            .unloaded_groups
+            .clone_from(&recovered.stranded_ids);
         inspection
             .positions
             .extend(recovered.entries.iter().map(|(_, offset)| StoredPosition {

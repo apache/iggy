@@ -27,6 +27,9 @@ use crate::{
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
+use iggy_binary_protocol::requests::consumer_offsets::{
+    PREPARED_OFFSET_OVERHEAD, PREPARED_OFFSET_TAG,
+};
 use iggy_binary_protocol::{
     Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
     PrepareOkHeader, ReplyHeader, RoutedRequestHeader, prepare_body_checksum,
@@ -554,19 +557,70 @@ where
             return true;
         }
         let capacity = self.retry_capacity(table);
-        let pipeline = self.pipeline.borrow();
-        // Queue lengths bound distinct reservations without scanning either queue.
-        if pipeline.len() + pipeline.request_queue_len() < capacity.saturating_sub(table.count()) {
+        {
+            let pipeline = self.pipeline.borrow();
+            // Queue lengths bound distinct reservations without scanning either queue.
+            if pipeline.len() + pipeline.request_queue_len()
+                < capacity.saturating_sub(table.count())
+            {
+                return true;
+            }
+        }
+        self.retry_slots(table).admit(table, client)
+    }
+
+    /// The slots of retry protection that the requests in either queue
+    /// reserve, beside those of `table`, for a caller that predicts which of
+    /// the requests that reach the queues later get one.
+    #[must_use]
+    pub fn retry_slots(&self, table: &crate::ClientTable) -> RetrySlots {
+        let capacity = self.retry_capacity(table);
+        let reserved = self
+            .pipeline
+            .borrow()
+            .pending_client_ids()
+            .filter(|candidate| RetrySlots::reserves(table, *candidate))
+            .collect();
+        RetrySlots { capacity, reserved }
+    }
+}
+
+/// The slots of retry protection of a client table and the clients that hold
+/// a reservation of one, see [`VsrConsensus::retry_slots`].
+#[derive(Debug, Clone)]
+pub struct RetrySlots {
+    capacity: usize,
+    reserved: HashSet<u128>,
+}
+
+impl RetrySlots {
+    /// Whether a new request of `client` gets retry protection from
+    /// `table`, as [`VsrConsensus::has_retry_capacity`] decides it once the
+    /// requests that took a slot here are queued. One that gets it keeps its
+    /// reservation here, so the next client finds that slot taken.
+    pub fn admit(&mut self, table: &crate::ClientTable, client: u128) -> bool {
+        if table.contains(client)
+            || message_bus::is_auto_commit_client(client)
+            || self.reserved.contains(&client)
+        {
             return true;
         }
-        let pending: HashSet<_> = pipeline
-            .pending_client_ids()
-            .filter(|candidate| match ClientKind::of(*candidate) {
-                ClientKind::Reserved | ClientKind::Shared => false,
-                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
-            })
-            .collect();
-        pending.contains(&client) || table.count() + pending.len() < capacity
+        if table.count() + self.reserved.len() >= self.capacity {
+            return false;
+        }
+        if Self::reserves(table, client) {
+            let _: bool = self.reserved.insert(client);
+        }
+        true
+    }
+
+    /// Whether a queued request of `client` holds a slot that `table` does
+    /// not hold already.
+    fn reserves(table: &crate::ClientTable, client: u128) -> bool {
+        match ClientKind::of(client) {
+            ClientKind::Reserved | ClientKind::Shared => false,
+            ClientKind::External | ClientKind::Completion => !table.contains(client),
+        }
     }
 }
 
@@ -725,18 +779,18 @@ impl LocalPipeline {
     }
 
     #[must_use]
-    pub(crate) fn prepare_count(&self) -> usize {
+    pub(crate) const fn prepare_count(&self) -> usize {
         self.prepare_queue.len()
     }
 
     #[must_use]
-    pub(crate) fn prepare_queue_full(&self) -> bool {
+    pub(crate) const fn prepare_queue_full(&self) -> bool {
         self.prepare_queue.len() >= self.prepare_queue_max
     }
 
     /// Requests parked behind a full prepare queue.
     #[must_use]
-    pub fn request_queue_len(&self) -> usize {
+    pub const fn request_queue_len(&self) -> usize {
         self.request_queue.len()
     }
 
@@ -760,13 +814,13 @@ impl LocalPipeline {
 
     /// Whether the request queue is at its depth bound.
     #[must_use]
-    pub fn request_queue_full(&self) -> bool {
+    pub const fn request_queue_full(&self) -> bool {
         self.request_queue.len() >= self.request_queue_max
     }
 
     /// Whether no request is parked.
     #[must_use]
-    pub fn request_queue_is_empty(&self) -> bool {
+    pub const fn request_queue_is_empty(&self) -> bool {
         self.request_queue.is_empty()
     }
 
@@ -852,13 +906,13 @@ impl LocalPipeline {
     /// True iff `prepare_queue` is full (NOT including `request_queue`).
     /// Callers branch on this between direct push and [`Self::push_request`].
     #[must_use]
-    pub fn is_full(&self) -> bool {
+    pub const fn is_full(&self) -> bool {
         self.prepare_queue_full()
     }
 
     /// Whether both queues are empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.prepare_queue.is_empty() && self.request_queue.is_empty()
     }
 
@@ -1011,6 +1065,18 @@ impl LocalPipeline {
                 .request_queue
                 .iter()
                 .any(|r| r.message.header().client == client)
+    }
+
+    /// True if either queue holds an entry of `operation`.
+    #[must_use]
+    pub fn holds_operation(&self, operation: Operation) -> bool {
+        self.prepare_queue
+            .iter()
+            .any(|entry| entry.header.operation == operation)
+            || self
+                .request_queue
+                .iter()
+                .any(|entry| entry.message.header().operation == operation)
     }
 
     /// Verify pipeline invariants.
@@ -2034,6 +2100,9 @@ where
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.
     heartbeat_due: Cell<bool>,
+    /// A caller asked for a heartbeat off the grid; see
+    /// [`Self::request_heartbeat`].
+    heartbeat_requested: Cell<bool>,
     /// The commit point of this partition group did not move for the busy
     /// timeout. The metadata group is never idle.
     group_idle: Cell<bool>,
@@ -2387,7 +2456,7 @@ where
 
     #[expect(
         clippy::expect_used,
-        reason = "an admitted request is within the message size limit, so 8 more bytes fit a `u32`"
+        reason = "an admitted request is within the message size limit, so the offset context fits a `u32`"
     )]
     fn project(self, consensus: &Self::Consensus) -> Message<PrepareHeader> {
         let message = if matches!(
@@ -2395,20 +2464,24 @@ where
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset
         ) {
             let header = *self.header();
+            let body_start = size_of::<RoutedRequestHeader>();
             let payload_end = header.size as usize;
-            let total_size = payload_end
-                + iggy_binary_protocol::requests::consumer_offsets::PREPARED_OWNER_GENERATION_SIZE;
+            let total_size = payload_end + PREPARED_OFFSET_OVERHEAD;
             let mut prepared = if message_bus::is_auto_commit_client(header.client)
                 && self.as_slice().len() == total_size
             {
-                self
+                let mut prepared = self;
+                prepared
+                    .as_mut_slice()
+                    .copy_within(body_start..payload_end, body_start + 1);
+                prepared
             } else {
                 let mut prepared = Self::new(total_size);
-                prepared.as_mut_slice()[size_of::<RoutedRequestHeader>()..payload_end]
-                    .copy_from_slice(self.body());
+                prepared.as_mut_slice()[body_start + 1..=payload_end].copy_from_slice(self.body());
                 prepared
             };
-            prepared.as_mut_slice()[payload_end..total_size]
+            prepared.as_mut_slice()[body_start] = PREPARED_OFFSET_TAG;
+            prepared.as_mut_slice()[payload_end + 1..total_size]
                 .copy_from_slice(&header.owner_generation.to_le_bytes());
             prepared.transmute_header(|_, expanded: &mut RoutedRequestHeader| {
                 *expanded = header;
