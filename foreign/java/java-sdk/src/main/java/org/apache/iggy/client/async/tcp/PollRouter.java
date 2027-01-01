@@ -87,13 +87,13 @@ final class PollRouter {
 
     static final Duration POLL_TIMEOUT = Duration.ofSeconds(30);
     static final int MAX_CONCURRENT_DIALS = 4;
+    static final long RETRY_INTERVAL_MILLIS = 50;
     // Deferred polls and fetches together, as MAX_DEFERRED_REQUESTS in core/sdk/src/driver.rs.
     private static final int MAX_DEFERRED_REQUESTS = 64;
     private static final int MAX_ROUTE_LOOKUPS_IN_FLIGHT = 16;
 
     private static final int MAX_CONNECTIONS = 256;
     private static final int MAX_PENDING_POLLS = 4096;
-    private static final long RETRY_INTERVAL_MILLIS = 50;
     private static final long MAX_RETRY_INTERVAL_MILLIS = 1000;
     private static final long MAX_REDIAL_MILLIS = 2000;
 
@@ -120,6 +120,7 @@ final class PollRouter {
     // Read without the monitor: a slot opens its link under the slot monitor, and the client reads this there to size
     // the dial timeout.
     private volatile ConnectionInfo metadataPrimary;
+    private final RackRouting racks;
 
     PollRouter(Supplier<AsyncTcpConnection> coordinator, Function<ConnectionInfo, AsyncTcpConnection> connectData) {
         this(coordinator, connectData, POLL_TIMEOUT);
@@ -132,6 +133,11 @@ final class PollRouter {
         this.coordinator = coordinator;
         this.connectData = connectData;
         this.pollTimeout = pollTimeout;
+        this.racks = new RackRouting(coordinator, this);
+    }
+
+    RackRouting racks() {
+        return racks;
     }
 
     void coordinatorEndpoint(Supplier<ConnectionInfo> endpoint) {
@@ -182,7 +188,8 @@ final class PollRouter {
                 0,
                 false,
                 null,
-                routeWatch.nowNanos());
+                routeWatch.nowNanos(),
+                new RouteConfirmation(System.nanoTime()));
     }
 
     private void maintain(ConnectionInfo endpoint, Slot slot, long generation, long delay) {
@@ -345,7 +352,8 @@ final class PollRouter {
                 PollPayloads.takeBytes(query),
                 Optional.empty(),
                 deadline,
-                state);
+                state,
+                null);
     }
 
     /**
@@ -353,20 +361,25 @@ final class PollRouter {
      * Each target of a fetch carries its own fence, so the request header carries none.
      * Attempts stop {@link DeferredPollOptions#REPLY_MARGIN} before {@code deadline}, preserving the last capacity
      * refusal when no retry fits. In-flight replies keep the full deadline.
+     *
+     * @param nearby when not null, starts a read on a replica once the fetch holds its deferred slot. Its reply ends
+     *     the fetch, a null reply sends the fetch to the primary in the same slot, and a failure ends the fetch.
      */
     CompletableFuture<ByteBuf> fetchRequest(
             ByteBuf payload,
             byte[] topic,
             long partition,
             long deadline,
-            AsyncTcpConnection.TransientFailoverState state) {
+            AsyncTcpConnection.TransientFailoverState state,
+            Supplier<CompletableFuture<ByteBuf>> nearby) {
         return targetedRequest(
                 CommandCode.Messages.FETCH_MESSAGES.getValue(),
                 payload,
                 PollPayloads.target(topic, partition),
                 Optional.of(PartitionContext.EMPTY),
                 deadline,
-                state);
+                state,
+                nearby);
     }
 
     private CompletableFuture<ByteBuf> targetedRequest(
@@ -375,10 +388,12 @@ final class PollRouter {
             byte[] target,
             Optional<PartitionContext> context,
             long deadline,
-            AsyncTcpConnection.TransientFailoverState state) {
+            AsyncTcpConnection.TransientFailoverState state,
+            Supplier<CompletableFuture<ByteBuf>> nearby) {
         RoutedPoll poll;
         try {
             poll = new RoutedPoll(target, command, payload, deadline, context, state);
+            poll.nearby = nearby;
         } catch (RuntimeException error) {
             payload.release();
             return CompletableFuture.failedFuture(error);
@@ -386,16 +401,9 @@ final class PollRouter {
         return send(poll);
     }
 
-    /**
-     * Sends a non-replicated request to the replica with {@code replicaId} on its link, stamped with the session's
-     * metadata watermark. An id that the roster does not name after a roster read fails with code 6. A lost link or a
-     * refusal with code 58 goes to the same replica again until the deadline, which ends the call with code 58. Any
-     * other reply, code 89 included, is the caller's, because the caller chose the node.
-     */
+    /** Sends a non-replicated request to the replica with {@code replicaId}, see {@link ReplicaRequests#send}. */
     CompletableFuture<ByteBuf> replicaRequest(int replicaId, int code, byte[] payload) {
-        CompletableFuture<ByteBuf> result = new CompletableFuture<>();
-        replicaAttempt(replicaId, code, payload, operationDeadline(), result);
-        return result;
+        return ReplicaRequests.send(this, coordinator, replicaId, code, payload, operationDeadline());
     }
 
     CompletableFuture<Long> partitionCount(
@@ -426,42 +434,39 @@ final class PollRouter {
      * The partitions grouped by their primary and split to fit one fetch each, each group in the
      * order of {@code partitions}. A partition without a current route costs a route lookup, and at most {@value
      * #MAX_ROUTE_LOOKUPS_IN_FLIGHT} of them run at once. Once the returned future ends, also by a cancel, no lookup of
-     * it runs on. Mirrors readiness_groups in core/sdk/src/driver.rs.
+     * it runs on. A client in a rack groups by primary only to size and place fetches that read in its rack where they
+     * can, so an idle route serves, see {@link #routeIsCurrentForReplica}. Mirrors readiness_groups in
+     * core/sdk/src/driver.rs.
      *
      * @param topic the encoded stream and topic identifiers
      */
     CompletableFuture<List<List<Long>>> readinessGroups(
             byte[] topic, List<Long> partitions, long deadline, AsyncTcpConnection.TransientFailoverState state) {
-        return withRoutes(topic, partitions, deadline, state, known -> PollPayloads.groupByPrimary(partitions, known));
+        boolean inRack = racks.hasRack();
+        return withRoutes(
+                topic, partitions, deadline, state, inRack, known -> PollPayloads.groupByPrimary(partitions, known));
     }
 
     /**
-     * The context of the current route of each of {@code partitions}, which a fetch stamps on a target whose strategy
-     * has none. Routes are looked up as {@link #readinessGroups} looks them up.
+     * Applies {@code answer} to the route of each of {@code partitions}, looked up as {@link #readinessGroups} looks
+     * them up. With {@code acceptIdle}, a cached route that only went idle serves, see {@link #routeIsCurrentForReplica}.
      *
      * @param topic the encoded stream and topic identifiers
      */
-    CompletableFuture<Map<Long, PartitionContext>> routeContexts(
-            byte[] topic, List<Long> partitions, long deadline, AsyncTcpConnection.TransientFailoverState state) {
-        return withRoutes(topic, partitions, deadline, state, known -> {
-            Map<Long, PartitionContext> contexts = new HashMap<>();
-            known.forEach((partition, route) -> contexts.put(partition, route.context));
-            return contexts;
-        });
-    }
-
-    private <T> CompletableFuture<T> withRoutes(
+    @SuppressWarnings({"checkstyle:CyclomaticComplexity", "checkstyle:NPathComplexity"})
+    <T> CompletableFuture<T> withRoutes(
             byte[] topic,
             List<Long> partitions,
             long deadline,
             AsyncTcpConnection.TransientFailoverState state,
+            boolean acceptIdle,
             Function<Map<Long, Route>, T> answer) {
         Map<Long, Route> known = new ConcurrentHashMap<>();
         List<Long> unknown = new ArrayList<>();
         synchronized (this) {
             for (long partition : partitions) {
                 Route route = routes.get(TargetKey.of(PollPayloads.target(topic, partition)));
-                if (route != null && routeIsCurrent(route)) {
+                if (route != null && (acceptIdle ? routeIsCurrentForReplica(route) : routeIsCurrent(route))) {
                     known.put(partition, route);
                 } else {
                     unknown.add(partition);
@@ -525,6 +530,33 @@ final class PollRouter {
                 routes.markStale(key, previous, false, previous.endpoint);
             }
         }
+    }
+
+    /**
+     * The primary of the cached route of each of {@code partitions}, also of a stale one, or -1 without one. Only
+     * hints, read under one monitor.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    synchronized int[] cachedPrimaries(byte[] topic, List<Long> partitions) {
+        return routes.primaries(topic, partitions.size(), partitions::get, route -> true);
+    }
+
+    /**
+     * The primary of the cached route of each partition below {@code count}, or -1 without one, for one that a call
+     * would look up again, such as a route that NOT_PRIMARY marked stale or one of an earlier session, or once {@code
+     * maxAgeNanos} passed since its lookup and since its primary last answered a request of that partition. A reply
+     * for another partition of the same node renews nothing, so a partition that moved is not taken for one that
+     * stayed. Read under one monitor.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    synchronized int[] confirmedPrimaries(byte[] topic, long count, long maxAgeNanos, long now) {
+        return routes.primaries(
+                topic,
+                Math.toIntExact(count),
+                partition -> partition,
+                route -> routeIsCurrent(route) && now - route.confirmed.at() <= maxAgeNanos);
     }
 
     private <T> CompletableFuture<T> lookup(
@@ -713,11 +745,11 @@ final class PollRouter {
         routerState = RouterState.DISCONNECTED;
     }
 
-    private boolean isStopped() {
+    boolean isStopped() {
         return routerState == RouterState.CLOSED || routerState == RouterState.DISCONNECTED;
     }
 
-    private IggyNotConnectedException stoppedError() {
+    IggyNotConnectedException stoppedError() {
         return new IggyNotConnectedException(
                 routerState == RouterState.CLOSED ? "Client is closed" : "Client is disconnected");
     }
@@ -806,68 +838,24 @@ final class PollRouter {
                     activeDeferredPolls++;
                 }
             }
-            attempt(poll);
+            begin(poll);
         } catch (RuntimeException error) {
             poll.fail(error);
         }
         return poll.result;
     }
 
-    @SuppressWarnings("checkstyle:NPathComplexity")
-    private void replicaAttempt(
-            int replicaId, int code, byte[] payload, long deadline, CompletableFuture<ByteBuf> result) {
-        if (isStopped()) {
-            result.completeExceptionally(stoppedError());
-            return;
-        }
-        replicaLink(replicaId, deadline)
-                .thenCompose(link -> link.sendRouted(
-                        code,
-                        Unpooled.wrappedBuffer(payload),
-                        0,
-                        deadline,
-                        new AsyncTcpConnection.TransientFailoverState()))
-                .whenComplete((response, error) -> {
-                    if (error == null) {
-                        if (!result.complete(response)) {
-                            response.release();
-                        }
-                        return;
-                    }
-                    if (isStopped()) {
-                        result.completeExceptionally(stoppedError());
-                        return;
-                    }
-                    if (!connectionFailed(error) && !isNotAccepted(error)) {
-                        result.completeExceptionally(unwrap(error));
-                        return;
-                    }
-                    if (result.isDone()
-                            || deadline - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(RETRY_INTERVAL_MILLIS)) {
-                        result.completeExceptionally(notAccepted());
-                        return;
-                    }
-                    try {
-                        coordinator
-                                .get()
-                                .eventLoop()
-                                .schedule(
-                                        () -> replicaAttempt(replicaId, code, payload, deadline, result),
-                                        RETRY_INTERVAL_MILLIS,
-                                        TimeUnit.MILLISECONDS);
-                    } catch (RejectedExecutionException loopGone) {
-                        result.completeExceptionally(notAccepted());
-                    }
-                });
-    }
-
-    private CompletableFuture<AsyncTcpConnection> replicaLink(int replicaId, long deadline) {
+    /**
+     * The link to the replica with {@code replicaId}. Without {@code wait}, a link that has not dialed or has no open
+     * channel fails with code 58 at once instead of holding the caller until it opens.
+     */
+    CompletableFuture<AsyncTcpConnection> replicaLink(int replicaId, long deadline, boolean wait) {
         AsyncTcpConnection parent = coordinator.get();
         if (!parent.isAuthenticated()) {
             var authState = new AsyncTcpConnection.TransientFailoverState();
             authState.startIn(parent.sessionOwner());
             return parent.awaitAuthentication(deadline, authState)
-                    .thenComposeAsync(ignored -> replicaLink(replicaId, deadline), parent.eventLoop());
+                    .thenComposeAsync(ignored -> replicaLink(replicaId, deadline, wait), parent.eventLoop());
         }
         ConnectionInfo known = replicaEndpoint(replicaId);
         CompletableFuture<ConnectionInfo> endpoint = known != null
@@ -879,9 +867,13 @@ final class PollRouter {
                         IggyServerException.fromTcpResponse(IggyErrorCode.INVALID_IDENTIFIER.getCode(), new byte[0]));
             }
             if (coordinatorEndpoint != null && LeaderAwareness.isSameSpelling(target, coordinatorEndpoint.get())) {
-                return CompletableFuture.completedFuture(parent);
+                return wait || parent.hasOpenChannel()
+                        ? CompletableFuture.completedFuture(parent)
+                        : CompletableFuture.failedFuture(notAccepted());
             }
-            return connectionFor(target, deadline);
+            boolean open = wait || slotFor(target).isOpen();
+            CompletableFuture<AsyncTcpConnection> link = connectionFor(target, deadline);
+            return open ? link : CompletableFuture.failedFuture(notAccepted());
         });
     }
 
@@ -923,16 +915,21 @@ final class PollRouter {
         }
     }
 
+    /** Starts an admitted poll, whose nearby read, if any, goes first and keeps the slot for the primary after it. */
+    private void begin(RoutedPoll poll) {
+        try {
+            if (!poll.startNearby(() -> begin(poll))) {
+                attempt(poll);
+            }
+        } catch (RuntimeException error) {
+            poll.fail(error);
+        }
+    }
+
     private void startDeferred(RoutedPoll poll) {
         try {
             // Completion can hold another poll's monitor, so admission continues on the client loop.
-            coordinator.get().eventLoop().execute(() -> {
-                try {
-                    attempt(poll);
-                } catch (RuntimeException error) {
-                    poll.fail(error);
-                }
-            });
+            coordinator.get().eventLoop().execute(() -> begin(poll));
         } catch (RuntimeException error) {
             List<RoutedPoll> waiting;
             synchronized (this) {
@@ -1029,6 +1026,7 @@ final class PollRouter {
             if (error == null) {
                 if (poll.dataSent && poll.route != null) {
                     routeWatch.noteReply(poll.route.endpoint);
+                    poll.route.confirmed.renew(System.nanoTime());
                 }
                 if (!poll.result.complete(response)) {
                     response.release();
@@ -1512,7 +1510,8 @@ final class PollRouter {
                 0,
                 false,
                 null,
-                routeWatch.nowNanos());
+                routeWatch.nowNanos(),
+                new RouteConfirmation(System.nanoTime()));
         if (parent.sessionOwner() != coordinator.get().sessionOwner()
                 || parent.sessionOwner().generation() != generation) {
             throw notAccepted();
@@ -1603,8 +1602,16 @@ final class PollRouter {
                         metadataPrimary, LeaderAwareness.reachedNode(parent, coordinatorEndpoint.get()));
     }
 
-    @SuppressWarnings("checkstyle:CyclomaticComplexity")
     private synchronized boolean routeIsCurrent(Route route) {
+        return routeIsCurrentForReplica(route)
+                && (!clustered || connectData == null || routeWatch.isFresh(route.endpoint, route.refreshedAtNanos));
+    }
+
+    /**
+     * {@link #routeIsCurrent} without the idle check of {@link RouteWatch}, for a fetch that reads on a replica in the
+     * rack of the client, see {@link RackRouting#readsInRack}, and for the grouping of a client in a rack.
+     */
+    private synchronized boolean routeIsCurrentForReplica(Route route) {
         AsyncTcpConnection parent = coordinator.get();
         return !route.stale
                 && (connectData == null
@@ -1613,8 +1620,7 @@ final class PollRouter {
                                 && Objects.equals(route.endpoint, replicas.get(route.primaryReplica))))
                 && route.parent.sessionOwner() == parent.sessionOwner()
                 && route.generation == parent.sessionOwner().generation()
-                && Long.compareUnsigned(route.attachment.watermark, parent.metadataWatermark()) >= 0
-                && (!clustered || connectData == null || routeWatch.isFresh(route.endpoint, route.refreshedAtNanos));
+                && Long.compareUnsigned(route.attachment.watermark, parent.metadataWatermark()) >= 0;
     }
 
     private CompletableFuture<ByteBuf> enqueue(Route route, RoutedPoll poll) {
@@ -1731,6 +1737,11 @@ final class PollRouter {
 
         CompletableFuture<ByteBuf> poll(Route route, RoutedPoll poll) {
             return prepare(route, poll.deadline).thenCompose(ignored -> sendPoll(route, poll));
+        }
+
+        /** Whether the link has dialed and has an open channel, so a request on it waits for no dial. */
+        synchronized boolean isOpen() {
+            return connecting != null && connecting.isDone() && connection.hasOpenChannel();
         }
 
         private CompletableFuture<ByteBuf> sendPoll(Route route, RoutedPoll poll) {
@@ -1929,7 +1940,8 @@ final class PollRouter {
             long refusedAt,
             boolean stale,
             ConnectionInfo hint,
-            long refreshedAtNanos) {
+            long refreshedAtNanos,
+            RouteConfirmation confirmed) {
         int comparePosition(Route other) {
             int order = epoch.compareTo(other.epoch);
             return order != 0 ? order : Long.compare(view, other.view);
@@ -1956,7 +1968,8 @@ final class PollRouter {
                     refusal,
                     true,
                     lookupHint,
-                    refreshedAtNanos);
+                    refreshedAtNanos,
+                    confirmed);
         }
     }
 

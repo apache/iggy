@@ -29,6 +29,7 @@ use super::{
 use crate::IggyPartition;
 use crate::geo_positions::{ADOPT_GEO_POSITIONS, GeoPositions, NOTE_GEO_POSITIONS};
 use crate::handover::Handover;
+use crate::link_trim::{LinkTrim, TRIM_LINKED_SEGMENTS};
 use crate::long_term::LongTermLog;
 use crate::migration_import::{ImportFence, MIGRATION_IMPORT_FENCE};
 use crate::migration_seal::{MIGRATION_SEAL, MIGRATION_UNSEAL, MigrationSeal};
@@ -55,7 +56,8 @@ impl StateMachines {
         self.register(Box::new(Handover::default()))?;
         self.register(Box::new(ReleaseActivation::default()))?;
         self.register(Box::new(MigrationSeal::default()))?;
-        self.register(Box::new(ImportFence::default()))
+        self.register(Box::new(ImportFence::default()))?;
+        self.register(Box::new(LinkTrim::default()))
     }
 }
 impl<B, SB> IggyPartition<B, SB>
@@ -119,7 +121,8 @@ where
         self.consensus().is_primary() && self.local_state_machines_current()
     }
 
-    /// Whether this replica applied its view and can report local history.
+    /// Whether this replica applied its view and recovered committed history,
+    /// and can report local history.
     #[must_use]
     pub fn local_state_machines_current(&self) -> bool {
         let consensus = self.consensus();
@@ -127,6 +130,7 @@ where
             && consensus.is_normal()
             && !consensus.is_transferring()
             && consensus.applied_view_start()
+            && consensus.commit_min() >= self.recovered_commit
     }
 
     /// A request carrying a command of `kind`, for [`Self::on_request`] on
@@ -227,6 +231,11 @@ where
             if let Some(refusal) = self.import_fence_command_refusal(command) {
                 return Some((IggyError::InvalidCommand, refusal));
             }
+        }
+        if command.kind == TRIM_LINKED_SEGMENTS
+            && let Some(refusal) = self.link_trim_refusal(command)
+        {
+            return Some(refusal);
         }
         if matches!(command.kind, NOTE_GEO_POSITIONS | ADOPT_GEO_POSITIONS)
             && (self.consensus().pipeline_is_full()

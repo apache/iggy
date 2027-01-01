@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
+use crate::clients::client::HeartbeatOwner;
 use crate::clients::geo_consumer_builder::IggyGeoConsumerBuilder;
 use crate::clients::reader_builder::{
     DEFAULT_MAX_WAIT, DEFAULT_PREFETCH_BYTES, DEFAULT_PREFETCH_MESSAGES,
@@ -54,6 +55,7 @@ pub struct IggyConsumerBuilder {
     init_retry_interval: NonZeroIggyDuration,
     allow_replay: bool,
     offset_drain_timeout: IggyDuration,
+    heartbeat: Option<Arc<HeartbeatOwner>>,
 }
 
 impl IggyConsumerBuilder {
@@ -83,6 +85,14 @@ impl IggyConsumerBuilder {
             init_retry_interval: NonZeroIggyDuration::ONE_SECOND,
             allow_replay: false,
             offset_drain_timeout: IggyDuration::new_from_secs(DEFAULT_OFFSET_DRAIN_TIMEOUT_SECS),
+            heartbeat: None,
+        }
+    }
+
+    pub(crate) fn with_heartbeat(self, heartbeat: Arc<HeartbeatOwner>) -> Self {
+        Self {
+            heartbeat: Some(heartbeat),
+            ..self
         }
     }
 
@@ -294,6 +304,7 @@ impl IggyConsumerBuilder {
             self.init_retry_interval,
             self.allow_replay,
             self.offset_drain_timeout,
+            self.heartbeat,
         )
     }
 }

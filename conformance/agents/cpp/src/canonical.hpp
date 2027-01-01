@@ -38,8 +38,10 @@ Json StreamDetailsJson(const ffi::StreamDetails &stream);
 Json TopicJson(const ffi::Topic &topic);
 Json TopicDetailsJson(const ffi::TopicDetails &topic);
 Json PartitionJson(const ffi::Partition &partition);
-Json PolledJson(const ffi::PolledMessages &polled);
-Json MessageJson(const ffi::IggyMessagePolled &message);
+Json PolledJson(const ffi::PolledBatch &polled);
+Json MessageJson(const ffi::PolledMessageHeader &header,
+                 rust::Slice<const std::uint8_t> payload,
+                 const rust::Vec<ffi::HeaderEntry> &user_headers);
 Json GroupJson(const ffi::ConsumerGroupDetails &group);
 Json GroupSummaryJson(const ffi::ConsumerGroup &group);
 Json ConsumerOffsetJson(const ffi::ConsumerOffsetInfo &offset);

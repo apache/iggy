@@ -390,7 +390,8 @@ where
     /// Boot re-anchor only, and only for an EMPTY tail named below the re-seeded
     /// counter, which would otherwise claim a range it does not hold. Nothing
     /// else may take from the back: a sized tail is the only copy of its
-    /// messages.
+    /// messages. A peer log takes its empty tail and its remote segments from
+    /// the back too, since their messages live in another cluster's store.
     pub fn retire_back(&mut self) -> Option<(Segment, SegmentStorage)> {
         if self.segments.is_empty() {
             return None;

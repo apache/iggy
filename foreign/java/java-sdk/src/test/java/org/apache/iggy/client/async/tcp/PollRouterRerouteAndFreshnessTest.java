@@ -1119,7 +1119,7 @@ class PollRouterRerouteAndFreshnessTest {
         CompletableFuture<List<ReaderTransport.DecodedSection>> cancelledResult = new CompletableFuture<>();
         cancelledResult.cancel(false);
         FetchMessages.dispatchDecodedReply(
-                null, new byte[0], state, Runnable::run, cancelledResult, cancelledBody, null);
+                null, new byte[0], state, Runnable::run, cancelledResult, cancelledBody, null, false);
         assertThat(cancelledBody.refCnt()).isZero();
 
         // 2. Executor rejection releases body and fails result with RejectedExecutionException.
@@ -1134,7 +1134,8 @@ class PollRouterRerouteAndFreshnessTest {
                 },
                 rejectedResult,
                 rejectedBody,
-                null);
+                null,
+                false);
         assertThat(rejectedBody.refCnt()).isZero();
         assertThat(rejectedResult).isCompletedExceptionally();
         assertThatThrownBy(rejectedResult::join).hasCauseInstanceOf(RejectedExecutionException.class);
@@ -1143,7 +1144,7 @@ class PollRouterRerouteAndFreshnessTest {
         ByteBuf malformedBody = Unpooled.directBuffer(4).writeByte(1);
         CompletableFuture<List<ReaderTransport.DecodedSection>> malformedResult = new CompletableFuture<>();
         FetchMessages.dispatchDecodedReply(
-                null, new byte[0], state, Runnable::run, malformedResult, malformedBody, null);
+                null, new byte[0], state, Runnable::run, malformedResult, malformedBody, null, false);
         assertThat(malformedBody.refCnt()).isZero();
         assertThat(malformedResult).isCompletedExceptionally();
         assertThatThrownBy(malformedResult::join).hasCauseInstanceOf(IggyMalformedResponseException.class);

@@ -884,9 +884,13 @@ mod fresh_proofs;
 
 mod fresh_writes;
 
+mod geo_commit_rounds;
+
 mod geo_commits;
 
 mod geo_link_positions;
+
+mod geo_link_rounds;
 
 mod geo_positions_resume;
 
@@ -897,6 +901,8 @@ mod object_deletes;
 mod peer_copies;
 
 mod peer_manifest_follows;
+
+mod retention_starts;
 
 mod segment_uploads;
 

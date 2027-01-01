@@ -233,27 +233,26 @@ pub struct PolledMessages {
     partition_id: u32,
     current_offset: u64,
     messages: Py<PyTuple>,
-    checkpoints: Vec<RustCheckpoint>,
     continuation: RustPollingStrategy,
 }
 
 impl PolledMessages {
     fn new(py: Python<'_>, polled: RustPolledMessages) -> PyResult<Self> {
         let continuation = polled.continuation();
-        let checkpoints: Vec<RustCheckpoint> = (0..polled.messages.len())
-            .map_while(|index| polled.checkpoint_at(index))
-            .collect();
-        let messages = polled
-            .messages
-            .into_iter()
-            .zip(checkpoints.iter().copied())
-            .map(|(inner, checkpoint)| ReceiveMessage { inner, checkpoint });
+        let partition_id = polled.partition_id;
+        let current_offset = polled.current_offset;
+        let context = polled.context();
+        let stamp = polled.stamp();
+        let messages = polled.messages.into_iter().map(|inner| {
+            let checkpoint =
+                RustCheckpoint::stamped(partition_id, inner.header.offset, context, stamp);
+            ReceiveMessage { inner, checkpoint }
+        });
         let messages = PyTuple::new(py, messages)?.unbind();
         Ok(Self {
-            partition_id: polled.partition_id,
-            current_offset: polled.current_offset,
+            partition_id,
+            current_offset,
             messages,
-            checkpoints,
             continuation,
         })
     }
@@ -298,17 +297,23 @@ impl PolledMessages {
     /// The position after the last message, to commit the whole batch. `None` for an empty
     /// batch.
     #[gen_stub(override_return_type(type_repr = "Checkpoint | None"))]
-    fn checkpoint(&self) -> Option<Checkpoint> {
-        self.checkpoints.last().map(|&inner| Checkpoint { inner })
+    fn checkpoint(&self, py: Python<'_>) -> Option<Checkpoint> {
+        self.checkpoint_at(py, self.messages.bind(py).len().checked_sub(1)?)
     }
 
     /// The position after `messages[index]`, to commit a processed part of the batch. `None`
     /// for an index out of range.
     #[gen_stub(override_return_type(type_repr = "Checkpoint | None"))]
-    fn checkpoint_at(&self, index: usize) -> Option<Checkpoint> {
-        self.checkpoints
-            .get(index)
-            .map(|&inner| Checkpoint { inner })
+    fn checkpoint_at(&self, py: Python<'_>, index: usize) -> Option<Checkpoint> {
+        self.messages
+            .bind(py)
+            .get_item(index)
+            .ok()
+            .and_then(|item| {
+                item.cast::<ReceiveMessage>()
+                    .ok()
+                    .map(|msg| msg.get().checkpoint())
+            })
     }
 
     /// The position after the batch, for the next read of its partition.
@@ -471,17 +476,17 @@ mod tests {
             for (index, expected) in expected_checkpoints.into_iter().enumerate() {
                 assert_eq!(
                     batch
-                        .checkpoint_at(index)
+                        .checkpoint_at(py, index)
                         .map(|checkpoint| checkpoint.inner),
                     expected
                 );
                 assert_eq!(Some(messages[index].get().checkpoint().inner), expected);
             }
             assert_eq!(
-                batch.checkpoint().map(|checkpoint| checkpoint.inner),
+                batch.checkpoint(py).map(|checkpoint| checkpoint.inner),
                 expected_last
             );
-            assert!(batch.checkpoint_at(messages.len()).is_none());
+            assert!(batch.checkpoint_at(py, messages.len()).is_none());
             assert_eq!(batch.continuation().inner, expected_continuation);
         });
     }
@@ -497,7 +502,7 @@ mod tests {
             let batch = PolledMessages::new(py, rust).expect("convert batch");
 
             assert!(batch.messages(py).bind(py).is_empty());
-            assert!(batch.checkpoint().is_none());
+            assert!(batch.checkpoint(py).is_none());
             assert_eq!(batch.continuation().inner, expected_continuation);
             assert_eq!(batch.continuation().inner.value, start.value);
         });

@@ -163,6 +163,9 @@ pub struct SimOutbox {
     retired_nodes: Cell<u32>,
     /// Replicas whose process is down, so no link to them is up.
     down_replicas: Cell<u32>,
+    /// The epoch of the link to each replica. It advances each time the
+    /// replica goes down, as a real link comes back as a new connection.
+    peer_link_epochs: RefCell<[u32; 32]>,
     /// The local disk bound by the activated cluster, independent of transport identity.
     #[cfg(test)]
     pub(crate) activation_disk: Cell<Option<StorageIncarnation>>,
@@ -210,6 +213,7 @@ impl SimOutbox {
             client_lost_fn: RefCell::new(None),
             retired_nodes: Cell::new(0),
             down_replicas: Cell::new(0),
+            peer_link_epochs: RefCell::new([0; 32]),
             #[cfg(test)]
             activation_disk: Cell::new(Some(crate::disk_incarnation(self_id))),
             #[cfg(test)]
@@ -241,6 +245,16 @@ impl SimOutbox {
     pub fn set_replica_down(&self, replica: u8, down: bool) {
         let bit = 1u32 << replica;
         let replicas = self.down_replicas.get();
+        if down && replicas & bit == 0 {
+            let mut epochs = self.peer_link_epochs.borrow_mut();
+            if self.self_id == replica {
+                for epoch in epochs.iter_mut() {
+                    *epoch = epoch.wrapping_add(1);
+                }
+            } else if let Some(epoch) = epochs.get_mut(usize::from(replica)) {
+                *epoch = epoch.wrapping_add(1);
+            }
+        }
         #[cfg(test)]
         if down
             && replicas & bit == 0
@@ -407,6 +421,16 @@ impl MessageBus for SimOutbox {
         self.down_replicas.get() & 1u32.checked_shl(u32::from(replica)).unwrap_or(0) == 0
     }
 
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.replica_is_up(replica).then(|| {
+            self.peer_link_epochs
+                .borrow()
+                .get(usize::from(replica))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
     fn retired_nodes(&self) -> u32 {
         self.retired_nodes.get()
     }
@@ -498,6 +522,10 @@ impl MessageBus for SharedSimOutbox {
 
     fn replica_is_up(&self, replica: u8) -> bool {
         self.0.replica_is_up(replica)
+    }
+
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.0.replica_link_epoch(replica)
     }
 
     fn retired_nodes(&self) -> u32 {

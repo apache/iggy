@@ -122,7 +122,8 @@ pub use traits::validatable::Validatable;
 #[doc(hidden)]
 pub use traits::{
     BinarySendPartitioning, SendTransforms, fetch_binary_messages, look_up_partition_count,
-    select_counted_partition, select_send_partition, send_binary_messages,
+    preferred_send_partitions, select_counted_partition, select_send_partition,
+    send_binary_messages,
 };
 pub use traits::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use traits::{decode_send_confirmations, group_cache_key, sync_group_assignment};

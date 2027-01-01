@@ -332,18 +332,20 @@ impl ShardMetrics {
     fn register_fresh_objects(&self, registry: &mut Registry) {
         registry.register(
             "fresh_objects",
-            "fresh objects of this replica that its last sweep listed; fewer than the store \
-             holds while fresh_listings_truncated is not zero",
+            "fresh objects of this replica that its last settled sweep listed, unchanged while \
+             fresh_sweeps_held is 1; fewer than the store holds while fresh_listings_truncated \
+             is not zero",
             self.fresh_objects.clone(),
         );
         registry.register(
             "fresh_object_bytes",
-            "bytes of the fresh objects of this replica in the object store",
+            "bytes of the fresh objects of this replica that its last settled sweep listed",
             self.fresh_object_bytes.clone(),
         );
         registry.register(
             "fresh_object_oldest_age_seconds",
-            "age of the oldest fresh object of this replica in the object store",
+            "age of the oldest fresh object of this replica when its last sweep settled, \
+             unchanged while fresh_sweeps_held is 1",
             self.fresh_object_oldest_age_seconds.clone(),
         );
         registry.register(
@@ -360,15 +362,18 @@ impl ShardMetrics {
         );
         registry.register(
             "fresh_objects_proving",
-            "fresh objects this replica's last sweep kept for proof rows, pending remote \
-             coverage, the grace period after a move or failed reads, including unreadable \
-             objects counted by fresh_objects_unreadable",
+            "fresh objects of this replica past their grace period that its last sweep kept: \
+             until a stored manifest lists their batches and those of their proof rows, pending \
+             remote coverage, the grace period after a move or after a failed read; objects in \
+             their grace period do not count",
             self.fresh_objects_proving.clone(),
         );
         registry.register(
             "fresh_objects_unreadable",
-            "fresh objects of this replica kept across sweeps because their index could not be \
-             read while remote partitions exist",
+            "fresh objects of this replica that no placed batch names and whose index a sweep \
+             found unreadable, because the store refused the read for good or the index does not \
+             decode; an object counts until it is deleted or named again, also after a later \
+             read succeeds, so the count can exceed fresh_objects_proving",
             self.fresh_objects_unreadable.clone(),
         );
         registry.register(
@@ -630,7 +635,9 @@ impl ShardMetrics {
         registry.register(
             "partition_consumer_offsets_stranded",
             "consumer offset keys whose file could not be loaded or unlinked, still counted \
-             against the limit",
+             against the limit; on the primary of a tiered partition, those of consumers and of \
+             consumer groups that are not retired stop its object deletes, while those of \
+             external groups and of retired consumer groups do not",
             self.partition_consumer_offsets_stranded.clone(),
         );
         registry.register(

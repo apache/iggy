@@ -17,7 +17,7 @@
 
 use crate::{
     AutoLogin, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
-    TcpClientConfig, validate_server_addresses,
+    TcpClientConfig, validate_client_rack, validate_server_addresses,
 };
 
 /// Builder for the TCP client configuration.
@@ -146,15 +146,29 @@ impl TcpClientConfigBuilder {
         self
     }
 
+    /// Sets the rack, or zone, of the client. The fetches that store no offset
+    /// and read no stored one then go to an in-sync replica in that rack, and
+    /// the sends without a key to the partitions whose primary is in it.
+    /// `poll_messages` and the reads of a consumer group stay on the primary.
+    /// A partition with no such replica, or one that refuses, reads from its
+    /// primary.
+    #[must_use]
+    pub fn with_client_rack(mut self, client_rack: impl Into<String>) -> Self {
+        self.config.client_rack = Some(client_rack.into());
+        self
+    }
+
     /// Builds the TCP client configuration, with the server address trimmed.
     ///
     /// # Errors
     ///
     /// `IggyError::InvalidIpAddress` when an endpoint of the trimmed server
     /// address is not `host:port` or `[ipv6]:port` with a valid port.
+    /// `IggyError::InvalidConfiguration` when the client rack is empty.
     pub fn build(mut self) -> Result<TcpClientConfig, IggyError> {
         self.config.server_address = self.config.server_address.trim().to_owned();
         validate_server_addresses(&self.config.server_address)?;
+        validate_client_rack(self.config.client_rack.as_deref())?;
 
         Ok(self.config)
     }
