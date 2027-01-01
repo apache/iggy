@@ -2899,6 +2899,9 @@ mod metadata_acked_suffix_tests;
 mod metadata_primary_tests;
 
 #[cfg(test)]
+mod consensus_group_id_tests;
+
+#[cfg(test)]
 mod metadata_read_frontier_tests;
 
 #[cfg(test)]

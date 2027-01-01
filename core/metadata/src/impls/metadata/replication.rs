@@ -720,6 +720,11 @@ where
             // The replay table follows the snapshot while the transferred table
             // retains newer protection for client admission.
             // A backup ships no reply; the primary does.
+            //
+            // A prepare that journal repair or cut repair appended never passed
+            // `on_replicate`, so its consensus groups are counted here, before
+            // this replica can lead.
+            self.observe_prepare_runtime_state(&prepare);
             let _: Message<ReplyHeader> = self.apply_prepare(prepare);
             consensus.advance_commit_min(op);
             self.start_checkpoint_job_if_due(consensus, journal);
