@@ -2534,3 +2534,54 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
         tail_body
     );
 }
+
+#[compio::test]
+async fn given_replicated_singleton_learner_with_adopted_view_when_reopened_should_load() {
+    let source_root = tempfile::tempdir().unwrap();
+    let learner_root = tempfile::tempdir().unwrap();
+    let source_config = solo_config(&source_root);
+    let learner_config = solo_config(&learner_root);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Replicated,
+        consumer_offset_durability: iggy_common::Durability::Replicated,
+        ..TopicRuntimeOptions::default()
+    };
+    let source_dates = StorageDates::read(&source_config.get_system_path())
+        .await
+        .unwrap();
+    let (learner_dates, placement) = singleton_move_to(&ReplicaSet::all(1).into(), 1);
+
+    let source = Box::pin(fresh_copy(
+        &source_config,
+        source_dates,
+        &GroupPlacement::from(ReplicaSet::all(1)),
+        0,
+        runtime,
+    ))
+    .await;
+    source.consensus().sequencer().set_sequence(1);
+    source.consensus().advance_commit_max(1);
+
+    let learner = Box::pin(fresh_copy(
+        &learner_config,
+        learner_dates,
+        &placement,
+        1,
+        runtime,
+    ))
+    .await;
+    adopt_source_view(&learner, &source);
+    assert!(learner.persist_superblock_if_needed().await);
+    drop(learner);
+
+    let reopened = Box::pin(reopen_copy(
+        &learner_config,
+        learner_dates,
+        &placement,
+        1,
+        runtime,
+    ))
+    .await;
+    assert!(reopened.consensus().is_learner());
+    assert!(reopened.requires_state_transfer());
+}

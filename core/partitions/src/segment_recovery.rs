@@ -584,6 +584,10 @@ pub enum PartitionRecoveryRefusal {
         /// Why the existing seal cannot be respected safely.
         cause: &'static str,
     },
+    /// The durable retained-front record is corrupt (invalid length, magic, or
+    /// checksum), so recovery cannot trust the surviving log's starting offset.
+    #[error("retained front record is corrupt")]
+    CorruptRetainedFront,
     /// The chain file of a tiered partition is gone, and the offsets from
     /// `from` to `to` below the local front are accounted for neither on
     /// disk nor in the store.
@@ -1291,7 +1295,13 @@ async fn sync_recovered_chain(
     chain: Option<&mut Chain>,
     need_barrier: bool,
 ) -> Result<(), PartitionRecoveryError> {
-    if let Some(chain) = chain.filter(|chain| chain.torn_tail) {
+    let Some(chain) = chain else {
+        if need_barrier {
+            fsync_dir(storage, partition_path).await?;
+        }
+        return Ok(());
+    };
+    if chain.torn_tail {
         truncate_chain_with_storage(storage, partition_path, chain.valid_len)
             .await
             .map_err(|source| {
@@ -1303,19 +1313,29 @@ async fn sync_recovered_chain(
                 PartitionRecoveryError::from(IggyError::CannotWriteToFile)
             })?;
         chain.torn_tail = false;
+    }
+    let path = chain_path(partition_path);
+    if let Some(last) = chain.records.last()
+        && let Some(at) = chain
+            .valid_len
+            .checked_sub(crate::segment_chain::RECORD_SIZE as u64)
+    {
+        // Rewrite the last valid record at its position and sync through that
+        // handle. A plain sync through a new handle is no barrier after a
+        // failed writeback, and an unsynced eviction or trim record in the
+        // page cache would otherwise be lost on reboot after its log was deleted.
+        crate::segment_chain::append_record_with_storage(storage, &path, at, last)
+            .await
+            .map_err(|source| {
+                error!(%path, %source, "failed to rewrite and sync the recovered segment chain");
+                PartitionRecoveryError::from(IggyError::CannotSyncFile)
+            })?;
+        fsync_dir(storage, partition_path).await?;
     } else if need_barrier {
-        // A complete record can survive a process crash in the page cache
-        // even if the append never synced it. Make it durable before unlinking
-        // trimmed files or publishing a WAL that assumes the old tail is sealed.
-        let path = chain_path(partition_path);
         sync_chain_file(storage, &path).await.map_err(|source| {
             error!(%path, %source, "failed to sync the recovered segment chain");
             PartitionRecoveryError::from(IggyError::CannotSyncFile)
         })?;
-    }
-    if need_barrier {
-        // The record's file name must survive as well, even if a prior rename
-        // became visible before syncing the partition directory.
         fsync_dir(storage, partition_path).await?;
     }
     Ok(())

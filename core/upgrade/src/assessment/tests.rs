@@ -1474,8 +1474,8 @@ fn given_wire_35_when_assessing_development_sources_should_require_a_manual_rest
 #[test]
 fn given_wire_36_when_assessing_development_sources_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
-    let target = crate::catalog::candidate_identity().unwrap().key;
-    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.20", 36).unwrap());
+    let target = ReleaseKey::parse("0.10.1-edge.20", 36).unwrap();
+    assert!(matrix.identity(&target).is_some());
     assert_manual_restarts(
         &matrix,
         &target,
@@ -1496,6 +1496,39 @@ fn given_wire_36_when_assessing_development_sources_should_require_a_manual_rest
             ("0.10.1-edge.18", 33),
             ("0.10.1-edge.19", 34),
             ("0.10.1-edge.20", 35),
+        ],
+    );
+    assert!(matrix.steps().iter().all(|step| {
+        step.to != target || step.from == target || step.qualification == Qualification::Unqualified
+    }));
+}
+
+#[test]
+fn given_wire_37_when_assessing_development_sources_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = crate::catalog::candidate_identity().unwrap().key;
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.20", 37).unwrap());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.16", 22),
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+            ("0.10.1-edge.17", 32),
+            ("0.10.1-edge.18", 33),
+            ("0.10.1-edge.19", 34),
+            ("0.10.1-edge.20", 35),
+            ("0.10.1-edge.20", 36),
         ],
     );
     assert!(matrix.steps().iter().all(|step| {

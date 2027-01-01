@@ -1066,6 +1066,53 @@ async fn given_converged_shard_when_quarantine_of_idle_partition_drains_should_r
     );
 }
 
+#[compio::test]
+async fn given_failed_quarantine_when_reconciler_runs_should_retry_teardown_and_rebuild() {
+    let tmp = TempDir::new().expect("tempdir for system path");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-qfail");
+    seed_topic(&mux, 2, 0, "topic-qfail", vec![assignment(0, 1)]);
+
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let ns = IggyNamespace::new(0, 0, 0);
+    let partitions = shard.plane.partitions();
+
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert!(partitions.contains(&ns));
+
+    partitions.tombstone(ns);
+    shard.shards_table().remove(&ns);
+    let failures_before = shard.metrics().partitions_reconcile_failures_value();
+    shard.note_quarantine_failed(ns);
+
+    // First pass consumes the quarantine failure, increments the failure metric,
+    // and records `FailureCause::Unmount` backoff.
+    reconcile_pass(&ctx).await;
+    assert_eq!(
+        shard.metrics().partitions_reconcile_failures_value(),
+        failures_before + 1
+    );
+    assert!(ctx.has_failure(ns, FailureCause::Unmount));
+
+    // Expire backoff and run again: reconciler drives PartitionFiles::Keep teardown
+    // and enqueues ConfirmRemove, then rebuilds the partition from disk.
+    for record in ctx.failure_state.borrow_mut().values_mut() {
+        record.next_retry_at = Instant::now();
+    }
+    reconcile_pass(&ctx).await;
+    shard.apply_reconcile_ops();
+    assert!(!partitions.contains(&ns));
+
+    reconcile_pass(&ctx).await;
+    assert!(
+        partitions.contains(&ns) && !partitions.is_tombstoned(&ns),
+        "reconciler must rebuild partition after failed quarantine teardown"
+    );
+}
+
 /// Only the partition's own incarnation can call it stale. A live
 /// partition that lost its routing row matches the committed one, so the
 /// pass rewrites the row and its files stay.

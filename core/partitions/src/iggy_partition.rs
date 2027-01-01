@@ -551,6 +551,7 @@ where
     checkpoint_policy: CheckpointPolicy,
     /// In-flight state transfer session. Boxed for the same reason as `repair`.
     transfer: Option<Box<PartitionTransferSession>>,
+    pub(crate) transfer_preflight: Option<Box<crate::state_transfer::TransferRemotePreflight>>,
     /// Consecutive transfer stall rounds WITHIN one recovery attempt. NOT in the
     /// session: three of four metadata arming sites re-minted their session, so
     /// a per-session counter bounded nothing and a permanent failure cycled
@@ -650,6 +651,9 @@ const BOXED_FIELD_BYTES: usize = size_of::<usize>();
 const _: () = {
     assert!(field_size(|partition: &IggyPartition| &partition.repair) == BOXED_FIELD_BYTES);
     assert!(field_size(|partition: &IggyPartition| &partition.transfer) == BOXED_FIELD_BYTES);
+    assert!(
+        field_size(|partition: &IggyPartition| &partition.transfer_preflight) == BOXED_FIELD_BYTES
+    );
     assert!(
         field_size(|partition: &IggyPartition| &partition.materialization) == BOXED_FIELD_BYTES
     );
@@ -1047,6 +1051,8 @@ struct PendingSegmentRemoval {
     paths: Arc<[Option<String>; 3]>,
     /// The trim point until its durable completion is accepted.
     trim: Option<u64>,
+    /// The next retained front for an ordinary partition, persisted before unlink.
+    retained_front: Option<(String, crate::state_transfer::RetainedFront)>,
     /// Zero until the first accepted cleanup leaves the local log pending.
     retry_at: u64,
 }
@@ -1703,12 +1709,14 @@ fn consumer_offset_effect(
                     state.persisted_high_water.max(persisted_high_water)
                 }),
                 generation,
+                recovered: false,
             })
         }
         PendingConsumerOffsetMutation::Upsert(offset) => Some(DurableOffsetState {
             committed_offset: offset,
             persisted_high_water,
             generation,
+            recovered: false,
         }),
         PendingConsumerOffsetMutation::Delete => None,
     };

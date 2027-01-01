@@ -221,12 +221,34 @@ where
 
     /// Open a transfer session, or close the open one with `None`.
     pub fn set_transfer(&mut self, session: Option<PartitionTransferSession>) {
+        if let Some(preflight) = &self.transfer_preflight
+            && session.as_ref().is_none_or(|s| s.nonce != preflight.nonce)
+        {
+            self.transfer_preflight = None;
+        }
         self.transfer = session.map(Box::new);
     }
 
     /// Close the transfer session and hand it to the caller.
     pub fn take_transfer(&mut self) -> Option<PartitionTransferSession> {
         self.transfer.take().map(|session| *session)
+    }
+
+    /// Whether a remote replacement preflight is running for the open transfer.
+    #[must_use]
+    pub fn transfer_remote_preflight_pending(&self) -> bool {
+        self.transfer_preflight
+            .as_ref()
+            .is_some_and(|preflight| preflight.work.is_some())
+    }
+
+    /// Whether an in-flight remote replacement preflight has completed.
+    #[must_use]
+    pub fn transfer_remote_preflight_landed(&self) -> bool {
+        self.transfer_preflight
+            .as_ref()
+            .and_then(|preflight| preflight.work.as_ref())
+            .is_some_and(crate::state_transfer::LocalWork::landed)
     }
 
     /// Burn one transfer stall round; `true` once the budget is exhausted.

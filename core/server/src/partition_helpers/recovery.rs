@@ -298,8 +298,10 @@ impl LocalPartitionBoot<'_> {
             None,
         )
         .await?;
+        // A learner cannot commit before its transfer and has nothing to re-anchor.
         if peer_end.is_none()
             && partition.consensus().replica_count() == 1
+            && !partition.consensus().is_learner()
             && !partition.durability().is_persisted()
         {
             partition
@@ -359,7 +361,7 @@ impl LocalPartitionBoot<'_> {
         unbuilt_learner: bool,
     ) -> Result<(), ServerError> {
         if keeps_chain(self.runtime)
-            && !self.first_initialization
+            && (!self.first_initialization || self.wal_proves_history(directory).await?)
             && !unbuilt_learner
             && holds_neither_chain_nor_log_with_storage(self.storage, self.config, self.namespace)
                 .await?
@@ -393,6 +395,15 @@ impl LocalPartitionBoot<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn wal_proves_history(&self, directory: &str) -> Result<bool, ServerError> {
+        let wal_dir = self.wal_directory(directory);
+        let head =
+            journal::PartitionPrepareJournal::published_head_with_storage(self.storage, &wal_dir)
+                .await
+                .map_err(|source| prepare_wal_error(directory, self.namespace, &wal_dir, source))?;
+        Ok(head.is_some_and(|head| head > 0))
     }
 
     fn directory(&self) -> String {

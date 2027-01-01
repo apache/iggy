@@ -328,6 +328,36 @@ async fn quarantine_finishes_after_a_failed_pending_or_running_superblock_write(
             partition.accept_io(captured.identity, result).unwrap();
             captured.gate.unwrap().release();
         }
+        // While writes fail, quarantine must stay in its frontier phase rather
+        // than moving files with a stale frontier.
+        for _ in 0..STEPS_MAX {
+            match partition.resume_io(&config).await {
+                crate::PartitionIoStep::Ready(plan) => {
+                    execute_partition_io_plan(&mut partition, &config, plan).await;
+                }
+                crate::PartitionIoStep::QuarantineFinished(outcome) => {
+                    panic!(
+                        "quarantine must not finish before its frontier write succeeds: {outcome:?}"
+                    );
+                }
+                crate::PartitionIoStep::Progress | crate::PartitionIoStep::Pending => {}
+                crate::PartitionIoStep::WireActions(_)
+                | crate::PartitionIoStep::Transition(_)
+                | crate::PartitionIoStep::PrimaryTransfer(_)
+                | crate::PartitionIoStep::ViewApplied { .. }
+                | crate::PartitionIoStep::TransferReady
+                | crate::PartitionIoStep::InstallFinished { .. } => {
+                    panic!("unexpected quarantine continuation")
+                }
+            }
+        }
+        assert!(!partition.shutdown_io_complete());
+        assert_eq!(store.attempts.get(), 1);
+
+        // Once the disk recovers and backoff expires, quarantine persists the
+        // lowered frontier and completes cleanly.
+        store.fail_writes.set(false);
+        partition.superblock_retry_after_micros.set(0);
         let mut finished = false;
         for _ in 0..STEPS_MAX {
             match partition.resume_io(&config).await {
@@ -351,7 +381,7 @@ async fn quarantine_finishes_after_a_failed_pending_or_running_superblock_write(
             }
         }
         assert!(finished);
-        assert_eq!(store.attempts.get(), 1 + u32::from(running));
+        assert_eq!(store.attempts.get(), 2);
         assert!(partition.shutdown_io_complete());
     }
 }

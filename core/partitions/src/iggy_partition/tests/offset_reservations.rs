@@ -752,10 +752,10 @@ async fn given_install_frontier_when_recorded_should_set_the_reservation_down_to
     assert_eq!(last_recorded_frontier(&store), 1_030);
 }
 
-/// The install's frontier write describes the state the install is about
-/// to adopt. Once its failure aborts the install, the replica keeps its old
-/// state, so the same write landing later would record a frontier and a
-/// reservation for an install that never happened.
+/// A dispatched install retries a failed pre-swap frontier write under
+/// superblock backoff instead of aborting or fencing. If the partition retires
+/// before that write succeeds, clearing the disk fault must never write the
+/// abandoned install's frontier later.
 #[compio::test]
 async fn given_failed_install_frontier_write_when_install_aborts_should_never_write_it_later() {
     // Between the recorded frontier and reservation, so a late write would
@@ -785,25 +785,97 @@ async fn given_failed_install_frontier_write_when_install_aborts_should_never_wr
         .unwrap();
 
     let config = repair_config();
-    let mut aborted = false;
     for _ in 0..STEPS_MAX {
         match partition.resume_io(&config).await {
             crate::PartitionIoStep::Ready(plan) => {
                 execute_partition_io_plan(&mut partition, &config, plan).await;
             }
             crate::PartitionIoStep::InstallFinished { outcome, .. } => {
-                assert!(
-                    matches!(
-                        outcome,
-                        Err(
-                            crate::state_transfer::PartitionInstallError::FrontierNotDurable {
-                                frontier: OFFER_FRONTIER
-                            }
-                        )
-                    ),
-                    "the failed frontier write must abort the install: got {outcome:?}"
-                );
-                aborted = true;
+                panic!("transient frontier failure must retry instead of finishing: {outcome:?}");
+            }
+            crate::PartitionIoStep::Progress | crate::PartitionIoStep::Pending => {}
+            crate::PartitionIoStep::WireActions(_)
+            | crate::PartitionIoStep::Transition(_)
+            | crate::PartitionIoStep::PrimaryTransfer(_)
+            | crate::PartitionIoStep::ViewApplied { .. }
+            | crate::PartitionIoStep::QuarantineFinished(_)
+            | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
+        }
+    }
+    assert!(partition.fatal().is_none());
+    assert_eq!(
+        store.attempts.get(),
+        1,
+        "the install must try its frontier write and then honor backoff"
+    );
+
+    // Retire the partition while the install is waiting in backoff, then clear
+    // the fault: the abandoned install's frontier must never be written later.
+    partition.begin_shutdown_io();
+    store.fail_writes.set(false);
+    partition.superblock_retry_after_micros.set(0);
+    settle_partition_io(&mut partition, &config).await;
+    assert_eq!(
+        store.attempts.get(),
+        1,
+        "an abandoned install must never write its frontier later"
+    );
+    assert_eq!(
+        partition.durable_offset_frontier.get(),
+        recovered.offset_frontier
+    );
+    assert_eq!(
+        partition.durable_offset_reserved.get(),
+        recovered.offset_reserved
+    );
+}
+
+#[compio::test]
+async fn given_failed_install_frontier_write_when_disk_recovers_should_retry_and_finish() {
+    const OFFER_FRONTIER: u64 = 150;
+    const STEPS_MAX: usize = 64;
+    let directory = tempfile::tempdir().unwrap();
+    let mut partition = partition_at_view(1, 1);
+    partition.set_partition_dir(directory.path().to_string_lossy().into_owned());
+    set_offset_dirs_under(&mut partition, directory.path());
+    let store = Rc::new(RecordingSuperblock::default());
+    let recovered = recorded_state(100, 200);
+    partition.set_superblock(Rc::clone(&store), Some(&recovered));
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    store.fail_writes.set(true);
+    let wire = crate::state_transfer::ConsumerOffsetsWire {
+        producers: Vec::new(),
+        dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+        next_offset: OFFER_FRONTIER,
+        ..Default::default()
+    };
+    partition
+        .queue_state_transfer_install(1, Vec::new(), &wire.encode(), 1)
+        .unwrap();
+
+    let config = repair_config();
+    for _ in 0..16 {
+        if let crate::PartitionIoStep::Ready(plan) = partition.resume_io(&config).await {
+            execute_partition_io_plan(&mut partition, &config, plan).await;
+        }
+    }
+    assert_eq!(store.attempts.get(), 1);
+    assert_eq!(partition.superblock_write_failures(), 1);
+
+    store.fail_writes.set(false);
+    partition.superblock_retry_after_micros.set(0);
+    let mut installed = false;
+    for _ in 0..STEPS_MAX {
+        match partition.resume_io(&config).await {
+            crate::PartitionIoStep::Ready(plan) => {
+                execute_partition_io_plan(&mut partition, &config, plan).await;
+            }
+            crate::PartitionIoStep::InstallFinished { outcome, .. } => {
+                outcome.expect("retried install frontier write must succeed");
+                installed = true;
                 break;
             }
             crate::PartitionIoStep::Progress | crate::PartitionIoStep::Pending => {}
@@ -815,29 +887,9 @@ async fn given_failed_install_frontier_write_when_install_aborts_should_never_wr
             | crate::PartitionIoStep::TransferReady => panic!("unexpected install continuation"),
         }
     }
-    assert!(aborted);
-    assert_eq!(
-        store.attempts.get(),
-        1,
-        "the install must try its frontier write"
-    );
-
-    store.fail_writes.set(false);
-    partition.superblock_retry_after_micros.set(0);
-    settle_partition_io(&mut partition, &config).await;
-    assert_eq!(
-        store.attempts.get(),
-        1,
-        "an aborted install must never write its frontier later"
-    );
-    assert_eq!(
-        partition.durable_offset_frontier.get(),
-        recovered.offset_frontier
-    );
-    assert_eq!(
-        partition.durable_offset_reserved.get(),
-        recovered.offset_reserved
-    );
+    assert!(installed);
+    assert_eq!(partition.superblock_write_failures(), 0);
+    assert_eq!(partition.durable_offset_frontier.get(), OFFER_FRONTIER);
 }
 
 /// The reservation can never sit below the frontier: "offsets under N exist"

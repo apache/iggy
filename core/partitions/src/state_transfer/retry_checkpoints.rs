@@ -108,12 +108,27 @@ where
 {
     /// The applied message frontier for both a receipt and a state transfer.
     /// A shadow can poll a newer peer manifest before this group commits it.
-    pub(super) fn snapshot_message_frontier(&self) -> u64 {
+    pub(super) fn snapshot_message_frontier(&self, through_op: u64) -> u64 {
         if self.peer_log().is_some() {
-            self.committed_peer_manifest().map_or(0, peer_next_offset)
-        } else {
-            self.offset_frontier()
+            return self.committed_peer_manifest().map_or(0, peer_next_offset);
         }
+        let frontier = self.offset_frontier();
+        let Some(next) = through_op.checked_add(1) else {
+            return frontier;
+        };
+        let Some((_, entry)) = self
+            .log
+            .journal()
+            .inner
+            .lowest_resident_send_in(next..=u64::MAX)
+        else {
+            return frontier;
+        };
+        let Ok(Some(batch)) = crate::iggy_partition::materialization_batch_meta(&entry, None)
+        else {
+            return frontier;
+        };
+        frontier.min(batch.base_offset)
     }
 
     /// WAL frontier below which a simulator check cannot require individual prepares.
@@ -204,7 +219,7 @@ where
             ));
         }
         let wire = ConsumerOffsetsWire {
-            next_offset: self.snapshot_message_frontier(),
+            next_offset: self.snapshot_message_frontier(through_op),
             prepare_checksum: self.committed_prepare_checksum(through_op),
             dedup_capacity: self.dedup().capacity(),
             required_metadata_frontier: self.required_metadata_frontier,

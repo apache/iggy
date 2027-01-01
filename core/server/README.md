@@ -821,19 +821,18 @@ commits no truncation and sends no floor advance, which would declare those
 offsets stored, and uploads nothing. It keeps that state across restarts and
 leaves it once a committed truncation or the tiered floor covers the offsets
 before its first segment. While a replica that is not in that state leads,
-uploads run as usual and their floor advances apply here. When every replica
-is in that state, or the one that leads stays in it, uploads wait until
-retention of the tiered topic commits a truncation past that front, as when
-the first segment expires. An operator can commit one at once with
-`iggy segment delete <stream> <topic> <partition> 1`, which deletes the
-oldest sealed segment of the primary on every replica.
+uploads run as usual and their floor advances apply here.
 
-Nothing compares a replica's front with the other replicas when its topic
-turns tiering on. A replica that lost its first segments before then starts
-a chain whose trim point is the offset before its first `.log`, and as the
-primary it commits that trim point as a truncation, which removes the same
-offsets from every replica. Before tiering is turned on for a topic, check
-that the replicas of each partition start at the same offset.
+While the guard is active, each voter repeats its verified pre-tiering
+retention start to metadata (a later local eviction cannot prove deletion).
+Once every voter reports a start at or above the trimmed prefix, metadata
+commits the common watermark and uploads resume. If an intact peer still
+holds earlier offsets, metadata keeps the watermark below them, and making
+the node with the lowest `.log` file name the primary (for example with
+`iggy cluster move`) lets it upload those messages. Run
+`iggy segment delete <stream> <topic> <partition> 1` only if the lowest
+`.log` file name of the partition is the same on every node; otherwise it
+deletes messages that only some nodes still have.
 
 The primary of each partition of a tiered topic checks once a day that the
 store still holds the segments its chain records as stored, and once more each
@@ -1884,7 +1883,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 36 when connecting to peers. To upgrade from revisions 17 through 35, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 37 when connecting to peers. To upgrade between incompatible builds, follow the [coordinated restart procedure](../../docs/server/upgrading.mdx#coordinated-restart) for all voters and learners.
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 

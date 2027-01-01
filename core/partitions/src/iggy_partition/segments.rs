@@ -389,8 +389,14 @@ where
         };
         let mut job = self.prepare_empty_segment(config, start_offset);
         if retires_empty {
+            let retained_front = (self.log.segments().len() == 1 && self.tracks_retained_front())
+                .then(|| crate::state_transfer::RetainedFront {
+                    group: self.namespace().inner(),
+                    incarnation: self.created_revision(),
+                    first_offset: start_offset,
+                });
             job.deferred.get_or_insert_with(Box::default).retired =
-                Some(self.retired_segment_files(segment.start_offset));
+                Some(self.retired_segment_files(segment.start_offset, retained_front));
         } else if self.persistence.is_some() {
             job.old_index.clone_from(&target.index_writer);
         }
@@ -400,7 +406,11 @@ where
 
     /// The files of the active segment that starts at `start_offset`, for a
     /// rotation that takes the segment out of the log.
-    fn retired_segment_files(&self, start_offset: u64) -> crate::io::RetiredSegmentFiles {
+    fn retired_segment_files(
+        &self,
+        start_offset: u64,
+        retained_front: Option<crate::state_transfer::RetainedFront>,
+    ) -> crate::io::RetiredSegmentFiles {
         let (messages_path, index_path) = self
             .log
             .storages()
@@ -413,6 +423,7 @@ where
                 self.anchor_cleanup_path(start_offset),
             ],
             directory: self.partition_dir(),
+            retained_front,
         }
     }
 
@@ -931,7 +942,9 @@ where
     /// `message_expiry` at `now`, so the segment must be sealed before
     /// retention can remove it.
     pub fn retention_roll_needed(&self, now: IggyTimestamp, message_expiry: IggyExpiry) -> bool {
-        let active = self.log.active_segment();
+        let Some(active) = self.log.segments().last() else {
+            return false;
+        };
         if active.size.as_bytes_u64() == 0 {
             return false;
         }
@@ -1372,6 +1385,7 @@ where
             paths,
             trim: None,
             expiry: None,
+            retained_front: None,
             index_publication,
         })
     }
@@ -1402,6 +1416,7 @@ where
                     RemovingSegment::LocalExpiry(expiry) => Some(expiry.clone()),
                     RemovingSegment::Retired(_) => None,
                 },
+                retained_front: removal.retained_front.clone(),
                 index_publication: self
                     .index_fetches
                     .publishing_index(removal.segment.start_offset()),
@@ -1453,6 +1468,7 @@ where
         } else {
             None
         };
+        let retained_front = self.next_retained_front(segment, next.start_offset);
         let removing = if let Some(expiry) = &expiry {
             RemovingSegment::LocalExpiry(expiry.clone())
         } else {
@@ -1466,6 +1482,7 @@ where
             segment: removing,
             paths: Arc::clone(&paths),
             trim: trim.as_ref().map(|_| trim_point),
+            retained_front: retained_front.clone(),
             retry_at: 0,
         });
         self.clear_state_transfer_offer_cache();
@@ -1474,6 +1491,7 @@ where
             paths,
             trim,
             expiry,
+            retained_front,
             index_publication,
         })
     }
@@ -2179,16 +2197,34 @@ where
     /// A log fenced by a failed removal can list a segment whose file is gone.
     #[must_use]
     pub fn reportable_retention_start(&self) -> Option<u64> {
-        (self.fatal.is_none()
+        let eligible = self.fatal.is_none()
             && !self.consensus().is_learner()
-            && !self.retention_decided_elsewhere()
             && !self.keeps_long_term_log()
             && self.local_state_machines_current()
             && !self.requires_state_transfer()
             && !self.read_history_is_changing()
             && !self.history_deleted()
-            && self.maintenance.retention.through().is_none())
-        .then(|| self.migration_start_offset())
+            && self.maintenance.retention.through().is_none();
+        if !eligible {
+            return None;
+        }
+        if !self.retention_decided_elsewhere() {
+            return Some(self.migration_start_offset());
+        }
+        // Keep reporting the pre-tiering trimmed front until metadata commits
+        // the common watermark. Uses only the withheld pre-tiering trim point,
+        // never a later local eviction.
+        if self.is_tiered()
+            && !self.runtime_options.geo_link_origin
+            && self.peer_log.is_none()
+            && self.migration_seal().is_none()
+            && !self.imports_open()
+        {
+            return self
+                .withheld_trim_point()
+                .map(|trim_point| trim_point.saturating_add(1));
+        }
+        None
     }
 
     fn retention_decided_elsewhere(&self) -> bool {
@@ -2298,6 +2334,60 @@ where
     /// topic or a deletion of segments commits such a truncation.
     pub const fn withhold_trim_point(&mut self, trim_point: u64) {
         self.untrimmed_trim_point = Some(trim_point);
+    }
+
+    pub(crate) fn update_installed_trim_point(
+        &mut self,
+        front: Option<u64>,
+        front_gap_start: Option<u64>,
+    ) {
+        self.untrimmed_trim_point = None;
+        if self.transfer_reads_store()
+            && self.chain_trim_point().is_none()
+            && let Some(untrimmed) = crate::chain_rebuild::untrimmed_front(
+                front,
+                front_gap_start,
+                self.committed_truncation,
+                self.consensus().replica_count(),
+            )
+        {
+            self.withhold_trim_point(untrimmed.trim_point());
+        }
+    }
+
+    /// Whether this partition maintains a `retained.front` record for ordinary
+    /// local-only logs (neither tiered nor backed by a long-term geo log).
+    #[must_use]
+    pub(crate) const fn tracks_retained_front(&self) -> bool {
+        !self.runtime_options.tiered_storage
+            && !self.runtime_options.keeps_long_term_log()
+            && !self.is_tiered()
+            && self.segment_chain.is_none()
+    }
+
+    #[must_use]
+    pub(crate) const fn committed_truncation(&self) -> Option<u64> {
+        self.committed_truncation
+    }
+
+    fn next_retained_front(
+        &self,
+        segment: &Segment,
+        next_start: u64,
+    ) -> Option<(String, crate::state_transfer::RetainedFront)> {
+        if self.holds_a_local_copy(segment) || !self.tracks_retained_front() {
+            return None;
+        }
+        self.partition_dir().map(|dir| {
+            (
+                dir,
+                crate::state_transfer::RetainedFront {
+                    group: self.namespace().inner(),
+                    incarnation: self.created_revision(),
+                    first_offset: next_start,
+                },
+            )
+        })
     }
 
     /// The trim point [`Self::withhold_trim_point`] keeps out of the chain,

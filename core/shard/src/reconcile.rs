@@ -145,6 +145,20 @@ where
         self.reconcile_needed.borrow().contains(&namespace)
     }
 
+    /// Consumes a recorded quarantine failure for `namespace`, if any.
+    #[must_use]
+    pub fn take_quarantine_failed(&self, namespace: IggyNamespace) -> bool {
+        self.quarantine_failed.borrow_mut().remove(&namespace)
+    }
+
+    /// Record that a partition's quarantine failed and wake the reconciler to
+    /// re-drive teardown and reload the directory.
+    pub fn note_quarantine_failed(&self, namespace: IggyNamespace) {
+        let _: bool = self.quarantine_failed.borrow_mut().insert(namespace);
+        let _: bool = self.reconcile_needed.borrow_mut().insert(namespace);
+        let _: bool = self.signal_reconcile_wake();
+    }
+
     /// Wake the pump after off-pump work becomes visible. A refused marker is
     /// safe because a full inbox has already woken the pump, whose frame and
     /// tick arms both apply staged reconciliation work.
@@ -693,7 +707,7 @@ where
     {
         // A second mode switch can commit while the first refresh is queued.
         let streams = self.plane.metadata().mux_stm.streams();
-        let Some((tiered, geo)) = streams.read(|inner| {
+        let Some((tiered, geo, delete_watermark)) = streams.read(|inner| {
             let stream = inner.items.get(namespace.stream_id())?;
             let topic = stream.topics.get(namespace.topic_id())?;
             let runtime = topic.resolved.runtime;
@@ -701,7 +715,11 @@ where
                 runtime.places_batches,
                 topic.resolved.geo_mode.unwrap_or_default(),
             ));
-            Some((topic.resolved.tiered_storage, geo))
+            let delete_watermark = topic
+                .partitions
+                .get(namespace.partition_id())
+                .and_then(metadata::stm::stream::Partition::delete_watermark);
+            Some((topic.resolved.tiered_storage, geo, delete_watermark))
         }) else {
             return;
         };
@@ -715,7 +733,23 @@ where
             return;
         }
         if tiered && !partition.is_tiered() {
+            let front = partition
+                .log
+                .segments()
+                .first()
+                .map(|segment| segment.start_offset);
+            if let Some(untrimmed) = partitions::untrimmed_front(
+                front,
+                None,
+                delete_watermark,
+                partition.consensus().replica_count(),
+            ) {
+                partition.withhold_trim_point(untrimmed.trim_point());
+            }
             partition.enable_tiering(partitions::object_prefix(namespace, epoch));
+            if partition.withheld_trim_point().is_some() {
+                self.report_retention_start(namespace, partition);
+            }
         }
         if let Some((places_batches, geo_mode)) = geo
             && partition.places_batches() != places_batches

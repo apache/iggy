@@ -19,9 +19,42 @@ use super::{Logs, STATE_MACHINE_LOG_DIRECTORY};
 use futures::TryStreamExt;
 use iggy_binary_protocol::PrepareHeader;
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use journal::partition_journal::PARTITION_WAL_CAPACITY_MIN;
 use server_common::Message;
+use server_common::iobuf::Frozen;
 use std::io;
 use std::path::Path;
+
+/// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
+/// Spread so equally loaded partitions do not stall every shard at once, and
+/// drawn again at each checkpoint so no partition keeps a low mark. The top
+/// stays at least one maximum-size prepare below `capacity`, so an append that
+/// does not fit always finds a checkpoint due. Under about 171 MiB that lowers
+/// the top, to half at the minimum budget, and the draw narrows with it.
+pub(super) fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
+    // The minimum budget is two records of the largest prepare.
+    let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
+    let lowest = capacity / 8 * 3;
+    let highest = (capacity / 8 * 5).min(capacity.saturating_sub(largest_record));
+    let span = highest.saturating_sub(lowest) + 1;
+    lowest + splitmix64(splitmix64(group) ^ checkpoint_op) % span
+}
+
+/// Mixes every input bit, so nearby groups and ops get unrelated marks.
+const fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+pub(super) fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
+    let bytes = prepare
+        .as_slice()
+        .get(..size_of::<PrepareHeader>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short prepare"))?;
+    bytemuck::checked::try_from_bytes(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid prepare"))
+}
 
 pub(super) async fn cached_data_files(
     storage: &impl DurableStorage,

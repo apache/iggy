@@ -91,6 +91,14 @@ const SEGMENT_SHAPE_OFFSET: usize = SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_B
 /// zero. A zero field (including in older slots) leaves the checkpoint unmarked.
 const RESERVED_SEGMENT_OFFSET: usize = SEGMENT_SHAPE_OFFSET + segments::SEGMENT_SHAPE_BYTES;
 const _: () = assert!(RESERVED_SEGMENT_OFFSET + size_of::<u64>() <= PARTITION_WAL_BLOCK_SIZE);
+/// Optional prefix certificate `(view, through_op)` preserved across a view
+/// truncation or a newer-view append so a crash before re-certifying does not
+/// mark an intact WAL prefix as missing.
+const CERTIFIED_PREFIX_FLAG_OFFSET: usize = RESERVED_SEGMENT_OFFSET + size_of::<u64>();
+const CERTIFIED_PREFIX_VIEW_OFFSET: usize = CERTIFIED_PREFIX_FLAG_OFFSET + 1;
+const CERTIFIED_PREFIX_THROUGH_OFFSET: usize = CERTIFIED_PREFIX_VIEW_OFFSET + size_of::<u32>();
+const _: () =
+    assert!(CERTIFIED_PREFIX_THROUGH_OFFSET + size_of::<u64>() <= PARTITION_WAL_BLOCK_SIZE);
 /// Largest prepare frame a record holds, header included, in bytes.
 pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
@@ -232,6 +240,16 @@ pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LogViewCertificate {
+    #[default]
+    None,
+    /// Full log certified for `view` through `JournalState::head`.
+    Full(u32),
+    /// Prefix `0..=through` certified for `view` after a truncation or higher-view append.
+    Prefix { view: u32, through: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct JournalState {
     group: u64,
     incarnation: u64,
@@ -246,7 +264,7 @@ struct JournalState {
     head_checksum: u128,
     anchor_known: bool,
     checkpoint_prepare: bool,
-    certified_log_view: Option<u32>,
+    log_view_certificate: LogViewCertificate,
     segment_references: bool,
     segment_storage: Option<SegmentState>,
 }
@@ -432,7 +450,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let state = existing.unwrap_or_else(|| JournalState {
             group,
             incarnation,
-            certified_log_view: Some(options.new_log_view),
+            log_view_certificate: LogViewCertificate::Full(options.new_log_view),
             ..JournalState::default()
         });
         let mode = if existing.is_none() {
@@ -454,7 +472,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             Some(frontier) if slots != 0 => (frontier, sequence),
             _ => {
                 let sequence =
-                    Self::install_frontier(&storage, directory, &state_path, state, sequence)
+                    Self::install_frontier(&storage, directory, &state_path, &state, sequence)
                         .await?;
                 (
                     storage.open(&state_path, OpenMode::ReadWrite).await?,
@@ -489,7 +507,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         };
         journal
             .recover_opened_frontier(
-                state,
+                &state,
                 slots,
                 verified,
                 file_length,
@@ -502,7 +520,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
 
     async fn recover_opened_frontier(
         &mut self,
-        published_state: JournalState,
+        published_state: &JournalState,
         slots: usize,
         verified: usize,
         file_length: u64,
@@ -520,9 +538,9 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // The barriers of a lost publication covered every record it adopted.
         // No barrier covered a record kept past a frontier every slot agrees
         // on, so it stays unpublished until `sync_kept_tail`.
-        let kept_tail = !lost_publication && recovered != published_state;
+        let kept_tail = !lost_publication && recovered != *published_state;
         let durable = if kept_tail {
-            published_state
+            *published_state
         } else {
             recovered
         };
@@ -530,7 +548,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let intact = self.recovered_frontier && slots == FRONTIER_SLOTS && verified == slots;
         self.truncate_to_recovered(intact, file_length).await?;
         let state_path = self.directory.join(FRONTIER_FILE_NAME);
-        self.repair_frontier(&state_path, durable, lost_publication, slots == 1)
+        self.repair_frontier(&state_path, &durable, lost_publication, slots == 1)
             .await?;
         let kept_from = kept_tail.then_some(published_state.length);
         self.recover_segment_files(sweep, kept_from).await?;
@@ -646,7 +664,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         storage: &S,
         directory: &Path,
         path: &Path,
-        state: JournalState,
+        state: &JournalState,
         sequence: u64,
     ) -> io::Result<u64> {
         let temporary = directory.join(FRONTIER_TEMPORARY_NAME);
@@ -692,7 +710,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// `None` while no certificate covers the log: a record of a later view,
     /// a truncation or a reset drops it.
     pub const fn certified_log_view(&self) -> Option<u32> {
-        self.state.certified_log_view
+        self.state.certified_log_view()
+    }
+
+    /// The `(view, through_op)` prefix certificate preserved across a view
+    /// truncation or a higher-view append until a new view certifies the log.
+    pub const fn certified_prefix(&self) -> Option<(u32, u64)> {
+        self.state.certified_prefix()
     }
 
     /// Publish a complete canonical view only after its required head is durable.
@@ -716,10 +740,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.sync_segment_files().await?;
         self.file.sync().await?;
         let state = JournalState {
-            certified_log_view: Some(view),
+            log_view_certificate: LogViewCertificate::Full(view),
             ..self.state
         };
-        self.publish(state).await?;
+        self.publish(&state).await?;
         self.state = state;
         self.durable_head = state.head;
         self.retain_active_segment_file();
@@ -866,7 +890,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if from_op > self.state.head {
             return Ok(());
         }
-        self.state.certified_log_view = None;
+        self.state
+            .downgrade_certificate_to_prefix(from_op.saturating_sub(1));
         self.drop_tail(from_op).await
     }
 
@@ -1046,7 +1071,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             ));
         }
         self.state.anchor_known = checksum.is_some();
-        self.state.certified_log_view = None;
+        self.state.clear_certificate();
         self.rewrite(op, checksum.unwrap_or(0), Some(0), None).await
     }
 
@@ -1063,7 +1088,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         let header = self.validate_checkpoint_prepare(&prepare)?;
         self.state.anchor_known = true;
-        self.state.certified_log_view = None;
+        self.state.clear_certificate();
         self.rewrite(
             header.op,
             header.checksum,
@@ -1115,7 +1140,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         self.poisoned = true;
         self.sync_unpublished_records().await?;
-        self.publish(self.state).await?;
+        let state = self.state;
+        self.publish(&state).await?;
         self.durable_head = self.state.head;
         self.retain_active_segment_file();
         self.poisoned = false;
@@ -1155,7 +1181,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("segment seal commit is absent from the data WAL"));
         }
         self.poisoned = true;
-        self.replace_frontier(JournalState {
+        self.replace_frontier(&JournalState {
             seal_commit_op: through_op,
             ..self.state
         })
@@ -1164,16 +1190,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok(())
     }
 
-    async fn replace_frontier(&mut self, state: JournalState) -> io::Result<()> {
+    async fn replace_frontier(&mut self, state: &JournalState) -> io::Result<()> {
         self.sync_unpublished_records().await?;
         self.install_replacement_frontier(state).await?;
-        self.state = state;
+        self.state = *state;
         self.durable_head = state.head;
         self.retain_active_segment_file();
         Ok(())
     }
 
-    async fn install_replacement_frontier(&mut self, state: JournalState) -> io::Result<()> {
+    async fn install_replacement_frontier(&mut self, state: &JournalState) -> io::Result<()> {
         let path = self.directory.join(FRONTIER_FILE_NAME);
         self.frontier_sequence = Self::install_frontier(
             &self.storage,
@@ -1354,16 +1380,17 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 },
                 index,
             ));
+            let previous_head = state.head;
             state.length += length as u64;
             retained_bytes += body_bytes;
             state.head = header.op;
             state.head_checksum = header.checksum;
             state.segment_references |= reference.is_some();
             if state
-                .certified_log_view
+                .certified_log_view()
                 .is_some_and(|view| header.view > view)
             {
-                state.certified_log_view = None;
+                state.downgrade_certificate_to_prefix(previous_head);
             }
             if !state.anchor_known {
                 state.learn_anchor(header, adjacent)?;
@@ -1535,14 +1562,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             checksum = header.checksum;
             position += length as u64;
         }
-        self.verify_published_prefix(state, position, previous, checksum)?;
+        self.verify_published_prefix(&state, position, previous, checksum)?;
         self.recover_unpublished_tail(lost_publication, file_length, &mut reader)
             .await
     }
 
     fn verify_published_prefix(
         &self,
-        state: JournalState,
+        state: &JournalState,
         length: u64,
         head: u64,
         checksum: u128,
@@ -1646,7 +1673,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             };
             let header = *prepare.header();
             let uncertified = state
-                .certified_log_view
+                .certified_log_view()
                 .is_none_or(|view| header.view > view);
             // The caller writes a kept record again before it publishes it,
             // and only owned segment storage can write a body.
@@ -1659,7 +1686,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 });
             }
             if uncertified {
-                state.certified_log_view = None;
+                state.downgrade_certificate_to_prefix(previous);
             }
             self.retained_bytes += entry.retained_bytes;
             self.recovered_prepares.push(prepare);
@@ -1742,7 +1769,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     async fn repair_frontier(
         &mut self,
         path: &Path,
-        verified: JournalState,
+        verified: &JournalState,
         lost_publication: bool,
         legacy_slot: bool,
     ) -> io::Result<()> {
@@ -2090,7 +2117,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ///
     /// The slot follows the sequence's parity, so a publication never overwrites
     /// the copy it would have to fall back on.
-    async fn publish(&mut self, state: JournalState) -> io::Result<()> {
+    async fn publish(&mut self, state: &JournalState) -> io::Result<()> {
         if state
             .segment_storage
             .is_some_and(|segments| !segments.valid())
@@ -2208,11 +2235,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if self.state.seal_commit_op != 0 && state.seal_commit_op == 0 {
             // An older executable treats an intact v5 slot as damage. Do
             // not expose a mixed pair that would make it scan a torn tail.
-            self.install_replacement_frontier(state).await?;
+            self.install_replacement_frontier(&state).await?;
         } else {
-            self.publish(state).await?;
+            self.publish(&state).await?;
         }
-        let obsolete = self.adopt_rewrite(file, state, entries);
+        let obsolete = self.adopt_rewrite(file, &state, entries);
         self.poisoned = false;
         self.obsolete.push_back(obsolete);
         Ok(())
@@ -2427,7 +2454,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     fn adopt_rewrite(
         &mut self,
         file: S::File,
-        state: JournalState,
+        state: &JournalState,
         entries: BTreeMap<u64, StoredPrepare>,
     ) -> PathBuf {
         let obsolete = data_path(&self.directory, self.state.generation);
@@ -2439,7 +2466,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         );
         self.file = file;
         self.write_back = WalWriteBack::default();
-        self.state = state;
+        self.state = *state;
         self.durable_head = state.head;
         self.entries = entries;
         self.retained_bytes = self
@@ -2460,6 +2487,73 @@ impl<S: DurableStorage> DurableAppend for PartitionPrepareJournal<S> {
 }
 
 impl JournalState {
+    pub(super) const fn certified_log_view(&self) -> Option<u32> {
+        match self.log_view_certificate {
+            LogViewCertificate::Full(view) => Some(view),
+            LogViewCertificate::None | LogViewCertificate::Prefix { .. } => None,
+        }
+    }
+
+    const fn certified_prefix(&self) -> Option<(u32, u64)> {
+        match self.log_view_certificate {
+            LogViewCertificate::None => None,
+            LogViewCertificate::Full(view) => Some((view, self.head)),
+            LogViewCertificate::Prefix { view, through } => Some((view, through)),
+        }
+    }
+
+    fn downgrade_certificate_to_prefix(&mut self, max_through: u64) {
+        self.log_view_certificate = match self.log_view_certificate {
+            LogViewCertificate::None => LogViewCertificate::None,
+            LogViewCertificate::Full(view) => LogViewCertificate::Prefix {
+                view,
+                through: self.head.min(max_through),
+            },
+            LogViewCertificate::Prefix { view, through } => LogViewCertificate::Prefix {
+                view,
+                through: through.min(max_through),
+            },
+        };
+    }
+
+    pub(super) const fn clear_certificate(&mut self) {
+        self.log_view_certificate = LogViewCertificate::None;
+    }
+
+    fn decode_certificate(bytes: &[u8]) -> io::Result<LogViewCertificate> {
+        let certified_log_view = match bytes[98] {
+            0 => None,
+            1 => Some(u32::from_le_bytes(
+                bytes[120..124]
+                    .try_into()
+                    .map_err(|_| invalid("invalid certified view"))?,
+            )),
+            _ => return Err(invalid("invalid certified view flag")),
+        };
+        if let Some(view) = certified_log_view {
+            return Ok(LogViewCertificate::Full(view));
+        }
+        match bytes[CERTIFIED_PREFIX_FLAG_OFFSET] {
+            0 => Ok(LogViewCertificate::None),
+            1 => {
+                let view = u32::from_le_bytes(
+                    bytes[CERTIFIED_PREFIX_VIEW_OFFSET
+                        ..CERTIFIED_PREFIX_VIEW_OFFSET + size_of::<u32>()]
+                        .try_into()
+                        .map_err(|_| invalid("invalid certified prefix view"))?,
+                );
+                let through = u64::from_le_bytes(
+                    bytes[CERTIFIED_PREFIX_THROUGH_OFFSET
+                        ..CERTIFIED_PREFIX_THROUGH_OFFSET + size_of::<u64>()]
+                        .try_into()
+                        .map_err(|_| invalid("invalid certified prefix through"))?,
+                );
+                Ok(LogViewCertificate::Prefix { view, through })
+            }
+            _ => Err(invalid("invalid certified prefix flag")),
+        }
+    }
+
     /// The first batch timestamp of the tail segment, for a body just reserved
     /// there. Zero for a prepare with no body in a segment.
     const fn tail_first_timestamp(&self, reference: Option<SegmentReference>) -> u64 {
@@ -2489,7 +2583,7 @@ impl JournalState {
     /// Aligned, block-sized and written at a block-aligned offset into a file
     /// that never resizes, so the publication already satisfies what `O_DIRECT`
     /// requires of a write and needs no read-modify-write to get there.
-    fn encode(self, sequence: u64) -> Owned<4096> {
+    fn encode(&self, sequence: u64) -> Owned<4096> {
         let mut buffer = Owned::zeroed(PARTITION_WAL_BLOCK_SIZE);
         let bytes = buffer.as_mut_slice();
         bytes[FRONTIER_SEQUENCE_OFFSET..FRONTIER_SEQUENCE_OFFSET + size_of::<u64>()]
@@ -2516,8 +2610,16 @@ impl JournalState {
         bytes[80..96].copy_from_slice(&self.head_checksum.to_le_bytes());
         bytes[96] = u8::from(self.anchor_known);
         bytes[97] = u8::from(self.checkpoint_prepare);
-        bytes[98] = u8::from(self.certified_log_view.is_some());
-        bytes[120..124].copy_from_slice(&self.certified_log_view.unwrap_or(0).to_le_bytes());
+        bytes[98] = u8::from(self.certified_log_view().is_some());
+        bytes[120..124].copy_from_slice(&self.certified_log_view().unwrap_or(0).to_le_bytes());
+        if let Some((view, through)) = self.certified_prefix() {
+            bytes[CERTIFIED_PREFIX_FLAG_OFFSET] = 1;
+            bytes[CERTIFIED_PREFIX_VIEW_OFFSET..CERTIFIED_PREFIX_VIEW_OFFSET + size_of::<u32>()]
+                .copy_from_slice(&view.to_le_bytes());
+            bytes[CERTIFIED_PREFIX_THROUGH_OFFSET
+                ..CERTIFIED_PREFIX_THROUGH_OFFSET + size_of::<u64>()]
+                .copy_from_slice(&through.to_le_bytes());
+        }
         bytes[segments::SEGMENT_STATE_FLAG] = self
             .segment_storage
             .map_or(segments::SEGMENTS_ABSENT, |segments| segments.flag());
@@ -2578,6 +2680,7 @@ impl JournalState {
             _ => return Err(invalid("invalid segment reference flag")),
         };
         let reserved_generation = read_u64(RESERVED_SEGMENT_OFFSET)?.checked_sub(1);
+        let log_view_certificate = Self::decode_certificate(bytes)?;
         let state = Self {
             segment_references,
             segment_storage: Self::decode_segments(bytes, segment_references, reserved_generation)?,
@@ -2602,15 +2705,7 @@ impl JournalState {
                 1 => true,
                 _ => return Err(invalid("invalid checkpoint prepare flag")),
             },
-            certified_log_view: match bytes[98] {
-                0 => None,
-                1 => Some(u32::from_le_bytes(
-                    bytes[120..124]
-                        .try_into()
-                        .map_err(|_| invalid("invalid certified view"))?,
-                )),
-                _ => return Err(invalid("invalid certified view flag")),
-            },
+            log_view_certificate,
             checkpoint_checksum: u128::from_le_bytes(
                 bytes[56..72]
                     .try_into()

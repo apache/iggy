@@ -633,10 +633,11 @@ where
             u64::from(header.size),
             partition.holds_prepare(&header),
         );
-        let closes_proof_gap = partition
-            .consensus()
-            .view_log_repair_op()
-            .is_none_or(|op| op == header.op);
+        let closes_proof_gap = !partition.consensus().is_transferring()
+            && partition
+                .consensus()
+                .view_log_repair_op()
+                .is_none_or(|op| op == header.op);
         let ingest = partition.apply_repaired_prepare(msg).await;
         if let RepairIngest::NeedsSnapshot { peer } = ingest {
             tracing::debug!(

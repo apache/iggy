@@ -114,6 +114,7 @@ pub(crate) mod gcs_credentials;
 pub(crate) mod personal_access_token_cleaner;
 pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
+pub use segment_cleaner::{CleanerMemory, stage_owned_partitions_at};
 pub(crate) mod shadow_topics;
 pub use shadow_topics::{attach_peer_log, peer_log_of};
 /// The record of a metadata voter transition that this node keeps on disk,

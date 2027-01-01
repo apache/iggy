@@ -2893,6 +2893,7 @@ where
     /// Namespaces the reconciler must check again for a local change that no
     /// metadata commit announces.
     reconcile_needed: RefCell<BTreeSet<IggyNamespace>>,
+    quarantine_failed: RefCell<BTreeSet<IggyNamespace>>,
     shutting_down: Cell<bool>,
     /// How long a graceful stop waits for the checkpoints it serves to
     /// start. Zero serves none.

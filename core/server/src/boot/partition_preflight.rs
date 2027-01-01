@@ -352,7 +352,21 @@ impl Preflight<'_> {
             ControlFlow::Continue(located) => located,
         };
         let recorded = self.superblock(&located.effective, copy, placement).await?;
-        if initialized && keeps_chain(copy.runtime.topic) {
+        let wal_dir = located
+            .effective
+            .join(format!("prepares-{}", copy.metadata.created_revision));
+        let wal_proves_history = if initialized {
+            false
+        } else {
+            journal::PartitionPrepareJournal::published_head_with_storage(
+                &journal::durable_storage::DiskStorage::default(),
+                &wal_dir,
+            )
+            .await
+            .map_err(RefusalReason::PrepareWal)?
+            .is_some_and(|head| head > 0)
+        };
+        if (initialized || wal_proves_history) && keeps_chain(copy.runtime.topic) {
             let entries = located
                 .storage
                 .entries(&located.directory)
@@ -569,12 +583,25 @@ impl Preflight<'_> {
         )
         .await
         .map_err(RefusalReason::PrepareWal)?;
-        let receipt =
-            inspect_wal_checkpoint(copy, located, machines, &persistence, missing).await?;
+        let durable_commit = recovered.map_or(0, |state| state.commit_max);
+        let certified_view = persistence.certified_head_view().or_else(|| {
+            persistence
+                .truncatable_certified_prefix(&prepares, replicas, durable_commit)
+                .map(|(view, _)| view)
+        });
+        let receipt = inspect_wal_checkpoint(
+            copy,
+            located,
+            machines,
+            &persistence,
+            certified_view,
+            missing,
+        )
+        .await?;
         let checkpoint_op = persistence.checkpoint_op();
         let required =
             recorded.required_log_view(placement, &persistence, copy.metadata.created_view);
-        inspect_wal_view(required, recovered, &persistence)?;
+        inspect_wal_view(required, recovered, &persistence, certified_view)?;
         let data_end = inspect_prepared_data(copy, &prepares, machines, checkpoint_op)?;
         let head = persistence.head();
         let commit_max = inspect_recorded_commit(copy, recovered, replicas, head)?;
@@ -1152,12 +1179,13 @@ async fn inspect_wal_checkpoint(
     located: &LocatedCopy,
     machines: &mut StateMachines,
     persistence: &PartitionPersistence<ReadOnlyStorage>,
+    certified_view: Option<u32>,
     missing: bool,
 ) -> Result<ReceiptCheckpoint, RefusalReason> {
     if located.history_required && !persistence.recovered_frontier() {
         return Err(RefusalReason::MissingFrontier);
     }
-    if let Some(log_view) = persistence.certified_log_view()
+    if let Some(log_view) = certified_view
         && log_view != 0
         && log_view < copy.metadata.created_view
     {
@@ -1191,11 +1219,10 @@ fn inspect_wal_view(
     required: u32,
     recovered: Option<&VsrState>,
     persistence: &PartitionPersistence<ReadOnlyStorage>,
+    certified_view: Option<u32>,
 ) -> Result<(), RefusalReason> {
     if (recovered.is_some() || persistence.head() != 0)
-        && persistence
-            .certified_log_view()
-            .is_none_or(|view| view < required)
+        && certified_view.is_none_or(|view| view < required)
     {
         return Err(RefusalReason::UncertifiedHistory { required });
     }

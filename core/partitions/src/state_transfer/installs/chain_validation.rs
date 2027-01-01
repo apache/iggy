@@ -44,7 +44,12 @@ where
     ) -> Result<(Option<TransferredChain>, bool, u64), PartitionInstallError> {
         let next_offset = offsets_wire.next_offset;
         let mut chain = chain_bytes
-            .map(|bytes| self.check_transferred_chain(bytes, staged, next_offset))
+            .map(|bytes| {
+                let first_staged = staged
+                    .first()
+                    .map(|meta| (meta.start_offset, meta.end_offset));
+                self.check_transferred_chain(bytes, first_staged, next_offset)
+            })
             .transpose()?;
         Self::check_segment_gaps(chain.as_ref(), staged, &proofs.anchors)?;
         if (!proofs.anchors.is_empty()
@@ -79,7 +84,8 @@ where
             chain.as_mut(),
             proofs.local_expiry,
         )?;
-        let sealed_tail = Self::check_transferred_seals(staged, chain.as_ref())?;
+        let sealed_tail =
+            Self::check_transferred_seals(staged, chain.as_ref(), proofs.sealed_tail)?;
         let plant_empty_tail = self.peer_log().is_none()
             && (sealed_tail || offsets_wire.reserved_append_offset.is_some());
         let size_bytes = Self::checked_install_size(staged, chain.as_ref())?;
@@ -145,9 +151,10 @@ where
     fn check_transferred_seals(
         staged: &[StagedSegmentMeta],
         chain: Option<&TransferredChain>,
+        sealed_tail: bool,
     ) -> Result<bool, PartitionInstallError> {
         let Some(chain) = chain else {
-            return Ok(staged.is_empty());
+            return Ok(staged.is_empty() || sealed_tail);
         };
         let plant_empty_tail = staged
             .last()
@@ -207,10 +214,10 @@ where
     /// partition, with its remote segments running up to `first_local`, the
     /// first offset the install holds locally. A segment follows the one
     /// before it at once, or above a gap marked by its record or first batch.
-    fn check_transferred_chain(
+    pub(super) fn check_transferred_chain(
         &self,
         bytes: &[u8],
-        staged: &[StagedSegmentMeta],
+        first_staged: Option<(u64, u64)>,
         next_offset: u64,
     ) -> Result<TransferredChain, PartitionInstallError> {
         let chain = decode_chain(bytes)
@@ -237,8 +244,7 @@ where
             }
         }
         let live = LiveChain::new(&chain);
-        let first_staged = staged.first();
-        let first_local = first_staged.map_or(next_offset, |meta| meta.start_offset);
+        let first_local = first_staged.map_or(next_offset, |(start, _)| start);
         let remote = live.remote_segments();
         let first_start = remote
             .first()
@@ -257,7 +263,7 @@ where
                 .map(|(seal, _)| (seal.start_offset, seal.end_offset));
             if let Some((start_offset, end_offset)) = first_sealed
                 .into_iter()
-                .chain(first_staged.map(|segment| (segment.start_offset, segment.end_offset)))
+                .chain(first_staged)
                 .find(|&(start_offset, _)| start_offset <= trim_point)
             {
                 return Err(PartitionInstallError::SegmentStartsAtOrBelowTrimPoint {
@@ -273,7 +279,7 @@ where
                 });
             }
         }
-        if staged.is_empty()
+        if first_staged.is_none()
             && let Some(tail) = remote.last()
             && tail.end_offset.checked_add(1) != Some(next_offset)
         {

@@ -25,7 +25,9 @@ use super::*;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{Command, Operation};
 use journal::DurableAppend;
-use journal::partition_journal::{PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length};
+use journal::partition_journal::{
+    PARTITION_WAL_CAPACITY_MAX, PARTITION_WAL_CAPACITY_MIN, PREPARE_BYTES_MAX, record_length,
+};
 use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, iobuf::Owned};
@@ -1125,5 +1127,54 @@ fn given_one_partition_when_it_checkpoints_many_times_should_average_the_rate_of
     assert!(
         (990..=1010).contains(&permille),
         "{permille} per mille of half"
+    );
+}
+
+#[compio::test]
+async fn given_sparse_data_and_command_logs_when_command_tail_is_truncated_should_preserve_command_prefix_certificate()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let (writer, _) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    let op1 = in_view(prepare(1, 0), 1);
+    let op2 = in_view(command(2, op1.header().checksum), 1);
+    let op3 = in_view(command(3, op2.header().checksum), 1);
+    write(&writer, &[(&op1, true), (&op2, true), (&op3, true)]).await;
+    assert!(!writer.certify_log_view(1, 3, op3.header().checksum));
+    assert!(writer.start());
+    Rc::clone(&writer).run().await;
+    assert_eq!(writer.certified_log_view(), Some(1));
+
+    // Truncate op 3 from the sparse command log: op 1 lives in `data` and op 2
+    // lives in `commands`, so the merged certified prefix must stay at op 2.
+    writer.truncate_from(3);
+    assert!(writer.start());
+    Rc::clone(&writer).run().await;
+    assert_eq!(writer.head(), 2);
+    assert_eq!(writer.certified_log_view(), None);
+    assert_eq!(writer.certified_prefix(), Some((1, 2)));
+    assert_eq!(writer.certified_head_view(), Some(1));
+    drop(writer);
+
+    let (reopened, prepares) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    assert_eq!(prepares.len(), 2);
+    assert_eq!(reopened.head(), 2);
+    assert_eq!(reopened.certified_prefix(), Some((1, 2)));
+    assert_eq!(reopened.certified_head_view(), Some(1));
+    assert_eq!(reopened.truncatable_certified_prefix(&prepares, 3, 1), None);
+
+    // Append an uncertified view-2 command at op 3; the certified prefix must
+    // still cover op 2 and identify op 3 as truncatable.
+    let op3_v2 = in_view(command(3, op2.header().checksum), 2);
+    write(&reopened, &[(&op3_v2, true)]).await;
+    drop(reopened);
+
+    let (reopened2, prepares2) = PartitionPersistence::open(&directory, 42, 7).await.unwrap();
+    assert_eq!(reopened2.head(), 3);
+    assert_eq!(reopened2.certified_prefix(), Some((1, 2)));
+    assert_eq!(reopened2.certified_head_view(), None);
+    assert_eq!(
+        reopened2.truncatable_certified_prefix(&prepares2, 3, 1),
+        Some((1, 2))
     );
 }

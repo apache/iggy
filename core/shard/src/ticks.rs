@@ -840,6 +840,7 @@ where
         let Some(partition) = partitions.get_by_ns(&namespace) else {
             if let Some(owner) = partitions.get_io_owner(&namespace) {
                 owner.cancel_retired_transfer();
+                self.exit_on_wedged_superblock(namespace, owner);
                 if sweep.fatal.is_none() {
                     sweep.fatal = owner.fatal().cloned();
                 }
@@ -970,7 +971,8 @@ where
         //
         // Ungated, this rebuilt a 128-entry window every 10 ms per advancing
         // partition: a linear `header_by_op` scan per entry plus 32 KiB.
-        if consensus.status() != Status::Normal {
+        let install_journal_cleared = partition.install_journal_cleared();
+        if consensus.status() != Status::Normal && !install_journal_cleared {
             refresh_partition_dvc_suffix(partition);
         }
         partition.ensure_materialization_recovery();
@@ -1015,7 +1017,13 @@ where
         // The tick emits view-scoped sends (heartbeats, view-change
         // retransmits), so it persists first like every dispatch site;
         // it is also what retries a persist an earlier site withheld on.
-        let (local_actions, wire_actions) = split_local_actions(actions);
+        let (local_actions, mut wire_actions) = split_local_actions(actions);
+        if install_journal_cleared {
+            // Resending DoViewChange while an install has emptied the journal
+            // would deny ops the install is about to commit. The next resend
+            // after `install_checkpoint` describes the installed log.
+            wire_actions.retain(|action| !matches!(action, VsrAction::SendDoViewChange { .. }));
+        }
         // Locals to the partition dispatcher only; see the view-change
         // sites for the rationale.
         dispatch_partition_journal_actions(consensus, partition, &local_actions).await;
@@ -1491,13 +1499,34 @@ where
             let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
                 return ControlFlow::Break(());
             };
+            let preflight_pending = partition.transfer_remote_preflight_pending();
+            let preflight_landed = partition.transfer_remote_preflight_landed();
+            let history_busy = partition.history_is_busy();
+            let all_chunks_received = partition.transfer().is_some_and(|session| {
+                session.target_accepted
+                    && session.scan.is_none()
+                    && session.spill.is_none()
+                    && session.seed.is_none()
+                    && session
+                        .artifacts
+                        .iter()
+                        .all(consensus::ChunkProgress::complete)
+            });
+            let waiting_for_local_writer =
+                all_chunks_received && !preflight_pending && history_busy;
+            let ready_to_install = all_chunks_received && !preflight_pending && !history_busy;
+            if waiting_for_local_writer {
+                partition.notify_io();
+            }
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
                 // A nonce-preserving retry renews the same pinned offer
-                // while this node validates or syncs its local files.
+                // while this node validates, syncs, or waits for a local writer.
                 if session.target_accepted
                     && (session.scan.is_some()
                         || session.spill.is_some()
+                        || preflight_pending
+                        || waiting_for_local_writer
                         || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
                     && session
                         .idle_ticks
@@ -1522,6 +1551,17 @@ where
                 }
                 if let Some(spill) = &session.spill {
                     local_work_landed = spill.work.landed();
+                    return None;
+                }
+                if preflight_pending {
+                    local_work_landed = preflight_landed;
+                    return None;
+                }
+                if waiting_for_local_writer {
+                    return None;
+                }
+                if ready_to_install {
+                    local_work_landed = true;
                     return None;
                 }
                 if let Some(PrefixSeed::Reading { read, .. }) = &session.seed {

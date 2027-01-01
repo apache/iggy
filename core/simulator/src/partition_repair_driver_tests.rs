@@ -28,12 +28,19 @@
 //! close the gap.
 
 mod admission;
+mod cleaner_install;
+mod install_checkpoint;
+mod install_offsets;
 mod interruptions;
+mod late_repair_install;
 mod lifecycle;
 mod pressure;
 mod reuse;
 mod tiered;
+mod tiered_chain_sync;
+mod tiered_trim_guard;
 mod transfer;
+mod view_truncation_recovery;
 
 use super::*;
 use bytes::{Buf, Bytes};
@@ -110,6 +117,36 @@ const COMMITTED_MIN: u64 = 20;
 /// enough that the gap debounce fires only after produce stops, so the
 /// repair window closes at the last carried commit and lands fully resident.
 const STRAND_SENDS: usize = 3;
+
+pub fn send_with_retries(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    tag: &str,
+    view_steps: u32,
+) {
+    for _ in 0..16 {
+        let primary = (0..view_steps)
+            .find_map(|_| {
+                sim.step();
+                sim.primary_index(namespace)
+            })
+            .expect("a primary is elected");
+        sim.discover_partition_contexts(client);
+        let request = client.send_messages(namespace, &[Bytes::from(tag.to_owned())]);
+        let request_id = request.header().request;
+        sim.submit_request(client.client_id(), primary, request.into_generic());
+        if let Some(reply) = (0..500).find_map(|_| {
+            sim.step()
+                .into_iter()
+                .find(|reply| reply.header().request == request_id)
+        }) && reply.header().status == 0
+        {
+            return;
+        }
+    }
+    panic!("send {tag} did not commit");
+}
 
 /// Quiet budget for the walk-starvation test: debounce, repair stream, then
 /// the drain, kept under `NORMAL_HEARTBEAT_TICKS` so an election cannot be

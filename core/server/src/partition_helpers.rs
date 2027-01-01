@@ -979,7 +979,9 @@ impl LoadScope<'_> {
             {
                 Err(ServerError::PartitionSuperblockIo { dir, source })
             }
-            Err(error @ ServerError::PartitionSuperblockIo { .. }) if replica_count == 1 => {
+            Err(error @ ServerError::PartitionSuperblockIo { .. })
+                if replica_count == 1 && !self.placement.stages(self.load.self_replica_id) =>
+            {
                 error!(%error, stream_id, topic_id, partition_id = partition_metadata.id, "Cannot read singleton partition superblock, tombstoning partition");
                 self.load.partition_stats.zero_out_all();
                 self.refuse().await?;
@@ -987,6 +989,39 @@ impl LoadScope<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn staged_singleton_entered_target(
+        &self,
+        partition_dir: &str,
+        replica_count: u8,
+    ) -> Result<bool, ServerError> {
+        if replica_count != 1 || !self.placement.stages(self.load.self_replica_id) {
+            return Ok(false);
+        }
+        let latest = PingPongSuperblock::inspect(Path::new(partition_dir))
+            .await
+            .map_err(|source| ServerError::PartitionSuperblockIo {
+                dir: PathBuf::from(partition_dir),
+                source,
+            })?;
+        let Ok(state) = decode_partition_superblock(
+            latest,
+            partition_dir,
+            ReplicaIdentity {
+                cluster: self.load.cluster_id,
+                replica_id: self.load.self_replica_id,
+                replica_count,
+            },
+            self.load.partition_metadata.created_view,
+        ) else {
+            return Ok(true);
+        };
+        Ok(state.is_some_and(|state| {
+            state.configuration.as_ref().is_some_and(|record| {
+                record.configuration.epoch() > self.placement.committed.epoch()
+            })
+        }))
     }
 
     /// Fence the refused segment chain in `dir` aside and rebuild the copy
@@ -1015,7 +1050,12 @@ impl LoadScope<'_> {
             *chain = ChainRecovery::Refused;
         }
         let partition_dir = dir.to_string_lossy().into_owned();
-        let rebuild_for_rejoin = replica_count > 1
+        let entered_target = self
+            .staged_singleton_entered_target(&partition_dir, replica_count)
+            .await?;
+        let peer_can_restore = replica_count > 1
+            || (self.placement.stages(self.load.self_replica_id) && !entered_target);
+        let rebuild_for_rejoin = peer_can_restore
             || matches!(
                 reason,
                 PartitionRecoveryRefusal::Hole {
@@ -1072,7 +1112,7 @@ impl LoadScope<'_> {
             self.refuse().await?;
             return Ok(None);
         }
-        if replica_count > 1 {
+        if peer_can_restore {
             partitions::state_transfer::mark_materialization_missing(
                 &partition_dir,
                 partition_metadata.created_revision,
@@ -1085,7 +1125,7 @@ impl LoadScope<'_> {
         }
         match partitions::state_transfer::quarantine_partition_files(
             &partition_dir,
-            (replica_count > 1).then_some(partition_metadata.created_revision),
+            peer_can_restore.then_some(partition_metadata.created_revision),
         )
         .await
         {

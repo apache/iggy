@@ -890,6 +890,8 @@ pub struct SimSuperblock {
     /// shard withholds the view-scoped send. Proves the split-brain gate, that a
     /// replica never sends in a view it has not durably recorded.
     fail_writes: Cell<bool>,
+    #[cfg(test)]
+    failed_writes: Cell<u64>,
     /// Fault injection: when set, every [`SuperblockStore::write`] suspends once
     /// before completing. A real superblock persist is an fsync-wide suspension
     /// point; the default in-memory write completes on first poll, so nothing can
@@ -930,6 +932,13 @@ impl SimSuperblock {
         self.fail_writes.set(false);
     }
 
+    /// Number of writes rejected while [`Self::set_fail_writes`] was armed.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn failed_writes(&self) -> u64 {
+        self.failed_writes.get()
+    }
+
     /// Make every subsequent write suspend once before completing, so tasks that
     /// are ready at persist time interleave with it. See `Self::yield_writes`.
     #[cfg(test)]
@@ -948,6 +957,9 @@ impl SimSuperblock {
 impl SuperblockStore for SimSuperblock {
     async fn write(&self, payload: &[u8]) -> std::io::Result<()> {
         if self.fail_writes.get() {
+            #[cfg(test)]
+            self.failed_writes
+                .set(self.failed_writes.get().saturating_add(1));
             return Err(std::io::Error::other("sim superblock write fault"));
         }
         if self.yield_writes.get() {

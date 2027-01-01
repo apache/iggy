@@ -410,7 +410,14 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// link and view or the locally committed cut is confirmed. Metadata and
 /// partition transfer formats are unchanged. Revisions 35 and 36 refuse replica
 /// links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 36;
+///
+/// Revision 37 branches from revision 36. It adds partition offsets artifact
+/// version 19, a transfer-only wrapper marking that the donor's last offered
+/// segment on an ordinary (non-tiered) topic is already sealed so the receiver
+/// keeps it sealed and opens an empty active segment after it. Earlier builds
+/// reject version 19. Revisions 36 and 37 refuse replica links in both
+/// directions.
+pub const REPLICA_WIRE_REVISION: u32 = 37;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

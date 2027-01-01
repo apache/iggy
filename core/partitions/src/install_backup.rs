@@ -42,6 +42,8 @@ pub(crate) const COPY_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) const BACKUP: &str = ".install-backup";
 const BUILDING: &str = ".install-building";
 const RETIRED: &str = ".install-retired";
+const COMMITTED: &str = ".install-committed";
+const COMMITTED_MARKER: &[u8] = b"RETIRED\n";
 
 /// Recover an interrupted install before opening any partition files.
 ///
@@ -61,9 +63,43 @@ pub async fn recover_with_storage<S: DurableStorage>(
     directory: &Path,
     storage: &S,
 ) -> io::Result<()> {
-    storage.remove_tree(&directory.join(BUILDING)).await?;
-    storage.remove_tree(&directory.join(RETIRED)).await?;
     let backup = directory.join(BACKUP);
+    let retired = directory.join(RETIRED);
+    let committed = directory.join(COMMITTED);
+    let has_backup = storage.exists(&backup).await?;
+    let has_retired = storage.exists(&retired).await?;
+    let has_committed = storage.exists(&committed).await?;
+
+    if has_committed {
+        // Retirement was durably committed before any post-install writes were
+        // accepted. Finish cleaning up any surviving retirement or stale
+        // backup directories instead of rolling back.
+        if has_backup {
+            storage.remove_tree(&backup).await?;
+        }
+        if has_retired {
+            storage.remove_tree(&retired).await?;
+        }
+        storage.remove_tree(&directory.join(BUILDING)).await?;
+        storage.sync_directory(directory).await?;
+        storage.remove_file(&committed).await?;
+        storage.sync_directory(directory).await?;
+        return Ok(());
+    }
+
+    if has_retired && !has_backup {
+        // A crash between renaming `.install-backup` to `.install-retired` and
+        // writing `.install-committed` leaves no durable retirement evidence.
+        // Because directory writeback may also have failed while keeping cache,
+        // re-dirty the pair by renaming back to `.install-backup` and running
+        // full recovery before accepting new writes.
+        storage.rename(&retired, &backup).await?;
+        storage.sync_directory(directory).await?;
+    } else if has_backup || has_retired {
+        storage.sync_directory(directory).await?;
+    }
+    storage.remove_tree(&directory.join(BUILDING)).await?;
+    storage.remove_tree(&retired).await?;
     if !storage.exists(&backup).await? {
         return Ok(());
     }
@@ -110,6 +146,7 @@ pub async fn begin_with_storage<S: DurableStorage>(
     let building = directory.join(BUILDING);
     storage.remove_tree(&building).await?;
     storage.remove_tree(&directory.join(RETIRED)).await?;
+    storage.remove_tree(&directory.join(COMMITTED)).await?;
     storage.create_directories(&building).await?;
     link_tree(directory, &building, true, synced_files, storage).await?;
     storage.rename(&building, &directory.join(BACKUP)).await?;
@@ -132,12 +169,35 @@ pub async fn finish_with_storage<S: DurableStorage>(
     directory: &Path,
     storage: &S,
 ) -> io::Result<()> {
+    let backup = directory.join(BACKUP);
     let retired = directory.join(RETIRED);
-    storage.rename(&directory.join(BACKUP), &retired).await?;
+    let committed = directory.join(COMMITTED);
+    storage.rename(&backup, &retired).await?;
+    if let Err(error) = storage.sync_directory(directory).await {
+        if let Err(restore) = storage.rename(&retired, &backup).await {
+            tracing::error!(
+                %restore,
+                path = %directory.display(),
+                "cannot restore the install backup"
+            );
+        }
+        return Err(error);
+    }
+    // Persist durable retirement evidence before returning so recovery can
+    // distinguish a completed retirement from a post-rename crash whose
+    // directory writeback never reached disk.
+    let mut marker = storage.open(&committed, OpenMode::Create).await?;
+    marker.write(0, COMMITTED_MARKER.to_vec()).await?;
+    marker.sync_all().await?;
     storage.sync_directory(directory).await?;
-    // The durable rename is the commit point. Cleanup never changes recovery.
+    // The durable rename and marker are the commit point. Only remove the
+    // marker after `.install-retired` is durably gone.
     if let Err(error) = storage.remove_tree(&retired).await {
         tracing::warn!(%error, path = %retired.display(), "cannot remove completed install backup");
+    } else if let Err(error) = storage.sync_directory(directory).await {
+        tracing::warn!(%error, path = %directory.display(), "cannot sync removed install backup");
+    } else if let Err(error) = storage.remove_file(&committed).await {
+        tracing::warn!(%error, path = %committed.display(), "cannot remove install retirement marker");
     }
     Ok(())
 }
@@ -233,7 +293,7 @@ async fn copy_bounded<F: DurableFile>(original: &F, copy: &mut F) -> io::Result<
 }
 
 fn is_scratch(name: &str) -> bool {
-    matches!(name, BACKUP | BUILDING | RETIRED)
+    matches!(name, BACKUP | BUILDING | RETIRED | COMMITTED)
         || Path::new(name)
             .extension()
             .is_some_and(|extension| extension == "staging" || extension == "tmp")

@@ -56,7 +56,7 @@ async fn given_buffered_appends_past_the_frontier_when_reopened_should_keep_and_
         assert_eq!(journal.file.length().await.unwrap(), journal.size_bytes());
         let (published, _) = JournalState::decode(&published_frontier(directory.path())).unwrap();
         assert_eq!(published.head, 3);
-        assert_eq!(published.certified_log_view, Some(0));
+        assert_eq!(published.certified_log_view(), Some(0));
     }
 }
 

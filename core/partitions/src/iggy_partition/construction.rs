@@ -221,6 +221,7 @@ where
             offset_reservation_lease: u64::from(crate::DEFAULT_OFFSET_RESERVATION_LEASE),
             checkpoint_policy: CheckpointPolicy::default(),
             transfer: None,
+            transfer_preflight: None,
             transfer_attempts: 0,
             repair_attempts: 0,
             repair_rotations: 0,

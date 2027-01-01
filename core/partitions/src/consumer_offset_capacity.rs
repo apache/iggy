@@ -34,6 +34,9 @@ pub struct DurableOffsetState {
     /// [`LinkGeneration::NONE`] for every other kind and for a store that
     /// named none.
     pub(crate) generation: LinkGeneration,
+    /// True while this entry was only loaded from storage at boot and has not
+    /// been written through an open writer in this process yet.
+    pub(crate) recovered: bool,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +69,7 @@ impl DurableConsumerOffsets {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record_explicit(
         &self,
         kind: ConsumerKind,
@@ -80,6 +84,26 @@ impl DurableConsumerOffsets {
                 committed_offset,
                 persisted_high_water,
                 generation: LinkGeneration::NONE,
+                recovered: false,
+            },
+        )
+    }
+
+    pub(crate) fn record_recovered(
+        &self,
+        kind: ConsumerKind,
+        id: u32,
+        committed_offset: u64,
+        persisted_high_water: u64,
+    ) -> bool {
+        self.record_state(
+            kind,
+            id,
+            DurableOffsetState {
+                committed_offset,
+                persisted_high_water,
+                generation: LinkGeneration::NONE,
+                recovered: true,
             },
         )
     }
@@ -114,12 +138,14 @@ impl DurableConsumerOffsets {
                 let state = entry.get_mut();
                 state.committed_offset = state.committed_offset.max(committed_offset);
                 state.persisted_high_water = state.persisted_high_water.max(persisted_high_water);
+                state.recovered = false;
             }
             Entry::Vacant(entry) => {
                 let _: &mut DurableOffsetState = entry.insert(DurableOffsetState {
                     committed_offset,
                     persisted_high_water,
                     generation: LinkGeneration::NONE,
+                    recovered: false,
                 });
                 drop(entries);
                 self.bump_membership_epoch();
@@ -817,6 +843,7 @@ mod tests {
                 committed_offset: 11,
                 persisted_high_water: 11,
                 generation: LinkGeneration::NONE,
+                recovered: false,
             })
         );
     }

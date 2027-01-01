@@ -164,14 +164,13 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
             )
             .await
             .unwrap();
-            if reopened.is_some_and(|(pending, nonempty)| !pending || nonempty) {
-                assert!(partitions.is_tombstoned(&namespace));
-                assert!(loaded.is_none());
-                continue;
-            }
             assert!(!partitions.is_tombstoned(&namespace));
             let learner = loaded.expect("staging learner");
             assert!(learner.consensus().is_learner());
+            if reopened.is_some_and(|(pending, nonempty)| !pending || nonempty) {
+                assert!(learner.requires_state_transfer());
+                continue;
+            }
             assert_eq!(
                 learner.consensus().state_transfer_stage(),
                 consensus::StateTransferStage::AwaitingTarget
@@ -521,6 +520,100 @@ async fn given_an_unbuilt_incoming_copy_when_reloading_under_partial_cut_committ
         !consensus.history_gone(),
         "an unbuilt incoming copy reloading under CutCommitted must not be marked Gone"
     );
+}
+
+#[compio::test]
+async fn given_refused_staged_singleton_copy_when_reloading_should_rebuild_only_before_entering_target()
+ {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    for (cut_committed, enter_target) in [(false, false), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let partitions = solo_partitions(&config);
+        let directory = config.get_partition_path(1, 1, 0);
+        std::fs::create_dir_all(&directory).unwrap();
+        record_created_revision(&directory, metadata.created_revision)
+            .await
+            .unwrap();
+        record_partition_initialization(&config, namespace, metadata.created_revision)
+            .await
+            .unwrap();
+        // Plant a missing-segment hole over populated messages so recovery refuses the chain.
+        let pcfg = partitions.config();
+        let seg0 = pcfg.get_messages_path(1, 1, 0, 0);
+        let idx0 = pcfg.get_index_path(1, 1, 0, 0);
+        let seg5 = pcfg.get_messages_path(1, 1, 0, 5);
+        let idx5 = pcfg.get_index_path(1, 1, 0, 5);
+        let batch0 = send_prepare(&config, 1, 0, 0);
+        let batch5 = send_prepare(&config, 2, 0, 5);
+        std::fs::write(&seg0, &batch0.as_slice()[size_of::<PrepareHeader>()..]).unwrap();
+        std::fs::write(&idx0, [0u8; 24]).unwrap();
+        std::fs::write(&seg5, &batch5.as_slice()[size_of::<PrepareHeader>()..]).unwrap();
+        std::fs::write(&idx5, [0u8; 24]).unwrap();
+
+        let placement = singleton_move(cut_committed);
+        if enter_target {
+            let (superblock, _) =
+                journal::superblock::PingPongSuperblock::open_with_latest(Path::new(&directory))
+                    .await
+                    .unwrap();
+            let target = placement.transition.expect("move transition").0.target;
+            let state = consensus::VsrState {
+                replica_count: target.members().len(),
+                configuration: Some(Box::new(consensus::RecordedConfiguration {
+                    group: namespace.inner(),
+                    partition_incarnation: metadata.created_revision,
+                    configuration: target,
+                })),
+                ..recorded_state(TARGET_VIEW, TARGET_VIEW)
+            };
+            superblock.write(&state.to_bytes()).await.unwrap();
+        }
+
+        let (loaded, _) = load_partition_or_fence(
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates {
+                    revision: Some(9),
+                    birth: Some(9),
+                    incarnation: Some(incarnation(REPLICA)),
+                    ..StorageDates::default()
+                },
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &metadata,
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
+            placement,
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        )
+        .await
+        .unwrap();
+
+        if enter_target {
+            assert!(
+                partitions.is_tombstoned(&namespace) && loaded.is_none(),
+                "a copy whose superblock already entered the target configuration must stay refused"
+            );
+        } else {
+            assert!(
+                !partitions.is_tombstoned(&namespace),
+                "cut_committed={cut_committed}: staged singleton copy must rebuild instead of tombstoning"
+            );
+            let learner = loaded.expect("rebuilt staging learner");
+            assert!(learner.consensus().is_learner());
+            assert!(learner.requires_state_transfer());
+        }
+    }
 }
 
 /// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.

@@ -230,6 +230,7 @@ fn given_a_store_that_a_newer_one_overtook_in_the_log_when_applied_should_change
         committed_offset: 39,
         persisted_high_water: 39,
         generation: PROMOTED,
+        recovered: false,
     });
     let late = PendingConsumerOffsetCommit {
         kind: ConsumerKind::ExternalGroup,

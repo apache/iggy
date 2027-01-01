@@ -421,20 +421,27 @@ impl SimStorage {
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
         for (&inode, entry) in &mut state.inodes {
-            let Inode::File(file) = entry else {
-                continue;
-            };
-            file.dirty.clear();
-            let mut failed = false;
-            for (page, bytes) in file.buffered.chunks(CACHE_PAGE_SIZE).enumerate() {
-                let start = page * CACHE_PAGE_SIZE;
-                if file.stable.get(start..start + bytes.len()) != Some(bytes) {
-                    file.unwritten.insert(page);
-                    failed = true;
+            match entry {
+                Inode::File(file) => {
+                    file.dirty.clear();
+                    let mut failed = false;
+                    for (page, bytes) in file.buffered.chunks(CACHE_PAGE_SIZE).enumerate() {
+                        let start = page * CACHE_PAGE_SIZE;
+                        if file.stable.get(start..start + bytes.len()) != Some(bytes) {
+                            file.unwritten.insert(page);
+                            failed = true;
+                        }
+                    }
+                    if failed {
+                        *state.write_errors.entry(inode).or_default() += 1;
+                    }
                 }
-            }
-            if failed {
-                *state.write_errors.entry(inode).or_default() += 1;
+                Inode::Directory { changed, .. } => {
+                    if !changed.is_empty() {
+                        changed.clear();
+                        *state.write_errors.entry(inode).or_default() += 1;
+                    }
+                }
             }
         }
     }
@@ -1013,6 +1020,17 @@ impl DurableFile for SimFile {
                 .perform(StorageOperation::DirectorySync, |state, _| {
                     if self.epoch != state.epoch {
                         return Err(invalid("stale directory handle"));
+                    }
+                    let errors = state
+                        .write_errors
+                        .get(&self.inode)
+                        .copied()
+                        .unwrap_or_default();
+                    if errors > self.error_seen.get() {
+                        self.error_seen.set(errors);
+                        return Err(io::Error::other(
+                            "writeback failed before this handle synced",
+                        ));
                     }
                     state.sync_directory(self.inode)
                 })

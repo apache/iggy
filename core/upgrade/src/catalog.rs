@@ -212,6 +212,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         linking(EDGE_18_SERVER_RELEASE, 33),
         linking(EDGE_19_SERVER_RELEASE, 34),
         linking(EDGE_20_SERVER_RELEASE, 35),
+        linking(EDGE_20_SERVER_RELEASE, 36),
     ]
     .into_iter()
     .collect()

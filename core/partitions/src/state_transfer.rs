@@ -104,6 +104,8 @@ pub use local_expiry::LocalExpiry;
 pub(crate) use local_expiry::{EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE};
 mod offers;
 mod offsets_wire;
+mod retained_front;
+pub(crate) use retained_front::{RETAINED_FRONT_FILE, RetainedFront};
 mod segment_files;
 pub use segment_files::InstallSidecarSweep;
 #[cfg(test)]
@@ -143,6 +145,10 @@ pub const CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION: u8 = 17;
 /// A checkpoint that carries none keeps the versions above, and a retry
 /// checkpoint never carries one.
 pub const CONSUMER_OFFSETS_LINKED_VERSION: u8 = 18;
+/// Transfer wrapper marking that the donor's last offered segment on an
+/// ordinary (non-tiered) topic is already sealed, so the receiver must keep it
+/// sealed and plant an empty active segment after it.
+pub const CONSUMER_OFFSETS_SEALED_TAIL_VERSION: u8 = 19;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -909,7 +915,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
                 f,
                 "consumer-offsets artifact version {version} is not understood \
                  (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to \
-                 {CONSUMER_OFFSETS_LINKED_VERSION})"
+                 {CONSUMER_OFFSETS_SEALED_TAIL_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -1389,6 +1395,9 @@ pub(crate) struct TransferPlan {
     expiry_read: RefCell<Option<LocalExpiryRead>>,
     /// The chain as of `commit_op`, `None` for a partition without one.
     chain: Option<Chain>,
+    /// True when `chain` is absent and the last offered segment is sealed on
+    /// the donor, so the receiver plants an empty active tail after it.
+    sealed_tail: bool,
     offsets: ConsumerOffsetsWire,
 }
 
@@ -2168,10 +2177,11 @@ pub async fn clear_missing_with_storage(
         .remove_file(&Path::new(directory).join(MATERIALIZATION_MISSING))
         .await
     {
-        Ok(()) => storage.sync_directory(Path::new(directory)).await,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    storage.sync_directory(Path::new(directory)).await
 }
 
 /// After draining every WAL and offset writer, quarantine the divergent
@@ -2355,6 +2365,7 @@ pub(crate) fn is_partition_artifact(path: &Path) -> bool {
             CHAIN_FILE,
             LOCAL_EXPIRY_FILE,
             EXPIRY_RESERVATION_FILE,
+            RETAINED_FRONT_FILE,
         ]
         .iter()
         .any(|suffix| path.ends_with(suffix))
@@ -2426,6 +2437,7 @@ pub(crate) type InlineInstallJob =
 struct TransferProofs {
     anchors: Vec<SegmentAnchor>,
     local_expiry: Option<LocalExpiry>,
+    sealed_tail: bool,
 }
 
 #[expect(
@@ -2439,6 +2451,10 @@ pub(crate) struct PendingInstall {
     pub(crate) last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
+    /// Set once the install empties the journal and cleared when the installed
+    /// commit point is published, so view-change resends cannot vote from the
+    /// empty journal in between.
+    pub(crate) journal_cleared: bool,
     peer: u8,
     isolated: bool,
     partition_dir: String,
@@ -2524,11 +2540,33 @@ struct TransferredChain {
     remote: Rc<Vec<SegmentRecord>>,
 }
 
-struct ValidatedReplacements {
-    prefix: ObjectPrefix,
-    store: Rc<crate::RemoteSegments>,
-    first_offset: u64,
-    versions: Vec<crate::remote_segments::ReplacementVersion>,
+/// Step returned by [`crate::IggyPartition::drive_transfer_remote_preflight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPreflightStep {
+    /// No remote replacements remain to validate before queueing the install.
+    Ready,
+    /// Object-store validation is still running outside the install slot.
+    Running,
+    /// A stored replacement segment failed validation.
+    Refused(u64),
+    /// The consensus view advanced while the validation ran.
+    ViewChanged,
+}
+
+pub(crate) struct TransferRemotePreflight {
+    pub(crate) nonce: u128,
+    pub(crate) view: u32,
+    pub(crate) work: Option<LocalWork<Result<ValidatedReplacements, u64>>>,
+    pub(crate) validated: Option<ValidatedReplacements>,
+    pub(crate) scope: Option<iggy_object_store::TierScope>,
+}
+
+pub(crate) struct ValidatedReplacements {
+    pub(crate) prefix: ObjectPrefix,
+    pub(crate) store: Rc<crate::RemoteSegments>,
+    pub(crate) first_offset: u64,
+    pub(crate) versions: Vec<crate::remote_segments::ReplacementVersion>,
+    pub(crate) records: Vec<SegmentRecord>,
 }
 
 struct RemoteInstallCheck<T> {

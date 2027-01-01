@@ -1062,6 +1062,13 @@ where
             return;
         }
 
+        if !self
+            .drive_partition_remote_preflight(partition, namespace)
+            .await
+        {
+            return;
+        }
+
         if partition.history_is_busy() {
             partition.notify_io();
             return;
@@ -1069,6 +1076,41 @@ where
 
         self.install_pulled_partition_transfer(partition, namespace, &config)
             .await;
+    }
+
+    async fn drive_partition_remote_preflight(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        namespace: u64,
+    ) -> bool
+    where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        let Some(peer) = partition.transfer().map(|session| session.peer) else {
+            return false;
+        };
+        match partition.drive_transfer_remote_preflight() {
+            partitions::state_transfer::TransferPreflightStep::Running => false,
+            partitions::state_transfer::TransferPreflightStep::Refused(start_offset) => {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = namespace,
+                    start_offset,
+                    "partition transfer remote replacement preflight refused"
+                );
+                self.abandon_or_rearm_partition_transfer(partition, peer)
+                    .await;
+                false
+            }
+            partitions::state_transfer::TransferPreflightStep::ViewChanged => {
+                self.abandon_or_rearm_partition_transfer(partition, peer)
+                    .await;
+                false
+            }
+            partitions::state_transfer::TransferPreflightStep::Ready => true,
+        }
     }
 
     /// Apply the result of a segment spill that finished: stage the verified
