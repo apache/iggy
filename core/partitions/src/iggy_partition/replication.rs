@@ -642,9 +642,12 @@ where
         let consensus = self.consensus();
         let journal = &self.log.journal().inner;
         let held_at = |op| {
-            journal
-                .header_by_op(op)
-                .map(|held| (held, consensus.view_log_entry_proven(op)))
+            journal.header_by_op(op).map(|held| {
+                (
+                    held,
+                    consensus.view_log_entry_proven(op) && !self.view_fence_covers(op),
+                )
+            })
         };
         consensus
             .with_pending_view_log(|pending| {

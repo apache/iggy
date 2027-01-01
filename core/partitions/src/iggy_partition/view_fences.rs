@@ -18,7 +18,7 @@
 use super::{IggyPartition, accumulate_committed_info, peek_op, peek_operation};
 use crate::log::JournalInfo;
 use crate::types::FatalCommit;
-use crate::view_fence::{ViewFence, ViewWindowVerdict, view_window_verdict};
+use crate::view_fence::{CutAnchor, ViewFence, ViewWindowVerdict, view_window_verdict};
 use consensus::{Consensus, Sequencer};
 use iggy_binary_protocol::{CHECKSUM_UNSEALED, Operation, PrepareHeader};
 use iggy_common::IggyError;
@@ -44,7 +44,16 @@ where
     /// view discarded under the view's commit point, which nothing else compares
     /// against the view's log.
     pub fn fence_view_window(&mut self, through: u64, anchor: Option<PrepareHeader>) {
-        if through <= self.fence_floor() {
+        let floor = self.fence_floor();
+        if let Some(cut) = self.cut_fence.as_deref().copied() {
+            if cut.op <= floor {
+                self.cut_fence = None;
+            } else {
+                self.fence_cut_window(cut.op, cut.checksum);
+                return;
+            }
+        }
+        if through <= floor {
             self.view_fence = None;
             self.refresh_proof_walk_memory();
             return;
@@ -65,7 +74,7 @@ where
                 namespace_raw = self.namespace().inner(),
                 view,
                 commit_min = self.consensus.commit_min(),
-                floor = self.fence_floor(),
+                floor,
                 recovered_commit = self.recovered_commit,
                 through,
                 anchored = anchor.is_some(),
@@ -81,6 +90,23 @@ where
         }));
     }
 
+    /// Remember the metadata-recorded cut so later view adoptions reinstall its
+    /// fence until `fence_floor()` reaches `cut_op`.
+    pub(crate) fn remember_cut_fence(&mut self, cut_op: u64, cut_checksum: u128) {
+        if cut_op <= self.fence_floor() || cut_checksum == CHECKSUM_UNSEALED {
+            return;
+        }
+        self.cut_fence = Some(Box::new(CutAnchor {
+            op: cut_op,
+            checksum: cut_checksum,
+        }));
+    }
+
+    /// Forget the remembered cut once the replica leaves the source configuration.
+    pub(crate) fn clear_cut_fence(&mut self) {
+        self.cut_fence = None;
+    }
+
     /// Hold `(fence_floor, cut_op]` back from commit and acknowledgement until
     /// [`Self::prove_view_window`] links every entry into `cut_checksum`, the
     /// checksum metadata recorded for the cut at `cut_op`.
@@ -88,13 +114,12 @@ where
         if cut_op <= self.fence_floor() || cut_checksum == CHECKSUM_UNSEALED {
             return;
         }
+        self.remember_cut_fence(cut_op, cut_checksum);
         let view = self.consensus.view();
         if let Some(existing) = self.view_fence.as_deref()
-            && existing.anchor.is_some()
-            && (existing.through > cut_op
-                || (existing.view == view
-                    && existing.through == cut_op
-                    && existing.anchor == Some(cut_checksum)))
+            && existing.view == view
+            && existing.through == cut_op
+            && existing.anchor == Some(cut_checksum)
         {
             return;
         }
@@ -115,6 +140,23 @@ where
             fence.view == self.consensus.view()
                 && fence.through == cut_op
                 && fence.anchor == Some(cut_checksum)
+        })
+    }
+
+    /// Whether the active fence anchor vouches for `header` at `fence.through`.
+    pub(super) fn view_fence_anchors(&self, header: &PrepareHeader) -> bool {
+        header.checksum != CHECKSUM_UNSEALED && self.has_cut_fence(header.op, header.checksum)
+    }
+
+    /// Whether `header` sits at `fence.through` with a checksum that contradicts
+    /// the active fence anchor.
+    pub(super) fn view_fence_contradicts(&self, header: &PrepareHeader) -> bool {
+        self.view_fence.as_deref().is_some_and(|fence| {
+            fence.view == self.consensus.view()
+                && fence.through == header.op
+                && fence.anchor.is_some_and(|anchor| {
+                    header.checksum == CHECKSUM_UNSEALED || header.checksum != anchor
+                })
         })
     }
 
@@ -250,9 +292,10 @@ where
     }
 
     /// An installed snapshot replaces the history that the WAL commit points named.
-    pub(crate) const fn forget_recovered_commit(&mut self) {
+    pub(crate) fn forget_recovered_commit(&mut self) {
         self.recovered_commit = 0;
         self.unreplayed_commit = 0;
+        self.cut_fence = None;
     }
 
     /// Whether a fenced walk still has recovered committed ops to take.
@@ -361,6 +404,9 @@ where
         let floor = self.fence_floor();
         if window.through <= floor {
             self.view_fence = None;
+            if self.cut_fence.as_deref().is_some_and(|cut| cut.op <= floor) {
+                self.cut_fence = None;
+            }
             self.refresh_proof_walk_memory();
             self.persist_repaired_prefix();
             return Some(ViewWindowVerdict::Proven);

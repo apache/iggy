@@ -717,6 +717,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         link_epoch: u32,
         through: Option<u64>,
         nonce: u64,
+        operation_id: u64,
     ) {
         let namespace = IggyNamespace::from_raw(group);
         let Some(partition) = self.plane.partitions().get_by_ns(&namespace) else {
@@ -729,7 +730,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 return;
             };
             match through {
-                Some(op) if nonce == challenge.nonce => {
+                Some(op) if nonce == challenge.nonce && operation_id == staging.operation_id => {
                     challenge.proved = Some((link_epoch, view));
                     partition.note_staged(node, op, link_epoch);
                 }
@@ -747,7 +748,9 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 {
                     partition.note_staged(node, op, link_epoch);
                 }
-                None if nonce == 0 || nonce == challenge.nonce => {
+                None if nonce == 0
+                    || (nonce == challenge.nonce && operation_id == staging.operation_id) =>
+                {
                     partition.clear_staged(node);
                     challenge.nonce = fresh_nonce();
                     challenge.proved = None;
@@ -1049,6 +1052,7 @@ where
                     probe.configuration_epoch = consensus.configuration_epoch();
                     probe.kind = PrepareProgressHeader::PROBE;
                     probe.nonce = nonce;
+                    probe.observed_op = record.operation_id;
                     probe.commit_op = consensus.commit_min();
                     probe.seal();
                 },

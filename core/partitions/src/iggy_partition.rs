@@ -36,7 +36,7 @@ use crate::state_transfer::{
     TransferPlanSlot,
 };
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairSession};
-use crate::view_fence::ViewFence;
+use crate::view_fence::{CutAnchor, ViewFence};
 use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingConsumer};
 
 use consensus::{ClientTable, LocalRequestOrder, VsrConsensus, field_size};
@@ -426,6 +426,10 @@ where
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].
     view_fence: Option<Box<ViewFence>>,
+    /// Cut op and checksum metadata reported for this source configuration, kept
+    /// across view changes until `fence_floor()` reaches it so a superseded
+    /// `StartView` cannot drop or replace the cut fence.
+    cut_fence: Option<Box<CutAnchor>>,
     /// Set at boot when the WAL replayed history: the first view adoption after a
     /// restart fences it even though `log_view` came back unchanged.
     recovered_unproven: bool,
@@ -650,6 +654,7 @@ const _: () = {
         field_size(|partition: &IggyPartition| &partition.materialization) == BOXED_FIELD_BYTES
     );
     assert!(field_size(|partition: &IggyPartition| &partition.view_fence) == BOXED_FIELD_BYTES);
+    assert!(field_size(|partition: &IggyPartition| &partition.cut_fence) == BOXED_FIELD_BYTES);
     assert!(field_size(|partition: &IggyPartition| &partition.maintenance) == BOXED_FIELD_BYTES);
 };
 

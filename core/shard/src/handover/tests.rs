@@ -828,6 +828,7 @@ fn progress_reply_bag<B: MessageBus>(
     consensus: &VsrConsensus<B>,
     ready: u8,
     nonce: u64,
+    operation_id: u64,
     through: u64,
 ) -> MessageBag {
     MessageBag::PrepareProgress(
@@ -844,6 +845,7 @@ fn progress_reply_bag<B: MessageBus>(
                 header.kind = PrepareProgressHeader::REPLY;
                 header.ready = ready;
                 header.nonce = nonce;
+                header.observed_op = operation_id;
                 header.held_op = through;
                 header.received_op = through;
                 header.seal();
@@ -909,7 +911,7 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
     let first_nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
     let first_reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, first_nonce, 0)
+        progress_reply_bag(partition.consensus(), 1, first_nonce, first_op, 0)
     };
     shard.on_replica_frame(first_reply, origin).await;
     assert!(
@@ -975,10 +977,14 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
     let replacement_nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
     assert_ne!(replacement_nonce, first_nonce);
 
-    for stale_nonce in [0, first_nonce] {
+    for (stale_nonce, stale_op) in [
+        (0, 0),
+        (first_nonce, first_op),
+        (replacement_nonce, first_op),
+    ] {
         let stale_reply = {
             let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-            progress_reply_bag(partition.consensus(), 1, stale_nonce, 0)
+            progress_reply_bag(partition.consensus(), 1, stale_nonce, stale_op, 0)
         };
         shard.on_replica_frame(stale_reply, origin).await;
         assert!(
@@ -988,13 +994,19 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
                 .get_by_ns(&namespace)
                 .unwrap()
                 .learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
-            "stale progress with nonce {stale_nonce} from a cancelled move must not credit the replacement"
+            "stale progress (nonce {stale_nonce}, op {stale_op}) from a cancelled move must not credit the replacement"
         );
     }
 
     let replacement_reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, replacement_nonce, 0)
+        progress_reply_bag(
+            partition.consensus(),
+            1,
+            replacement_nonce,
+            replacement_op,
+            0,
+        )
     };
     shard.on_replica_frame(replacement_reply, origin).await;
     assert!(
@@ -1032,7 +1044,7 @@ async fn given_a_cancelling_move_with_replaced_learner_link_when_staging_should_
     let epoch0 = shard.bus.replica_link_epoch(LEARNER).expect("epoch 0");
     let reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, nonce, 0)
+        progress_reply_bag(partition.consensus(), 1, nonce, record.operation_id, 0)
     };
     shard
         .on_replica_frame(
@@ -1142,7 +1154,7 @@ async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_c
     // An unsolicited nonce = 0 report below cut_op is still ignored.
     let stale_op_reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, 0, 0)
+        progress_reply_bag(partition.consensus(), 1, 0, 0, 0)
     };
     let origin = FrameOrigin {
         link_node: LEARNER,
@@ -1166,7 +1178,7 @@ async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_c
     // A resent cut confirmation (nonce = 0, through == cut_op) on the current link credits it.
     let cut_reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, 0, 1)
+        progress_reply_bag(partition.consensus(), 1, 0, 0, 1)
     };
     shard.on_replica_frame(cut_reply, origin).await;
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
@@ -1425,7 +1437,14 @@ async fn given_stale_learner_progress_past_target_ready_lag_max_when_checking_ha
     shard.stage_learners(&record).await;
     for learner in [LEARNER_A, LEARNER_B] {
         let nonce = shard.handovers.borrow().staging[&namespace].learners[&learner].nonce;
-        shard.on_learner_progress(namespace.inner(), learner, 0, Some(0), nonce);
+        shard.on_learner_progress(
+            namespace.inner(),
+            learner,
+            0,
+            Some(0),
+            nonce,
+            record.operation_id,
+        );
     }
 
     // Fresh reports: drive_cut reports Staged, target_keeps_cut is true, learners_hold_cut is true.
@@ -1500,7 +1519,14 @@ async fn given_an_active_staging_move_when_learner_withdraws_readiness_should_ro
         .get_mut(&LEARNER)
         .unwrap()
         .sent = Some((0, 0, sent_at));
-    shard.on_learner_progress(namespace.inner(), LEARNER, 0, Some(0), first_nonce);
+    shard.on_learner_progress(
+        namespace.inner(),
+        LEARNER,
+        0,
+        Some(0),
+        first_nonce,
+        record.operation_id,
+    );
     assert!(
         shard
             .plane
@@ -1511,7 +1537,7 @@ async fn given_an_active_staging_move_when_learner_withdraws_readiness_should_ro
     );
 
     // Unsolicited withdrawal (nonce = 0) clears progress, rotates nonce, and resets sent.
-    shard.on_learner_progress(namespace.inner(), LEARNER, 0, None, 0);
+    shard.on_learner_progress(namespace.inner(), LEARNER, 0, None, 0, 0);
     assert!(
         !shard
             .plane
@@ -1540,7 +1566,14 @@ async fn given_an_active_staging_move_when_learner_withdraws_readiness_should_ro
         .get_mut(&LEARNER)
         .unwrap()
         .sent = Some((0, 0, sent_at));
-    shard.on_learner_progress(namespace.inner(), LEARNER, 0, Some(0), second_nonce);
+    shard.on_learner_progress(
+        namespace.inner(),
+        LEARNER,
+        0,
+        Some(0),
+        second_nonce,
+        record.operation_id,
+    );
     assert!(
         shard
             .plane
@@ -1550,7 +1583,14 @@ async fn given_an_active_staging_move_when_learner_withdraws_readiness_should_ro
             .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
     );
 
-    shard.on_learner_progress(namespace.inner(), LEARNER, 0, None, second_nonce);
+    shard.on_learner_progress(
+        namespace.inner(),
+        LEARNER,
+        0,
+        None,
+        second_nonce,
+        record.operation_id,
+    );
     assert!(
         !shard
             .plane
@@ -1564,4 +1604,225 @@ async fn given_an_active_staging_move_when_learner_withdraws_readiness_should_ro
     assert_ne!(challenge.nonce, second_nonce);
     assert_eq!(challenge.proved, None);
     assert_eq!(challenge.sent, Some((0, 0, sent_at)));
+}
+
+#[compio::test]
+async fn given_a_learner_staging_probe_when_move_id_is_absent_or_inactive_should_not_answer_until_active()
+ {
+    const PRIMARY: u8 = 0;
+    const LEARNER: u8 = 3;
+    const ROSTER: u32 = 0b1111;
+
+    // 1. Source stamps record.operation_id into observed_op on kind 0 learner probes.
+    let (source, _source_inbox) = owner(0);
+    let source_sent = Rc::new(RefCell::new(Vec::<(u8, Frozen<MESSAGE_ALIGN>)>::new()));
+    let capture_source = Rc::clone(&source_sent);
+    source
+        .bus
+        .set_replica_forward_fn(Box::new(move |replica, _, frame| {
+            capture_source.borrow_mut().push((replica, frame));
+            Ok(())
+        }));
+    let source_ns = insert(&source, 0, 1, 0);
+    crate::test_support::connect_replica_on(&source.bus, LEARNER, 1);
+    let mut record = move_record(&[PRIMARY, 1, 2], &[PRIMARY, 1, LEARNER], PRIMARY);
+    record.operation_id = 42;
+    record.namespace = source_ns.inner();
+    record.partition_incarnation = 1;
+    source.stage_learners(&record).await;
+    let probes: Vec<PrepareProgressHeader> = source_sent
+        .borrow()
+        .iter()
+        .filter(|(target, _)| *target == LEARNER)
+        .filter_map(|(_, frame)| {
+            Message::<PrepareProgressHeader>::try_from(Owned::copy_from_slice(frame.as_slice()))
+                .ok()
+                .map(|msg| *msg.header())
+        })
+        .collect();
+    assert_eq!(probes.len(), 1, "source must send one staging probe");
+    assert_eq!(probes[0].kind, PrepareProgressHeader::PROBE);
+    assert_ne!(probes[0].nonce, 0);
+    assert_eq!(probes[0].observed_op, 42);
+
+    // 2. Learner answers only when observed_op names an active move for its copy.
+    let (learner, _learner_inbox) = owner(0);
+    let learner_sent = Rc::new(RefCell::new(Vec::<(u8, Frozen<MESSAGE_ALIGN>)>::new()));
+    let capture_learner = Rc::clone(&learner_sent);
+    learner
+        .bus
+        .set_replica_forward_fn(Box::new(move |replica, _, frame| {
+            capture_learner.borrow_mut().push((replica, frame));
+            Ok(())
+        }));
+    crate::test_support::connect_replica_on(&learner.bus, PRIMARY, 1);
+    let namespace = IggyNamespace::new(0, 0, 1);
+    let streams = learner.plane.metadata().mux_stm.streams();
+    streams.seed_namespace_on(
+        namespace,
+        namespace.inner(),
+        0,
+        Durability::Persisted,
+        &[PRIMARY, 1, 2],
+    );
+    let created_revision = streams
+        .created_revision_for_namespace(namespace)
+        .expect("seeded partition");
+    let members = ReplicaSet::new(&[PRIMARY, 1, 2]).unwrap();
+    let learner_entry = Learner {
+        node: LEARNER,
+        incarnation: StorageIncarnation::from(1),
+    };
+    let learner_consensus = VsrConsensus::learner(
+        1,
+        LEARNER,
+        GroupConfiguration::derived(members),
+        LearnerSet::new(&members, &[learner_entry]).unwrap(),
+        namespace.inner(),
+        learner.bus.clone(),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .unwrap();
+    learner_consensus.init();
+    let mut learner_partition = partitions::IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        learner_consensus,
+        learner.plane.partitions().config().segment_size,
+    );
+    learner_partition.set_created_revision(created_revision);
+    let _inserted = learner
+        .plane
+        .partitions()
+        .insert(namespace, learner_partition);
+
+    streams.seed_partition_move(namespace, ROSTER, &[PRIMARY, 1, LEARNER], 10);
+    let first_move = streams.active_moves()[0].operation_id;
+    let unknown_move = first_move + 100;
+
+    let make_probe = |nonce: u64, operation_id: u64, commit_op: u64| {
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.view = 0;
+                header.replica = PRIMARY;
+                header.partition_incarnation = created_revision;
+                header.configuration_epoch = 0;
+                header.kind = PrepareProgressHeader::PROBE;
+                header.nonce = nonce;
+                header.observed_op = operation_id;
+                header.commit_op = commit_op;
+                header.seal();
+            },
+        )
+    };
+
+    // Zero or unknown move ID must be ignored before advancing commit_max or replying.
+    for (nonce, op_id) in [(1, 0), (2, unknown_move)] {
+        learner
+            .on_prepare_progress(&make_probe(nonce, op_id, 5))
+            .await;
+        assert!(
+            learner_sent.borrow().is_empty(),
+            "learner must ignore probe with inactive or zero move id {op_id}"
+        );
+        assert_eq!(
+            learner
+                .plane
+                .partitions()
+                .get_by_ns(&namespace)
+                .unwrap()
+                .consensus()
+                .commit_max(),
+            0,
+            "ignored probe must not advance commit_max"
+        );
+    }
+
+    // Active move ID receives a reply echoing both nonce and observed_op.
+    learner
+        .on_prepare_progress(&make_probe(3, first_move, 0))
+        .await;
+    assert_eq!(learner_sent.borrow().len(), 1);
+    let reply = Message::<PrepareProgressHeader>::try_from(Owned::copy_from_slice(
+        learner_sent.borrow()[0].1.as_slice(),
+    ))
+    .expect("progress reply");
+    assert_eq!(reply.header().kind, PrepareProgressHeader::REPLY);
+    assert_eq!(reply.header().replica, u8::MAX);
+    assert_eq!(reply.header().ready, 1);
+    assert_eq!(reply.header().nonce, 3);
+    assert_eq!(reply.header().observed_op, first_move);
+    learner_sent.borrow_mut().clear();
+
+    // Abandon the first move: probing its operation_id must now be ignored.
+    let cancel_op = first_move + 1;
+    let expected_revision = streams.read(|inner| inner.cluster.revision);
+    let cancel_body = ManageClusterResolvedRequest {
+        static_roster: ROSTER,
+        request: ManageClusterRequest {
+            request_id: u128::from(cancel_op),
+            expected_revision,
+            action: WireClusterAction::CancelOperation {
+                operation_id: first_move,
+            },
+        },
+    }
+    .to_bytes();
+    let mut cancel_header = PrepareHeader {
+        command: Command::Prepare,
+        operation: Operation::ManageClusterResolved,
+        op: cancel_op,
+        timestamp: 1,
+        size: u32::try_from(HEADER_SIZE + cancel_body.len()).unwrap(),
+        ..Default::default()
+    };
+    cancel_header.checksum = cancel_header.identity_checksum();
+    let mut raw = vec![0u8; HEADER_SIZE + cancel_body.len()];
+    raw[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&cancel_header));
+    raw[HEADER_SIZE..].copy_from_slice(&cancel_body);
+    let cancel_prepare =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(&raw)).expect("cancel prepare");
+    assert!(streams.apply(cancel_prepare).is_ok());
+    streams.seed_cluster_report(
+        ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: first_move,
+            namespace: namespace.inner(),
+            partition_incarnation: created_revision,
+            source_epoch: 0,
+            abandon_op: 1,
+            abandon_checksum: 1,
+        },
+        cancel_op + 1,
+    );
+    learner
+        .on_prepare_progress(&make_probe(4, first_move, 0))
+        .await;
+    assert!(
+        learner_sent.borrow().is_empty(),
+        "learner must not answer a probe for an abandoned move"
+    );
+
+    // Once the replacement move is active in metadata, its probe is answered.
+    streams.seed_partition_move(namespace, ROSTER, &[PRIMARY, 1, LEARNER], cancel_op + 2);
+    let replacement_move = streams.active_moves()[0].operation_id;
+    assert_ne!(replacement_move, first_move);
+    learner
+        .on_prepare_progress(&make_probe(5, replacement_move, 0))
+        .await;
+    assert_eq!(learner_sent.borrow().len(), 1);
+    let replacement_reply = Message::<PrepareProgressHeader>::try_from(Owned::copy_from_slice(
+        learner_sent.borrow()[0].1.as_slice(),
+    ))
+    .expect("replacement reply");
+    assert_eq!(
+        replacement_reply.header().kind,
+        PrepareProgressHeader::REPLY
+    );
+    assert_eq!(replacement_reply.header().ready, 1);
+    assert_eq!(replacement_reply.header().nonce, 5);
+    assert_eq!(replacement_reply.header().observed_op, replacement_move);
 }

@@ -519,10 +519,11 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
     let refused = controller.accept(plan, &assessment);
 
     // The search reports every restart that leaves the source, also the one
-    // to the candidate, which does not reach the target.
-    let candidate = candidate_identity().expect("candidate").key;
+    // to edge.20 at wire 35, which does not reach the target.
+    let edge_20_wire_35 =
+        ReleaseKey::parse(crate::catalog::CANDIDATE_SERVER_RELEASE, 35).expect("edge.20 wire 35");
     let from = &historical.key;
-    let alternatives: Vec<RefusedRoute> = [&destination, &candidate]
+    let alternatives: Vec<RefusedRoute> = [&destination, &edge_20_wire_35]
         .into_iter()
         .map(|to| RefusedRoute {
             steps: vec![(from.clone(), to.clone(), StepMode::CoordinatedRestart)],
@@ -541,7 +542,7 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
             .lines()
             .filter(|line| line.starts_with("Refused: ") || line.starts_with("Feasible: "))
             .collect::<Vec<_>>(),
-        [&destination, &candidate]
+        [&destination, &edge_20_wire_35]
             .into_iter()
             .map(|to| format!(
                 "Refused: {} to {to} by coordinated_restart: the operator does not accept this mode.",

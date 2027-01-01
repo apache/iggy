@@ -2027,3 +2027,181 @@ async fn given_a_fenced_repair_below_recovered_commit_when_commit_min_climbs_sho
         "advancing commit_min toward recovered_commit under a fence must keep proof memory charged"
     );
 }
+
+#[compio::test]
+async fn given_a_discarded_prepare_below_a_missing_cut_op_when_repairing_should_accept_cut_drop_discarded_and_apply_canonical()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([9; 32], &first).await;
+    let divergent = journal_floor_then_cut([10; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    for replica_view in [0u32, 3] {
+        let mut backup = with_handover(test_backup_on_shared_bus(3));
+        backup.consensus_mut().set_view(replica_view);
+        backup.consensus().set_log_view(replica_view);
+        backup
+            .log
+            .journal()
+            .inner
+            .append(divergent[0].1.clone())
+            .await
+            .expect("append discarded op 1");
+        assert!(!backup.consensus().view_log_unproven());
+        assert!(backup.commit_through_cut(2, cut_checksum));
+        assert!(backup.has_cut_fence(2, cut_checksum));
+        assert_eq!(backup.consensus().commit_max(), 2);
+
+        backup.set_repair(Some(RepairSession {
+            nonce: 1,
+            view: replica_view,
+            from_op: 2,
+            commit_to_op: 2,
+            fetch_to_op: 2,
+            floor: None,
+            peer: 0,
+            idle_ticks: 0,
+            floor_pulled_from: 0,
+            requested_from: Some(2),
+        }));
+        let cut_frame =
+            Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+                .expect("cut op 2");
+        assert_eq!(
+            backup.apply_repaired_prepare(cut_frame).await,
+            crate::RepairIngest::Handled,
+            "discarded op 1 under the cut fence must not contradict canonical op 2 (view {replica_view})"
+        );
+        assert!(backup.log.journal().inner.holds_op(2));
+        assert_eq!(
+            backup.prove_view_window().await,
+            Some(crate::ViewWindowVerdict::Break { op: 1 }),
+            "proving the cut fence must break at discarded op 1 (view {replica_view})"
+        );
+        assert!(!backup.log.journal().inner.holds_op(1));
+        assert!(!backup.log.journal().inner.holds_op(2));
+
+        for op_index in [0, 1] {
+            let frame = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
+                canonical[op_index].1.as_slice(),
+            ))
+            .expect("canonical frame");
+            assert_eq!(
+                backup.apply_repaired_prepare(frame).await,
+                crate::RepairIngest::Handled,
+                "canonical op {} must ingest after dropping discarded op 1 (view {replica_view})",
+                op_index + 1
+            );
+        }
+        backup.commit_journal(&config).await;
+        assert!(!backup.view_fenced());
+        assert_eq!(backup.consensus().commit_min(), 2);
+        assert_eq!(
+            backup
+                .handover()
+                .and_then(Handover::open_cut)
+                .map(|open| open.op),
+            Some(2)
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_cut_fence_when_a_late_start_view_replaces_the_fence_should_reinstall_cut_fence_and_refuse_divergent_commit()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([11; 32], &first).await;
+    let divergent = journal_floor_then_cut([12; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    backup
+        .log
+        .journal()
+        .inner
+        .append(divergent[0].1.clone())
+        .await
+        .expect("append discarded op 1");
+    assert!(backup.commit_through_cut(2, cut_checksum));
+    assert!(backup.has_cut_fence(2, cut_checksum));
+    assert_eq!(backup.consensus().commit_max(), 2);
+
+    // Late StartView of a superseded view with an empty window would previously drop the cut fence.
+    backup.consensus_mut().set_view(1);
+    backup.consensus().set_log_view(1);
+    backup.fence_view_window(0, None);
+    assert!(
+        backup.has_cut_fence(2, cut_checksum),
+        "fence_view_window(0, None) must reinstall the cut fence in the adopted view"
+    );
+    backup.commit_journal(&config).await;
+    assert_eq!(
+        backup.consensus().commit_min(),
+        0,
+        "divergent op 1 must not commit after a late StartView with through == 0"
+    );
+
+    // Late StartView naming a divergent op 2 anchor must not overwrite the cut fence either.
+    let divergent_anchor =
+        *Message::<PrepareHeader>::try_from(Owned::copy_from_slice(divergent[1].1.as_slice()))
+            .expect("divergent op 2")
+            .header();
+    backup.consensus_mut().set_view(2);
+    backup.consensus().set_log_view(2);
+    backup.fence_view_window(1, Some(divergent_anchor));
+    assert!(
+        backup.has_cut_fence(2, cut_checksum),
+        "fence_view_window with a divergent anchor must keep the cut fence"
+    );
+    backup.commit_journal(&config).await;
+    assert_eq!(
+        backup.consensus().commit_min(),
+        0,
+        "divergent op 1 must not commit under a superseded view's anchor"
+    );
+
+    // Repairing the canonical cut breaks the divergent entry and applies the cut cleanly.
+    backup.set_repair(Some(RepairSession {
+        nonce: 2,
+        view: 2,
+        from_op: 2,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(2),
+    }));
+    let cut_frame =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+            .expect("cut op 2");
+    assert_eq!(
+        backup.apply_repaired_prepare(cut_frame).await,
+        crate::RepairIngest::Handled
+    );
+    assert_eq!(
+        backup.prove_view_window().await,
+        Some(crate::ViewWindowVerdict::Break { op: 1 })
+    );
+    for op_index in [0, 1] {
+        let frame = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
+            canonical[op_index].1.as_slice(),
+        ))
+        .expect("canonical frame");
+        assert_eq!(
+            backup.apply_repaired_prepare(frame).await,
+            crate::RepairIngest::Handled
+        );
+    }
+    backup.commit_journal(&config).await;
+    assert!(!backup.view_fenced());
+    assert_eq!(backup.consensus().commit_min(), 2);
+
+    // Once commit_min reaches the cut op, later view changes no longer reinstall the cut fence.
+    backup.consensus_mut().set_view(3);
+    backup.fence_view_window(0, None);
+    assert!(!backup.view_fenced());
+}

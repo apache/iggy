@@ -711,9 +711,16 @@ where
         // Bodies name no sender or request, so only this replica's view log can vouch.
         let journal = &self.log.journal().inner;
         let held_at = |op| {
-            journal
-                .header_by_op(op)
-                .map(|held| (held, consensus.view_log_entry_proven(op)))
+            journal.header_by_op(op).map(|held| {
+                let proven = (consensus.view_log_entry_proven(op) && !self.view_fence_covers(op))
+                    || self.view_fence_anchors(&held);
+                (held, proven)
+            })
+        };
+        let evidence_view = if self.view_fence_anchors(&header) {
+            header.view
+        } else {
+            consensus.view()
         };
         let (named, evidence) = consensus
             .with_pending_view_log(|pending| {
@@ -722,23 +729,31 @@ where
                         expected.op == header.op
                             && dvc_header_kind(expected) != DvcHeaderKind::Blank
                     }),
-                    repaired_prepare_evidence(&header, consensus.view(), Some(pending), held_at),
+                    repaired_prepare_evidence(&header, evidence_view, Some(pending), held_at),
                 )
             })
             .unwrap_or_else(|| {
                 (
                     false,
-                    repaired_prepare_evidence(&header, consensus.view(), None, held_at),
+                    repaired_prepare_evidence(&header, evidence_view, None, held_at),
                 )
             });
+        let evidence = if self.view_fence_contradicts(&header) {
+            RepairEvidence::Contradicted
+        } else {
+            evidence
+        };
         if header.op > session.commit_to_op && !named {
             return RepairIngest::Handled;
         }
-        // An unproven frame may wait for `view_log_proof` only where the walk
-        // still covers its op: nothing journaled there is committed, served or
-        // reported before the walk proves it against the view's hash chain.
+        // An unproven frame may wait for `view_log_proof` or an active view
+        // fence only where that walk covers its op: nothing journaled there is
+        // committed, served or reported before the walk proves it against the
+        // view's hash chain.
         if evidence == RepairEvidence::Contradicted
-            || (evidence == RepairEvidence::Unproven && !consensus.view_log_proof_covers(header.op))
+            || (evidence == RepairEvidence::Unproven
+                && !consensus.view_log_proof_covers(header.op)
+                && !self.view_fence_covers(header.op))
         {
             return RepairIngest::Unvouched;
         }

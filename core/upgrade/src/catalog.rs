@@ -210,6 +210,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         migrating(EDGE_17_SERVER_RELEASE, 32, v0_12_7, 29, 30, 12),
         linking(EDGE_18_SERVER_RELEASE, 33),
         linking(EDGE_19_SERVER_RELEASE, 34),
+        linking(CANDIDATE_SERVER_RELEASE, 35),
     ]
     .into_iter()
     .collect()
@@ -224,7 +225,7 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     let candidate_key = candidate.key.clone();
     let historical = historical_identities()?;
     let mut steps = migration_restarts()?;
-    steps.extend(candidate_restarts(&candidate_key)?);
+    steps.extend(edge_20_wire_35_restarts()?);
     for identity in &historical {
         let from = &identity.key;
         let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
@@ -327,12 +328,10 @@ fn migration_restarts() -> Result<Vec<MigrationStep>, MatrixError> {
     Ok(steps)
 }
 
-/// The coordinated restarts from published builds to the candidate, each
+/// The coordinated restarts from published builds to edge.20 at wire 35, each
 /// qualified by the restart of that source build on edge.20 at wire 35.
-fn candidate_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, MatrixError> {
-    if *candidate_key != ReleaseKey::parse("0.10.1-edge.20", 35)? {
-        return Ok(Vec::new());
-    }
+fn edge_20_wire_35_restarts() -> Result<Vec<MigrationStep>, MatrixError> {
+    let target = ReleaseKey::parse(CANDIDATE_SERVER_RELEASE, 35)?;
     let published: &[(&str, u32, &[&str])] = &[
         (
             "0.10.1-edge.4",
@@ -357,7 +356,7 @@ fn candidate_restarts(candidate_key: &ReleaseKey) -> Result<Vec<MigrationStep>, 
         .map(|&(server, wire, evidence)| {
             Ok(coordinated_restart(
                 ReleaseKey::parse(server, wire)?,
-                candidate_key.clone(),
+                target.clone(),
                 1,
                 evidence,
             ))

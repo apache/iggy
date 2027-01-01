@@ -56,7 +56,11 @@ pub enum Delivery {
     LearnerPull,
     /// A learner confirms staging (`Some(op)`) or reports it is unready (`None`)
     /// without contributing a voter acknowledgement.
-    LearnerProgress { through: Option<u64>, nonce: u64 },
+    LearnerProgress {
+        through: Option<u64>,
+        nonce: u64,
+        operation_id: u64,
+    },
     /// A singleton primary and its learner compare their durable append positions.
     LearnerAppend,
 }
@@ -167,7 +171,11 @@ where
             Delivery::LearnerPull => {
                 self.on_learner_pull(message, origin.link_node).await;
             }
-            Delivery::LearnerProgress { through, nonce } => {
+            Delivery::LearnerProgress {
+                through,
+                nonce,
+                operation_id,
+            } => {
                 let Some(link) = origin.link else {
                     return;
                 };
@@ -176,7 +184,14 @@ where
                 {
                     return;
                 }
-                self.on_learner_progress(group, origin.link_node, link.epoch, through, nonce);
+                self.on_learner_progress(
+                    group,
+                    origin.link_node,
+                    link.epoch,
+                    through,
+                    nonce,
+                    operation_id,
+                );
             }
             Delivery::LearnerAppend => {
                 if let MessageBag::PrepareProgress(progress) = message {
@@ -361,11 +376,13 @@ where
             Some(Delivery::LearnerProgress {
                 through: Some(header.received_op),
                 nonce: header.nonce,
+                operation_id: header.observed_op,
             })
         } else if header.ready == 0 && header.received_op == 0 && header.held_op == 0 {
             Some(Delivery::LearnerProgress {
                 through: None,
                 nonce: header.nonce,
+                operation_id: header.observed_op,
             })
         } else {
             None

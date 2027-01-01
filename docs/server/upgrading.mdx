@@ -68,7 +68,7 @@ Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2
 
 A later build of server 0.10.1-edge.3 uses revision 10. Its metadata checkpoint writes only the changed streams to segment files, and its metadata snapshot, format 23, lists those files. Its storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2` in the same way: stop every node, keep its data directory and restart the cluster on the new build. Take the same copies first to be able to roll back.
 
-Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revisions 27, 28, 30, 31 and 32. Server 0.10.1-edge.18 uses revision 33. Server 0.10.1-edge.19 uses revision 34. Server 0.10.1-edge.20 uses revision 35.
+Server 0.10.1-edge.4 builds use revisions 12 through 17. Servers 0.10.1-edge.9 and 0.10.1-edge.10 use revision 17. Server 0.10.1-edge.11 and 0.10.1-edge.12 use revision 18. Server 0.10.1-edge.13 uses revision 19. Server 0.10.1-edge.14 uses revision 20. Server 0.10.1-edge.15 uses revision 21. Server 0.10.1-edge.16 builds use revisions 22 through 29. Server 0.10.1-edge.17 builds use revisions 27, 28, 30, 31 and 32. Server 0.10.1-edge.18 uses revision 33. Server 0.10.1-edge.19 uses revision 34. Server 0.10.1-edge.20 builds use revisions 35 and 36.
 Run `iggy-server --build-identity` and check the server version as well as the replica wire revision.
 
 No build uses revision 11. Revision 12 binds replica frames to a configuration epoch, and its metadata snapshot, format 24, records disk bindings, group membership, partition epochs and moves. It still reads formats 21, 22 and 23 and keeps the storage marker `IGGY-METADATA-SEGMENTS-1`. To move from revision 4 through 10, stop every node, keep its data directory and restart the cluster on the new build.
@@ -90,7 +90,7 @@ With the link on, the server uses `/tmp/iceoryx2` and `/dev/shm` at boot. If its
 Run `iggy-server --build-identity` on each binary that supports it. The command prints one JSON record without opening a data directory. Compare the server version, replica wire revision, client protocol range, storage marker, metadata snapshots, partition checkpoints and compatible releases. The highest activation level that a binary supports can differ from the level the cluster completed. Check the published level and any pending activation in committed metadata before planning a restart.
 
 ```json
-{"format":3,"server":"0.10.1-edge.20","replica_wire_revision":35,"protocol_minimum":12291,"protocol_maximum":12296,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"checkpoint_linked":18,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
+{"format":3,"server":"0.10.1-edge.20","replica_wire_revision":36,"protocol_minimum":12291,"protocol_maximum":12296,"storage_marker":"IGGY-METADATA-SEGMENTS-1","snapshot_min_readable":21,"snapshot_written":25,"snapshot_activated":29,"snapshot_migration":30,"checkpoint_min_readable":8,"checkpoint_written":9,"checkpoint_activated":12,"checkpoint_linked":18,"compatible_releases":[],"activation_level":2,"client_table_magic":"ICT6","state_manifest_magic":"ISM1","exporter":true,"importer":true}
 ```
 
 The handshake log calls `server` and `storage_marker` by the names `release` and `storage_format`. Each client protocol number packs the major, minor and patch components into ten bits each, with the patch in the lowest bits. The maximum here, `12296`, is `client_protocol=0.12.8` in the log.
@@ -458,6 +458,12 @@ At activation level 1, the `iggy-upgrade` catalog lists direct coordinated resta
 
 The direct restart from 0.10.1-edge.11 does not require the intermediate revision 18 build of 0.10.1-edge.12. Complete the restart before activating level 2 for migration.
 
+## Upgrade from replica wire revision 35 to 36
+
+Revision 36 branches from revision 35 and includes its changes. It changes the learner staging progress exchange during partition moves: a source primary's kind 0 `PrepareProgress` probe carries the active move's `operation_id` in `observed_op` and a fresh `nonce`, a learner answers only for that active move and sends `ready = 0` withdrawals when unready, and the source ignores unsolicited `ready = 1` reports until a probe is answered on the current link and view or the locally committed cut is confirmed. Stored formats and client protocols stay the same as in revision 35. Revisions 35 and 36 refuse replica links in both directions.
+
+Follow the [coordinated restart procedure](#coordinated-restart-for-replica-wire-revisions-19-through-36) manually with the revision 36 build. The catalog has no qualified step targeting revision 36 yet. From a build before revision 35, also follow the rules of the earlier revision upgrades back to your source build.
+
 <a id="coordinated-restart-for-replica-wire-revisions-19-through-23" />
 <a id="coordinated-restart-for-replica-wire-revisions-19-through-24" />
 <a id="coordinated-restart-for-replica-wire-revisions-19-through-25" />
@@ -477,9 +483,11 @@ The direct restart from 0.10.1-edge.11 does not require the intermediate revisio
 
 <a id="coordinated-restart-for-replica-wire-revisions-19-through-34" />
 
-## Coordinated restart for replica wire revisions 19 through 35
+<a id="coordinated-restart-for-replica-wire-revisions-19-through-35" />
 
-Check the [storage preflight scope](#storage-preflight) for your target release. Use the exact source and target builds listed for a catalog restart. Follow this procedure manually for other cross-revision upgrades, including every upgrade to revision 32 or 33. Revision 33 refuses replica links from revisions 17 through 32. Revision 34 refuses replica links from revisions 17 through 33. Revision 35 refuses replica links from revisions 17 through 34.
+## Coordinated restart for replica wire revisions 19 through 36
+
+Check the [storage preflight scope](#storage-preflight) for your target release. Use the exact source and target builds listed for a catalog restart. Follow this procedure manually for other cross-revision upgrades, including every upgrade to revision 32, 33 or 36. Revision 33 refuses replica links from revisions 17 through 32. Revision 34 refuses replica links from revisions 17 through 33. Revision 35 refuses replica links from revisions 17 through 34. Revision 36 refuses replica links from revisions 17 through 35.
 
 Before upgrading a tiered cluster, check the S3 or GCS endpoint and any proxy in front of it. A partial GET of an object larger than 64 KiB must return HTTP 206 with a matching `Content-Range` and the requested bytes. An endpoint that ignores `Range` and returns the entire object with HTTP 200 will fail these reads.
 
@@ -494,8 +502,9 @@ For Kubernetes, verify the server version and replica wire revision of the targe
 See the Helm procedures for [edge.17 revision 28](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-28),
 [revision 32](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-32),
 [revision 33](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-33),
-[revision 34](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-34)
-and [revision 35](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-35).
+[revision 34](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-34),
+[revision 35](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-35)
+and [revision 36](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-36).
 
 To roll back, stop all replicas and restore those copies together before you start the original build. You lose writes after the backup.
 

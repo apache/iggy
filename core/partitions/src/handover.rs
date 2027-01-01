@@ -855,9 +855,9 @@ where
             return true;
         }
         let first = self.fence_floor().saturating_add(1);
-        let mut needs_fence = self.view_fence_unanchored();
+        let mut needs_fence = self.view_fenced() && !self.has_cut_fence(cut_op, cut_checksum);
         let mut contradicted = false;
-        if !needs_fence && first <= cut_op {
+        if first <= cut_op {
             let journal = &self.log.journal().inner;
             let mut expected = cut_checksum;
             for op in (first..=cut_op).rev() {
@@ -876,6 +876,7 @@ where
         if acting_primary && needs_fence {
             return false;
         }
+        self.remember_cut_fence(cut_op, cut_checksum);
         if needs_fence {
             self.fence_cut_window(cut_op, cut_checksum);
             if contradicted {
@@ -1237,6 +1238,7 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
+        self.clear_cut_fence();
         self.drop_old_epoch_views();
         self.drop_tier_work_of_view();
         self.drop_served_transfers();

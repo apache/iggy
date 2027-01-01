@@ -400,7 +400,17 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `BeginMigration`. It refuses to begin an export whose catalog holds a topic
 /// with a finite message expiry or size limit, which an earlier build freezes.
 /// A `BeginMigration` already in the journal replays with its original result.
-pub const REPLICA_WIRE_REVISION: u32 = 35;
+///
+/// Revision 36 branches from revision 35. It changes the learner staging
+/// progress exchange during partition moves: a source primary's kind 0
+/// `PrepareProgress` probe carries the active move's `operation_id` in
+/// `observed_op` and a fresh `nonce`, a learner answers only for that active
+/// move and sends `ready = 0` withdrawals when unready, and the source ignores
+/// unsolicited `ready = 1` reports until a probe is answered on the current
+/// link and view or the locally committed cut is confirmed. Metadata and
+/// partition transfer formats are unchanged. Revisions 35 and 36 refuse replica
+/// links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 36;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

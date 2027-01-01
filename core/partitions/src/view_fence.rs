@@ -20,6 +20,15 @@
 
 use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader};
 
+/// Cut op and checksum metadata recorded for this source configuration.
+/// Reinstalled as a [`ViewFence`] whenever a view change replaces the fence
+/// before `fence_floor()` reaches `op`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutAnchor {
+    pub op: u64,
+    pub checksum: u128,
+}
+
 /// An unproven window `(floor, through]` installed in `view` and, once known,
 /// the checksum that the entry at `through` must carry: for a view-change anchor
 /// at `through + 1` this is `anchor.parent`; for a cut-anchored fence at

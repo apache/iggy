@@ -1846,9 +1846,10 @@ pub struct PrepareProgressHeader {
     pub group: u64,
     /// Partition incarnation of the group, echoed by the reply.
     pub partition_incarnation: u64,
-    /// Replication kinds: the op through which the primary sent prepares before this probe, echoed
-    /// by the reply. Recovery kinds: the high 64 bits of the challenge. Learner append kinds:
-    /// the source's reserved append offset, echoed by the learner.
+    /// Replication kinds: the op through which the primary sent prepares before this probe, or for
+    /// a source primary's learner staging probe the active move `operation_id`, echoed by the
+    /// reply. Recovery kinds: the high 64 bits of the challenge. Learner append kinds: the
+    /// source's reserved append offset, echoed by the learner.
     pub observed_op: u64,
     /// Set by a reply: the end of the prefix that meets the prepare acknowledgment rules, at most
     /// `held_op`. A learner append frame carries the preceding segment start plus one,
