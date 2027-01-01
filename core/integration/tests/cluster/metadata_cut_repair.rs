@@ -250,13 +250,15 @@ async fn given_a_superseded_prepare_below_the_donor_floor_when_a_lagging_voter_a
     harness
         .isolate_node(usize::from(old))
         .expect("cut the primary off");
-    withheld.prepares.store(false, Ordering::Release);
 
     let rest: Vec<u8> = WIDE_VOTERS
         .into_iter()
         .filter(|node| *node != old && *node != lagging)
         .collect();
     let primary = metadata_primary(&harness, &rest).await;
+    // Only once the others left the view of the old primary: a link can still
+    // forward a retransmit of its prepare that it read before the cut.
+    withheld.prepares.store(false, Ordering::Release);
     let writer = logged_in(&harness, usize::from(primary)).await;
     for op in 0..CHECKPOINT_EVERY + 16 {
         create_stream(&writer, &format!("past-the-floor-{op}")).await;
