@@ -1126,13 +1126,28 @@ where
     /// header does not tell a cut from another report. VSR carries every
     /// committed op into the next view's log, so a new primary that could
     /// break the cut holds its prepare.
+    ///
+    /// A confirmed transition is no longer open, but a node that still runs
+    /// below its target, as after a snapshot install that carried the
+    /// confirmation, is sealed all the same.
     pub(super) fn metadata_cut_seal(&self, consensus: &VsrConsensus<B>) -> Option<MetadataCutSeal> {
-        let (operation_id, target_epoch, phase) = self.mux_stm.streams().read(|inner| {
-            inner
-                .cluster
-                .metadata_transition()
-                .map(|record| (record.operation_id, record.target.epoch, record.phase))
-        })?;
+        let configuration_epoch = consensus.configuration_epoch();
+        let (open, confirmed_above) = self.mux_stm.streams().read(|inner| {
+            let cluster = &inner.cluster;
+            (
+                cluster
+                    .metadata_transition()
+                    .map(|record| (record.operation_id, record.target.epoch, record.phase)),
+                cluster.metadata_transitions.values().any(|record| {
+                    matches!(record.phase, BootstrapPhase::Confirmed { .. })
+                        && record.target.epoch > configuration_epoch
+                }),
+            )
+        });
+        if confirmed_above {
+            return Some(MetadataCutSeal::Source);
+        }
+        let (operation_id, target_epoch, phase) = open?;
         match phase {
             BootstrapPhase::Authorized => self
                 .holds_uncommitted_transition_report(consensus)

@@ -21,12 +21,12 @@
 use crate::Simulator;
 use crate::client::SimClient;
 use crate::membership_growth_tests::{
-    admit_and_bind, drive_membership, initial_voters, manage, streams,
+    admit_and_bind, checkpointing_voters, drive_membership, initial_voters, manage, streams,
 };
 use crate::metadata_read_frontier_tests::commit_write;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::partition_repair_driver_tests::{hook_link, prepare_for, step_until_true};
-use consensus::{Consensus, VsrConsensus};
+use consensus::{BootstrapPhase, Consensus, VsrConsensus};
 use iggy_binary_protocol::requests::cluster::{
     ManageClusterRequest, ReportClusterTransitionRequest, WireClusterAction,
     WirePromoteMetadataVoters,
@@ -35,6 +35,7 @@ use iggy_binary_protocol::{
     Command, Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode,
 };
 use iggy_common::UserStatus;
+use journal::Journal;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Cell;
@@ -47,6 +48,13 @@ const SEED: u64 = 24_611;
 const DEPOSED: u8 = 1;
 const LEARNER: u8 = 3;
 const QUIET_STEPS: u32 = 20_000;
+/// The extra one-way delay of the link over which a source voter fetches the
+/// snapshot of a target voter.
+const SLOW_LINK_TICKS: u64 = 60;
+/// When that source voter reaches its donor again.
+const FETCH_AT_TICK: u32 = 250;
+/// How long a client retries a write on that source voter.
+const RETRY_TICKS: u32 = 3_000;
 /// A learner of [`four_voters`].
 const FOLLOWER: u8 = 4;
 /// The stream of the prepare that no quorum stores.
@@ -133,6 +141,93 @@ fn given_a_stale_entry_of_a_later_view_when_the_cut_commits_below_it_should_ente
         leader,
         client.create_stream("with-three-of-four"),
     );
+}
+
+#[test]
+fn given_a_source_primary_that_installs_a_confirmed_cut_when_a_client_retries_should_enter_the_target_epoch()
+ {
+    let (mut sim, stale) = source_primary_after_install(SEED);
+    assert_eq!(
+        stale, None,
+        "node 1 prepared an op of epoch 0 above the cut"
+    );
+    sim.network.heal();
+    *sim.network
+        .link_extra_delay(ProcessId::Replica(0), ProcessId::Replica(1)) = 0;
+    assert!(
+        step_until_true(&mut sim, QUIET_STEPS, |sim| epoch(sim, 1) == 1),
+        "node 1 stayed in epoch 0"
+    );
+}
+
+/// Voters 0, 1 and 2 promote nodes 3 and 4 while node 2 is cut off and node
+/// 1 misses the commit of the cut. Nodes 0, 3 and 4 confirm it, and node 0
+/// checkpoints past it. Node 1 then meets node 2, a quorum of epoch 0, and
+/// fetches that snapshot over a slow link while a client retries a write on
+/// node 1. The op that node 1 journaled in epoch 0 above the cut, if any.
+fn source_primary_after_install(seed: u64) -> (Simulator, Option<u64>) {
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client) = checkpointing_voters(seed, directory.path());
+    for node in [3, 4] {
+        start_learner(&mut sim, &client, node);
+    }
+    cut_off(&mut sim, &[2], &[0, 1, 3, 4]);
+    let promotion = promote(&mut sim, &client, 10, &[3, 4]);
+    assert!(step_until_true(&mut sim, QUIET_STEPS, |sim| {
+        matches!(phase(sim, 0, promotion), Some(BootstrapPhase::Cut { .. }))
+    }));
+    let Some(BootstrapPhase::Cut { cut_op, .. }) = phase(&sim, 0, promotion) else {
+        unreachable!("node 0 applied the cut");
+    };
+    cut_off(&mut sim, &[1], &[0, 3, 4]);
+    assert!(step_until_true(&mut sim, QUIET_STEPS, |sim| {
+        [0, 3, 4].iter().all(|node| {
+            matches!(
+                phase(sim, *node, promotion),
+                Some(BootstrapPhase::Confirmed { .. })
+            )
+        })
+    }));
+
+    sim.set_metadata_journal_slots(80);
+    let mut filler = 0;
+    while snapshot_op(&sim, 0) <= cut_op + 1 {
+        let leader = sim.metadata_primary_index().expect("a target primary");
+        commit_write(
+            &mut sim,
+            client.client_id(),
+            leader,
+            client.create_stream(&format!("filler-{filler}")),
+        );
+        filler += 1;
+    }
+    cut_off(&mut sim, &[4], &[0, 3]);
+
+    *sim.network
+        .link_extra_delay(ProcessId::Replica(0), ProcessId::Replica(1)) = SLOW_LINK_TICKS;
+    split(&mut sim, &[2], &[4], true);
+    split(&mut sim, &[1], &[2], true);
+    let mut retries = 0;
+    for tick in 0..RETRY_TICKS {
+        if tick == FETCH_AT_TICK {
+            split(&mut sim, &[1], &[0], true);
+        }
+        if tick % 3 == 0 {
+            sim.submit_request(
+                client.client_id(),
+                1,
+                client
+                    .create_stream(&format!("retry-{retries}"))
+                    .into_generic(),
+            );
+            retries += 1;
+        }
+        sim.step();
+        if let Some(op) = source_prepares_above(&sim, 1, cut_op) {
+            return (sim, Some(op));
+        }
+    }
+    (sim, None)
 }
 
 #[test]
@@ -441,4 +536,28 @@ fn commit_min(sim: &Simulator, node: u8) -> u64 {
 fn epoch(sim: &Simulator, node: u8) -> u64 {
     sim.metadata_consensus(usize::from(node))
         .map_or(0, VsrConsensus::configuration_epoch)
+}
+
+fn phase(sim: &Simulator, node: u8, operation: u64) -> Option<BootstrapPhase> {
+    streams(sim, usize::from(node))
+        .cluster_state()
+        .metadata_transitions
+        .get(&operation)
+        .map(|record| record.phase)
+}
+
+fn snapshot_op(sim: &Simulator, node: u8) -> u64 {
+    sim.replicas[usize::from(node)]
+        .metadata_journal
+        .snapshot_op()
+}
+
+/// The first op above `cut_op` that `node` journaled in epoch 0.
+fn source_prepares_above(sim: &Simulator, node: u8, cut_op: u64) -> Option<u64> {
+    sim.replicas[usize::from(node)]
+        .metadata_journal
+        .iter_headers_from(cut_op + 1)
+        .into_iter()
+        .find(|header| header.configuration_epoch == 0)
+        .map(|header| header.op)
 }

@@ -26,7 +26,9 @@ use crate::stm::StateMachine;
 use crate::stm::snapshot::{
     MetadataSnapshot, RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
 };
-use consensus::{ClientTable, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier};
+use consensus::{
+    ClientTable, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier,
+};
 use iggy_binary_protocol::consensus::CHECKSUM_UNSEALED;
 use iggy_binary_protocol::{PrepareHeader, ProtocolVersion};
 
@@ -1089,6 +1091,16 @@ where
         consensus.set_commit_floor(snapshot_seq);
         if snapshot_seq > consensus.sequencer().current_sequence() {
             consensus.sequencer().set_sequence(snapshot_seq);
+        }
+        // A prepare at or below the floor committed or lost before the
+        // snapshot, so nothing is left to replicate. Kept, it would never
+        // drain, and a node must drain its pipeline to enter a newer epoch.
+        while consensus.with_pipeline(|pipeline| {
+            pipeline
+                .head()
+                .is_some_and(|entry| entry.header.op <= snapshot_seq)
+        }) {
+            let _: Option<PipelineEntry> = consensus.pop_committed_prepare();
         }
         self.advance_applied_frontier(snapshot_seq);
         self.refresh_applied_settled_primary_hint();
