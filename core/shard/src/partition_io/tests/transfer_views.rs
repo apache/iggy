@@ -261,3 +261,75 @@ fn renewal_answer(
         header.seal();
     })
 }
+
+/// A primary-elect repairs its merged log from the replicas that offered the
+/// missing op. One that compacted the window refuses, and the elect asks the
+/// next one at once, also while the sessions of other groups fill the shard's
+/// ceiling: the refused session no longer counts against it.
+#[compio::test]
+async fn given_a_refused_merged_log_repair_at_the_session_ceiling_should_ask_the_next_source() {
+    /// Led by [`REPAIR_BACKUP`], the candidate.
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 1;
+    const OFFERED_OP: u64 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, OFFERED_OP).await;
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut candidate = repairing_backup(&bus, namespace, 0, 0);
+    candidate.set_repair(None);
+    partitions.insert(namespace, candidate);
+    let offer = DvcSuffix::new(vec![*prepares[0].header()], 0, 1);
+    let vote = |peer| {
+        MessageBag::DoViewChange(do_view_change_suffix(
+            namespace,
+            peer,
+            VOTE_VIEW,
+            REPAIR_VIEW,
+            OFFERED_OP,
+            &offer,
+        ))
+    };
+    let session = || partitions.get_by_ns(&namespace).unwrap().repair().copied();
+    owner.on_message(vote(REPAIR_PRIMARY)).await;
+    for _ in 0..TimeoutManager::NORMAL_HEARTBEAT_TICKS {
+        if session().is_some() {
+            break;
+        }
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    let refused = session().expect("the elect repairs the op it lacks");
+    assert!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .consensus()
+            .is_primary_elect()
+    );
+    owner.on_message(vote(REPAIR_NEXT_PEER)).await;
+    owner
+        .partition_repairs_inflight
+        .set(PARTITION_REPAIRS_INFLIGHT_MAX);
+
+    let evicted = repair_done(namespace, refused.peer, refused.nonce, OFFERED_OP + 1)
+        .transmute_header(|old, header: &mut RepairRangeReplyHeader| {
+            *header = old;
+            header.command = Command::RangeEvicted;
+            header.seal();
+        });
+    owner
+        .on_message(MessageBag::RepairRangeReply(evicted))
+        .await;
+    owner
+        .on_message(MessageBag::RepairRangeReply(repair_done(
+            namespace,
+            refused.peer,
+            refused.nonce,
+            OFFERED_OP,
+        )))
+        .await;
+
+    let next = session().expect("the elect asks the next source");
+    assert_ne!(next.peer, refused.peer);
+}
