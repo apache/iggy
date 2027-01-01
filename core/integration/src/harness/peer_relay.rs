@@ -354,8 +354,10 @@ impl PeerRelays {
 
     /// Holds every byte that node `from` sends to node `to` for `one_way`
     /// before it passes it on, on the links that either node dialed. Live
-    /// connections take it from their next byte on. A zero delay passes the
-    /// bytes on at once again.
+    /// connections take it from their next read on. Bytes read before keep
+    /// the time they were due, and bytes read later wait behind them, so a
+    /// change of the delay keeps the order of each connection and a zero delay
+    /// passes bytes on at once only after the queued ones left.
     pub(crate) fn delay(
         &self,
         from: usize,

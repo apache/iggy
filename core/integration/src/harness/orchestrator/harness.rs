@@ -840,9 +840,11 @@ impl TestHarness {
 
     /// Hold every byte that node `from` sends to node `to` over their replica
     /// links for `one_way` before it arrives. The other direction stays
-    /// prompt, and the bytes of each connection keep their order. Live
-    /// connections take the delay from their next byte on, and a zero delay
-    /// delivers at once again. Needs [`TestHarnessBuilder::peer_relays`].
+    /// prompt, and the bytes of each connection keep their order. A change
+    /// applies to what live connections read from then on: bytes read before
+    /// keep the time they were due, and later bytes wait behind them, so a
+    /// zero delay delivers at once only after the queued bytes arrived.
+    /// Needs [`TestHarnessBuilder::peer_relays`].
     ///
     /// # Errors
     ///
