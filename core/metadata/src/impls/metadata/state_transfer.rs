@@ -1218,3 +1218,80 @@ where
         self.refresh_applied_settled_primary_hint();
     }
 }
+
+impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    /// Remove the WAL entry at or below the snapshot floor that `above`, a
+    /// committed prepare one op up, does not chain to. Returns whether the
+    /// entry went.
+    ///
+    /// An install writes its superblock record before it cuts the WAL, so a
+    /// stop or a failed rewrite between the two keeps the entry that its
+    /// checkpoint replaced, and a restart has no record that tells that entry
+    /// from a correct one. The checkpoint holds the state at that op, so only
+    /// the chain of the log needs the entry, and there it contradicts every
+    /// committed prepare above it. The caller proves `above` without it.
+    pub async fn drop_replaced_floor_entry(
+        &self,
+        consensus: &VsrConsensus<B>,
+        above: &PrepareHeader,
+    ) -> bool {
+        let Some(journal) = &self.journal else {
+            return false;
+        };
+        let journal = journal.handle();
+        let Some(op) = above.op.checked_sub(1).filter(|op| *op > 0) else {
+            return false;
+        };
+        let replaced = || {
+            op <= journal.snapshot_op()
+                && above.parent != CHECKSUM_UNSEALED
+                && usize::try_from(op)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some_and(|held| {
+                        held.checksum != CHECKSUM_UNSEALED && held.checksum != above.parent
+                    })
+        };
+        if !replaced() {
+            return false;
+        }
+        let (bound_op, bound_checksum) = metadata_wal_head(journal, op);
+        consensus.lower_history_certificate(op, bound_op, bound_checksum);
+        if !self.persist_superblock_if_needed(consensus).await {
+            return false;
+        }
+        let _journal_writes = self.journal_gate.acquire().await;
+        if !replaced() {
+            return false;
+        }
+        match journal.remove_range(op..=op).await {
+            Ok(removed) => {
+                if removed > 0 {
+                    consensus.note_journal_mutation();
+                    warn!(
+                        target: "metadata::impls::metadata",
+                        op,
+                        "removed the journal entry that the checkpoint at the snapshot \
+                         floor replaced"
+                    );
+                }
+                removed > 0
+            }
+            Err(error) => {
+                warn!(
+                    target: "metadata::impls::metadata",
+                    op,
+                    %error,
+                    "failed to remove the journal entry that the checkpoint replaced"
+                );
+                false
+            }
+        }
+    }
+}

@@ -233,6 +233,14 @@ fn checkpoint_op(sim: &Simulator, replica: u8) -> u64 {
         .map_or(0, |state| state.checkpoint_op)
 }
 
+/// The receiver of [`ReplacedEntry`].
+const RECEIVER: u8 = 4;
+const OLD_PRIMARY: u8 = 0;
+const MAJORITY: [u8; 3] = [1, 2, 3];
+/// The op that the majority of [`ReplacedEntry`] checkpoints at, with an
+/// 80-slot journal.
+const SNAPSHOT_OP: u64 = 16;
+
 /// A backup that missed the last commits of view 0 journals an op that only
 /// the old primary prepared. The majority commits another prepare at that op
 /// in view 1 and checkpoints there. The backup, still in view 0, installs
@@ -240,111 +248,172 @@ fn checkpoint_op(sim: &Simulator, replica: u8) -> u64 {
 /// the committed op above it does not chain to.
 #[test]
 fn given_a_replaced_entry_at_the_snapshot_op_when_installing_from_a_newer_view_should_catch_up() {
-    const REPLICAS: u8 = 5;
-    const RECEIVER: u8 = 4;
-    const OLD_PRIMARY: u8 = 0;
-    const MAJORITY: [u8; 3] = [1, 2, 3];
-    /// The receiver's lowest missing op, which no repair brings back.
-    const HOLE: u64 = 12;
-    /// The op that the majority checkpoints at, with an 80-slot journal.
-    const SNAPSHOT_OP: u64 = 16;
-    const HEAD: u64 = 20;
-    fn hide_hole(packet: &Packet) -> bool {
-        metadata_prepare(packet).is_some_and(|header| header.op == HOLE)
-    }
+    let mut cluster = ReplacedEntry::new();
+    cluster.sim.replica_crash(OLD_PRIMARY);
+    split(&mut cluster.sim, &[RECEIVER], &MAJORITY, true);
+    cluster.assert_receiver_catches_up();
+    cluster.assert_create_with_two_voters_down();
+}
 
-    let directory = tempfile::tempdir().expect("a directory for the snapshots");
-    let client = SimClient::new(1);
-    let mut sim = Simulator::with_checkpoints(
-        usize::from(REPLICAS),
-        std::iter::once(client.client_id()),
-        packet::PacketSimulatorOptions {
-            node_count: REPLICAS,
-            client_count: 1,
-            seed: 0x5EED_1667,
-            ..packet::PacketSimulatorOptions::default()
-        },
-        false,
-        directory.path(),
-    );
-    sim.set_metadata_journal_slots(80);
-    sim.register_client_with_primary(&client);
-    let mut sequence = 0;
-    while metadata_commit(&sim, RECEIVER) < HOLE - 1 {
-        create_stream(&mut sim, &client, OLD_PRIMARY, &format!("warm-{sequence}"));
-        sequence += 1;
-    }
-    for peer in [OLD_PRIMARY].into_iter().chain(MAJORITY) {
-        *sim.network
-            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(RECEIVER)) =
-            Some(hide_hole);
-    }
-    while metadata_commit(&sim, OLD_PRIMARY) < SNAPSHOT_OP - 1 {
-        create_stream(&mut sim, &client, OLD_PRIMARY, &format!("hole-{sequence}"));
-        sequence += 1;
-    }
-    assert_eq!(metadata_commit(&sim, OLD_PRIMARY), SNAPSHOT_OP - 1);
-    assert_eq!(metadata_commit(&sim, RECEIVER), HOLE - 1);
-
-    split(&mut sim, &[OLD_PRIMARY, RECEIVER], &MAJORITY, false);
-    create_stream(&mut sim, &client, OLD_PRIMARY, "minority");
-    let stale = journaled(&sim, RECEIVER, SNAPSHOT_OP).expect("the minority's op");
-
+/// As above, but the WAL cut of the install fails after its superblock
+/// write, and the receiver restarts before a new transfer finishes the cut.
+/// The restart must not keep the replaced entry at the snapshot op either.
+#[test]
+fn given_an_install_whose_wal_cut_failed_when_the_receiver_restarts_should_catch_up() {
+    let mut cluster = ReplacedEntry::new();
+    isolate(&mut cluster.sim, OLD_PRIMARY, true);
+    cluster.sim.replicas[usize::from(RECEIVER)]
+        .metadata_journal
+        .fail_next_truncate();
+    split(&mut cluster.sim, &[RECEIVER], &MAJORITY, true);
     assert!(
-        step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
-            sim.metadata_primary_index()
-                .is_some_and(|primary| MAJORITY.contains(&primary))
+        step_until_true(&mut cluster.sim, RECOVERY_STEPS, |sim| {
+            checkpoint_op(sim, RECEIVER) == SNAPSHOT_OP
         }),
-        "the majority never elected a primary"
+        "the receiver never recorded the snapshot"
     );
-    let primary = sim
-        .metadata_primary_index()
-        .expect("the majority's primary");
-    while metadata_commit(&sim, primary) < HEAD {
-        create_stream(&mut sim, &client, primary, &format!("majority-{sequence}"));
-        sequence += 1;
-    }
-    assert_eq!(checkpoint_op(&sim, primary), SNAPSHOT_OP);
-    let committed = journaled(&sim, primary, SNAPSHOT_OP + 1).expect("the committed op");
-    assert_ne!(committed.parent, stale.checksum);
-
-    sim.replica_crash(OLD_PRIMARY);
-    split(&mut sim, &[RECEIVER], &MAJORITY, true);
+    cluster.sim.replica_crash(RECEIVER);
+    // A restart waits for the probe answer of every voter.
+    isolate(&mut cluster.sim, OLD_PRIMARY, false);
+    let primary = cluster.primary;
     assert!(
-        step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
-            metadata_commit(sim, RECEIVER) >= metadata_commit(sim, primary)
+        step_until_true(&mut cluster.sim, RECOVERY_STEPS, |sim| {
+            metadata_commit(sim, OLD_PRIMARY) >= metadata_commit(sim, primary)
         }),
-        "the receiver stayed at op {} below the group's {}, installs {:?}, entry at the \
-         snapshot op {:?}",
-        metadata_commit(&sim, RECEIVER),
-        metadata_commit(&sim, primary),
-        sim.transfer_history.metadata_counts(RECEIVER),
-        journaled(&sim, RECEIVER, SNAPSHOT_OP).map(|header| header.checksum == stale.checksum)
+        "the old primary never caught up"
     );
+    cluster.sim.replica_restart(RECEIVER);
+    // The server opens the WAL with the checkpoint as its floor.
+    cluster
+        .sim
+        .stamp_metadata_snapshot(usize::from(RECEIVER), SNAPSHOT_OP);
+    cluster.assert_receiver_catches_up();
+    cluster.sim.replica_crash(OLD_PRIMARY);
+    cluster.assert_create_with_two_voters_down();
+}
 
-    // The group of three left needs the receiver's ack.
-    sim.replica_crash(MAJORITY[1]);
-    let request = client.create_stream("with-two-voters-down");
-    let request_id = request.header().request;
-    let mut replied = false;
-    for _ in 0..RECOVERY_STEPS / 500 {
-        if let Some(primary) = sim.metadata_primary_index() {
-            sim.submit_request(
-                client.client_id(),
-                primary,
-                request.deep_copy().into_generic(),
-            );
+/// The cluster of the replaced-entry tests, five replicas up to the moment
+/// when [`RECEIVER`] can fetch the majority's checkpoint.
+struct ReplacedEntry {
+    sim: Simulator,
+    client: SimClient,
+    primary: u8,
+    stale: PrepareHeader,
+    _directory: tempfile::TempDir,
+}
+
+impl ReplacedEntry {
+    fn new() -> Self {
+        const REPLICAS: u8 = 5;
+        /// The receiver's lowest missing op, which no repair brings back.
+        const HOLE: u64 = 12;
+        const HEAD: u64 = 20;
+        fn hide_hole(packet: &Packet) -> bool {
+            metadata_prepare(packet).is_some_and(|header| header.op == HOLE)
         }
-        replied = (0..500).any(|_| {
-            sim.step().iter().any(|reply| {
-                reply.header().client == client.client_id() && reply.header().request == request_id
-            })
-        });
-        if replied {
-            break;
+
+        let directory = tempfile::tempdir().expect("a directory for the snapshots");
+        let client = SimClient::new(1);
+        let mut sim = Simulator::with_checkpoints(
+            usize::from(REPLICAS),
+            std::iter::once(client.client_id()),
+            packet::PacketSimulatorOptions {
+                node_count: REPLICAS,
+                client_count: 1,
+                seed: 0x5EED_1667,
+                ..packet::PacketSimulatorOptions::default()
+            },
+            false,
+            directory.path(),
+        );
+        sim.set_metadata_journal_slots(80);
+        sim.register_client_with_primary(&client);
+        let mut sequence = 0;
+        while metadata_commit(&sim, RECEIVER) < HOLE - 1 {
+            create_stream(&mut sim, &client, OLD_PRIMARY, &format!("warm-{sequence}"));
+            sequence += 1;
+        }
+        for peer in std::iter::once(OLD_PRIMARY).chain(MAJORITY) {
+            *sim.network
+                .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(RECEIVER)) =
+                Some(hide_hole);
+        }
+        while metadata_commit(&sim, OLD_PRIMARY) < SNAPSHOT_OP - 1 {
+            create_stream(&mut sim, &client, OLD_PRIMARY, &format!("hole-{sequence}"));
+            sequence += 1;
+        }
+        assert_eq!(metadata_commit(&sim, OLD_PRIMARY), SNAPSHOT_OP - 1);
+        assert_eq!(metadata_commit(&sim, RECEIVER), HOLE - 1);
+
+        split(&mut sim, &[OLD_PRIMARY, RECEIVER], &MAJORITY, false);
+        create_stream(&mut sim, &client, OLD_PRIMARY, "minority");
+        let stale = journaled(&sim, RECEIVER, SNAPSHOT_OP).expect("the minority's op");
+
+        assert!(
+            step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+                sim.metadata_primary_index()
+                    .is_some_and(|primary| MAJORITY.contains(&primary))
+            }),
+            "the majority never elected a primary"
+        );
+        let primary = sim
+            .metadata_primary_index()
+            .expect("the majority's primary");
+        while metadata_commit(&sim, primary) < HEAD {
+            create_stream(&mut sim, &client, primary, &format!("majority-{sequence}"));
+            sequence += 1;
+        }
+        assert_eq!(checkpoint_op(&sim, primary), SNAPSHOT_OP);
+        let committed = journaled(&sim, primary, SNAPSHOT_OP + 1).expect("the committed op");
+        assert_ne!(committed.parent, stale.checksum);
+        Self {
+            sim,
+            client,
+            primary,
+            stale,
+            _directory: directory,
         }
     }
-    assert!(replied, "a create with two voters down got no reply");
+
+    fn assert_receiver_catches_up(&mut self) {
+        let primary = self.primary;
+        assert!(
+            step_until_true(&mut self.sim, RECOVERY_STEPS, |sim| {
+                metadata_commit(sim, RECEIVER) >= metadata_commit(sim, primary)
+            }),
+            "the receiver stayed at op {} below the group's {}, installs {:?}, entry at \
+             the snapshot op {:?}",
+            metadata_commit(&self.sim, RECEIVER),
+            metadata_commit(&self.sim, primary),
+            self.sim.transfer_history.metadata_counts(RECEIVER),
+            journaled(&self.sim, RECEIVER, SNAPSHOT_OP)
+                .map(|header| header.checksum == self.stale.checksum)
+        );
+    }
+
+    /// The group of three left needs the receiver's ack.
+    fn assert_create_with_two_voters_down(&mut self) {
+        self.sim.replica_crash(MAJORITY[1]);
+        let request = self.client.create_stream("with-two-voters-down");
+        let request_id = request.header().request;
+        let client_id = self.client.client_id();
+        let mut replied = false;
+        for _ in 0..RECOVERY_STEPS / 500 {
+            if let Some(primary) = self.sim.metadata_primary_index() {
+                self.sim
+                    .submit_request(client_id, primary, request.deep_copy().into_generic());
+            }
+            replied = (0..500).any(|_| {
+                self.sim.step().iter().any(|reply| {
+                    reply.header().client == client_id && reply.header().request == request_id
+                })
+            });
+            if replied {
+                break;
+            }
+        }
+        assert!(replied, "a create with two voters down got no reply");
+    }
 }
 
 fn metadata_prepare(packet: &Packet) -> Option<PrepareHeader> {
