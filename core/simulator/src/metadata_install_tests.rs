@@ -22,7 +22,9 @@ use super::partition_repair_driver_tests::step_until_true;
 use super::stale_prepare_commit_tests::isolate;
 use super::*;
 use consensus::{StateTransferStage, Status};
+use iggy_binary_protocol::PrepareHeader;
 use journal::Journal;
+use packet::{Packet, ProcessId};
 
 const STEPS_PER_CREATE: usize = 40;
 const RECOVERY_STEPS: u32 = 20_000;
@@ -227,4 +229,148 @@ fn checkpoint_op(sim: &Simulator, replica: u8) -> u64 {
         .read_latest_sync()
         .and_then(|record| consensus::VsrState::try_from(record.as_slice()).ok())
         .map_or(0, |state| state.checkpoint_op)
+}
+
+/// A backup that missed the last commits of view 0 journals an op that only
+/// the old primary prepared. The majority commits another prepare at that op
+/// in view 1 and checkpoints there. The backup, still in view 0, installs
+/// that checkpoint and must not keep its own entry at the snapshot op, which
+/// the committed op above it does not chain to.
+#[test]
+fn given_a_replaced_entry_at_the_snapshot_op_when_installing_from_a_newer_view_should_catch_up() {
+    const REPLICAS: u8 = 5;
+    const RECEIVER: u8 = 4;
+    const OLD_PRIMARY: u8 = 0;
+    const MAJORITY: [u8; 3] = [1, 2, 3];
+    /// The receiver's lowest missing op, which no repair brings back.
+    const HOLE: u64 = 12;
+    /// The op that the majority checkpoints at, with an 80-slot journal.
+    const SNAPSHOT_OP: u64 = 16;
+    const HEAD: u64 = 20;
+    fn hide_hole(packet: &Packet) -> bool {
+        metadata_prepare(packet).is_some_and(|header| header.op == HOLE)
+    }
+
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let client = SimClient::new(1);
+    let mut sim = Simulator::with_checkpoints(
+        usize::from(REPLICAS),
+        std::iter::once(client.client_id()),
+        packet::PacketSimulatorOptions {
+            node_count: REPLICAS,
+            client_count: 1,
+            seed: 0x5EED_1667,
+            ..packet::PacketSimulatorOptions::default()
+        },
+        false,
+        directory.path(),
+    );
+    sim.set_metadata_journal_slots(80);
+    sim.register_client_with_primary(&client);
+    let mut sequence = 0;
+    while metadata_commit(&sim, RECEIVER) < HOLE - 1 {
+        create_stream(&mut sim, &client, OLD_PRIMARY, &format!("warm-{sequence}"));
+        sequence += 1;
+    }
+    for peer in [OLD_PRIMARY].into_iter().chain(MAJORITY) {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(RECEIVER)) =
+            Some(hide_hole);
+    }
+    while metadata_commit(&sim, OLD_PRIMARY) < SNAPSHOT_OP - 1 {
+        create_stream(&mut sim, &client, OLD_PRIMARY, &format!("hole-{sequence}"));
+        sequence += 1;
+    }
+    assert_eq!(metadata_commit(&sim, OLD_PRIMARY), SNAPSHOT_OP - 1);
+    assert_eq!(metadata_commit(&sim, RECEIVER), HOLE - 1);
+
+    split(&mut sim, &[OLD_PRIMARY, RECEIVER], &MAJORITY, false);
+    create_stream(&mut sim, &client, OLD_PRIMARY, "minority");
+    let stale = journaled(&sim, RECEIVER, SNAPSHOT_OP).expect("the minority's op");
+
+    assert!(
+        step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            sim.metadata_primary_index()
+                .is_some_and(|primary| MAJORITY.contains(&primary))
+        }),
+        "the majority never elected a primary"
+    );
+    let primary = sim
+        .metadata_primary_index()
+        .expect("the majority's primary");
+    while metadata_commit(&sim, primary) < HEAD {
+        create_stream(&mut sim, &client, primary, &format!("majority-{sequence}"));
+        sequence += 1;
+    }
+    assert_eq!(checkpoint_op(&sim, primary), SNAPSHOT_OP);
+    let committed = journaled(&sim, primary, SNAPSHOT_OP + 1).expect("the committed op");
+    assert_ne!(committed.parent, stale.checksum);
+
+    sim.replica_crash(OLD_PRIMARY);
+    split(&mut sim, &[RECEIVER], &MAJORITY, true);
+    assert!(
+        step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            metadata_commit(sim, RECEIVER) >= metadata_commit(sim, primary)
+        }),
+        "the receiver stayed at op {} below the group's {}, installs {:?}, entry at the \
+         snapshot op {:?}",
+        metadata_commit(&sim, RECEIVER),
+        metadata_commit(&sim, primary),
+        sim.transfer_history.metadata_counts(RECEIVER),
+        journaled(&sim, RECEIVER, SNAPSHOT_OP).map(|header| header.checksum == stale.checksum)
+    );
+
+    // The group of three left needs the receiver's ack.
+    sim.replica_crash(MAJORITY[1]);
+    let request = client.create_stream("with-two-voters-down");
+    let request_id = request.header().request;
+    let mut replied = false;
+    for _ in 0..RECOVERY_STEPS / 500 {
+        if let Some(primary) = sim.metadata_primary_index() {
+            sim.submit_request(
+                client.client_id(),
+                primary,
+                request.deep_copy().into_generic(),
+            );
+        }
+        replied = (0..500).any(|_| {
+            sim.step().iter().any(|reply| {
+                reply.header().client == client.client_id() && reply.header().request == request_id
+            })
+        });
+        if replied {
+            break;
+        }
+    }
+    assert!(replied, "a create with two voters down got no reply");
+}
+
+fn metadata_prepare(packet: &Packet) -> Option<PrepareHeader> {
+    if !matches!(
+        packet.message.header().command,
+        Command::Prepare | Command::RepairPrepare
+    ) {
+        return None;
+    }
+    let header: &PrepareHeader =
+        bytemuck::checked::from_bytes(&packet.message.as_slice()[..size_of::<PrepareHeader>()]);
+    (header.group == server_common::sharding::METADATA_GROUP).then_some(*header)
+}
+
+fn split(sim: &mut Simulator, left: &[u8], right: &[u8], connected: bool) {
+    for &from in left {
+        for &to in right {
+            let (from, to) = (ProcessId::Replica(from), ProcessId::Replica(to));
+            sim.network.set_link_filter(from, to, connected);
+            sim.network.set_link_filter(to, from, connected);
+        }
+    }
+}
+
+fn journaled(sim: &Simulator, replica: u8, op: u64) -> Option<PrepareHeader> {
+    sim.replicas[usize::from(replica)]
+        .metadata_journal
+        .iter_headers_from(op)
+        .into_iter()
+        .find(|header| header.op == op)
 }

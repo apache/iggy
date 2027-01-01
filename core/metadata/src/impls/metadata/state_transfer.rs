@@ -610,7 +610,8 @@ where
                 );
             }
 
-            let (truncate_from, remove_boundary) = self.wal_truncation(consensus, snapshot_seq);
+            let (truncate_from, remove_boundary) =
+                self.wal_truncation(consensus, snapshot_seq, donor_view);
 
             self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
             self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
@@ -866,7 +867,19 @@ where
     /// for [`Self::install_state_transfer`]: the first op above the snapshot
     /// that the installed view does not vouch for, and whether the entry at
     /// the snapshot op itself goes.
-    fn wal_truncation(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64) -> (u64, bool) {
+    ///
+    /// A log of a view older than `donor_view` does not vouch for its own
+    /// entry at the snapshot op: the donor's view can have committed another
+    /// prepare there. The view that this replica adopts next checks only the
+    /// ops above its commit point, and the install moves that point to the
+    /// snapshot op, so a replaced entry there would stay and contradict every
+    /// repair of the op above it.
+    fn wal_truncation(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        donor_view: u32,
+    ) -> (u64, bool) {
         self.journal
             .as_ref()
             .map_or((snapshot_seq + 1, false), |journal| {
@@ -878,24 +891,31 @@ where
                 // Whatever the status: a replica that waits for the next view to
                 // start still votes with the log of its own `log_view`.
                 let log_proven = !consensus.view_log_unproven() && consensus.history_certified();
+                let named_by_view = |header: &PrepareHeader| {
+                    pending.as_ref().is_some_and(|pending| {
+                        pending
+                            .headers
+                            .iter()
+                            .chain(pending.committed_elsewhere.iter())
+                            .any(|named| named.op == header.op && named.checksum == header.checksum)
+                    })
+                };
                 let is_vouched = |header: &PrepareHeader| {
                     header.checksum != CHECKSUM_UNSEALED
                         && header.op <= consensus.sequencer().current_sequence()
-                        && (log_proven
-                            || pending.as_ref().is_some_and(|pending| {
-                                pending
-                                    .headers
-                                    .iter()
-                                    .chain(pending.committed_elsewhere.iter())
-                                    .any(|named| {
-                                        named.op == header.op && named.checksum == header.checksum
-                                    })
-                            }))
+                        && (log_proven || named_by_view(header))
+                };
+                let boundary_vouched = |header: &PrepareHeader| {
+                    if consensus.log_view() >= donor_view {
+                        is_vouched(header)
+                    } else {
+                        header.checksum != CHECKSUM_UNSEALED && named_by_view(header)
+                    }
                 };
                 let remove_boundary = usize::try_from(snapshot_seq)
                     .ok()
                     .and_then(|slot| journal.header(slot))
-                    .is_some_and(|header| !is_vouched(&header));
+                    .is_some_and(|header| !boundary_vouched(&header));
                 let truncate_from = (snapshot_seq + 1..=head)
                     .find(|op| {
                         usize::try_from(*op)
