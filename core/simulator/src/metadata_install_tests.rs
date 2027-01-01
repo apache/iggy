@@ -67,13 +67,22 @@ fn create_replies(sim: &mut Simulator, client: &SimClient, replicas: &[u8], name
         }
         if (0..500).any(|_| {
             sim.step().iter().any(|reply| {
-                reply.header().client == client.client_id() && reply.header().request == request_id
+                reply.header().client == client.client_id()
+                    && reply.header().request == request_id
+                    && committed_ok(reply)
             })
         }) {
             return true;
         }
     }
     false
+}
+
+/// A refusal echoes the client and request ids too, so only a committed
+/// success proves that the group committed the create.
+fn committed_ok(reply: &Message<ReplyHeader>) -> bool {
+    reply.header().has_committed_result()
+        && iggy_binary_protocol::result_code(reply.body()) == Some(0)
 }
 
 fn create_stream(sim: &mut Simulator, client: &SimClient, via: u8, name: &str) {
@@ -206,9 +215,10 @@ fn given_a_damaged_entry_below_the_snapshot_when_installing_should_catch_up() {
                 sim.step().iter().any(|reply| {
                     reply.header().client == client.client_id()
                         && reply.header().request == request_id
+                        && committed_ok(reply)
                 })
             }),
-            "with op {damaged} damaged, a create got no reply"
+            "with op {damaged} damaged, a create got no committed reply"
         );
     }
 }
@@ -394,14 +404,19 @@ impl ReplacedEntry {
             }
             replied = (0..500).any(|_| {
                 self.sim.step().iter().any(|reply| {
-                    reply.header().client == client_id && reply.header().request == request_id
+                    reply.header().client == client_id
+                        && reply.header().request == request_id
+                        && committed_ok(reply)
                 })
             });
             if replied {
                 break;
             }
         }
-        assert!(replied, "a create with two voters down got no reply");
+        assert!(
+            replied,
+            "a create with two voters down got no committed reply"
+        );
     }
 }
 
