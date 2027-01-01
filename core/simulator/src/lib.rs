@@ -2946,9 +2946,6 @@ mod metadata_primary_tests;
 mod consensus_group_id_tests;
 
 #[cfg(test)]
-mod metadata_dead_entry_tests;
-
-#[cfg(test)]
 mod metadata_read_frontier_tests;
 
 #[cfg(test)]

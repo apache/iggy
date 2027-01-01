@@ -17,9 +17,8 @@
 
 use super::{
     IggyShard, MetadataRepairSession, MetadataStm, REPAIR_BYTES_MAX, claims_metadata_group,
-    fenced_serve_admits, lower_metadata_certificate_below, partition_repair_next_chunk,
-    prove_partition_view_log_again, repair_chunk_walked, repair_op_in_scope, repair_serve_ceiling,
-    send_replayed_prepare,
+    fenced_serve_admits, partition_repair_next_chunk, prove_partition_view_log_again,
+    repair_chunk_walked, repair_op_in_scope, repair_serve_ceiling, send_replayed_prepare,
 };
 use crate::metrics::PrepareDelivery;
 use crate::served_reads::{LandedRead, ServedReadKey};
@@ -870,41 +869,6 @@ where
         let appended = {
             let _journal_writes = metadata.hold_journal_writes().await;
             metadata.make_journal_room().await;
-            // The entry below can belong to a view that ended, at an op the
-            // adopted view decided differently. The WAL boot scan refuses a
-            // prepare that does not chain to the entry below it once more
-            // follow. A prepare the view vouches for names the view's entry
-            // below, so the one resident there is dead and goes first.
-            if breaks_chain_below(journal, &header) {
-                let below = header.op - 1;
-                if evidence != RepairEvidence::Proven || below <= consensus.commit_min() {
-                    tracing::debug!(
-                        target: "shard",
-                        shard = self.id,
-                        op = header.op,
-                        ?evidence,
-                        "dropping a repaired metadata prepare that does not chain to \
-                         the entry below it"
-                    );
-                    return;
-                }
-                if lower_metadata_certificate_below(consensus, journal, below)
-                    && !metadata.persist_superblock_if_needed(consensus).await
-                {
-                    return;
-                }
-                if let Err(error) = journal.remove_range(below..=below).await {
-                    tracing::warn!(
-                        target: "shard",
-                        shard = self.id,
-                        op = below,
-                        %error,
-                        "failed to remove a dead metadata prepare below a repaired one"
-                    );
-                    return;
-                }
-                consensus.note_journal_mutation();
-            }
             journal.append(msg).await
         };
         if let Err(error) = appended {
@@ -1764,22 +1728,6 @@ where
             repaired_prepare_evidence(header, consensus.view(), Some(pending), held_at)
         })
         .unwrap_or_else(|| repaired_prepare_evidence(header, consensus.view(), None, held_at))
-}
-
-/// Whether the journal entry right below `header` is one it does not chain
-/// to. The entry at the snapshot op is left out: the checkpoint or install
-/// that drained the WAL to it vouches for the state below the next op.
-fn breaks_chain_below<J>(journal: &J, header: &PrepareHeader) -> bool
-where
-    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-{
-    header
-        .op
-        .checked_sub(1)
-        .filter(|below| *below > journal.snapshot_op())
-        .and_then(|below| usize::try_from(below).ok())
-        .and_then(|slot| journal.header(slot))
-        .is_some_and(|below| below.checksum != header.parent)
 }
 
 /// Contiguous-frontier advance, mirroring
