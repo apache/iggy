@@ -166,6 +166,7 @@ async fn given_http_when_a_lookup_ends_while_a_seek_holds_its_partition_should_d
 #[tokio::test]
 async fn given_a_dropped_seek_when_its_write_fails_should_log_a_warning_with_its_partition() {
     let warnings = Arc::new(AtomicUsize::new(0));
+    crate::test_logs::keep_callsites_recordable();
     let _logs = tracing::subscriber::set_default(PartitionWarnings(Arc::clone(&warnings)));
     let (client, _cluster) = connect_to_one_replica().await;
     let (mut worker, _receiver) = worker_of(committing(

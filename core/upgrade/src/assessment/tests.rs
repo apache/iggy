@@ -1273,22 +1273,27 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
         &ReleaseKey::parse("0.10.1-edge.16", 23).unwrap(),
         "edge_16_wire_23",
         &[4, 11, 12, 13, 14, 15],
-        crate::catalog::STOPPED_CHAIN_EVIDENCE,
+        Some(crate::catalog::STOPPED_CHAIN_EVIDENCE),
     );
 }
 
 #[test]
-fn given_published_builds_when_qualifying_candidate_restarts_should_require_exact_directed_evidence()
- {
+fn given_published_builds_when_qualifying_wire_35_restarts_should_require_exact_directed_evidence()
+{
     assert_direct_restarts(
         &ReleaseKey::parse("0.10.1-edge.20", 35).unwrap(),
         "edge_20_wire_35",
         &[4, 11, 12, 13, 14, 15, 16],
-        crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
+        None,
     );
 }
 
-fn assert_direct_restarts(target: &ReleaseKey, target_name: &str, edges: &[u32], chain: &str) {
+fn assert_direct_restarts(
+    target: &ReleaseKey,
+    target_name: &str,
+    edges: &[u32],
+    chain: Option<&str>,
+) {
     let matrix = compiled_matrix().unwrap();
     for &edge in edges {
         let wire = match edge {
@@ -1314,8 +1319,14 @@ fn assert_direct_restarts(target: &ReleaseKey, target_name: &str, edges: &[u32],
         let expected = format!(
             "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_{target_name}_should_reopen_all_three_disks"
         );
-        assert!(evidence.contains(&expected), "{source}: {evidence:?}");
-        assert_eq!(evidence.iter().any(|test| test == chain), edge == 4);
+        let mut expected_evidence = Vec::new();
+        if edge == 4
+            && let Some(chain) = chain
+        {
+            expected_evidence.push(chain.to_owned());
+        }
+        expected_evidence.push(expected);
+        assert_eq!(evidence, &expected_evidence, "{source}");
         let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
         assert!(
             matrix
@@ -1428,8 +1439,8 @@ fn given_wire_34_when_assessing_development_sources_should_require_a_manual_rest
 #[test]
 fn given_wire_35_when_assessing_development_sources_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
-    let target = crate::catalog::candidate_identity().unwrap().key;
-    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.20", 35).unwrap());
+    let target = ReleaseKey::parse("0.10.1-edge.20", 35).unwrap();
+    assert!(matrix.identity(&target).is_some());
     assert_manual_restarts(
         &matrix,
         &target,
@@ -1450,13 +1461,45 @@ fn given_wire_35_when_assessing_development_sources_should_require_a_manual_rest
             ("0.10.1-edge.19", 34),
         ],
     );
-    // Published builds up to edge.16 on wire 22 restart to the candidate on
+    // Published builds up to edge.16 on wire 22 restart to edge.20 wire 35 on
     // evidence of the catalog.
     assert!(matrix.steps().iter().all(|step| {
         step.to != target
             || step.from == target
             || step.qualification == Qualification::Unqualified
             || step.from.wire <= WireRevision(22)
+    }));
+}
+
+#[test]
+fn given_wire_36_when_assessing_development_sources_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = crate::catalog::candidate_identity().unwrap().key;
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.20", 36).unwrap());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.16", 22),
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+            ("0.10.1-edge.17", 32),
+            ("0.10.1-edge.18", 33),
+            ("0.10.1-edge.19", 34),
+            ("0.10.1-edge.20", 35),
+        ],
+    );
+    assert!(matrix.steps().iter().all(|step| {
+        step.to != target || step.from == target || step.qualification == Qualification::Unqualified
     }));
 }
 

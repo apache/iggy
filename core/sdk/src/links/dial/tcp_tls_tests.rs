@@ -229,6 +229,7 @@ fn should_warn_only_when_tcp_tls_validation_is_disabled() {
         .build()
         .unwrap();
 
+    crate::test_logs::keep_callsites_recordable();
     tracing::subscriber::with_default(capture, || {
         runtime.block_on(async {
             const EXPECTED_WARNING: &str = "TCP TLS certificate validation is disabled. \
@@ -296,6 +297,7 @@ fn given_shared_insecure_tls_config_when_creating_clients_should_warn_once_per_c
         ..Default::default()
     });
 
+    crate::test_logs::keep_callsites_recordable();
     tracing::subscriber::with_default(capture, || {
         let first = TcpClient::create(Arc::clone(&config)).unwrap();
         assert_eq!(warnings.lock().unwrap().len(), 1);
@@ -314,6 +316,7 @@ fn given_insecure_tls_client_when_redialing_replicas_should_not_repeat_warning()
         .build()
         .unwrap();
 
+    crate::test_logs::keep_callsites_recordable();
     tracing::subscriber::with_default(capture, || {
         runtime.block_on(async {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

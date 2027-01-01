@@ -238,6 +238,7 @@ where
             && !self.holds_whole_batches_above_the_stored_floor()
             && self.handover_drain.is_none()
             && !self.has_open_cut()
+            && !self.awaiting_epoch_confirmation()
             && self.keeps_its_history()
     }
 
@@ -253,16 +254,18 @@ where
             && self.holds_whole_batches_above_the_stored_floor()
             && self.handover_drain.is_none()
             && !self.has_open_cut()
+            && !self.awaiting_epoch_confirmation()
             && self.keeps_its_history()
     }
 
     /// Whether the partition answers a copy of a send from its receipt
     /// though it takes no send of the node's upload path: it drains for a
-    /// handover or holds an open cut, and admission looks for copies before
-    /// it refuses a request for either.
+    /// handover, holds an open cut, or awaits confirmation of its target epoch
+    /// without an open cut, and admission looks for copies before it refuses a
+    /// request for any of them.
     #[must_use]
     pub fn answers_copies_while_coordinating(&self) -> bool {
-        (self.handover_drain.is_some() || self.has_open_cut())
+        (self.handover_drain.is_some() || self.has_open_cut() || self.awaiting_epoch_confirmation())
             && self.keeps_long_term_log()
             && !self.refuses_requests()
             && self.takes_messages_of_its_topic()
@@ -1858,7 +1861,10 @@ where
             return;
         }
 
-        if self.handover_drain.is_some() || self.open_cut().is_some() {
+        if self.handover_drain.is_some()
+            || self.open_cut().is_some()
+            || self.awaiting_epoch_confirmation()
+        {
             self.deny_queued_requests("partition handover").await;
             return;
         }

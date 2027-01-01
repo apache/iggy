@@ -22,13 +22,11 @@ use ext_php_rs::{
     exception::PhpResult,
     php_class, php_impl,
     types::{ZendCallable, Zval},
+    zend::BailoutGuard,
 };
-use iggy::consumer_ext::{IggyConsumerMessageExt, MessageConsumer};
-use iggy::prelude::{
-    IggyConsumer as RustIggyConsumer, IggyConsumerState, IggyError, ReadError, ReceivedMessage,
-};
-use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
-use tokio::time::timeout;
+use iggy::prelude::{IggyConsumer as RustIggyConsumer, IggyConsumerState};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
+use tokio::time::{Instant, timeout};
 
 use crate::client::optional_unsigned;
 use crate::error::to_php_exception;
@@ -37,15 +35,49 @@ use crate::reader::block_on_write;
 use crate::receive_message::{Checkpoint, PollingStrategy, ReceiveMessage};
 use crate::runtime::runtime;
 
-/// The handler of a `consumeMessages()` run waits for the callback of each message before it takes
-/// the next one, so one message at most is on its way to the callback.
-const DELIVERIES_IN_FLIGHT: usize = 1;
+/// Time budget for flushing already-counted auto-commit offsets and leaving the consumer group
+/// when a consumer is destroyed without calling `shutdown()`.
+const DROP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Shared handle held by `IggyConsumer` and its iterators so drop cleanup runs only once the
+/// last reference is gone.
+pub struct ConsumerHandle {
+    pub(crate) inner: Arc<Mutex<RustIggyConsumer>>,
+    owner_pid: u32,
+}
+
+impl ConsumerHandle {
+    pub(crate) fn new(consumer: RustIggyConsumer) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(consumer)),
+            owner_pid: std::process::id(),
+        }
+    }
+}
+
+impl Drop for ConsumerHandle {
+    fn drop(&mut self) {
+        // Never touch inherited runtime sockets in a forked child or re-enter Tokio from inside
+        // an active runtime context.
+        if std::process::id() != self.owner_pid || tokio::runtime::Handle::try_current().is_ok() {
+            return;
+        }
+        let Ok(mut consumer) = self.inner.try_lock() else {
+            return;
+        };
+        if consumer.is_shutdown() {
+            return;
+        }
+        let deadline = Instant::now() + DROP_TIMEOUT;
+        runtime().block_on(consumer.flush_counted_and_leave(deadline));
+    }
+}
 
 /// A PHP class representing the Iggy consumer.
 #[php_class]
 #[php(name = "Iggy\\Consumer")]
 pub struct IggyConsumer {
-    pub(crate) inner: Arc<Mutex<RustIggyConsumer>>,
+    pub(crate) handle: Arc<ConsumerHandle>,
     /// Reads and commits without `inner`, which a `consumeMessages()` run holds while its callback
     /// runs.
     pub(crate) state: IggyConsumerState,
@@ -152,8 +184,11 @@ impl IggyConsumer {
     /// `FetchProgressUncertain` (14010), and a read of the partition with an unknown outcome
     /// fails with `PartitionLaneBlocked` (14009). Resolve any offset write with `resolveOperation()` first. Use `abandonOperation()` for an unresolved poll.
     pub fn seek(&self, partition_id: u32, start: &PollingStrategy) -> PhpResult {
-        let mut consumer = lock_consumer(&self.inner, "seek()")?;
-        block_on_write(consumer.seek(partition_id, start.into())).map_err(to_php_exception)
+        let result = {
+            let mut consumer = lock_consumer(&self.handle.inner, "seek()")?;
+            block_on_write(consumer.seek(partition_id, start.into()))
+        };
+        result.map_err(to_php_exception)
     }
 
     /// Deletes the stored offset for the provided partition id.
@@ -200,7 +235,7 @@ impl IggyConsumer {
     )]
     #[expect(
         clippy::significant_drop_tightening,
-        reason = "the consumer stays locked for the whole callback loop"
+        reason = "BailoutGuard holds the consumer lock across the callback loop until consumeMessages finishes"
     )]
     pub fn consume_messages(
         &self,
@@ -210,62 +245,73 @@ impl IggyConsumer {
     ) -> PhpResult<u32> {
         let idle_timeout = optional_unsigned::<u64>(idle_timeout_micros, "idle_timeout_micros")?
             .map(Duration::from_micros);
-        let mut consumer = lock_consumer(&self.inner, "consumeMessages()")?;
+        // A PHP fatal error in the callback longjmps past this Rust frame. Wrapping the owned
+        // lock guard in `BailoutGuard` ensures ext-php-rs releases the consumer lock and leaves
+        // the interrupted message uncounted before unwinding further.
+        let mut consumer = BailoutGuard::new(lock_consumer_owned(
+            &self.handle.inner,
+            "consumeMessages()",
+        )?);
         if limit == 0 {
             return Ok(0);
         }
-        let (deliveries, mut delivered) = mpsc::channel(DELIVERIES_IN_FLIGHT);
-        let handoff = Handoff { deliveries };
-        let (stop, shutdown_requested) = oneshot::channel();
-        // A dropped receiver means the consumer has already ended.
-        let mut stop = Some(stop);
-        let mut run = consumer.consume_messages(&handoff, shutdown_requested);
+        consumer.warn_if_manual_commits();
         let mut processed_count = 0;
 
         loop {
-            let waited = runtime().block_on(async {
-                match idle_timeout.filter(|_| stop.is_some()) {
-                    Some(idle_timeout) => {
-                        timeout(idle_timeout, next_delivery(&mut delivered, &mut run))
-                            .await
-                            .ok()
+            let next = if let Some(buffered) = consumer.try_take_buffered_message() {
+                Some(buffered)
+            } else {
+                let waited = runtime().block_on(async {
+                    match idle_timeout {
+                        Some(idle_timeout) => {
+                            timeout(idle_timeout, consumer.next_consume_message())
+                                .await
+                                .ok()
+                        }
+                        None => Some(consumer.next_consume_message().await),
                     }
-                    None => Some(next_delivery(&mut delivered, &mut run).await),
+                });
+                match waited {
+                    None => {
+                        let _: bool = consumer.end_wait();
+                        return Ok(processed_count);
+                    }
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => {
+                        drop(consumer);
+                        return Err(to_php_exception(*error));
+                    }
                 }
-            });
-            let Some(delivery) = waited else {
-                // A message that the run took before the stop still reaches the callback.
-                if let Some(stop) = stop.take() {
-                    let _: Option<()> = stop.send(()).ok();
-                }
-                continue;
             };
-            let Some(Delivery { message, answer }) = delivery? else {
+            let Some((received, ends_batch)) = next else {
                 return Ok(processed_count);
             };
-            let message = ReceiveMessage::from(message);
+            let checkpoint = received.checkpoint();
+            consumer.before_consume_callback(checkpoint, ends_batch);
+            let message = ReceiveMessage::from(received);
             // Outside `block_on`, because a binding call in the callback blocks on the runtime
             // again, and a nested `block_on` panics.
-            let called = callback.try_call(vec![&message]);
+            let called = callback.try_call_with_named(&[&message], &[]);
+            if let Err(error) = called {
+                drop(consumer);
+                return Err(to_php_exception(error));
+            }
+            consumer.after_consume_callback(checkpoint, ends_batch);
             processed_count += 1;
-            if called.is_ok() && processed_count < limit {
-                let _: Option<()> = answer.send(Ok(())).ok();
-                continue;
+            if processed_count >= limit {
+                return Ok(processed_count);
             }
-            // The biased select of the run sees this signal before it takes another message, so
-            // the run ends right after it counts this one.
-            if let Some(stop) = stop.take() {
-                let _: Option<()> = stop.send(()).ok();
-            }
-            let _: Option<()> = answer
-                .send(called.as_ref().map(|_| ()).map_err(|_| IggyError::Error))
-                .ok();
-            runtime().block_on(run).map_err(to_php_exception)?;
-            return called.map(|_| processed_count).map_err(to_php_exception);
         }
     }
 
     /// Returns an iterator over messages for use with foreach.
+    ///
+    /// All iterators of one consumer share a stream. `valid()` checks availability without
+    /// delivery. `current()` takes the message. Neither `next()` nor `rewind()` reads ahead.
+    /// Taking a message through another iterator counts the previous message under
+    /// `CommitAfter::Processing`. A nested `consumeMessages()` counts its own successful
+    /// callbacks. A later commit in the same partition can cover the outer message.
     ///
     /// With `idle_timeout_micros`, the iteration ends when no message arrives for that long,
     /// and a later foreach over the same iterator reads on. Null waits without a limit.
@@ -278,7 +324,7 @@ impl IggyConsumer {
     pub fn iter_messages(&self, idle_timeout_micros: Option<&Zval>) -> PhpResult<MessageIterator> {
         let idle_timeout = optional_unsigned::<u64>(idle_timeout_micros, "idle_timeout_micros")?
             .map(Duration::from_micros);
-        Ok(MessageIterator::new(self.inner.clone(), idle_timeout))
+        Ok(MessageIterator::new(Arc::clone(&self.handle), idle_timeout))
     }
 
     /// Stops the consumer after its queued offset stores.
@@ -287,18 +333,23 @@ impl IggyConsumer {
     /// `CommitPolicy::onRead()`, it moves the offset of each
     /// partition back to the last delivered message, so the next run reads the prefetched
     /// messages again. A group member then leaves its group. Afterwards `consumeMessages()`
-    /// returns at once and `iterMessages()` ends, and a second call does nothing. Destroying the
-    /// consumer without `shutdown()` sends only the queued stores and does not leave the group.
+    /// returns at once and `iterMessages()` ends. A second call does nothing.
+    ///
+    /// When the last reference to the consumer and its iterators disappears without shutdown,
+    /// cleanup makes a best-effort attempt to flush already counted automatic offsets and leave
+    /// the group within two seconds. It skips unfinished work and does not rewind `onRead()`
+    /// prefetches. A failed leave can keep the member in the group until its session ends.
     ///
     /// `shutdown()` throws if an automatic offset store fails or times out during the drain. With
     /// `onRead()`, it throws the first rewind failure or `FetchProgressUncertain` (14010) when a
     /// lost read cannot be separated from a retention trim after an owner change. If a partition
     /// remains blocked, it throws `PartitionLaneBlocked` (14009). Resolve an offset write with `resolveOperation()` or release a committing poll with `abandonOperation()` before starting a new consumer.
     pub fn shutdown(&self) -> PhpResult {
-        let mut consumer = lock_consumer(&self.inner, "shutdown()")?;
-        runtime()
-            .block_on(consumer.shutdown())
-            .map_err(to_php_exception)
+        let result = {
+            let mut consumer = lock_consumer(&self.handle.inner, "shutdown()")?;
+            runtime().block_on(consumer.shutdown())
+        };
+        result.map_err(to_php_exception)
     }
 }
 
@@ -369,37 +420,11 @@ pub fn lock_consumer<'a>(
         .map_err(|_| to_php_exception(format!("{call} cannot run while consumeMessages() runs")))
 }
 
-/// A message of a `consumeMessages()` run on its way to the callback, with the answer that its
-/// handler waits for.
-struct Delivery {
-    message: ReceivedMessage,
-    answer: oneshot::Sender<Result<(), IggyError>>,
-}
-
-/// The handler of a `consumeMessages()` run. Only the PHP thread can call the callback, so the
-/// handler hands each message over and returns the answer for its callback.
-struct Handoff {
-    deliveries: mpsc::Sender<Delivery>,
-}
-
-impl MessageConsumer for Handoff {
-    async fn consume(&self, message: ReceivedMessage) -> Result<(), IggyError> {
-        let (answer, answered) = oneshot::channel();
-        self.deliveries
-            .send(Delivery { message, answer })
-            .await
-            .map_err(|_| IggyError::Error)?;
-        answered.await.unwrap_or(Err(IggyError::Error))
-    }
-}
-
-/// Polls the run until its handler hands over a message, or until the run ends.
-async fn next_delivery(
-    delivered: &mut mpsc::Receiver<Delivery>,
-    run: &mut (impl Future<Output = Result<(), ReadError>> + Unpin),
-) -> PhpResult<Option<Delivery>> {
-    tokio::select! {
-        Some(delivery) = delivered.recv() => Ok(Some(delivery)),
-        result = run => result.map(|()| None).map_err(to_php_exception),
-    }
+fn lock_consumer_owned(
+    consumer: &Arc<Mutex<RustIggyConsumer>>,
+    call: &str,
+) -> PhpResult<OwnedMutexGuard<RustIggyConsumer>> {
+    Arc::clone(consumer)
+        .try_lock_owned()
+        .map_err(|_| to_php_exception(format!("{call} cannot run while consumeMessages() runs")))
 }

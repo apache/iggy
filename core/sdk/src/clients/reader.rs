@@ -55,9 +55,8 @@ pub(crate) mod progress;
 mod worker;
 
 const ORDERING: Ordering = Ordering::SeqCst;
-/// The time from the close start in which a refused write of the close reads for the installed
-/// owner. So a refusal that stays transient holds the rest of the close at most this long.
-const CLOSE_BUDGET: Duration = Duration::from_secs(10);
+/// Shared by the final owner checks, offset writes and group leave after active reads settle.
+pub(crate) const CLOSE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Reads the partitions of a topic in batches, with routing, prefetch and the positions of each
 /// partition inside. Build one with [`IggyClient::reader`](crate::prelude::IggyClient::reader).
@@ -290,7 +289,7 @@ struct Entry {
 
 /// Keeps a batch in the budget of its reader until the last message is handed over.
 pub(crate) struct Hold {
-    _capacity: Arc<FetchCapacity>,
+    capacity: Arc<FetchCapacity>,
     shared: Arc<Shared>,
     on_read: bool,
     epoch: u64,
@@ -437,6 +436,19 @@ impl PartitionReader {
                 Poll::Ready(Some(reply)) => self.split(reply),
             }
         }
+    }
+
+    pub(crate) fn return_held(&mut self, batch: PolledMessages, hold: Hold) {
+        #[cfg(feature = "reader-diagnostics")]
+        self.split_size.add_batch(&batch);
+        self.queue.push_front(Entry {
+            #[cfg(feature = "reader-diagnostics")]
+            queued_at: None,
+            epoch: hold.epoch,
+            assignment: hold.assignment,
+            result: Ok(batch),
+            capacity: hold.capacity,
+        });
     }
 
     /// With `OnRead`: clears read demand without cancelling already-parked committing reads.
@@ -705,15 +717,9 @@ impl PartitionReader {
     /// offset at offset 0. It does not move the offset back over the batches of a partition that
     /// left the assignment. A group reader then leaves its group.
     ///
-    /// The close has one budget, 10 s from its start. A store or a delete of the close that the
-    /// server refuses as not owned goes once more under the owner that a read of the partition
-    /// shows, and that read retries a transient refusal until the budget ends. Then the refusal
-    /// stands, each store or delete that did not go yet still goes once under its own request
-    /// timeout, and the leave follows. So during an outage, the close can take about one request
-    /// timeout for each partition with a pending store. The start of the close ends the same
-    /// retry of every other write, such as a commit of the application: its refusal stands, and
-    /// it does not go again. A dropped close sends neither the writes that did not go yet nor
-    /// the leave, so a group member stays in its group until its session ends.
+    /// The reader waits for started seek writes to settle, then cancels in-flight `OnRead` reads on binary transports and waits up to each read's deadline. Final owner checks, offset rewinds, `Auto` flushes and group leave then share 10 s. Writes run concurrently across partitions. A group reader reserves the last quarter of the budget for leaving the group.
+    ///
+    /// Closing ends owner lookup retries for other writes, including application commits. Dropping the close future skips any unsent writes and the leave, so a group member can remain in its group until its session ends.
     ///
     /// # Errors
     ///
@@ -721,8 +727,6 @@ impl PartitionReader {
     /// a delete with an unknown outcome on the client, so a later reader of the partition can
     /// write. With `OnRead`, [`IggyError::FetchProgressUncertain`] means a lost read could not be separated from a trim or the final ownership check failed. The reader skips rewinds on unresolved partitions. For [`IggyError::PartitionLaneBlocked`], resolve an offset write or abandon a committing poll before another reader starts.
     pub async fn close(mut self) -> Result<(), IggyError> {
-        let budget = Instant::now() + CLOSE_BUDGET;
-        let _deadline = self.shared.progress.close_deadline.set(budget);
         self.shared.close_membership();
         self.shared.progress.stop_retries();
         // The rewind goes after each seek write, also of a seek dropped after its write started.
@@ -730,9 +734,13 @@ impl PartitionReader {
         self.shared.closing.store(true, ORDERING);
         self.shared.progress.wake.notify_one();
         if let Some(task) = self.task.take() {
-            // A worker that failed already ended, which is all that the close waits for.
+            // A worker that failed already ended, and an `OnRead` worker cancels its committing
+            // reads and waits at most until their deadlines so the server cannot commit after
+            // close abandons them.
             let _: Option<()> = task.await.ok();
         }
+        let deadlines = self.shared.progress.close_deadlines(None);
+        let budget = deadlines.writes;
         // A seek that moved after its caller dropped it replaced batches that its call did not
         // drop.
         self.drop_replaced();
@@ -743,24 +751,51 @@ impl PartitionReader {
             .collect();
         // The worker lifts the block of an abandoned operation only at its next turn.
         self.shared.progress.unblock_abandoned();
+        let (_, drain) = watch::channel(Some(budget));
         let mut result = if self.config.on_read() {
             let owned = self.shared.owned_partitions();
-            in_close(
-                budget,
-                self.shared.progress.rewind(undelivered, owned.as_deref()),
-            )
-            .await
+            STORE_DEADLINE
+                .scope(
+                    drain.clone(),
+                    with_deadline(
+                        budget,
+                        in_close(
+                            budget,
+                            self.shared.progress.rewind(undelivered, owned.as_deref()),
+                        ),
+                    ),
+                )
+                .await
         } else {
             Ok(())
         };
         self.count_uncounted();
         if let Some(committer) = self.committer.take() {
-            let _: Option<()> = committer.stop().await.ok();
-            result = in_close(budget, self.shared.progress.flush_counted()).await;
+            let committer_result = committer.stop_by(budget).await;
+            let flush_result = STORE_DEADLINE
+                .scope(
+                    drain,
+                    with_deadline(
+                        budget,
+                        in_close(budget, self.shared.progress.flush_counted()),
+                    ),
+                )
+                .await;
+            result = match (committer_result, flush_result) {
+                (committer_result, Ok(())) => committer_result,
+                (Err(committer_error), Err(IggyError::TransientNotAccepted)) => {
+                    Err(committer_error)
+                }
+                (_, Err(flush_error)) => Err(flush_error),
+            };
         }
         // The server refuses a store from a member that left, so the rewind goes first.
         if let Some(membership) = &self.shared.membership {
-            membership.leave().await;
+            let grace = deadlines
+                .leave
+                .checked_add(Duration::from_millis(250))
+                .unwrap_or(deadlines.leave);
+            let _left = timeout_at(grace, with_deadline(deadlines.leave, membership.leave())).await;
         }
         result?;
         match self.shared.progress.blocks().first() {
@@ -813,6 +848,25 @@ impl PartitionReader {
         let _: Option<()> = committer.stop_by(Instant::now()).await.ok();
     }
 
+    /// Aborts the fetch worker without rewinding and leaves the consumer group within `deadline`.
+    pub(crate) async fn leave_until(&mut self, deadline: Instant) {
+        self.shared.close_membership();
+        self.shared.progress.stop_retries();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if let Some(membership) = &self.shared.membership {
+            // Keep the grace for local abandonment inside the binding's drop budget.
+            let grace = Duration::from_millis(250)
+                .min(deadline.saturating_duration_since(Instant::now()) / 2);
+            let _left = timeout_at(
+                deadline,
+                with_deadline(deadline - grace, membership.leave()),
+            )
+            .await;
+        }
+    }
+
     /// Under `CommitAfter::Processing`, the batch that the application took last counts once
     /// it asks for the next one.
     fn count_uncounted(&mut self) {
@@ -851,7 +905,7 @@ impl PartitionReader {
         };
         let stamp = batch.stamp()?;
         let mut hold = Hold {
-            _capacity: entry.capacity,
+            capacity: entry.capacity,
             shared: Arc::clone(&self.shared),
             on_read: self.config.on_read(),
             epoch: entry.epoch,
@@ -979,8 +1033,8 @@ impl Committer {
     async fn stop_by(mut self, deadline: Instant) -> Result<(), IggyError> {
         let _: Option<Instant> = self.drain_deadline.send_replace(Some(deadline));
         self.stop.notify_one();
-        // Binary stores finish at `deadline` via `STORE_DEADLINE` and run `abandon_unknown`.
-        // The fallback timeout bounds HTTP stores, which retain no operations on the client.
+        // Active stores observe the drain signal. Allow the driver to abandon any
+        // uncertain binary operation before the fallback drops the task.
         let Some(grace) = deadline.checked_add(Duration::from_secs(1)) else {
             return self.stop().await;
         };

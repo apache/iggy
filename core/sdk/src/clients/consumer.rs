@@ -324,10 +324,6 @@ struct CurrentBatch {
     stamp: Option<ReaderStamp>,
     current_offset: u64,
     hold: Hold,
-    /// The replay filter skips the messages up to this offset, which the application already
-    /// took in the history of the batch. Offsets rise within a batch, so one read before its
-    /// first message covers the whole batch.
-    delivered_offset: Option<u64>,
 }
 
 impl CurrentBatch {
@@ -335,16 +331,27 @@ impl CurrentBatch {
     /// to hand over every message again.
     fn new(batch: PolledMessages, hold: Hold, delivered: Option<Checkpoint>) -> Self {
         let context = batch.context();
+        let stamp = batch.stamp();
+        let mut messages = batch.messages.into_iter();
+        // Offsets rise within one batch. Skip the replayed prefix once, before any probe.
+        if let Some(floor) =
+            delivered.filter(|last| same_incarnation_and_owner(last.context(), context))
+        {
+            while messages
+                .as_slice()
+                .first()
+                .is_some_and(|msg| msg.header.offset <= floor.offset())
+            {
+                let _skipped = messages.next();
+            }
+        }
         Self {
             partition_id: batch.partition_id,
             context,
-            stamp: batch.stamp(),
+            stamp,
             current_offset: batch.current_offset,
-            messages: batch.messages.into_iter(),
+            messages,
             hold,
-            delivered_offset: delivered
-                .filter(|delivered| same_incarnation_and_owner(delivered.context(), context))
-                .map(|delivered| delivered.offset()),
         }
     }
 }
@@ -484,11 +491,120 @@ impl IggyConsumer {
         Some(received)
     }
 
+    /// Checks the current batch without handing a message to the application.
+    #[doc(hidden)]
+    pub fn has_buffered_message(&mut self) -> bool {
+        if let Some(current) = &mut self.current
+            && current.hold.is_current()
+            && !current.messages.as_slice().is_empty()
+        {
+            return true;
+        }
+        self.current = None;
+        false
+    }
+
+    /// Waits for an iterator item without recording delivery or advancing the batch.
+    #[doc(hidden)]
+    pub async fn has_next_message(&mut self) -> Option<Result<(), ReadError>> {
+        std::future::poll_fn(|cx| self.poll_available(cx)).await
+    }
+
+    /// Counts only the message this iterator advanced past, even when iterators share a consumer.
+    #[doc(hidden)]
+    pub fn finish_message(&mut self, checkpoint: Checkpoint) {
+        if self
+            .uncounted
+            .is_some_and(|(pending, _)| pending == checkpoint)
+        {
+            self.count_uncounted();
+        }
+    }
+
     fn record_yield(&mut self, checkpoint: Checkpoint, ends_batch: bool) {
         match self.counts_after() {
             Some(CommitAfter::Delivery) => self.count(checkpoint, ends_batch),
             Some(CommitAfter::Processing) => self.uncounted = Some((checkpoint, ends_batch)),
             Some(CommitAfter::Marked) | None => {}
+        }
+    }
+
+    /// For language bindings: logs the manual-commit warning once at the start of a callback
+    /// consumption loop.
+    #[doc(hidden)]
+    pub fn warn_if_manual_commits(&self) {
+        if self.relies_on_manual_commits() {
+            warn!(
+                "Consumer: {name} on topic: {topic} and stream: {stream} runs with CommitPolicy::Manual, so it stores no offsets unless the handler commits them through consumer.state(). With PollingStrategy::next(), each restart reads the uncommitted messages again. Set CommitPolicy::Auto in the poll options to store them.",
+                name = self.consumer_name,
+                topic = self.topic_id,
+                stream = self.stream_id
+            );
+        }
+    }
+
+    /// For language bindings: takes the next already-buffered message for a callback run without
+    /// entering the async runtime. This leaves the message uncounted. Pair it with
+    /// [`before_consume_callback`](Self::before_consume_callback) and
+    /// [`after_consume_callback`](Self::after_consume_callback).
+    #[doc(hidden)]
+    pub fn try_take_buffered_message(&mut self) -> Option<(ReceivedMessage, bool)> {
+        if !self.initialized || self.shutdown.load(ORDERING) || self.current.is_none() {
+            return None;
+        }
+        self.yield_current()
+    }
+
+    /// For language bindings: waits for the next message of a callback run, retrying transient
+    /// read errors and returning `Err` only when an error ends consumption.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ReadError`] for which
+    /// [`read_error_ends_consumption`](Self::read_error_ends_consumption) is true.
+    #[doc(hidden)]
+    pub async fn next_consume_message(
+        &mut self,
+    ) -> Result<Option<(ReceivedMessage, bool)>, Box<ReadError>> {
+        loop {
+            match std::future::poll_fn(|cx| self.poll_message(cx)).await {
+                Some(Ok(message)) => return Ok(Some(message)),
+                None => return Ok(None),
+                Some(Err(err)) => {
+                    if self.read_error_ends_consumption(&err) {
+                        error!(
+                            "Client error: {err} for consumer: {name} on topic: {topic} and stream: {stream}",
+                            name = self.consumer_name,
+                            topic = self.topic_id,
+                            stream = self.stream_id
+                        );
+                        return Err(Box::new(err));
+                    }
+                    error!(
+                        "Error while handling message: {err} for consumer: {name} on topic: {topic} and stream: {stream}",
+                        name = self.consumer_name,
+                        topic = self.topic_id,
+                        stream = self.stream_id
+                    );
+                }
+            }
+        }
+    }
+
+    /// For language bindings: counts a message before its callback under `CommitAfter::Delivery`.
+    #[doc(hidden)]
+    pub fn before_consume_callback(&self, checkpoint: Checkpoint, ends_batch: bool) {
+        if self.counts_after() == Some(CommitAfter::Delivery) {
+            self.count(checkpoint, ends_batch);
+        }
+    }
+
+    /// For language bindings: counts a message after its callback succeeds under
+    /// `CommitAfter::Processing`.
+    #[doc(hidden)]
+    pub fn after_consume_callback(&self, checkpoint: Checkpoint, ends_batch: bool) {
+        if self.counts_after() == Some(CommitAfter::Processing) {
+            self.count(checkpoint, ends_batch);
         }
     }
 
@@ -874,6 +990,24 @@ impl IggyConsumer {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<(ReceivedMessage, bool), ReadError>>> {
+        loop {
+            match self.poll_available(cx) {
+                Poll::Ready(Some(Ok(()))) => {
+                    if let Some(message) = self.yield_current() {
+                        return Poll::Ready(Some(Ok(message)));
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    pub(crate) fn poll_available(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<(), ReadError>>> {
         if self.shutdown.load(ORDERING) {
             return Poll::Ready(None);
         }
@@ -892,8 +1026,8 @@ impl IggyConsumer {
             ))));
         }
         loop {
-            if let Some((received, ends_batch)) = self.yield_current() {
-                return Poll::Ready(Some(Ok((received, ends_batch))));
+            if self.has_buffered_message() {
+                return Poll::Ready(Some(Ok(())));
             }
             let Some(reader) = self.reader.as_mut() else {
                 return Poll::Ready(None);
@@ -902,9 +1036,6 @@ impl IggyConsumer {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
                 Poll::Ready(Ok((batch, hold))) => {
-                    self.state
-                        .current_partition_id
-                        .store(batch.partition_id, ORDERING);
                     let delivered = if self.allow_replay {
                         None
                     } else {
@@ -931,28 +1062,25 @@ impl IggyConsumer {
             self.current = None;
             return None;
         }
-        let yielded = current.messages.find_map(|message| {
-            let offset = message.header.offset;
-            let replayed = current
-                .delivered_offset
-                .is_some_and(|delivered| offset <= delivered);
-            (!replayed).then(|| ReceivedMessage {
-                message,
-                current_offset: current.current_offset,
-                partition_id: current.partition_id,
-                checkpoint: Checkpoint::stamped(
-                    current.partition_id,
-                    offset,
-                    current.context,
-                    current.stamp,
-                ),
-            })
-        });
+        let message = current.messages.next()?;
+        self.state
+            .current_partition_id
+            .store(current.partition_id, ORDERING);
+        let received = ReceivedMessage {
+            checkpoint: Checkpoint::stamped(
+                current.partition_id,
+                message.header.offset,
+                current.context,
+                current.stamp,
+            ),
+            message,
+            current_offset: current.current_offset,
+            partition_id: current.partition_id,
+        };
         let ends_batch = current.messages.as_slice().is_empty();
         if ends_batch {
             self.current = None;
         }
-        let received = yielded?;
         if let Some(reader) = &self.reader {
             reader.delivered(&received.checkpoint);
         }
@@ -1081,7 +1209,24 @@ impl IggyConsumer {
         if self.shutdown.swap(true, ORDERING) {
             return Ok(());
         }
-        self.current = None;
+        if let Some(current) = self.current.take()
+            && let Some(reader) = self.reader.as_mut()
+            && self.poll_options.commit == CommitPolicy::OnRead
+        {
+            // A binding can probe a batch before anyone takes its first message.
+            let messages: Vec<_> = current.messages.collect();
+            let mut batch = PolledMessages::new(
+                current.context,
+                current.partition_id,
+                current.current_offset,
+                u32::try_from(messages.len()).unwrap_or(u32::MAX),
+                messages,
+            );
+            if let Some(stamp) = current.stamp {
+                batch.set_stamp(stamp);
+            }
+            reader.return_held(batch, current.hold);
+        }
         info!("Shutting down consumer: {}...", self.consumer_name);
         if !self.offset_drain_timeout.is_zero() {
             self.count_uncounted();
@@ -1105,6 +1250,11 @@ impl IggyConsumer {
             self.heartbeat = None;
             return Ok(());
         };
+        let shutdown_start = time::Instant::now();
+        let close_deadline = shutdown_start
+            .checked_add(super::reader::CLOSE_BUDGET.max(self.offset_drain_timeout.get_duration()))
+            .unwrap_or_else(|| shutdown_start + super::reader::CLOSE_BUDGET);
+        let deadlines = progress.close_deadlines(Some(close_deadline));
         // The stores go out while the member still owns its partitions, before the close leaves
         // the group. A zero drain timeout skips the final flush wait while still stopping the
         // background committer cleanly.
@@ -1112,9 +1262,11 @@ impl IggyConsumer {
             reader.skip_flush().await;
             Ok(())
         } else if let Some(drain_deadline) =
-            time::Instant::now().checked_add(self.offset_drain_timeout.get_duration())
+            shutdown_start.checked_add(self.offset_drain_timeout.get_duration())
         {
-            let result = reader.flush_until(drain_deadline).await;
+            let result = reader
+                .flush_until(drain_deadline.min(deadlines.writes))
+                .await;
             if let Err(error) = &result {
                 warn!(
                     "Failed to store the counted offsets of consumer: {}. {error}",
@@ -1129,6 +1281,45 @@ impl IggyConsumer {
         self.heartbeat = None;
         info!("Consumer: {} has been shut down.", self.consumer_name);
         flush_result.and(close_result)
+    }
+
+    /// For language bindings: whether [`shutdown`](Self::shutdown) or a drop flush already ran.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(ORDERING)
+    }
+
+    /// For language bindings: flushes already-counted `CommitPolicy::Auto` offsets within
+    /// `deadline` without counting an in-progress uncounted message, then leaves the consumer
+    /// group within the same deadline. Does nothing if the consumer already shut down.
+    #[doc(hidden)]
+    pub async fn flush_counted_and_leave(&mut self, deadline: time::Instant) {
+        if self.shutdown.swap(true, ORDERING) {
+            return;
+        }
+        self.current = None;
+        let Some(mut reader) = self.reader.take() else {
+            self.heartbeat = None;
+            return;
+        };
+        // A slow partition must leave the metadata connection time to release the member.
+        let now = time::Instant::now();
+        let flush_by = if self.state.is_consumer_group {
+            deadline - (deadline.saturating_duration_since(now) / 4)
+        } else {
+            deadline
+        };
+        if self.offset_drain_timeout.is_zero() {
+            reader.skip_flush().await;
+        } else {
+            let drain_deadline = now
+                .checked_add(self.offset_drain_timeout.get_duration())
+                .map_or(flush_by, |configured| configured.min(flush_by));
+            let _result = reader.flush_until(drain_deadline).await;
+        }
+        reader.leave_until(deadline).await;
+        self.heartbeat = None;
     }
 
     /// Under `CommitAfter::Processing`, the message that the stream yielded last counts once the

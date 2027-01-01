@@ -659,15 +659,19 @@ struct ConsumerTests {
         let reading = Task {
             try await withDeadline(.now + .seconds(8)) { try await batches(reader, 3) }
         }
+        // Routing counts against the wait of a fetch. One that spent its wait there is answered at once, and another follows it.
+        let waitingFetches = { @Sendable (primary: FakeVSRServer) in
+            try await fetches(primary).filter { $0.wait > 0 }.count
+        }
         let allWaiting = await eventually {
             for primary in primaries {
-                if await requests(primary, .fetchMessages).isEmpty {
+                if (try? await waitingFetches(primary)) ?? 0 == 0 {
                     return false
                 }
             }
             return true
         }
-        #expect(allWaiting, "Every primary has a fetch in flight before any fetch replies")
+        #expect(allWaiting, "Every primary has a waiting fetch before any of them replies")
         if allWaiting {
             let busyPartition = UInt32(primaryCount)
             topic.append(6, to: busyPartition)
@@ -675,7 +679,7 @@ struct ConsumerTests {
             #expect(try await reading.value == [[0, 1], [2, 3], [4, 5]])
             #expect(topic.stored[busyPartition] == (onRead ? 5 : nil))
             for primary in primaries.dropLast() {
-                #expect(await requests(primary, .fetchMessages).count == 1, "The quiet primary keeps its waiting fetch")
+                #expect(try await waitingFetches(primary) == 1, "The quiet primary keeps its waiting fetch")
             }
         }
         reading.cancel()

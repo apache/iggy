@@ -116,8 +116,13 @@ async fn given_a_queued_batch_when_a_dropped_seek_moves_in_the_background_should
         }) => {}
     }
 
+    let mut closing = std::pin::pin!(reader.close());
+    tokio::select! {
+        result = &mut closing => panic!("close returned before the seek settled: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(11)) => {}
+    }
     cluster.release(STORE_CONSUMER_OFFSET_CODE);
-    let closed = reader.close().await;
+    let closed = closing.await;
 
     assert_eq!(closed, Ok(()));
     assert_eq!(
