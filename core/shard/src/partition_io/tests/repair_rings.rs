@@ -1294,6 +1294,39 @@ async fn given_scheduled_re_arm_when_stall_rounds_run_every_tick_should_arm_tran
     );
 }
 
+/// A repair moves to the primary once its peer serves a prepare that the
+/// view log does not vouch for. The floor that the replaced peer compacted
+/// to says nothing about the primary, and kept, it would turn the repair
+/// into a state transfer.
+#[compio::test]
+async fn given_a_repair_floor_of_another_peer_when_the_repair_moves_to_the_primary_should_drop_the_floor()
+ {
+    const FLOOR: u64 = LAGGING_COMMIT_MIN + 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut backup = repairing_replica(
+        &bus,
+        namespace,
+        (REPAIR_BACKUP, 3),
+        REPAIR_NEXT_PEER,
+        LAGGING_COMMIT_MIN,
+        LAGGING_COMMIT_MAX,
+    );
+    let session = backup.repair_mut().unwrap();
+    session.floor = Some(FLOOR);
+    session.floor_pulled_from = FLOOR + 1;
+
+    owner.retarget_partition_repair(&mut backup).await;
+
+    let session = backup.repair().unwrap();
+    assert_eq!(
+        (session.peer, session.floor, session.floor_pulled_from),
+        (REPAIR_PRIMARY, None, 0),
+        "(peer, floor, floor pulled from)"
+    );
+}
+
 const SCANNING_INCARNATION: u64 = 7;
 
 const SCANNING_NONCE: u128 = 7;

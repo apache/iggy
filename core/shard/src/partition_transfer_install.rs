@@ -478,14 +478,17 @@ where
             return;
         };
         let (nonce, to_op) = (iggy_common::random_id::get_uuid(), replaced.fetch_to_op);
-        // A session of its own: what the replaced peer served, and how long it
-        // took, says nothing about the primary.
+        // A session of its own: what the replaced peer served, how long it
+        // took and the floor it compacted to say nothing about the primary. A
+        // floor kept from that peer would turn the repair into a transfer.
         partition.set_repair(Some(partitions::RepairSession {
             peer: primary,
             nonce,
             from_op,
             requested_from: Some(from_op),
             idle_ticks: 0,
+            floor: None,
+            floor_pulled_from: 0,
             ..replaced
         }));
         tracing::warn!(
