@@ -229,6 +229,44 @@ async fn given_a_complete_pull_when_its_donor_refuses_or_swaps_the_offer_should_
     }
 }
 
+/// A complete pull waits while the history writes of the partition are
+/// pending. Its stall clock starts again once per retry interval, when the
+/// tick checks the manifest, so the wait burns no retry of the donor and no
+/// tick in between walks the manifest.
+#[compio::test]
+async fn given_a_complete_pull_waiting_for_local_writes_when_ticks_pass_should_restart_its_stall_clock()
+ {
+    const RETRY_TICKS: u32 = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(RETRY_TICKS);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut backup = completed_pull(&owner, &bus, namespace, REPAIR_VIEW);
+    backup.defer_view_transition(view_control_message(
+        namespace,
+        Command::StartViewChange,
+        REPAIR_VIEW + 1,
+        REPAIR_NEXT_PEER,
+    ));
+    assert!(backup.history_is_busy());
+    let nonce = backup.transfer().unwrap().nonce;
+    partitions.insert(namespace, backup);
+
+    for tick in 1..=3 * RETRY_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        let session = partition.transfer().expect("the complete pull stays");
+        assert_eq!(session.nonce, nonce);
+        assert_eq!(
+            session.idle_ticks,
+            tick % RETRY_TICKS,
+            "the stall clock after tick {tick}"
+        );
+    }
+}
+
 /// The answer of [`REPAIR_PRIMARY`] in [`REPAIR_VIEW`] to the renewal of the
 /// session `nonce`: a transient refusal without `entries`, or an offer of them.
 fn renewal_answer(

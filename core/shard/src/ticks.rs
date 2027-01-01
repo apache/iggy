@@ -1496,14 +1496,19 @@ where
             let install_waits = partition.history_is_busy();
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
-                let install_waits = install_waits && session.holds_every_artifact();
+                let local_work = session.scan.is_some()
+                    || session.spill.is_some()
+                    || matches!(session.seed, Some(PrefixSeed::Reading { .. }));
+                // A manifest holds up to 65,536 artifacts, so a pull checks
+                // whether it holds them all only when its stall clock is due
+                // and no local work holds it anyway.
+                let clock_due = session.idle_ticks >= sweep.repair_retry_ticks;
+                let install_waits =
+                    install_waits && !local_work && clock_due && session.holds_every_artifact();
                 // A nonce-preserving retry renews the same pinned offer
                 // while this node validates or syncs its local files.
                 if session.target_accepted
-                    && (session.scan.is_some()
-                        || session.spill.is_some()
-                        || install_waits
-                        || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
+                    && (local_work || install_waits)
                     && session
                         .idle_ticks
                         .is_multiple_of(sweep.repair_retry_ticks.max(1))
@@ -1537,7 +1542,13 @@ where
                     }
                     return None;
                 }
-                if install_waits || session.idle_ticks < sweep.repair_retry_ticks {
+                if install_waits {
+                    // The clock starts again, so the wait burns no retry of
+                    // the peer and the next check is a full interval away.
+                    session.idle_ticks = 0;
+                    return None;
+                }
+                if session.idle_ticks < sweep.repair_retry_ticks {
                     return None;
                 }
                 session.idle_ticks = 0;
