@@ -426,7 +426,7 @@ func clusterCall[Request, Response any](ctx context.Context, transport iggcon.Cl
 ) (*Response, error) {
 	cluster, ok := transport.(iggcon.ClusterClient)
 	if !ok {
-		return nil, errors.ErrUnsupported
+		return nil, fmt.Errorf("%w: cluster calls need a transport that implements ClusterClient, got %T", errors.ErrUnsupported, transport)
 	}
 	return call(cluster, ctx, request)
 }

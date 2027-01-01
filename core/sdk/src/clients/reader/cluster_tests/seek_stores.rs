@@ -116,8 +116,13 @@ async fn given_a_queued_batch_when_a_dropped_seek_moves_in_the_background_should
         }) => {}
     }
 
+    let mut closing = std::pin::pin!(reader.close());
+    tokio::select! {
+        result = &mut closing => panic!("close returned before the seek settled: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(11)) => {}
+    }
     cluster.release(STORE_CONSUMER_OFFSET_CODE);
-    let closed = reader.close().await;
+    let closed = closing.await;
 
     assert_eq!(closed, Ok(()));
     assert_eq!(
@@ -170,10 +175,7 @@ async fn given_a_seek_store_with_an_unknown_outcome_when_reading_on_should_skip_
         .await;
     let closed = reader.close().await;
 
-    assert!(
-        matches!(sought, Err(IggyError::OperationUncertain(_))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
     assert_eq!(
         partition_and_offsets(&recovered),
         (PARTITION, vec![SECOND_BATCH_START, SEEK_POINT]),
@@ -243,10 +245,7 @@ async fn given_a_seek_before_the_first_read_whose_store_has_an_unknown_outcome_w
     );
     let second = next_batch(&mut reader).await;
 
-    assert!(
-        matches!(sought, Err(IggyError::OperationUncertain(_))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
     assert_eq!(
         [
             partition_and_offsets(&first),
@@ -300,10 +299,7 @@ async fn given_a_last_start_without_a_stored_offset_when_a_seek_store_has_an_unk
     );
     let closed = reader.close().await;
 
-    assert!(
-        matches!(sought, Err(IggyError::OperationUncertain(_))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
     assert_eq!(closed, Ok(()));
     assert_eq!(
         offset_resets(&cluster),
@@ -355,8 +351,9 @@ async fn given_an_offset_start_without_a_stored_offset_when_a_backward_seek_stor
         );
         let closed = reader.close().await;
 
-        assert!(
-            matches!(sought, Err(IggyError::OperationUncertain(_))),
+        assert_eq!(
+            sought,
+            Err(IggyError::TransientNotCommitted),
             "queued: {queued}: {sought:?}"
         );
         assert_eq!(closed, Ok(()), "queued: {queued}");
@@ -405,10 +402,7 @@ async fn given_a_stored_offset_when_a_seek_to_first_deletes_it_with_an_unknown_o
     let sought = reader.seek(PARTITION, PollingStrategy::first()).await;
     let closed = reader.close().await;
 
-    assert!(
-        matches!(sought, Err(IggyError::OperationUncertain(_))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
     assert_eq!(closed, Ok(()));
     assert_eq!(stored_offsets(&cluster), [STORED]);
 }
@@ -444,10 +438,7 @@ async fn given_delivered_messages_when_a_backward_seek_store_has_an_unknown_outc
         .await;
     let closed = reader.close().await;
 
-    assert!(
-        matches!(sought, Err(IggyError::OperationUncertain(_))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
     assert_eq!(closed, Ok(()));
     assert_eq!(
         stored_offsets(&cluster),
@@ -492,10 +483,7 @@ async fn given_a_seek_store_with_an_unknown_outcome_when_a_queued_batch_is_taken
     let queued = next_batch(&mut reader).await;
     let closed = reader.close().await;
 
-    assert!(
-        matches!(sought, Err(IggyError::OperationUncertain(_))),
-        "{sought:?}"
-    );
+    assert_eq!(sought, Err(IggyError::TransientNotCommitted));
     assert_eq!(partition_and_offsets(&queued), (PARTITION, QUEUED.to_vec()));
     assert_eq!(closed, Ok(()));
     assert_eq!(
@@ -603,10 +591,7 @@ async fn given_a_close_rewind_with_an_unknown_outcome_when_closing_should_fail_a
         )
         .await;
 
-    assert!(
-        matches!(closed, Err(IggyError::OperationUncertain(_))),
-        "{closed:?}"
-    );
+    assert_eq!(closed, Err(IggyError::TransientNotCommitted));
     assert_eq!(later, Ok(()), "the close abandoned its write on the client");
     assert_eq!(stored_offsets(&cluster), [SECOND_BATCH_START - 1; 2]);
 }
