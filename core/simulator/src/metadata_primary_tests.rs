@@ -301,6 +301,7 @@ fn given_a_fetch_in_flight_when_its_receiver_is_elected_should_answer_writes_aft
             node_count: 3,
             client_count: 1,
             seed: 0x5EED_1658,
+            ordered: true,
             ..PacketSimulatorOptions::default()
         },
         false,

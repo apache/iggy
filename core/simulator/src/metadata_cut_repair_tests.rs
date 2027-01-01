@@ -21,7 +21,7 @@
 use crate::Simulator;
 use crate::client::SimClient;
 use crate::membership_growth_tests::{
-    admit_and_bind, checkpointing_voters, drive_membership, manage, streams,
+    admit_and_bind, drive_membership, manage, ordered_checkpointing_voters, streams,
 };
 use crate::metadata_read_frontier_tests::commit_write;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
@@ -422,7 +422,7 @@ fn given_a_source_primary_that_installs_a_confirmed_cut_when_a_client_retries_sh
 /// node 1. The op that node 1 journaled in epoch 0 above the cut, if any.
 fn source_primary_after_install(seed: u64) -> (Simulator, Option<u64>) {
     let directory = tempfile::tempdir().expect("a directory for the snapshots");
-    let (mut sim, client) = checkpointing_voters(seed, directory.path());
+    let (mut sim, client) = ordered_checkpointing_voters(seed, directory.path());
     for node in [3, 4] {
         start_learner(&mut sim, &client, node);
     }

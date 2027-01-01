@@ -22,8 +22,8 @@
 use super::*;
 use crate::metadata_read_frontier_tests::commit_write;
 use crate::partition_repair_driver_tests::step_until_true;
-use crate::tests::checkpointing_sim;
-use crate::view_change_data_loss_tests::registered_clients;
+use crate::tests::ordered_checkpointing_sim;
+use crate::view_change_data_loss_tests::ordered_registered_clients;
 use consensus::Status;
 use journal::Journal;
 
@@ -42,7 +42,7 @@ const READINESS_STEPS: u32 = 1_000;
 
 #[test]
 fn given_a_backup_that_repaired_a_topic_create_when_it_leads_should_assign_new_consensus_groups() {
-    let (mut sim, [client]) = registered_clients(0x5EED_1662, REPLICAS, [1], 1);
+    let (mut sim, [client]) = ordered_registered_clients(0x5EED_1662, REPLICAS, [1], 1);
     commit_write(
         &mut sim,
         client.client_id(),
@@ -62,7 +62,7 @@ fn given_a_backup_that_repaired_a_topic_create_when_it_leads_should_assign_new_c
 
 #[test]
 fn given_a_backup_that_installed_a_topic_create_when_it_leads_should_assign_new_consensus_groups() {
-    let (mut sim, client, _root) = checkpointing_sim(REPLICAS, 0x5EED_1663);
+    let (mut sim, client, _root) = ordered_checkpointing_sim(REPLICAS, 0x5EED_1663);
     commit_write(
         &mut sim,
         client.client_id(),

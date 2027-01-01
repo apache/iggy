@@ -21,7 +21,7 @@ use crate::deps::SimSuperblock;
 use crate::geo::SimGeo;
 use crate::membership_growth_tests::{
     admit_and_bind, checkpointing_voters, drive_membership, drive_voters, initial_voters, manage,
-    streams, undriven_voters, wait,
+    ordered_checkpointing_voters, streams, undriven_voters, wait,
 };
 use crate::metadata_read_frontier_tests::commit_write;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
@@ -358,7 +358,7 @@ fn given_a_learner_stopped_before_the_half_wal_checkpoint_when_it_repairs_past_a
     const SLOTS: u64 = 256;
     const LEARNER: u8 = 3;
     let directory = tempfile::tempdir().expect("a directory for the snapshots");
-    let (mut sim, client) = checkpointing_voters(24_668, directory.path());
+    let (mut sim, client) = ordered_checkpointing_voters(24_668, directory.path());
     start_learner(&mut sim, &client, LEARNER);
     // A process started later gets an unbounded journal.
     sim.set_metadata_journal_slots(usize::try_from(SLOTS).expect("the slot count fits usize"));
@@ -854,7 +854,7 @@ fn journaled_cut(sim: &Simulator, node: u8) -> Option<u64> {
         .map(|header| header.op)
 }
 
-/// [`checkpointing_voters`] with `count` more registered clients, each free to
+/// [`ordered_checkpointing_voters`] with `count` more registered clients, each free to
 /// keep one request in flight.
 fn checkpointing_voters_with_writers(
     seed: u64,
@@ -874,6 +874,7 @@ fn checkpointing_voters_with_writers(
             node_count: 5,
             client_count: u8::try_from(count + 1).expect("few clients"),
             seed,
+            ordered: true,
             ..PacketSimulatorOptions::default()
         },
         false,

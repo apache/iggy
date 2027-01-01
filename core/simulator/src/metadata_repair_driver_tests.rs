@@ -769,7 +769,7 @@ fn given_a_submit_in_its_append_when_the_adopted_view_walks_the_same_commits_sho
             || START_VIEW_DELIVERED.swap(true, Ordering::Relaxed)
     }
 
-    let mut sim = parked_submits_sim(4, std::iter::once(1u128).chain(WRITERS));
+    let mut sim = ordered_parked_submits_sim(4, std::iter::once(1u128).chain(WRITERS));
     let submitter = SimClient::new(1);
     let writers = WRITERS.map(SimClient::new);
     sim.shell_login(&submitter);
@@ -1044,6 +1044,19 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
 /// A three-replica shell cluster on [`PARKED_SUBMITS_SEED`] with
 /// `client_count` clients.
 fn parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> Simulator {
+    parked_submits_sim_on(client_count, clients, false)
+}
+
+/// [`parked_submits_sim`] on links that each deliver in send order.
+fn ordered_parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> Simulator {
+    parked_submits_sim_on(client_count, clients, true)
+}
+
+fn parked_submits_sim_on(
+    client_count: u8,
+    clients: impl Iterator<Item = u128>,
+    ordered: bool,
+) -> Simulator {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -1053,6 +1066,7 @@ fn parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> 
         node_count: 3,
         client_count,
         seed: PARKED_SUBMITS_SEED,
+        ordered,
         ..packet::PacketSimulatorOptions::default()
     };
     Simulator::with_shards_shell(3, 1, clients, network_options)

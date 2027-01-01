@@ -705,6 +705,22 @@ fn checkpointing_cluster(
 
 /// A checkpointing cluster with one registered client and nothing else committed.
 pub fn checkpointing_sim(replicas: u8, seed: u64) -> (Simulator, SimClient, tempfile::TempDir) {
+    checkpointing_sim_on(replicas, seed, false)
+}
+
+/// [`checkpointing_sim`] on links that each deliver in send order.
+pub fn ordered_checkpointing_sim(
+    replicas: u8,
+    seed: u64,
+) -> (Simulator, SimClient, tempfile::TempDir) {
+    checkpointing_sim_on(replicas, seed, true)
+}
+
+fn checkpointing_sim_on(
+    replicas: u8,
+    seed: u64,
+    ordered: bool,
+) -> (Simulator, SimClient, tempfile::TempDir) {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -719,6 +735,7 @@ pub fn checkpointing_sim(replicas: u8, seed: u64) -> (Simulator, SimClient, temp
             node_count: replicas,
             client_count: 1,
             seed,
+            ordered,
             ..packet::PacketSimulatorOptions::default()
         },
         false,

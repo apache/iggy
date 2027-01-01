@@ -24,7 +24,7 @@ use super::membership_growth_tests::{
 use super::metadata_read_frontier_tests::commit_write;
 use super::partition_repair_driver_tests::step_until_true;
 use super::stale_prepare_commit_tests::isolate;
-use super::tests::checkpointing_sim;
+use super::tests::ordered_checkpointing_sim;
 use super::*;
 use consensus::{BootstrapPhase, Sequencer, Status};
 use iggy_binary_protocol::requests::cluster::{
@@ -146,7 +146,7 @@ fn given_a_damaged_entry_below_the_snapshot_when_installing_should_catch_up() {
 
     // One already applied, one that the snapshot replaces.
     for damaged in [HOLE - 1, HOLE + 1] {
-        let (mut sim, client, _directory) = checkpointing_sim(3, 0x5EED_1659);
+        let (mut sim, client, _directory) = ordered_checkpointing_sim(3, 0x5EED_1659);
         let mut sequence = 0;
         while metadata_commit(&sim, LAGGING) < HOLE - 1 {
             create_stream(&mut sim, &client, PRIMARY, &format!("warm-{sequence}"));
@@ -157,6 +157,19 @@ fn given_a_damaged_entry_below_the_snapshot_when_installing_should_catch_up() {
                 .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(LAGGING)) =
                 Some(hide_hole_and_eviction);
         }
+        // A backup drops a prepare above its gap, so the ops past the hole
+        // reach the lagging replica only through repair, before the donor
+        // trims them.
+        while metadata_commit(&sim, PRIMARY) <= HOLE {
+            create_stream(&mut sim, &client, PRIMARY, &format!("past-{sequence}"));
+            sequence += 1;
+        }
+        assert!(
+            step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+                journaled(sim, LAGGING, HOLE + 1).is_some()
+            }),
+            "the lagging replica never repaired the ops above the hole"
+        );
         while snapshot_floor(&sim, DONOR) < HOLE || metadata_commit(&sim, PRIMARY) < HEAD {
             assert!(sequence < 200, "the donor never trimmed the hole");
             create_stream(&mut sim, &client, PRIMARY, &format!("trim-{sequence}"));
@@ -288,6 +301,7 @@ impl ReplacedEntry {
                 node_count: REPLICAS,
                 client_count: 1,
                 seed: 0x5EED_1667,
+                ordered: true,
                 ..packet::PacketSimulatorOptions::default()
             },
             false,
@@ -310,6 +324,14 @@ impl ReplacedEntry {
             sequence += 1;
         }
         assert_eq!(metadata_commit(&sim, OLD_PRIMARY), SNAPSHOT_OP - 1);
+        // A backup drops a prepare above its gap, so the ops past the hole
+        // reach the receiver only through repair.
+        assert!(
+            step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+                journaled(sim, RECEIVER, SNAPSHOT_OP - 1).is_some()
+            }),
+            "the receiver never repaired the ops above the hole"
+        );
         assert_eq!(metadata_commit(&sim, RECEIVER), HOLE - 1);
 
         split(&mut sim, &[OLD_PRIMARY, RECEIVER], &MAJORITY, false);
@@ -460,6 +482,7 @@ impl TableAhead {
                 node_count: Self::REPLICAS,
                 client_count: 3,
                 seed: 0x5EED_1657,
+                ordered: true,
                 ..packet::PacketSimulatorOptions::default()
             },
             true,
@@ -831,6 +854,7 @@ fn voters_with_learner(
             node_count: 5,
             client_count: u8::try_from(writers.len() + 1).expect("a client count"),
             seed: 0x5EED_1653,
+            ordered: true,
             ..packet::PacketSimulatorOptions::default()
         },
         false,

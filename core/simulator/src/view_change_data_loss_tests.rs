@@ -709,6 +709,26 @@ pub fn registered_clients<const N: usize>(
     clients: [u128; N],
     client_count: u8,
 ) -> (Simulator, [SimClient; N]) {
+    clients_on(seed, replica_count, clients, client_count, false)
+}
+
+/// [`registered_clients`] on links that each deliver in send order.
+pub fn ordered_registered_clients<const N: usize>(
+    seed: u64,
+    replica_count: u8,
+    clients: [u128; N],
+    client_count: u8,
+) -> (Simulator, [SimClient; N]) {
+    clients_on(seed, replica_count, clients, client_count, true)
+}
+
+fn clients_on<const N: usize>(
+    seed: u64,
+    replica_count: u8,
+    clients: [u128; N],
+    client_count: u8,
+    ordered: bool,
+) -> (Simulator, [SimClient; N]) {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -721,6 +741,7 @@ pub fn registered_clients<const N: usize>(
             node_count: replica_count,
             client_count,
             seed,
+            ordered,
             ..packet::PacketSimulatorOptions::default()
         },
     );

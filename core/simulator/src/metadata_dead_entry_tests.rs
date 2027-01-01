@@ -22,7 +22,7 @@
 use super::*;
 use crate::metadata_read_frontier_tests::commit_write;
 use crate::partition_repair_driver_tests::step_until_true;
-use crate::view_change_data_loss_tests::registered_clients;
+use crate::view_change_data_loss_tests::ordered_registered_clients;
 use consensus::Status;
 use iggy_binary_protocol::PrepareHeader;
 
@@ -37,7 +37,7 @@ const STEPS: u32 = 4_000;
 #[test]
 fn given_a_restarted_backup_with_dead_entries_when_repair_fills_the_ops_above_them_should_not_append_behind_them()
  {
-    let (mut sim, clients) = registered_clients(0x5EED_1665, REPLICAS, [1, 2, 3, 4, 5], 5);
+    let (mut sim, clients) = ordered_registered_clients(0x5EED_1665, REPLICAS, [1, 2, 3, 4, 5], 5);
     let [dead_writers @ .., view_writer] = &clients;
     let warm = commit_write(
         &mut sim,

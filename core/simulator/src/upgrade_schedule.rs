@@ -1281,7 +1281,7 @@ impl Cluster {
     /// Three voters with one persisted RF3 topic of [`PARTITIONS`]
     /// partitions, one acknowledged send on each.
     fn build(seed: u64, patience: Patience, topology: Topology) -> Self {
-        let mut cluster = Self::empty(seed, patience, topology, 0);
+        let mut cluster = Self::empty(seed, patience, topology, 0, false);
         cluster.create_topic(STREAM, TOPIC, PARTITIONS, Durability::Persisted);
         for namespace in cluster.namespaces.clone() {
             cluster
@@ -1294,7 +1294,13 @@ impl Cluster {
         cluster
     }
 
-    fn empty(seed: u64, patience: Patience, topology: Topology, start_ticks: usize) -> Self {
+    fn empty(
+        seed: u64,
+        patience: Patience,
+        topology: Topology,
+        start_ticks: usize,
+        ordered: bool,
+    ) -> Self {
         server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
             enabled: false,
             size: iggy_common::IggyByteSize::from(0u64),
@@ -1307,6 +1313,7 @@ impl Cluster {
             // The rejoin observer runs after link filtering and before random loss.
             packet_loss_probability: 0.0,
             seed,
+            ordered,
             ..PacketSimulatorOptions::default()
         };
         let clients = std::iter::once(CLIENT);

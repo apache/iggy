@@ -40,7 +40,7 @@ const JOURNAL_SLOTS: usize = 256;
 #[test]
 fn given_an_install_with_one_failed_superblock_write_when_the_group_is_quiet_should_finish_the_activation()
  {
-    let mut cluster = Cluster::start_activation(0x5EED_1661, 0, Topology::Checkpointing);
+    let mut cluster = Cluster::start_ordered_activation(0x5EED_1661, Topology::Checkpointing);
     let primary = metadata_primary(&cluster.sim).expect("activation coordinator");
     let backup = (primary + 1) % NODES;
 
