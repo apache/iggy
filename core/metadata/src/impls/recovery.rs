@@ -747,7 +747,15 @@ where
         restore = check_recovered_identity(Some(&entered), &identity, &dir)?;
         recovered_state = Some(entered);
     }
-    let dead_from = dead_source_entries(&identity, recovered_state.as_ref(), snapshot_op, &journal);
+    forget_adoption_past_cut(&mut recovered_state, snapshot.as_ref());
+    let dead_from = dead_source_entries(&identity, recovered_state.as_ref(), snapshot_op, &journal)
+        .into_iter()
+        .chain(dead_entries_past_cut(
+            recovered_state.as_ref(),
+            snapshot.as_ref(),
+            &journal,
+        ))
+        .min();
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
@@ -959,7 +967,7 @@ where
         &mut recovered_state,
     )
     .await?;
-    drop_entries_past_cut(&journal, recovered_state.as_ref(), snapshot.as_ref()).await?;
+    settle_past_cut(&journal, &mut recovered_state, snapshot.as_ref()).await?;
     let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
@@ -1272,17 +1280,65 @@ fn dead_source_entries(
     bootstrap.dead_source_entries(checkpoint_op, &journal.iter_headers_from(checkpoint_op))
 }
 
-/// Truncate the WAL where [`dead_entries_past_cut`] says, for [`recover`].
-async fn drop_entries_past_cut(
+/// Forget the adoption and truncate the WAL entries that a restored
+/// checkpoint past the cut out of the recorded epoch proves dead, for
+/// [`recover`].
+async fn settle_past_cut(
     journal: &PrepareJournal,
-    recovered_state: Option<&VsrState>,
+    recovered_state: &mut Option<VsrState>,
     snapshot: Option<&IggySnapshot>,
 ) -> Result<(), RecoveryError> {
+    forget_adoption_past_cut(recovered_state, snapshot);
     drop_dead_source_entries(
         journal,
-        dead_entries_past_cut(recovered_state, snapshot, journal),
+        dead_entries_past_cut(recovered_state.as_ref(), snapshot, journal),
     )
     .await
+}
+
+/// The recorded configuration epoch when the restored snapshot holds the cut
+/// out of it, for [`recover`] and [`inspect_recovery`]. No view of that epoch
+/// commits above its cut.
+fn recorded_epoch_past_cut(
+    recovered_state: Option<&VsrState>,
+    snapshot: Option<&IggySnapshot>,
+) -> Option<u64> {
+    let epoch = recovered_state?
+        .configuration
+        .as_deref()
+        .map_or(0, |recorded| u64::from(recorded.configuration.epoch()));
+    snapshot?
+        .snapshot()
+        .streams
+        .as_ref()?
+        .cluster
+        .passed_metadata_cut(epoch)
+        .then_some(epoch)
+}
+
+/// Forget the `StartView` that the record kept when the restored snapshot
+/// passed the cut out of the recorded epoch, for [`recover`] and
+/// [`inspect_recovery`]. An install past the cut that stopped after its
+/// snapshot rename and before its superblock write leaves it, and resuming
+/// it would raise the head back to a log that no view of that epoch commits,
+/// even with no WAL entry above the snapshot.
+fn forget_adoption_past_cut(
+    recovered_state: &mut Option<VsrState>,
+    snapshot: Option<&IggySnapshot>,
+) {
+    if recorded_epoch_past_cut(recovered_state.as_ref(), snapshot).is_none() {
+        return;
+    }
+    if let Some(adopted) = recovered_state
+        .as_mut()
+        .and_then(|state| state.adopted_view.take())
+    {
+        tracing::warn!(
+            view = adopted.view,
+            op_head = adopted.op_head,
+            "forgot the adopted metadata view of an epoch that the restored checkpoint cut"
+        );
+    }
 }
 
 /// Where the boot truncates the WAL entries of the recorded epoch, or an
@@ -1297,22 +1353,13 @@ fn dead_entries_past_cut(
     snapshot: Option<&IggySnapshot>,
     journal: &PrepareJournal,
 ) -> Option<u64> {
-    let epoch = recovered_state?
-        .configuration
-        .as_deref()
-        .map_or(0, |recorded| u64::from(recorded.configuration.epoch()));
-    let snapshot = snapshot?;
-    if !snapshot
-        .snapshot()
-        .streams
-        .as_ref()?
-        .cluster
-        .passed_metadata_cut(epoch)
-    {
-        return None;
-    }
+    let epoch = recorded_epoch_past_cut(recovered_state, snapshot)?;
     journal
-        .iter_headers_from(snapshot.sequence_number().saturating_add(1))
+        .iter_headers_from(
+            snapshot
+                .map_or(0, IggySnapshot::sequence_number)
+                .saturating_add(1),
+        )
         .into_iter()
         .find(|header| header.configuration_epoch <= epoch)
         .map(|header| header.op)

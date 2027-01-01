@@ -17,6 +17,7 @@
 
 use super::transfers::with_failed_wal_cut;
 use super::*;
+use crate::impls::recovery::inspect_recovery;
 use iggy_binary_protocol::ConsensusHeader;
 use std::io::{Seek, SeekFrom, Write};
 
@@ -399,7 +400,8 @@ async fn given_a_wal_below_the_checkpoint_when_the_pairing_is_durable_should_dro
 /// An install past the cut stops after its superblock write and before its
 /// WAL rewrite. The recorded view proved its log, so boot keeps that log
 /// whole, but the restored checkpoint passed the cut, and no view of the cut
-/// epoch commits above it, so boot drops those entries.
+/// epoch commits above it, so boot drops those entries. The storage preflight
+/// of the same disk reports no entry above the checkpoint either.
 #[compio::test]
 async fn given_an_install_past_the_cut_that_stopped_before_its_rewrite_when_booting_should_drop_the_dead_entries()
  {
@@ -432,7 +434,17 @@ async fn given_an_install_past_the_cut_that_stopped_before_its_rewrite_when_boot
     )
     .await;
     assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
+    let inspected_image = crash_image(directory.path());
     let image = crash_image(directory.path());
+    let inspection = inspect_recovery::<TestMux>(
+        inspected_image.path(),
+        TRANSFER_RECEIVER.into(),
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
     let recovered = recover::<TestMux>(
         image.path(),
         TRANSFER_RECEIVER,
@@ -453,6 +465,78 @@ async fn given_an_install_past_the_cut_that_stopped_before_its_rewrite_when_boot
         "{:?}",
         recovered.journal.last_op()
     );
+    assert_eq!(inspection.last_journaled_op, None);
+    assert_eq!(inspection.applied_op, TRANSFER_FLOOR);
+}
+
+/// An install past the cut stops after its snapshot rename and before its
+/// superblock write, so the record still holds the `StartView` of the cut
+/// epoch. Boot forgets it, or the node would resume that view's head above
+/// the checkpoint with no WAL entry there and never enter the newer epoch.
+/// The storage preflight of the same disk forgets it too.
+#[compio::test]
+async fn given_an_install_past_the_cut_that_stopped_before_its_superblock_write_when_booting_should_forget_the_adopted_view()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.set_log_view(CERTIFIED_VIEW);
+    adopt_receiver_log(&metadata);
+    assert!(metadata.persist_superblock_if_needed(consensus).await);
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let suffix: Vec<u64> = (TRANSFER_FLOOR + 1..=TRANSFER_RECEIVER_HEAD).collect();
+    assert_eq!(journal.remove_ops(&suffix).await.unwrap(), suffix.len());
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
+
+    STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::DirectorySynced));
+    let stopped = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        )
+        .await;
+    assert_eq!(
+        STOP_CHECKPOINT_AFTER.take(),
+        None,
+        "the install must reach its snapshot rename"
+    );
+    assert!(stopped.is_err());
+    let inspected_image = crash_image(directory.path());
+    let image = crash_image(directory.path());
+    let recovered = recover::<TestMux>(
+        image.path(),
+        TRANSFER_RECEIVER,
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+    let inspection = inspect_recovery::<TestMux>(
+        inspected_image.path(),
+        TRANSFER_RECEIVER.into(),
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
+    let state = recovered.recovered_state.unwrap();
+    assert_eq!(
+        state.adopted_view.map(|adopted| adopted.op_head),
+        None,
+        "boot resumes the head of the adopted view"
+    );
+    assert_eq!(inspection.last_journaled_op, None);
+    assert_eq!(inspection.applied_op, TRANSFER_FLOOR);
 }
 
 /// A damaged entry above the checkpoint refuses the rewrite that drops the
