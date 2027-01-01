@@ -505,6 +505,10 @@ where
     /// Answer `requester` with a descriptor that carries no offer, only the
     /// progress of this replica. A `transient` refusal does not charge the
     /// failure count of the requester.
+    ///
+    /// The offer cache goes too once no served offer and no build holds the
+    /// group. The expiry sweep releases it only for an entry that ages out,
+    /// and a request under a new nonce can remove the last entry first.
     async fn refuse_partition_transfer_request(
         &self,
         partition: &IggyPartition<B, SB>,
@@ -516,6 +520,19 @@ where
     ) where
         B: MessageBus,
     {
+        let served = self
+            .state_transfer_offers
+            .borrow()
+            .keys()
+            .any(|(group, _)| *group == header.group);
+        if !served
+            && !self
+                .partition_offer_builds
+                .borrow()
+                .contains_key(&header.group)
+        {
+            partition.clear_state_transfer_offer_cache();
+        }
         let (view, commit_max) = serving_progress(partition);
         let _: bool = self
             .send_state_transfer_target(

@@ -2153,3 +2153,67 @@ async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_rel
         "(answer to the request and to its repeat, lease after each, oldest op held for repair)"
     );
 }
+
+/// A requester that asks again under a new nonce before it pulled a chunk
+/// drops its offer, and a refusal of the new request then leaves the group
+/// without a served offer. The expiry sweep releases an offer cache only for
+/// an entry that ages out, so the refusal must release it.
+#[compio::test]
+async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_is_refused_should_release_the_offer_cache()
+ {
+    const FIRST_NONCE: u128 = 1;
+    const NEXT_NONCE: u128 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = one_transfer_slot_owner(&bus);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let [served, waiting] = [0, 1].map(|partition_id| IggyNamespace::new(0, 0, partition_id));
+    let directory = tempfile::tempdir().unwrap();
+    serve_to_requester(&owner, &bus, served);
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    commit_acked_write(&owner, served, 1).await;
+    owner
+        .on_message(request_state_transfer(
+            served,
+            FIRST_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+    let offer = owner
+        .state_transfer_offers
+        .borrow()
+        .get(&(served.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+        .map(|entry| match &entry.offer {
+            crate::ServedOffer::Partition(offer) => Rc::clone(offer),
+            crate::ServedOffer::Metadata(_) => panic!("a partition offer was served"),
+        })
+        .expect("the first request is served");
+    // Another group waits for the one slot, so the next request is refused.
+    owner
+        .partition_transfer_waiters
+        .borrow_mut()
+        .push((waiting.inner(), 0));
+
+    owner
+        .on_message(request_state_transfer(
+            served,
+            NEXT_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+
+    assert_eq!(
+        *targets.borrow(),
+        [
+            (served.inner(), FIRST_NONCE, OFFERED),
+            (served.inner(), NEXT_NONCE, REFUSED)
+        ]
+    );
+    assert_eq!(
+        Rc::strong_count(&offer),
+        1,
+        "the partition still caches the offer that nothing serves"
+    );
+}
