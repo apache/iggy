@@ -571,10 +571,19 @@ fn given_a_source_voter_that_led_a_later_view_when_it_installs_from_the_target_s
     sim.set_metadata_journal_slots(usize::try_from(2 * (cut + 2)).expect("a small log"));
     checkpoint_past(&mut sim, &client, &[BACKUP, CUTTER, LEARNER], cut);
     let leader = target_primary(&sim).expect("a target primary");
-    commit_until(&mut sim, &client, leader, cut + 2 * WRITERS as u64);
+    let target_commit = commit_until(&mut sim, &client, leader, cut + 2 * WRITERS as u64);
 
     sim.replica_restart(STALE);
     drive_membership(&sim, STALE);
+    // A voter that never installed the checkpoint lacks the dead creates as
+    // well, so the check below counts only once it has.
+    wait(&mut sim, |sim| {
+        sim.replicas[usize::from(STALE)]
+            .metadata_journal
+            .snapshot_op()
+            > cut
+            && applied(sim, STALE) >= target_commit
+    });
     settle(&mut sim, 12_000);
     let dead: Vec<String> = (0..WRITERS)
         .map(|index| format!("dead-{index}"))
