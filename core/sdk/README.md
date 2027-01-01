@@ -512,7 +512,7 @@ The offset alone cannot tell which member stored a value inside an uncertain rea
 
 The reader retries a temporary refusal of the owner lookup until the caller drops the write, the reader stops or its deadline expires. This applies to commits, automatic stores and seeks whose caller has left. A permanent refusal, a change of history or a change of assignment ends the retry with the original error. The reader logs the first error for a write without a caller.
 
-For its own writes, `close()` allows 10 seconds for owner lookups. Each pending write can then take one request timeout before the member leaves the group. Dropping `close()` skips those remaining writes and the leave. The member can stay in its group until the session ends.
+After started seek writes and in-flight committing reads settle, `close()` shares one 10-second budget across final owner checks, offset writes and group leave. Writes for different partitions can run concurrently. Each partition keeps its own rewind order. Dropping `close()` skips those remaining writes and the leave. The member can stay in its group until the session ends.
 
 A read without `OnRead` stores nothing, so a retry after a lost reply is safe. The binary transport
 sends such a poll again, with less wait and time left, unless it starts from `next`. A one-shot poll
