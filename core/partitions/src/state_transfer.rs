@@ -3368,6 +3368,16 @@ impl SegmentLoadError {
         }
     }
 
+    /// The partition removed the segment: stale, as an unlink that a read
+    /// meets.
+    #[must_use]
+    pub fn removed() -> Self {
+        Self::Stale(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the partition removed the segment",
+        ))
+    }
+
     /// Whether the requester should retry without charging a failure.
     #[must_use]
     pub const fn transient(&self) -> bool {

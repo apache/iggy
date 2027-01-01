@@ -32,7 +32,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::WalStorage;
-use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
+use partitions::state_transfer::{PartitionStateTransferOffer, SegmentLoadError, TransferPeer};
 use partitions::{IggyPartition, PartitionsConfig};
 use server_common::sharding::{IggyNamespace, PartitionLocation};
 use server_common::{Message, MessageBag};
@@ -44,6 +44,10 @@ enum ChunkAttempt {
     Load {
         log_path: String,
         entry: consensus::StateArtifact,
+    },
+    /// The offer names a segment that the partition no longer holds.
+    Removed {
+        log_path: String,
     },
 }
 
@@ -687,8 +691,9 @@ where
                 chunk_len_max,
                 loaded_chunk.as_deref(),
             );
-            match attempt {
+            let (log_path, reason) = match attempt {
                 ChunkAttempt::Reply(reply) => break reply,
+                ChunkAttempt::Removed { log_path } => (log_path, SegmentLoadError::removed()),
                 ChunkAttempt::Load { log_path, entry } => {
                     // A whole-segment read can outlive the requester's retry
                     // budget. Cache only artifacts that fit one chunk; the
@@ -719,7 +724,12 @@ where
                         );
                         return;
                     };
-                    let reason = match load {
+                    // A removal can run while the read does, and the bytes of
+                    // a removed segment must not fill the cache that later
+                    // chunks of the offer read first.
+                    let removed = !partition.holds_segment_log(entry.frontier);
+                    match load {
+                        Ok(_) if removed => (log_path, SegmentLoadError::removed()),
                         Ok(bytes) => {
                             if cache_whole {
                                 self.served_segment_cache.borrow_mut().insert(
@@ -733,14 +743,13 @@ where
                             }
                             continue;
                         }
-                        Err(reason) => reason,
-                    };
-                    let transient = self.evict_partition_chunk_offer(
-                        partition, &header, requester, &log_path, &reason,
-                    );
-                    break Some(ChunkReply::Unavailable { transient });
+                        Err(reason) => (log_path, reason),
+                    }
                 }
-            }
+            };
+            let transient =
+                self.evict_partition_chunk_offer(partition, &header, requester, &log_path, &reason);
+            break Some(ChunkReply::Unavailable { transient });
         };
         self.send_partition_chunk_reply(partition, &header, requester, &serving, reply)
             .await;
@@ -789,6 +798,11 @@ where
             Some(partitions::state_transfer::PartitionArtifactSource::Segment(source)) => {
                 if header.offset >= source.entry.len || header.len == 0 {
                     return ChunkAttempt::Reply(None);
+                }
+                if !partition.holds_segment_log(source.entry.frontier) {
+                    return ChunkAttempt::Removed {
+                        log_path: source.log_path.clone(),
+                    };
                 }
                 match self
                     .served_segment_cache

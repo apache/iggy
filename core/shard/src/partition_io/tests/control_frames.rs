@@ -995,6 +995,84 @@ async fn given_a_served_offer_when_retention_removes_its_oldest_segment_should_s
     ));
 }
 
+/// A chunk read of the oldest segment of an offer lands with its bytes, and
+/// retention removes that segment before the serve takes them. The bytes of
+/// the removed segment must neither serve nor fill the cache that later
+/// chunks of the offer read first, so the requester starts again.
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_chunk_read_in_flight_when_retention_removes_its_segment_should_not_serve_it() {
+    const NONCE: u128 = 1;
+    const RETIRED_ARTIFACT: u32 = 0;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&replies);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if matches!(
+            message.header().command,
+            Command::StateTransferTarget | Command::StateChunk
+        ) {
+            recorded
+                .borrow_mut()
+                .push(MessageBag::try_from(message).unwrap());
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let chunk_len = owner.state_chunk_len_max();
+    let (retired_log, _) =
+        commit_retention_segments(&owner, namespace, directory.path(), chunk_len * 2).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target)) if target.header().available == 1
+    ));
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (RETIRED_ARTIFACT, 0),
+            u32::try_from(chunk_len).unwrap(),
+        ))
+        .await;
+    owner.served_reads.landed().await;
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .remove_sealed_segments_up_to(0)
+        .await;
+    owner.accept_partition_io_completion(queued_retention(&owner).await);
+    assert!(!retired_log.exists());
+    owner.serve_landed_read().await;
+
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target))
+            if target.header().unavailable_transient == 1 && target.header().nonce == NONCE
+    ));
+    assert!(
+        !owner
+            .state_transfer_offers
+            .borrow()
+            .contains_key(&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+    );
+}
+
 /// Commit two sealed segments, the second big enough for multiple chunks.
 #[cfg(unix)]
 async fn commit_retention_segments(
