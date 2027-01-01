@@ -24,11 +24,14 @@ import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
 import org.apache.hc.client5.http.impl.ChainElement;
-import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
+import org.apache.hc.client5.http.impl.DefaultRequestRetryStrategy;
+import org.apache.hc.client5.http.impl.DefaultSchemePortResolver;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.impl.routing.DefaultRoutePlanner;
 import org.apache.hc.client5.http.protocol.HttpClientContext;
+import org.apache.hc.client5.http.routing.HttpRoutePlanner;
 import org.apache.hc.client5.http.ssl.DefaultClientTlsStrategy;
 import org.apache.hc.core5.http.ClassicHttpRequest;
 import org.apache.hc.core5.http.ClassicHttpResponse;
@@ -161,6 +164,12 @@ final class InternalHttpClient implements Closeable {
     /** How often a deferred exchange checks whether its caller was interrupted. */
     private static final long INTERRUPT_CHECK_MILLIS = 50;
 
+    /**
+     * The library's own planner follows the proxy settings of the JVM. A proxy set for other traffic would then
+     * receive the credentials of the login.
+     */
+    private static final HttpRoutePlanner DIRECT_ROUTES = new DefaultRoutePlanner(DefaultSchemePortResolver.INSTANCE);
+
     private final String url;
     private final ObjectMapper objectMapper = ObjectMapperFactory.getInstance();
     private final CloseableHttpClient httpClient;
@@ -209,7 +218,8 @@ final class InternalHttpClient implements Closeable {
                 .setConnectionManager(connectionManagerBuilder.build())
                 .setDefaultRequestConfig(requestConfig)
                 .setRequestExecutor(new AttemptRecordingExecutor())
-                .setRetryStrategy(new UncertainAttempts())
+                .setRoutePlanner(DIRECT_ROUTES)
+                .setRequestRetryStrategy(new UncertainAttempts())
                 .addExecInterceptorAfter(
                         ChainElement.RETRY.name(), SNAPSHOT_RESPONSE, InternalHttpClient::boundSnapshot)
                 .build();
@@ -659,6 +669,7 @@ final class InternalHttpClient implements Closeable {
         return HttpClients.custom()
                 .setConnectionManager(connectionManagerBuilder.build())
                 .setRequestExecutor(new AttemptRecordingExecutor())
+                .setRoutePlanner(DIRECT_ROUTES)
                 .disableAutomaticRetries()
                 .evictIdleConnections(TimeValue.ofSeconds(30))
                 .build();
@@ -998,38 +1009,44 @@ final class InternalHttpClient implements Closeable {
     }
 
     /** Each resend marks the request uncertain unless the server provably never took the previous attempt. */
-    private static final class UncertainAttempts extends DefaultHttpRequestRetryStrategy {
+    private static final class UncertainAttempts extends DefaultRequestRetryStrategy {
 
-        @Override
-        protected boolean handleAsIdempotent(HttpRequest request) {
-            return super.handleAsIdempotent(request) && !committingPoll(request);
+        UncertainAttempts() {
+            super(1, TimeValue.ZERO_MILLISECONDS, TimeValue.ofSeconds(1));
         }
 
         @Override
-        public boolean retryRequest(HttpResponse response, int execCount, HttpContext context) {
+        protected boolean isIdempotent(HttpRequest request) {
+            return super.isIdempotent(request) && !committingPoll(request);
+        }
+
+        @Override
+        public Optional<TimeValue> retryRequest(
+                HttpRequest request, HttpResponse response, int execCount, HttpContext context) {
             if (context.getAttribute(WRITE_RETRY) == WriteRetry.NEVER) {
-                return false;
+                return Optional.empty();
             }
-            boolean retry = super.retryRequest(response, execCount, context);
+            var pause = super.retryRequest(request, response, execCount, context);
             // Only an admission refusal proves the attempt was not taken. A 503 can mean either.
-            if (retry && response.getCode() != HttpStatus.SC_TOO_MANY_REQUESTS) {
+            if (pause.isPresent() && response.getCode() != HttpStatus.SC_TOO_MANY_REQUESTS) {
                 context.setAttribute(UNCERTAIN_ATTEMPT, Boolean.TRUE);
             }
-            return retry;
+            return pause;
         }
 
         @Override
-        public boolean retryRequest(HttpRequest request, IOException exception, int execCount, HttpContext context) {
+        public Optional<TimeValue> retryRequest(
+                HttpRequest request, IOException exception, int execCount, HttpContext context) {
             if (context.getAttribute(WRITE_RETRY) != null) {
-                return false;
+                return Optional.empty();
             }
-            boolean retry = super.retryRequest(request, exception, execCount, context);
+            var pause = super.retryRequest(request, exception, execCount, context);
             // The default strategy never resends a failed connection, so the failed attempt may
             // have reached the server.
-            if (retry) {
+            if (pause.isPresent()) {
                 context.setAttribute(UNCERTAIN_ATTEMPT, Boolean.TRUE);
             }
-            return retry;
+            return pause;
         }
     }
 
