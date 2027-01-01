@@ -347,17 +347,30 @@ public class MessagesTcpClient implements MessagesClient {
 
     /**
      * Groups {@code partitions} by their primary, with at most 1000 partitions in a group, in the order of
-     * {@code partitions}. A partition without a known route costs a route lookup.
+     * {@code partitions}. A partition without a known route costs a route lookup. A client in a rack also groups them
+     * by the node that reads them.
      */
     CompletableFuture<List<List<Long>>> readinessGroups(StreamId streamId, TopicId topicId, List<Long> partitions) {
         requireWirePartitionIds(partitions, READINESS_GROUPS);
         ByteBuf topic = toBytes(streamId);
         writeAndRelease(topic, toBytes(topicId));
-        return pollRouter.onClientLoop(pollRouter.readinessGroups(
-                PollPayloads.takeBytes(topic),
-                List.copyOf(partitions),
-                pollRouter.operationDeadline(),
-                pollRouter.startCall()));
+        return pollRouter.onClientLoop(pollRouter
+                .racks()
+                .readinessGroups(
+                        PollPayloads.takeBytes(topic),
+                        List.copyOf(partitions),
+                        pollRouter.operationDeadline(),
+                        pollRouter.startCall()));
+    }
+
+    /**
+     * The {@link RackRouting#destinationsGeneration} of a topic, which moves when the nodes that read its partitions
+     * may have changed.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    long destinationsGeneration(byte[] topic) {
+        return pollRouter.racks().destinationsGeneration(topic);
     }
 
     /** Completes once no committing read of this client that was cancelled after its send still waits for its reply. */
@@ -821,13 +834,29 @@ public class MessagesTcpClient implements MessagesClient {
             AsyncTcpConnection.TransientFailoverState state) {
         var count = pollRouter.partitionCount(streamId, topicId, deadline, state.nextHistory());
         cancellation.track(count);
-        return count.thenApply(partitionsCount -> switch (partitioning.kind()) {
-            case Balanced ->
-                Partitioning.partitionId(routingState.nextBalancedPartition(
-                        ClientRoutingState.topicKey(streamId, topicId), partitionsCount));
-            case MessagesKey -> Partitioning.partitionId(XxHash32.hashUnsigned(partitioning.value()) % partitionsCount);
-            case PartitionId -> partitioning;
+        return count.thenCompose(partitionsCount -> switch (partitioning.kind()) {
+            case Balanced -> balancedPartition(streamId, topicId, partitionsCount, deadline, cancellation);
+            case MessagesKey ->
+                CompletableFuture.completedFuture(
+                        Partitioning.partitionId(XxHash32.hashUnsigned(partitioning.value()) % partitionsCount));
+            case PartitionId -> CompletableFuture.completedFuture(partitioning);
         });
+    }
+
+    /** The next balanced partition of the topic, among the partitions that the rack of the client prefers. */
+    private CompletableFuture<Partitioning> balancedPartition(
+            StreamId streamId, TopicId topicId, long partitionsCount, long deadline, CallCancellation cancellation) {
+        CompletableFuture<List<Long>> preferred;
+        if (pollRouter.racks().hasRack()) {
+            ByteBuf topic = toBytes(streamId);
+            writeAndRelease(topic, toBytes(topicId));
+            preferred = pollRouter.racks().balancedPartitions(PollPayloads.takeBytes(topic), partitionsCount, deadline);
+        } else {
+            preferred = CompletableFuture.completedFuture(List.of());
+        }
+        cancellation.track(preferred);
+        return preferred.thenApply(partitions -> Partitioning.partitionId(routingState.nextBalancedPartition(
+                ClientRoutingState.topicKey(streamId, topicId), partitionsCount, partitions)));
     }
 
     private static final class CallCancellation {

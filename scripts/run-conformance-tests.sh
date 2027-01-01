@@ -187,7 +187,8 @@ start_no_quorum() {
 }
 
 # Replica 0 leads the cluster in its first view, and the orchestrator waits
-# until it does before the first test. Each node advertises the proxy host
+# until it does before the first test. Each node has a rack of its own, which
+# the rack tests read from. Each node advertises the proxy host
 # only to clients from the proxy host. The orchestrator dials the nodes from
 # that host, so every SDK client stays behind the proxy, and its own admin
 # client gets the real address.
@@ -211,6 +212,7 @@ start_cluster_node() {
       IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA=18191 \
       IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESSES_0_CLIENT_CIDR="$PROXY_HOST/32" \
       IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESSES_0_ADDRESS="$PROXY_HOST" \
+      IGGY_CLUSTER_NODES_0_RACK=zone-leader \
       IGGY_CLUSTER_NODES_1_NAME=follower-node \
       IGGY_CLUSTER_NODES_1_IP="$HOST" \
       IGGY_CLUSTER_NODES_1_REPLICA_ID=1 \
@@ -221,6 +223,7 @@ start_cluster_node() {
       IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA=18192 \
       IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESSES_0_CLIENT_CIDR="$PROXY_HOST/32" \
       IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESSES_0_ADDRESS="$PROXY_HOST" \
+      IGGY_CLUSTER_NODES_1_RACK=zone-follower \
       IGGY_CLUSTER_AUTH_ENABLED=true \
       IGGY_CLUSTER_AUTH_SHARED_SECRET=conformance-cluster-shared-secret-0123456789 \
       IGGY_TCP_ADDRESS="$HOST":"$((18091 + replica))" \

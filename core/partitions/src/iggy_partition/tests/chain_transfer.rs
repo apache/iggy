@@ -43,6 +43,7 @@ use iggy_object_store::{
 };
 use std::time::Duration;
 
+mod diverged_advance;
 mod filesystem_preflight;
 mod install_chain_validation;
 mod journal_remote_replacement;
@@ -1992,6 +1993,27 @@ async fn given_no_store_to_ask_when_offering_should_send_the_bytes_on_the_sender
     let offer = Box::pin(serve_offer(&mut origin)).await;
 
     assert_eq!(offered(&offer), [0, 2, 4, 6]);
+}
+
+/// Boot could not load the offset file of a consumer on the sender, so an
+/// offer would carry no offset for it. The receiver would drop the offset it
+/// holds, and as the primary delete objects that a peer keeps for it.
+#[compio::test]
+async fn given_a_consumer_offset_that_did_not_load_when_offering_a_tiered_partition_should_refuse()
+{
+    let (_directory, mut origin) = Box::pin(tiered_origin()).await;
+    assert!(origin.seed_stranded_consumer_offset(ConsumerKind::Consumer, 7));
+
+    let refusal = origin.state_transfer_offer(&repair_config()).await;
+
+    assert!(
+        matches!(
+            refusal,
+            Err(PartitionTransferUnavailable::ConsumerOffsetUnloaded)
+        ),
+        "{refusal:?}"
+    );
+    assert!(PartitionTransferUnavailable::ConsumerOffsetUnloaded.transient());
 }
 
 #[compio::test]

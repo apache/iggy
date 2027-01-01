@@ -1381,8 +1381,21 @@ where
     /// is gone. A group's external offsets get an entry once it stores one
     /// or a peer publishes one, so a group that never stores them takes no
     /// room for them.
+    ///
+    /// `next_group_id` is the topic's next consumer group id, read with
+    /// `groups` from the same metadata. The partition replicates its
+    /// bindings apart from the metadata, so a new primary can hold an entry
+    /// bound to a group that its metadata has not created yet, or still list
+    /// a group that the partition already retired or superseded with a newer
+    /// id of the same name. Only a group whose id is below `next_group_id`
+    /// and that `groups` lacks is gone, as the partition reconciler proves a
+    /// group deleted before it deletes its offsets.
     #[must_use]
-    pub fn geo_notes(&self, groups: &[LocalGroup]) -> Vec<(PositionHolder, GeoNote)> {
+    pub fn geo_notes(
+        &self,
+        groups: &[LocalGroup],
+        next_group_id: u64,
+    ) -> Vec<(PositionHolder, GeoNote)> {
         let Some(positions) = self.geo_positions() else {
             return Vec::new();
         };
@@ -1399,16 +1412,29 @@ where
             }
         };
         for group in groups {
-            if group.name.is_empty() || group.name.len() > MAX_GROUP_NAME_LEN {
+            if group.name.is_empty()
+                || group.name.len() > MAX_GROUP_NAME_LEN
+                || self.consumer_group_retired(u64::from(group.group_id))
+            {
                 continue;
             }
             let own = PositionHolder::Group(group.name.clone());
+            let external = PositionHolder::ExternalGroup(group.name.clone());
+            // Group ids strictly grow per topic, so a higher bound id on either
+            // holder proves this metadata predates a delete and recreate.
+            if [&own, &external].into_iter().any(|holder| {
+                positions
+                    .get(holder)
+                    .and_then(|entry| entry.bound)
+                    .is_some_and(|bound| bound > group.group_id)
+            }) {
+                continue;
+            }
             note(
                 own,
                 group.group_id,
                 self.committed_offset(ConsumerKind::ConsumerGroup, group.group_id),
             );
-            let external = PositionHolder::ExternalGroup(group.name.clone());
             let committed = self.committed_offset(ConsumerKind::ExternalGroup, group.group_id);
             if committed.is_some() || positions.get(&external).is_some() {
                 note(external, group.group_id, committed);
@@ -1443,9 +1469,10 @@ where
             let (Some(bound), Some(name)) = (entry.bound, holder.group_name()) else {
                 continue;
             };
-            if !groups
-                .iter()
-                .any(|group| group.group_id == bound || group.name == name)
+            if u64::from(bound) < next_group_id
+                && !groups
+                    .iter()
+                    .any(|group| group.group_id == bound || group.name == name)
             {
                 notes.push((holder.clone(), GeoNote::Gone));
             }

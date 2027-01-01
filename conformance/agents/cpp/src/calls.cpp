@@ -18,8 +18,9 @@
  */
 
 // The methods: decode the arguments, call the SDK through its generated bridge, and return the
-// canonical form of the result. The agent uses the bridge, iggy::ffi, because the IggyBlockingClient
-// of iggy.hpp has no SendMessages, Ping or raw requests, and the two cannot share a connection.
+// canonical form of the result. Each test client uses one iggy::ffi::Client so every bridge call
+// shares its connection and reports structured errors through ErrorInfo. IggyBlockingClient also
+// supports sends, pings and raw requests, but its bridge handle is private.
 
 #include <iomanip>
 #include <limits>
@@ -324,11 +325,11 @@ Json PollMessages(const ClientCall &call, Args &args) {
     // that waits on the server.
     auto polled = call.cancelled.Poll([&] {
         return Sdk([&](ffi::ErrorInfo &) {
-            return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, consumer.kind,
-                                                   std::move(consumer.id), std::move(strategy), options);
+            return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, std::move(consumer),
+                                                   std::move(strategy), options);
         });
     });
-    auto view   = PolledJson(polled);
+    auto view   = PolledJson(*polled);
     // A cancel that the agent answered while the batch converted leaves the checkpoints alone.
     call.cancelled.RunRead([&] { call.last_poll.Keep(std::move(polled)); });
     return view;
@@ -384,8 +385,8 @@ Json StoreConsumerOffset(const ClientCall &call, Args &args) {
     const auto offset    = WireUnsigned(args.Required("offset"), "offset");
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.store_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
-                                          std::move(consumer.id), offset, info);
+        call.client.store_consumer_offset(std::move(stream), std::move(topic), partition, std::move(consumer), offset,
+                                          info);
     });
     return nullptr;
 }
@@ -397,8 +398,8 @@ Json GetConsumerOffset(const ClientCall &call, Args &args) {
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
     const auto found = Sdk([&](ffi::ErrorInfo &info) {
-        return call.client.get_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
-                                               std::move(consumer.id), info);
+        return call.client.get_consumer_offset(std::move(stream), std::move(topic), partition, std::move(consumer),
+                                               info);
     });
     return found.empty() ? Json(nullptr) : ConsumerOffsetJson(found[0]);
 }
@@ -410,8 +411,7 @@ Json DeleteConsumerOffset(const ClientCall &call, Args &args) {
     auto consumer        = Consumer(&args.Required("consumer"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.delete_consumer_offset(std::move(stream), std::move(topic), partition, consumer.kind,
-                                           std::move(consumer.id), info);
+        call.client.delete_consumer_offset(std::move(stream), std::move(topic), partition, std::move(consumer), info);
     });
     return nullptr;
 }
@@ -435,8 +435,8 @@ Json StoreConsumerPosition(const ClientCall &call, Args &args) {
     const auto checkpoint = CheckpointOf(call, args.Required("checkpoint"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.store_consumer_position(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
-                                            *checkpoint, info);
+        call.client.store_consumer_position(std::move(stream), std::move(topic), std::move(consumer), *checkpoint,
+                                            info);
     });
     return nullptr;
 }
@@ -448,8 +448,8 @@ Json DeleteConsumerPosition(const ClientCall &call, Args &args) {
     const auto checkpoint = CheckpointOf(call, args.Required("checkpoint"));
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) {
-        call.client.delete_consumer_position(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
-                                             *checkpoint, info);
+        call.client.delete_consumer_position(std::move(stream), std::move(topic), std::move(consumer), *checkpoint,
+                                             info);
     });
     return nullptr;
 }
@@ -524,8 +524,7 @@ Json BuildReader(const ClientCall &call, Args &args) {
         throw AgentFailure("build_reader needs save_as");
     }
     auto reader = Sdk([&](ffi::ErrorInfo &info) {
-        return call.client.reader(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
-                                  std::move(options), info);
+        return call.client.reader(std::move(stream), std::move(topic), std::move(consumer), std::move(options), info);
     });
     call.agent.KeepReader(call.save_as, std::move(reader), call.cancelled);
     return nullptr;
@@ -1566,7 +1565,7 @@ Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cance
     const auto read = [&]() -> Json {
         const auto batch =
             SdkRead([&](ffi::ReadErrorInfo &info) { return reader.handle->next(kReadSliceMicros, info); });
-        return batch.messages.empty() ? Json() : PolledJson(batch);
+        return (!batch->is_present() || batch->len() == 0) ? Json() : PolledJson(*batch);
     };
     return reader.reads.Next(read, cancelled);
 }
@@ -1574,12 +1573,18 @@ Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cance
 Json NextMessage(ConsumerEntity &consumer, const Json &args, const Cancellation &cancelled) {
     Args(args).Finish();
     const auto read = [&]() -> Json {
+        ffi::ReceivedMessageInfo msg_info{};
         const auto received =
-            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kReadSliceMicros, info); });
-        if (received.empty()) {
+            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kReadSliceMicros, msg_info, info); });
+        if (!msg_info.present) {
             return nullptr;
         }
-        return {{"partition_id", received[0].partition_id}, {"message", MessageJson(received[0].message)}};
+        rust::Vec<ffi::HeaderEntry> headers;
+        if (msg_info.header.user_headers_length > 0) {
+            headers = received->user_headers();
+        }
+        return {{"partition_id", msg_info.partition_id},
+                {"message", MessageJson(msg_info.header, received->payload(), headers)}};
     };
     return consumer.reads.Next(read, cancelled);
 }

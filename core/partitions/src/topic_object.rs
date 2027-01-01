@@ -39,6 +39,7 @@ use iggy_object_store::{
     KeyLayout, ListRequest, MAX_POSITIONS_OBJECT_LEN, MAX_TOPIC_OBJECT_LEN, ObjectPrefix,
     ObjectStore, ObjectStoreError, PositionsKey, PositionsObject, TierExecutor, TierJobCancelled,
     TierJobClass, TierJobRequest, TierScope, TierScopeToken, TopicKey, TopicObject, TopicRead,
+    list_every_puller, list_pullers, record_puller,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -83,10 +84,28 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<TopicKey>>>;
 
+    /// Record that the peer `origin` pulled the `geo_link` topic
+    /// incarnation `key` over a link, see
+    /// [`iggy_object_store::record_puller`].
+    fn record_puller(
+        &self,
+        key: TopicKey,
+        origin: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>>;
+
+    /// Every topic incarnation and peer that the store records a puller
+    /// of, in key order, see [`iggy_object_store::list_every_puller`].
+    fn list_puller_records(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(TopicKey, String)>>>;
+
     /// Delete every segment object and manifest of the first
-    /// `partition_count` partitions of the topic incarnation `key`, and then
-    /// the topic's object. Returns how many objects are still to delete. The
-    /// topic's object stays while any other object does.
+    /// `partition_count` partitions of the topic incarnation `key`, the
+    /// records of its pullers, and then the topic's object. Returns how many
+    /// objects are still to delete. The topic's object stays while any other
+    /// object does.
     fn delete_topic(
         &self,
         key: TopicKey,
@@ -162,9 +181,9 @@ pub trait TopicObjects {
 /// A read goes in the demand fetch class, because a produce waits for it. A
 /// put of a topic object goes in the upload class, as a manifest does,
 /// because the partitions of a new topic wait for it, and a put of positions
-/// in the fresh upload class. A listing goes in the housekeeping class, and
-/// the delete of a topic, its listings included, is one job of the delete
-/// class.
+/// in the positions upload class. A listing goes in the housekeeping class,
+/// and the delete of a topic, its listings included, is one job of the
+/// delete class.
 pub struct ExecutorTopicObjects<E> {
     executor: E,
     layout: KeyLayout,
@@ -232,6 +251,36 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .boxed_local()
     }
 
+    /// In the upload class, as a topic object: a recovery of this cluster
+    /// misses the peer until its record is stored.
+    fn record_puller(
+        &self,
+        key: TopicKey,
+        origin: String,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<()>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Upload, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                record_puller(&*store, &layout, &key, &origin).await
+            })
+            .boxed_local()
+    }
+
+    fn list_puller_records(
+        &self,
+        scope: TierScopeToken,
+    ) -> LocalBoxFuture<'static, TopicObjectOutcome<Vec<(TopicKey, String)>>> {
+        let layout = self.layout.clone();
+        let request = TierJobRequest::new(TierJobClass::Housekeeping, scope);
+        self.executor
+            .submit(request, move |store| async move {
+                list_every_puller(&*store, &layout).await
+            })
+            .boxed_local()
+    }
+
     fn delete_topic(
         &self,
         key: TopicKey,
@@ -279,18 +328,20 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .boxed_local()
     }
 
-    /// In the fresh upload class: a group's own offset store is answered
-    /// only once its position is stored, as a send is once its fresh object
-    /// is, so the put must not wait for the shard to be idle, as the
-    /// housekeeping class does, nor behind a segment upload.
+    /// In a class of its own: a group's own offset store is answered only
+    /// once its position is stored, as a send is once its fresh object is,
+    /// so the put must not wait for the shard to be idle, as the
+    /// housekeeping class does, nor behind a segment upload. A round puts
+    /// the objects of every log it stores at once, so in the fresh upload
+    /// class it would delay the producers of the shard.
     fn put_positions(
         &self,
         put: PositionsPut,
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<StoredPositions>> {
         let layout = self.layout.clone();
-        let request =
-            TierJobRequest::new(TierJobClass::FreshUpload, scope).with_bytes(put.body_len() as u64);
+        let request = TierJobRequest::new(TierJobClass::PositionsUpload, scope)
+            .with_bytes(put.body_len() as u64);
         self.executor
             .submit(request, move |store| async move {
                 put.store(&*store, &layout).await
@@ -420,8 +471,9 @@ pub async fn list_topic_keys<S: ObjectStore>(
     }
 }
 
-/// Delete the objects of each partition of the topic incarnation `key`, and
-/// then the topic's object. Returns how many objects are still to delete.
+/// Delete the objects of each partition of the topic incarnation `key`, the
+/// records of the peers that pulled it, and then the topic's object. Returns
+/// how many objects are still to delete.
 ///
 /// # Errors
 /// The store's error for a listing that failed.
@@ -437,6 +489,15 @@ pub async fn delete_topic<S: ObjectStore>(
             // The topic's object is the one object left to count besides them.
             return Ok(left + 1);
         }
+    }
+    let pullers: Vec<String> = list_pullers(store, layout, key)
+        .await?
+        .iter()
+        .map(|origin| layout.puller_key(key, origin))
+        .collect();
+    let left = delete_objects(store, &pullers).await.len();
+    if left > 0 {
+        return Ok(left + 1);
     }
     Ok(delete_objects(store, &[layout.topic_key(key)]).await.len())
 }

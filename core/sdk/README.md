@@ -38,7 +38,7 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 - **Reader**: `PartitionReader` returns batches of many partitions, with routing, prefetch and the position of each partition inside.
 - **Commits**: one `CommitPolicy` in `PollOptions`: `Manual` (explicit commits of a `Checkpoint`), `OnRead` (the server stores the offset of each read) or `Auto` (the SDK stores on an interval or an event, after delivery, processing or a mark). See [reading messages](#reading-messages).
 - **Stream builder** (`IggyStream`, `IggyStreamProducer`, `IggyStreamConsumer`) for declarative producer + consumer setup on shared or separate stream/topic.
-- **Reliability**: managed replica connections, heartbeat, ordered mutation lanes, explicit recovery of uncertain mutations and lost committing reads.
+- **Reliability**: managed replica connections, shared heartbeat (kept alive while `IggyClient` or any reader, consumer, geo consumer, or producer built from it lives, until binary `disconnect()`, `shutdown()` on any transport, or the last handle drops), ordered mutation lanes, explicit recovery of uncertain mutations and lost committing reads.
 - **Message features**: optional headers (`HeaderKey` / `HeaderValue`), client-side AES-256-GCM encryption (via `Aes256GcmEncryptor`), topic compression metadata (`None` and `Gzip`; no runtime compression yet), server-honored message expiry, and server-side deduplication.
 - **Admin**: stream/topic/partition CRUD, consumer-group management, server-side consumer offsets, system stats.
 - **Resource options**: typed create and update options for streams, topics and users (`StreamCreateOptions`, `TopicUpdateOptions`, `UserUpdateOptions` and friends). An update sends only the settings it names and resets others by key. A stream can carry its own at-rest key (`StreamCreateOptions::encryption_key`), reads report only its source and fingerprints.
@@ -51,7 +51,7 @@ unreleased changes, build the SDK and server from the same source checkout.
 This checkout requires matching servers and SDKs. Incompatible data
 directories are refused without modification; `--fresh` deletes existing data
 in the configured directory. See the [server recovery guide](../server/README.md#upgrade-recovery).
-Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.7. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
+Mixed versions and rolling upgrades are unsupported. Binary clients share one logical session across replica links using BindSession (15). The SDK signs in with protocol 0.12.3 and negotiates up to 0.12.8. With 0.12.4 or later it sets bit 30 and discovers partition primaries with GetPartitionEpochRoute (110). With 0.12.3 it uses GetPartitionRoute (105). Commands 14, 103, 104, 107, 123 and 124 are retired. HTTP clients use server-side forwarding.
 
 ```bash
 cargo add iggy
@@ -424,8 +424,8 @@ picks one of three policies:
   after `poll_messages`, `reader.commit(checkpoint)` or `consumer.commit(received.checkpoint())`.
   This gives at-least-once delivery. The reader skips a checkpoint at or below its last commit. It
   also skips a checkpoint from before a `seek` or a new assignment of its partition. A commit with
-  an unknown outcome returns `OperationUncertain`, and the reader abandons it on the client, so a
-  retry goes out.
+  an unknown outcome is abandoned on the client and returns `TransientNotCommitted` (without a dead
+  operation ID), so a retry goes out; raw client offset stores still retain `OperationUncertain`.
 - `Auto(AutoCommit { interval, every, after })`: the reader and the consumer store the latest
   counted position on an `interval`, on an event (`every`: each message, `Messages(n)` counted
   messages of a partition since its last store, or each batch), or both. `after` decides when a
@@ -512,7 +512,7 @@ The offset alone cannot tell which member stored a value inside an uncertain rea
 
 The reader retries a temporary refusal of the owner lookup until the caller drops the write, the reader stops or its deadline expires. This applies to commits, automatic stores and seeks whose caller has left. A permanent refusal, a change of history or a change of assignment ends the retry with the original error. The reader logs the first error for a write without a caller.
 
-For its own writes, `close()` allows 10 seconds for owner lookups. Each pending write can then take one request timeout before the member leaves the group. Dropping `close()` skips those remaining writes and the leave. The member can stay in its group until the session ends.
+After started seek writes and in-flight committing reads settle, `close()` shares one 10-second budget across final owner checks, offset writes and group leave. Writes for different partitions can run concurrently. Each partition keeps its own rewind order. Dropping `close()` skips those remaining writes and the leave. The member can stay in its group until the session ends.
 
 A read without `OnRead` stores nothing, so a retry after a lost reply is safe. The binary transport
 sends such a poll again, with less wait and time left, unless it starts from `next`. A one-shot poll

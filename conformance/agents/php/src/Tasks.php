@@ -64,9 +64,10 @@ abstract class Call
 }
 
 /**
- * A poll on the runtime of the SDK, which drops the request on a cancel. Its batch becomes the last
- * poll of its client only when the agent answers with it: at once for a call, and at the await for
- * a started call. A cancel takes the task away, so a cancelled poll keeps nothing.
+ * A poll on the SDK runtime. A binary committing poll can outlive cancel(). Its batch
+ * becomes the last poll of its client only when the agent answers with it: at once for a call,
+ * and at the await for a started call. A cancel that aborted the request leaves wait() throwing
+ * "the poll already ended", while a poll that had already finished keeps its result for wait().
  */
 final class BackgroundPoll extends Call
 {

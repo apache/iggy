@@ -94,7 +94,8 @@ where
     pub fn request_upload_segments(&self, namespace: IggyNamespace) {
         let partitions = self.plane.partitions();
         if let Some(partition) = partitions.get_by_ns(&namespace) {
-            self.stage_upload_segments(namespace, partition.created_revision(), true, None);
+            let _: bool =
+                self.stage_upload_segments(namespace, partition.created_revision(), true, None);
         }
     }
 
@@ -110,12 +111,14 @@ where
     /// equals the one furthest behind goes first. In a fixed order the first
     /// partitions would take every slot for as long as a backlog lasts. The
     /// partitions that wait for a slot are put in the same order, and keep
-    /// their place in the queue when the inbox refuses their pass.
+    /// their place in the queue when the inbox refuses their pass. Returns
+    /// `false` when the inbox refused a pass, so the cleaner stages the next
+    /// passes before what else it shares the inbox with.
     pub fn request_upload_passes(
         &self,
         passes: &[(IggyNamespace, u64, Option<u64>)],
         now: IggyTimestamp,
-    ) {
+    ) -> bool {
         let partitions = self.plane.partitions();
         let namespaces: Vec<_> = passes.iter().map(|(namespace, ..)| *namespace).collect();
         let mut pacing = self.upload_pacing.borrow_mut();
@@ -156,10 +159,12 @@ where
                 .map(|&(_, _, (namespace, created_revision, _))| (namespace, created_revision)),
         );
         drop(pacing);
+        let mut taken = true;
         for (_, _, (namespace, created_revision, committed_up_to)) in ordered {
-            self.stage_upload_segments(namespace, created_revision, true, committed_up_to);
+            taken &= self.stage_upload_segments(namespace, created_revision, true, committed_up_to);
         }
         self.metrics.set_segment_upload_lag(oldest);
+        taken
     }
 
     /// Stage the pass that a newly uploadable segment of `partition` asked
@@ -171,7 +176,8 @@ where
         partition: &IggyPartition<B, SB>,
     ) {
         if partition.take_upload_wanted() && self.segment_uploader.borrow().is_some() {
-            self.stage_upload_segments(namespace, partition.created_revision(), false, None);
+            let _: bool =
+                self.stage_upload_segments(namespace, partition.created_revision(), false, None);
         }
     }
 
@@ -181,19 +187,18 @@ where
         created_revision: u64,
         timed: bool,
         committed_up_to: Option<u64>,
-    ) {
-        let Some(sender) = self.senders.get(self.id as usize) else {
-            return;
-        };
+    ) -> bool {
         // The cleaner's next tick stages a refused pass again.
-        let _: Option<()> = sender
-            .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
-                namespace,
-                created_revision,
-                timed,
-                committed_up_to,
-            }))
-            .ok();
+        self.senders.get(self.id as usize).is_some_and(|sender| {
+            sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::UploadSegments {
+                    namespace,
+                    created_revision,
+                    timed,
+                    committed_up_to,
+                }))
+                .is_ok()
+        })
     }
 
     /// Run an upload pass over `namespace` on the pump, when its partition is
@@ -215,12 +220,7 @@ where
         // incarnation it would let a floor advance pass over offsets nothing
         // committed as deleted there. The finished uploads are still settled:
         // they wait for a pass, whatever partition it is for.
-        let staged_for_this_incarnation = self
-            .plane
-            .partitions()
-            .get_by_ns(&namespace)
-            .is_some_and(|partition| partition.created_revision() == created_revision);
-        if !staged_for_this_incarnation {
+        if !self.mounts_incarnation(namespace, created_revision) {
             let _: bool = self.settle_undelivered_uploads(namespace, now).await;
             return;
         }
@@ -250,7 +250,7 @@ where
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
                 namespace,
                 created_revision: partition.created_revision(),
-                up_to_offset,
+                up_to_offset: Some(up_to_offset),
             });
         }
     }
@@ -414,12 +414,12 @@ where
     {
         let namespace = finished.namespace;
         let created_revision = finished.created_revision;
-        let stored = matches!(finished.outcome, Ok(Ok(())));
+        let stored = matches!(finished.outcome, Ok(Ok(_)));
         let _: bool = self.settle_segment_upload(finished, now).await;
         // A backlog drains without waiting for the timer. A failure waits for
         // it, so a store that refuses every upload is not asked in a loop.
         if stored {
-            self.stage_upload_segments(namespace, created_revision, false, None);
+            let _: bool = self.stage_upload_segments(namespace, created_revision, false, None);
         }
     }
 
@@ -452,7 +452,7 @@ where
             .and_then(|partition| {
                 let mut pacing = self.upload_pacing.borrow_mut();
                 match &finished.outcome {
-                    Ok(Ok(())) => pacing.upload_stored(finished.namespace),
+                    Ok(Ok(_)) => pacing.upload_stored(finished.namespace),
                     Ok(Err(failure)) => pacing.upload_failed(
                         finished.namespace,
                         finished.created_revision,

@@ -43,6 +43,7 @@ async fn given_empty_transfer_frontier_when_incoming_offsets_are_clamped_out_sho
             .unwrap();
     }
     let wire = crate::state_transfer::ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -654,6 +655,7 @@ async fn given_no_ack_store_in_flight_when_a_send_is_queued_should_keep_the_empt
             ConsumerKind::ExternalGroup,
             MESSAGE_LESS_EXTERNAL_GROUP_ID,
             Some(MESSAGE_LESS_EXTERNAL_OFFSET),
+            None,
             None,
         )
         .await;

@@ -24,9 +24,12 @@ import org.apache.iggy.client.async.tcp.PollRouter.Route;
 import org.apache.iggy.exception.IggyServerException;
 
 import java.math.BigInteger;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.IntToLongFunction;
+import java.util.function.Predicate;
 
 final class PartitionRoutes {
     private static final int MAX_ROUTES = 4096;
@@ -45,6 +48,24 @@ final class PartitionRoutes {
     Route get(TargetKey key) {
         Group group = routes.get(key);
         return group == null ? null : aliases.get(group).get(key);
+    }
+
+    /**
+     * The primary of the route of each of {@code count} partitions, the partition at index {@code i} being {@code
+     * partitionAt(i)}, or -1 for one without a route that {@code usable} accepts.
+     *
+     * @param topic the encoded stream and topic identifiers
+     */
+    int[] primaries(byte[] topic, int count, IntToLongFunction partitionAt, Predicate<Route> usable) {
+        // A lookup key only probes the map, which never keeps it, so one array serves every partition.
+        byte[] probe = Arrays.copyOf(topic, topic.length + Integer.BYTES);
+        int[] primaries = new int[count];
+        for (int index = 0; index < count; index++) {
+            PollPayloads.writePartition(probe, topic.length, partitionAt.applyAsLong(index));
+            Route route = get(TargetKey.of(probe));
+            primaries[index] = route != null && usable.test(route) ? route.primaryReplica() : -1;
+        }
+        return primaries;
     }
 
     Route countSource(TargetKey topic) {

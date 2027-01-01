@@ -15,9 +15,57 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy_object_store::PositionValue;
+use std::future::Future;
+use std::pin::pin;
 
+use futures::channel::oneshot;
+use iggy_object_store::{
+    KeyLayout, MemoryStore, PositionValue, PositionsObject, TierExecutor, TierJobHandle,
+    TierJobRequest,
+};
+use partitions::{ExecutorTopicObjects, TopicObjects};
+
+use super::publish::PUTS_PER_YIELD;
 use super::*;
+
+#[derive(Clone, Default)]
+struct GatedExecutor {
+    store: Rc<MemoryStore>,
+    submitted: Rc<Cell<usize>>,
+    gates: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+}
+
+impl GatedExecutor {
+    fn release_all(&self) {
+        for gate in self.gates.borrow_mut().drain(..) {
+            let _: Option<()> = gate.send(()).ok();
+        }
+    }
+}
+
+impl TierExecutor for GatedExecutor {
+    type Store = MemoryStore;
+
+    fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
+    where
+        T: 'static,
+        F: FnOnce(Rc<Self::Store>) -> Fut + 'static,
+        Fut: Future<Output = T> + 'static,
+    {
+        self.submitted.set(self.submitted.get() + 1);
+        let store = Rc::clone(&self.store);
+        let (release, released) = oneshot::channel();
+        self.gates.borrow_mut().push(release);
+        let scope = request.scope().clone();
+        TierJobHandle::new(async move {
+            let work = async move {
+                let _: Option<()> = released.await.ok();
+                job(store).await
+            };
+            scope.run_until_cancelled(work).await
+        })
+    }
+}
 
 fn log(topic_id: u64) -> GeoLog {
     GeoLog {
@@ -71,6 +119,22 @@ fn key(topic_id: u64) -> PositionsKey {
     PositionsKey {
         log: log(topic_id),
         replica: 0,
+    }
+}
+
+/// The put of a new object of the log of `topic_id`, whose partition 0 the
+/// node leads.
+fn planned_put(topic_id: u64) -> PlannedPut {
+    PlannedPut {
+        object: PositionsObject {
+            key: key(topic_id),
+            published_at: 0,
+            partitions: BTreeMap::from([(0, billing_at(topic_id))]),
+            forgotten: BTreeMap::new(),
+        },
+        over: None,
+        led: BTreeSet::from([0]),
+        hosted: None,
     }
 }
 
@@ -433,4 +497,104 @@ fn given_a_recreated_partition_when_the_old_guard_drops_should_keep_the_new_rese
         .insert(new_key, BTreeMap::from([(holder.clone(), 1)]));
     drop(old);
     assert_eq!(reservations.lock().unwrap()[&new_key][&holder], 1);
+}
+
+#[compio::test]
+async fn given_a_round_of_many_logs_when_it_stores_them_should_let_the_shard_run_between_batches() {
+    let logs = 2 * PUTS_PER_YIELD + 1;
+    let executor = GatedExecutor::default();
+    let objects = Rc::new(ExecutorTopicObjects::new(
+        executor.clone(),
+        KeyLayout::new("iggy").unwrap(),
+    ));
+    let (sender, inbox, _) = crate::shard_channel(1, 1, 1);
+    let puts: Vec<_> = (1..=u64::try_from(logs).unwrap())
+        .map(planned_put)
+        .collect();
+    let scope = TierScope::new();
+    let mut storing = pin!(store_positions(
+        Rc::clone(&objects) as Rc<dyn TopicObjects>,
+        sender,
+        1,
+        puts,
+        Vec::new(),
+        scope.token(),
+    ));
+
+    assert!(futures::poll!(storing.as_mut()).is_pending());
+    assert_eq!(
+        executor.submitted.get(),
+        PUTS_PER_YIELD,
+        "the shard runs its other tasks after the first batch"
+    );
+    assert_eq!(executor.store.len(), 0);
+
+    assert!(futures::poll!(storing.as_mut()).is_pending());
+    assert_eq!(
+        executor.submitted.get(),
+        2 * PUTS_PER_YIELD,
+        "the shard yields again after the second batch"
+    );
+    assert_eq!(executor.store.len(), 0);
+
+    assert!(futures::poll!(storing.as_mut()).is_pending());
+    assert_eq!(
+        executor.submitted.get(),
+        logs,
+        "every put is submitted before waiting for any of them to finish"
+    );
+    assert_eq!(executor.gates.borrow().len(), logs);
+    assert_eq!(executor.store.len(), 0);
+
+    executor.release_all();
+    storing.await;
+
+    assert_eq!(executor.store.len(), logs);
+    let Ok(ShardFrame::Lifecycle(LifecycleFrame::GeoPositionsStored(finished))) = inbox.try_recv()
+    else {
+        panic!("the round shard learns what the store took");
+    };
+    assert_eq!(finished.stored.len(), logs);
+    assert_eq!(finished.failed, []);
+}
+
+#[compio::test]
+async fn given_a_cancelled_round_when_it_yields_between_batches_should_stop_without_encoding_more_or_reporting()
+ {
+    let logs = 2 * PUTS_PER_YIELD + 1;
+    let executor = GatedExecutor::default();
+    let objects = Rc::new(ExecutorTopicObjects::new(
+        executor.clone(),
+        KeyLayout::new("iggy").unwrap(),
+    ));
+    let (sender, inbox, _) = crate::shard_channel(1, 1, 1);
+    let puts: Vec<_> = (1..=u64::try_from(logs).unwrap())
+        .map(planned_put)
+        .collect();
+    let deletes = vec![key(99)];
+    let scope = TierScope::new();
+    let mut storing = pin!(store_positions(
+        Rc::clone(&objects) as Rc<dyn TopicObjects>,
+        sender,
+        1,
+        puts,
+        deletes,
+        scope.token(),
+    ));
+
+    assert!(futures::poll!(storing.as_mut()).is_pending());
+    assert_eq!(executor.submitted.get(), PUTS_PER_YIELD);
+
+    scope.cancel();
+    storing.await;
+
+    assert_eq!(
+        executor.submitted.get(),
+        PUTS_PER_YIELD,
+        "remaining batches and deletes are skipped once the round is cancelled"
+    );
+    assert!(
+        inbox.try_recv().is_err(),
+        "a cancelled round sends no stale GeoPositionsStored frame"
+    );
 }

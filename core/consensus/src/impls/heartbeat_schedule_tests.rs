@@ -117,6 +117,25 @@ fn given_a_quiet_partition_group_when_ticking_should_turn_idle_then_busy_on_a_ne
 }
 
 #[test]
+fn given_a_requested_heartbeat_when_the_tick_is_off_the_grid_should_send_it_and_keep_the_schedule()
+{
+    use HeartbeatState::Busy;
+    let consensus = member(PRIMARY, 3);
+    assert_eq!(
+        run_primary(&consensus, PlaneKind::Partitions, 1..=4),
+        [(2, Busy)]
+    );
+
+    consensus.request_heartbeat();
+    assert_eq!(consensus.next_timer_deadline(), None);
+
+    assert_eq!(
+        run_primary(&consensus, PlaneKind::Partitions, 5..=10),
+        [(5, Busy), (6, Busy), (10, Busy)]
+    );
+}
+
+#[test]
 fn given_a_quiet_metadata_group_when_ticking_should_stay_busy() {
     let consensus = member(PRIMARY, 3);
     let heartbeats = run_primary(&consensus, PlaneKind::Metadata, 1..=100);
