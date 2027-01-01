@@ -92,9 +92,12 @@ where
     ///
     /// The snapshot may be stale, which costs nothing: the receiver
     /// journal-repairs `(snapshot_seq, commit_max]` afterwards through the
-    /// existing repair machinery. The table is encoded live at this instant;
-    /// both frontier stamps read `commit_min` inside one synchronous region,
-    /// so they are mutually consistent.
+    /// existing repair machinery. The table is the table at `commit_min`, read
+    /// in the same synchronous region as that stamp. An install can leave the
+    /// live table ahead of the applied state, and the table at `commit_min` is
+    /// then the replay table that the commit walk advances. A receiver
+    /// replays the ops above the stamp onto the table that it gets, so a
+    /// table that already holds their effects would make it apply them twice.
     ///
     /// The result is cached and shared: a repeat request for the same snapshot
     /// generation reuses it instead of re-reading the file on shard 0's pump.
@@ -199,7 +202,7 @@ where
         }
 
         let commit_op = consensus.commit_min();
-        let table = self.client_table.borrow().encode();
+        let table = self.client_table_at(commit_op)?;
         let table_artifact = (
             consensus::StateArtifact::for_bytes(
                 consensus::artifact_kind::CLIENT_TABLE,
@@ -232,6 +235,21 @@ where
         served.push(Rc::downgrade(&new_offer));
         drop(served);
         Ok(new_offer)
+    }
+
+    /// The encoded client table at `commit_op`, the applied op, for
+    /// [`Self::state_transfer_offer`]. While an install leaves the live table
+    /// ahead of it, the replay table that the commit walk advances is the
+    /// table at that op.
+    fn client_table_at(&self, commit_op: u64) -> Result<Vec<u8>, StateTransferUnavailable> {
+        if commit_op < self.client_table_frontier.get() {
+            let replay = self.replay_client_table.borrow();
+            let table = replay
+                .as_ref()
+                .ok_or(StateTransferUnavailable::NotCaughtUpPrimary)?;
+            return Ok(table.borrow().encode());
+        }
+        Ok(self.client_table.borrow().encode())
     }
 
     /// The segment files that a state transfer offer ships with the root

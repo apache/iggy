@@ -24,7 +24,9 @@ use super::*;
 use consensus::{StateTransferStage, Status};
 use iggy_binary_protocol::PrepareHeader;
 use journal::Journal;
+use metadata::impls::metadata::StreamsFrontend;
 use packet::{Packet, ProcessId};
+use std::collections::BTreeSet;
 
 const STEPS_PER_CREATE: usize = 40;
 const RECOVERY_STEPS: u32 = 20_000;
@@ -373,4 +375,297 @@ fn journaled(sim: &Simulator, replica: u8, op: u64) -> Option<PrepareHeader> {
         .iter_headers_from(op)
         .into_iter()
         .find(|header| header.op == op)
+}
+
+/// A backup of view 0 installs a transfer from the primary of view 1. The
+/// snapshot sits below the donor's commit point, so the client table it
+/// takes is ahead of its applied state. It then leads view 2 with a commit
+/// point below that table, and the ops above it need the ack of a replica
+/// that asks it for a transfer. Its offer must carry the table at the op
+/// that it stamps, or the requester applies those ops on a table that
+/// already holds their effects.
+#[test]
+fn given_a_donor_whose_table_runs_ahead_when_it_offers_a_transfer_should_keep_replicas_agreeing() {
+    let mut cluster = TableAhead::new();
+    let table_op = cluster.commit_create_and_password_change();
+    cluster.lead_view_two_below(table_op);
+    cluster.assert_requester_agrees(table_op);
+}
+
+/// The cluster of the table-ahead test, five replicas with view 1 past the
+/// hole of [`TableAhead::DONOR`].
+struct TableAhead {
+    sim: Simulator,
+    writer: SimClient,
+    admin: SimClient,
+    _directory: tempfile::TempDir,
+}
+
+impl TableAhead {
+    const REPLICAS: u8 = 5;
+    const REQUESTER: u8 = 0;
+    const OLD_DONOR: u8 = 1;
+    /// Installs from the old donor in view 0, then leads view 2.
+    const DONOR: u8 = 2;
+    const BACKUPS: [u8; 2] = [3, 4];
+    /// The donor's lowest missing op, which keeps it repairing in view 0.
+    const HOLE: u64 = 12;
+
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("a directory for the snapshots");
+        // A session answers on the replica that it logged in through.
+        let early = SimClient::new(1);
+        let writer = SimClient::new(2);
+        let admin = SimClient::new(3);
+        let mut sim = Simulator::with_checkpoints(
+            usize::from(Self::REPLICAS),
+            [early.client_id(), writer.client_id(), admin.client_id()].into_iter(),
+            packet::PacketSimulatorOptions {
+                node_count: Self::REPLICAS,
+                client_count: 3,
+                seed: 0x5EED_1657,
+                ..packet::PacketSimulatorOptions::default()
+            },
+            true,
+            directory.path(),
+        );
+        sim.set_metadata_journal_slots(80);
+        sim.shell_login(&early);
+        sim.shell_login_via(&writer, Self::OLD_DONOR);
+        sim.shell_login_via(&admin, Self::OLD_DONOR);
+        let mut sequence = 0;
+        while metadata_commit(&sim, Self::DONOR) < Self::HOLE - 1 {
+            create_stream(
+                &mut sim,
+                &early,
+                Self::REQUESTER,
+                &format!("warm-{sequence}"),
+            );
+            sequence += 1;
+        }
+        for peer in [Self::REQUESTER, Self::OLD_DONOR]
+            .into_iter()
+            .chain(Self::BACKUPS)
+        {
+            *sim.network
+                .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(Self::DONOR)) =
+                Some(Self::hide_hole);
+        }
+        create_stream(&mut sim, &early, Self::REQUESTER, "hole");
+        assert_eq!(metadata_commit(&sim, Self::DONOR), Self::HOLE - 1);
+
+        split(
+            &mut sim,
+            &[Self::REQUESTER, Self::DONOR],
+            &[Self::OLD_DONOR, Self::BACKUPS[0], Self::BACKUPS[1]],
+            false,
+        );
+        assert!(
+            step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+                sim.metadata_primary_index() == Some(Self::OLD_DONOR)
+            }),
+            "replica {} never led view 1",
+            Self::OLD_DONOR
+        );
+        while !std::iter::once(Self::OLD_DONOR)
+            .chain(Self::BACKUPS)
+            .all(|replica| {
+                snapshot_floor(&sim, replica) > Self::HOLE
+                    && metadata_commit(&sim, replica) > checkpoint_op(&sim, replica) + 2
+            })
+        {
+            assert!(sequence < 400, "view 1 never trimmed the hole");
+            create_stream(
+                &mut sim,
+                &writer,
+                Self::OLD_DONOR,
+                &format!("view-1-{sequence}"),
+            );
+            sequence += 1;
+        }
+        Self {
+            sim,
+            writer,
+            admin,
+            _directory: directory,
+        }
+    }
+
+    /// Commits a create and a password change that ends the session of its
+    /// client, with the commit point of the backups two ops below both, and
+    /// returns the op of the change.
+    fn commit_create_and_password_change(&mut self) -> u64 {
+        let sim = &mut self.sim;
+        // The backups learn each commit point only from the prepare after it.
+        // The create and the password change go out together, so the prepare
+        // of the change carries the commit point below both.
+        for backup in Self::BACKUPS {
+            *sim.network.link_drop_packet_fn(
+                ProcessId::Replica(Self::OLD_DONOR),
+                ProcessId::Replica(backup),
+            ) = Some(Self::hide_commits);
+        }
+        let create = self.writer.create_stream("invoices");
+        let change = self.admin.change_password(
+            replica::SHELL_ROOT_USERNAME,
+            replica::SHELL_ROOT_PASSWORD,
+            "rotated",
+        );
+        let pending = [
+            (self.writer.client_id(), create.header().request),
+            (self.admin.client_id(), change.header().request),
+        ];
+        sim.submit_request(
+            self.writer.client_id(),
+            Self::OLD_DONOR,
+            create.into_generic(),
+        );
+        sim.submit_request(
+            self.admin.client_id(),
+            Self::OLD_DONOR,
+            change.into_generic(),
+        );
+        let mut answered = Vec::new();
+        for _ in 0..STEPS_PER_CREATE * 10 {
+            for reply in sim.step() {
+                let key = (reply.header().client, reply.header().request);
+                if pending.contains(&key) {
+                    answered.push(key);
+                }
+            }
+            if answered.len() == pending.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            answered.len(),
+            pending.len(),
+            "the create or the change got no reply"
+        );
+        let table_op = metadata_commit(sim, Self::OLD_DONOR);
+        let backup_commit = Self::BACKUPS
+            .iter()
+            .filter_map(|backup| sim.metadata_consensus(usize::from(*backup)))
+            .map(consensus::VsrConsensus::commit_max)
+            .max()
+            .expect("the backups run");
+        assert!(
+            backup_commit + 2 <= table_op,
+            "the backups know commit point {backup_commit} of {table_op}"
+        );
+        table_op
+    }
+
+    /// [`Self::DONOR`] installs a transfer from view 1 and leads view 2 with
+    /// its commit point at least two ops below `table_op`.
+    fn lead_view_two_below(&mut self, table_op: u64) {
+        let sim = &mut self.sim;
+        isolate(sim, Self::REQUESTER, true);
+        split(sim, &[Self::DONOR], &Self::BACKUPS, true);
+        *sim.network.link_drop_packet_fn(
+            ProcessId::Replica(Self::OLD_DONOR),
+            ProcessId::Replica(Self::DONOR),
+        ) = Some(Self::hide_view_one);
+        split(sim, &[Self::DONOR], &[Self::OLD_DONOR], true);
+        assert!(
+            step_until_true(sim, RECOVERY_STEPS, |sim| {
+                sim.transfer_history
+                    .metadata_counts(Self::DONOR)
+                    .nonempty_completions
+                    > 0
+            }),
+            "replica {} never installed the transfer",
+            Self::DONOR
+        );
+        sim.replica_crash(Self::OLD_DONOR);
+        sim.network
+            .link_filter_mut(
+                ProcessId::Replica(Self::BACKUPS[1]),
+                ProcessId::Replica(Self::DONOR),
+            )
+            .remove(Command::PrepareOk);
+
+        assert!(
+            step_until_true(sim, RECOVERY_STEPS, |sim| {
+                sim.metadata_consensus(usize::from(Self::DONOR))
+                    .is_some_and(|consensus| {
+                        consensus.is_primary()
+                            && consensus.status() == Status::Normal
+                            && consensus.commit_min() == consensus.commit_max()
+                    })
+            }),
+            "replica {} never led a caught-up view",
+            Self::DONOR
+        );
+        let donor_commit = metadata_commit(sim, Self::DONOR);
+        assert!(
+            donor_commit + 2 <= table_op,
+            "replica {} committed {donor_commit} of {table_op} before the offer",
+            Self::DONOR
+        );
+    }
+
+    /// The requester takes a transfer from [`Self::DONOR`], and every running
+    /// replica ends with the same streams once `table_op` commits.
+    fn assert_requester_agrees(&mut self, table_op: u64) {
+        let sim = &mut self.sim;
+        isolate(sim, Self::REQUESTER, false);
+        assert!(
+            step_until_true(sim, RECOVERY_STEPS, |sim| {
+                [Self::REQUESTER, Self::DONOR]
+                    .into_iter()
+                    .chain(Self::BACKUPS)
+                    .all(|replica| metadata_commit(sim, replica) >= table_op)
+            }),
+            "op {table_op} never committed on every running replica"
+        );
+        assert!(
+            sim.transfer_history
+                .metadata_counts(Self::REQUESTER)
+                .nonempty_completions
+                > 0
+        );
+        let expected = stream_names(sim, Self::DONOR);
+        assert!(expected.contains("invoices"));
+        for replica in std::iter::once(Self::REQUESTER).chain(Self::BACKUPS) {
+            assert_eq!(
+                stream_names(sim, replica),
+                expected,
+                "replica {replica} holds other streams than replica {}",
+                Self::DONOR
+            );
+        }
+    }
+
+    fn hide_hole(packet: &Packet) -> bool {
+        metadata_prepare(packet).is_some_and(|header| header.op == Self::HOLE)
+    }
+
+    fn hide_commits(packet: &Packet) -> bool {
+        matches!(
+            packet.message.header().command,
+            Command::Commit | Command::PrepareProgress
+        )
+    }
+
+    fn hide_view_one(packet: &Packet) -> bool {
+        Self::hide_hole(packet)
+            || Self::hide_commits(packet)
+            || packet.message.header().command == Command::StartView
+    }
+}
+
+fn stream_names(sim: &Simulator, replica: u8) -> BTreeSet<String> {
+    sim.replicas[usize::from(replica)].shards[0]
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| {
+            inner
+                .items
+                .iter()
+                .map(|(_, stream)| stream.name.to_string())
+                .collect()
+        })
 }
