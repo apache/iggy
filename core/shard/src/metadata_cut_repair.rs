@@ -338,8 +338,15 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             };
             let header = *prepare.header();
             let previous = header.op - 1;
-            let parent = cut_parent(consensus, journal, previous);
+            let parent = cut_parent(consensus, journal, previous, header.parent);
             if parent != Some(header.parent) {
+                tracing::debug!(
+                    target: "shard",
+                    shard = self.id,
+                    op = header.op,
+                    sender,
+                    "dropped cut history that names another parent than the local log"
+                );
                 return;
             }
             {
@@ -348,7 +355,8 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                     || consensus.commit_min() != committed
                     || consensus.configuration_epoch() < header.configuration_epoch
                     || next_cut_op(consensus, journal) != header.op
-                    || cut_parent(consensus, journal, previous) != Some(header.parent)
+                    || cut_parent(consensus, journal, previous, header.parent)
+                        != Some(header.parent)
                 {
                     return;
                 }
@@ -414,9 +422,20 @@ where
 
 /// The checksum that the cut prepare after `previous` must name as its
 /// parent: zero at the start of the log, else the journaled header at
-/// `previous`, else the last prepare checksum while the sequencer stands at
-/// `previous`.
-fn cut_parent<B, J>(consensus: &VsrConsensus<B>, journal: &J, previous: u64) -> Option<u128>
+/// `previous`, else `named` at the snapshot floor, else the last prepare
+/// checksum while the sequencer stands at `previous`.
+///
+/// A snapshot install moves the head to the snapshot op but carries no
+/// checksum of the prepare there, so the last prepare checksum still names
+/// the old head. The snapshot op is applied here, and a cut reply carries a
+/// prepare that its donor committed, so the parent it names is the
+/// committed one.
+fn cut_parent<B, J>(
+    consensus: &VsrConsensus<B>,
+    journal: &J,
+    previous: u64,
+    named: u128,
+) -> Option<u128>
 where
     B: MessageBus,
     J: Journal<Header = PrepareHeader>,
@@ -427,6 +446,10 @@ where
         usize::try_from(previous)
             .ok()
             .and_then(|op| journal.header(op).map(|h| h.checksum))
+            .or_else(|| {
+                (previous == consensus.commit_min() && previous == journal.snapshot_op())
+                    .then_some(named)
+            })
             .or_else(|| {
                 (consensus.sequencer().current_sequence() == previous)
                     .then(|| consensus.last_prepare_checksum())

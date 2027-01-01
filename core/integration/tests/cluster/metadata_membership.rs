@@ -63,7 +63,8 @@ const ROSTER_KEYS: [&str; 8] = [
 const CHECKPOINT_EVERY: u64 = 128;
 const CHECKPOINT_MARKER: &str = "forced checkpoint completed";
 /// A restarted voter rejoins once every other voter answered its probe.
-const RECOVERY_BOUND: &str = "Every other voter answered the recovery probe of this boot";
+pub(super) const RECOVERY_BOUND: &str =
+    "Every other voter answered the recovery probe of this boot";
 
 #[iggy_harness(
     cluster_nodes = 3,
@@ -1182,7 +1183,12 @@ async fn restart_entered_voter(harness: &mut TestHarness) -> (u64, u64) {
     )
 }
 
-async fn await_output(harness: &TestHarness, node: u8, earlier: &str, marker: &str) -> String {
+pub(super) async fn await_output(
+    harness: &TestHarness,
+    node: u8,
+    earlier: &str,
+    marker: &str,
+) -> String {
     let deadline = Instant::now() + BUDGET;
     loop {
         let output = output_since(harness.node(usize::from(node)).stdout_plain(), earlier);
