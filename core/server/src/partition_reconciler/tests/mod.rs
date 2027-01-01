@@ -139,7 +139,7 @@ use shard::{IggyShard, PartitionConsensusConfig, ReconcileOp, Sender, ShardIdent
 
 use std::cell::Cell;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use std::mem::size_of;
 

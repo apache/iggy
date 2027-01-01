@@ -104,6 +104,9 @@ fn follow_a_peer_in(
         consensus::LocalPipeline::new(),
     );
     consensus.init();
+    // A primary serves every read only with the lease, also one meant for a
+    // replica.
+    grant_quorum_lease(&consensus);
     let mut partition = IggyPartition::with_in_memory_storage(
         Arc::new(iggy_common::PartitionStats::default()),
         consensus,

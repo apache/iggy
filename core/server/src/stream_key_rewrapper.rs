@@ -378,7 +378,7 @@ mod tests {
     async fn given_settled_primary_when_a_stale_stream_commits_should_rescan_and_rewrap_it() {
         let directory = TempDir::new().expect("metadata journal directory");
         let rotated = context(NEW_KEY, &[OLD_KEY]);
-        let shard = journal_backed_primary(&directory, &rotated).await;
+        let shard = Box::pin(journal_backed_primary(&directory, &rotated)).await;
         let (_stop_sender, stop) = shard::channel(1);
         let mut rewrapper = Rewrapper::default();
         assert_eq!(
@@ -408,7 +408,7 @@ mod tests {
     async fn given_more_stale_streams_than_one_operation_when_sweeping_should_commit_every_chunk() {
         let directory = TempDir::new().expect("metadata journal directory");
         let rotated = context(NEW_KEY, &[OLD_KEY]);
-        let shard = journal_backed_primary(&directory, &rotated).await;
+        let shard = Box::pin(journal_backed_primary(&directory, &rotated)).await;
         let old = context(OLD_KEY, &[]);
         let stale_count = 2 * MAX_ENTRIES_PER_OPERATION + 8;
         for index in 0..stale_count {

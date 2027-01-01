@@ -106,6 +106,9 @@ struct AddressBook {
     addresses: LinkAddresses,
     /// Host names that links found in the peer's list of its nodes.
     wanted: BTreeSet<String>,
+    /// Set once a recovery-only link is no longer needed, so the DNS thread
+    /// stops resolving its host names.
+    retired: bool,
 }
 
 /// Wakes the node's resolver before its next round is due.
@@ -144,6 +147,7 @@ impl SharedLinkAddresses {
                 version: 0,
                 addresses,
                 wanted: BTreeSet::new(),
+                retired: false,
             })),
             wake,
         }
@@ -203,6 +207,22 @@ impl SharedLinkAddresses {
     #[must_use]
     pub fn wanted_hosts(&self) -> Vec<String> {
         self.book().wanted.iter().cloned().collect()
+    }
+
+    /// Stop resolving host names for this peer once it is no longer needed.
+    pub fn retire(&self) {
+        let mut book = self.book();
+        if !book.retired {
+            book.retired = true;
+            drop(book);
+            self.wake.wake();
+        }
+    }
+
+    /// Whether the node retired this peer's resolver entry.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.book().retired
     }
 }
 
@@ -501,6 +521,13 @@ impl VerifiedLink {
         &self.recovery
     }
 
+    /// The session that was checked. Answers kept from one session need
+    /// not continue those of another, which can reach another node.
+    #[must_use]
+    pub const fn session(&self) -> PeerSession {
+        self.session
+    }
+
     /// Whether the link still holds the session that was checked. A caller
     /// asks after the calls whose answers it is about to keep: `true` says
     /// that the checked cluster gave every one of them.
@@ -529,6 +556,10 @@ pub struct PeerLinkEntry {
     /// The successor of the peer's cluster that the operator named in the
     /// peer's `link.accept_successor_uid`, see [`accepts_successor`].
     pub accepted_successor: Option<u128>,
+    /// Whether only an origin recovery dials the peer: nothing is pulled
+    /// from it, and [`PeerLinks::origins`] and [`PeerLinks::is_configured`]
+    /// leave it out.
+    pub recovery_only: bool,
 }
 
 /// Whether a link may follow `successor` as the cluster that recovered the
@@ -560,6 +591,7 @@ struct LinkedPeer {
     status: SharedLinkStatus,
     store_status: Option<SharedPeerStatus>,
     accepted_successor: Option<u128>,
+    recovery_only: bool,
     built: RefCell<Option<Built>>,
     /// The session of the built link that passed the identity check, with
     /// the cluster it reached.
@@ -568,6 +600,12 @@ struct LinkedPeer {
     recovery: RefCell<Rc<PeerRecovery>>,
     /// One check at a time. The others wait for its verdict.
     checking: futures::lock::Mutex<()>,
+    /// Incremented after each identity check finishes, so callers that queued
+    /// behind a check that failed share its failure instead of re-dialling
+    /// serially.
+    check_epoch: Cell<u64>,
+    /// The error of the check at `check_epoch`, when it failed.
+    last_check_error: RefCell<Option<(u64, LinkUnusable)>>,
     /// The version of the addresses that built no link, so the log names
     /// the failure once.
     unbuildable: Cell<Option<u64>>,
@@ -595,10 +633,13 @@ impl PeerLinks {
                     status: peer.status,
                     store_status: peer.store_status,
                     accepted_successor: peer.accepted_successor,
+                    recovery_only: peer.recovery_only,
                     built: RefCell::new(None),
                     checked: Cell::new(None),
                     recovery: RefCell::new(Rc::default()),
                     checking: futures::lock::Mutex::new(()),
+                    check_epoch: Cell::new(0),
+                    last_check_error: RefCell::new(None),
                     unbuildable: Cell::new(None),
                 })
                 .collect(),
@@ -606,24 +647,60 @@ impl PeerLinks {
         }
     }
 
-    /// Build the link of every peer whose addresses are resolved. A link
-    /// with a CA file reads the file when it is built, so a shard calls
-    /// this before it serves.
+    /// Build the link of every regular peer whose addresses are resolved. A
+    /// link with a CA file reads the file when it is built, so a shard calls
+    /// this before it serves. Recovery-only links build lazily when a
+    /// recovery dials them.
     pub fn build(&self) {
         for peer in &self.peers {
-            let _: Option<PeerLink> = Self::link_of(peer);
+            if !peer.recovery_only {
+                let _: Option<PeerLink> = Self::link_of(peer);
+            }
         }
     }
 
-    /// Whether the peer `origin` has link settings.
+    /// Close and drop every recovery-only link on this shard and retire its
+    /// DNS resolver entry once the store is verified.
+    pub fn close_recovery_links(&self) {
+        for peer in &self.peers {
+            if !peer.recovery_only {
+                continue;
+            }
+            if let Some(built) = peer.built.borrow_mut().take() {
+                built.link.close();
+            }
+            peer.checked.set(None);
+            peer.addresses.retire();
+        }
+    }
+
+    /// Whether the peer `origin` has link settings that pull from it.
     #[must_use]
     pub fn is_configured(&self, origin: &str) -> bool {
+        self.peer(origin)
+            .is_some_and(|peer| peer.dial.is_some() && !peer.recovery_only)
+    }
+
+    /// The origins of the peers with link settings that pull from them, in
+    /// the order of the configuration.
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.dial.is_some() && !peer.recovery_only)
+            .map(|peer| peer.origin.as_str())
+    }
+
+    /// Whether an origin recovery can ask the peer `origin`: it has link
+    /// settings, also ones that only the recovery dials.
+    #[must_use]
+    pub fn reaches_for_recovery(&self, origin: &str) -> bool {
         self.peer(origin).is_some_and(|peer| peer.dial.is_some())
     }
 
-    /// The origins of the peers with link settings, in the order of the
+    /// The origins that an origin recovery asks: every peer with link
+    /// settings, also one that only the recovery dials, in the order of the
     /// configuration.
-    pub fn origins(&self) -> impl Iterator<Item = &str> {
+    pub fn recovery_origins(&self) -> impl Iterator<Item = &str> {
         self.peers
             .iter()
             .filter(|peer| peer.dial.is_some())
@@ -676,15 +753,37 @@ impl PeerLinks {
         if let Some(verified) = Self::checked(peer, &link) {
             return Ok(verified);
         }
+        let before_epoch = peer.check_epoch.get();
         let _checking = peer.checking.lock().await;
         if let Some(verified) = Self::checked(peer, &link) {
             return Ok(verified);
         }
+        if peer.check_epoch.get() != before_epoch
+            && let Some((epoch, error)) = peer.last_check_error.borrow().as_ref()
+            && *epoch == peer.check_epoch.get()
+        {
+            return Err(error.clone());
+        }
+        let outcome = self.verify_under_lock(peer, link).await;
+        let epoch = peer.check_epoch.get().wrapping_add(1);
+        peer.check_epoch.set(epoch);
+        match &outcome {
+            Ok(_) => *peer.last_check_error.borrow_mut() = None,
+            Err(error) => *peer.last_check_error.borrow_mut() = Some((epoch, error.clone())),
+        }
+        outcome
+    }
+
+    async fn verify_under_lock(
+        &self,
+        peer: &LinkedPeer,
+        link: PeerLink,
+    ) -> Result<VerifiedLink, LinkUnusable> {
         for _ in 0..IDENTITY_ATTEMPTS {
             if link.session().is_none() {
-                link.connect()
-                    .await
-                    .map_err(|error| self.failed(peer, error))?;
+                let connected = link.connect().await;
+                peer.addresses.want_hosts(&link.unresolved_hosts());
+                connected.map_err(|error| self.failed(peer, error))?;
             }
             let Some(session) = link.session() else {
                 continue;
@@ -693,6 +792,7 @@ impl PeerLinks {
                 .call(GET_CLUSTER_IDENTITY_CODE, &GetClusterIdentityRequest)
                 .await
                 .map_err(|error| self.failed(peer, error))?;
+            peer.addresses.want_hosts(&link.unresolved_hosts());
             // The answer came in `session` only when the link held it
             // before and after the call.
             if link.session() != Some(session) {
@@ -723,9 +823,13 @@ impl PeerLinks {
     pub fn note_failure(&self, origin: &str, error: &LinkError) {
         if let Some(peer) = self.peer(origin)
             && peer.dial.is_some()
-            && let Some(state) = failure_state(error)
         {
-            self.transition(peer, state, &error.to_string());
+            if let Some(built) = &*peer.built.borrow() {
+                peer.addresses.want_hosts(&built.link.unresolved_hosts());
+            }
+            if let Some(state) = failure_state(error) {
+                self.transition(peer, state, &error.to_string());
+            }
         }
     }
 
@@ -1170,6 +1274,7 @@ mod tests {
             addresses: SharedLinkAddresses::new(addresses, ResolverWake::default()),
             store_status: None,
             accepted_successor: None,
+            recovery_only: false,
         }
     }
 
@@ -1469,6 +1574,38 @@ mod tests {
     }
 
     #[test]
+    fn given_a_link_that_only_a_recovery_dials_when_asked_should_pull_nothing_over_it_and_hand_it_to_the_recovery()
+     {
+        let links = PeerLinks {
+            metrics: None,
+            ..PeerLinks::new(
+                vec![
+                    entry("dc-b", Some(dial()), &["127.0.0.1:8090"]),
+                    entry("dc-c", None, &[]),
+                    PeerLinkEntry {
+                        recovery_only: true,
+                        ..entry("dc-q", Some(dial()), &["127.0.0.1:8091"])
+                    },
+                ],
+                ShardMetrics::for_shard(),
+            )
+        };
+
+        assert!(links.is_configured("dc-b"));
+        assert!(!links.is_configured("dc-q"));
+        assert_eq!(links.origins().collect::<Vec<_>>(), ["dc-b"]);
+        assert!(links.reaches_for_recovery("dc-b"));
+        assert!(links.reaches_for_recovery("dc-q"));
+        assert!(!links.reaches_for_recovery("dc-c"));
+        assert!(!links.reaches_for_recovery("dc-z"));
+        assert_eq!(
+            links.recovery_origins().collect::<Vec<_>>(),
+            ["dc-b", "dc-q"]
+        );
+        assert!(links.peer_link("dc-q").is_some());
+    }
+
+    #[test]
     fn given_peers_with_and_without_link_settings_when_asked_should_hand_out_one_link_per_peer() {
         let links = PeerLinks {
             metrics: None,
@@ -1578,5 +1715,43 @@ mod tests {
         let labels: BTreeSet<&str> = LinkState::ALL.iter().map(|state| state.label()).collect();
 
         assert_eq!(labels.len(), LinkState::ALL.len());
+    }
+
+    #[test]
+    fn given_recovery_only_links_when_built_and_closed_should_build_lazily_and_retire_addresses() {
+        let regular = entry("dc-b", Some(dial()), &["127.0.0.1:8090"]);
+        let regular_addresses = regular.addresses.clone();
+        let mut recovery = entry("dc-q", Some(dial()), &["127.0.0.2:8090"]);
+        recovery.recovery_only = true;
+        let recovery_addresses = recovery.addresses.clone();
+
+        let links = PeerLinks::new(vec![regular, recovery], ShardMetrics::for_shard());
+        links.build();
+
+        assert!(
+            links.peer("dc-b").unwrap().built.borrow().is_some(),
+            "regular peer links build eagerly"
+        );
+        assert!(
+            links.peer("dc-q").unwrap().built.borrow().is_none(),
+            "recovery-only links must not build eagerly"
+        );
+        assert!(links.peer_link("dc-q").is_some(), "recovery dials lazily");
+        assert!(links.peer("dc-q").unwrap().built.borrow().is_some());
+
+        links.close_recovery_links();
+
+        assert!(
+            links.peer("dc-q").unwrap().built.borrow().is_none(),
+            "closing drops recovery-only built links"
+        );
+        assert!(
+            recovery_addresses.is_retired(),
+            "closing retires recovery-only DNS entries"
+        );
+        assert!(
+            links.peer("dc-b").unwrap().built.borrow().is_some() && !regular_addresses.is_retired(),
+            "regular peer links remain intact"
+        );
     }
 }

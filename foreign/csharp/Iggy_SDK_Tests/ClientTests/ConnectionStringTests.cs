@@ -124,6 +124,26 @@ public sealed class ConnectionStringTests
     }
 
     [Fact]
+    public void FromConnectionString_WithAClientRack_MapsItAndRefusesAnEmptyOne()
+    {
+        var withoutRack = IggyClientConfigurator.FromConnectionString("iggy://iggy:secret@localhost:8090");
+        var withRack = IggyClientConfigurator.FromConnectionString(
+            "iggy://iggy:secret@localhost:8090?client_rack=zone-a");
+
+        Assert.Null(withoutRack.ClientRack);
+        Assert.Equal("zone-a", withRack.ClientRack);
+        var exception = Assert.Throws<FormatException>(() => IggyClientConfigurator.FromConnectionString(
+            "iggy://iggy:secret@localhost:8090?client_rack="));
+        Assert.Contains("Option \"client_rack\" must not be empty", exception.Message);
+        Assert.Throws<ArgumentException>(() => IggyClientFactory.CreateClient(new IggyClientConfigurator
+        {
+            BaseAddress = "127.0.0.1:8090",
+            Protocol = Protocol.Tcp,
+            ClientRack = ""
+        }));
+    }
+
+    [Fact]
     public void FromConnectionString_WithPartialPendingOperationLimits_KeepsTheOtherDefault()
     {
         var countOnly = IggyClientConfigurator.FromConnectionString(

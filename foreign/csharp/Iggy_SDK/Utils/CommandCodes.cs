@@ -33,6 +33,7 @@ internal static class CommandCodes
     internal const int GET_CLIENT_CODE = 21;
     internal const int GET_CLIENTS_CODE = 22;
     internal const int GET_IPC_KEY_CODE = 23;
+    internal const int GET_NODE_RACKS_CODE = 24;
     internal const int GET_USER_CODE = 31;
     internal const int GET_USERS_CODE = 32;
     internal const int CREATE_USER_CODE = 33;
@@ -56,6 +57,7 @@ internal static class CommandCodes
     internal const int CANCEL_DEFERRED_REQUEST_CODE = 108;
     internal const int FETCH_MESSAGES_CODE = 109;
     internal const int GET_PARTITION_EPOCH_ROUTE_CODE = 110;
+    internal const int FETCH_MESSAGES_FROM_REPLICA_CODE = 111;
     internal const int GET_CONSUMER_OFFSET_CODE = 120;
     internal const int STORE_CONSUMER_OFFSET_CODE = 121;
     internal const int DELETE_CONSUMER_OFFSET_CODE = 122;
@@ -75,6 +77,7 @@ internal static class CommandCodes
     internal const int DELETE_PARTITIONS_CODE = 403;
     internal const int GET_PARTITIONS_CODE = 404;
     internal const int GET_SHADOW_PARTITION_CODE = 405;
+    internal const int GET_PARTITION_END_CODE = 406;
     internal const int DELETE_SEGMENTS_CODE = 503;
     internal const int GET_CONSUMER_GROUP_CODE = 600;
     internal const int GET_CONSUMER_GROUPS_CODE = 601;

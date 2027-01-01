@@ -137,6 +137,16 @@ private struct Cluster {
 @Suite("Deferred requests", .serialized)
 struct DeferredRequestTests {
     private static let parkingOptions = DeferredPollOptions(maxWait: .seconds(5), requestTimeout: .seconds(10))
+
+    /// Reads partition 1 from its start with a deferred poll or a fetch.
+    private static func read(_ client: IggyClient, by code: CommandCode, options: DeferredPollOptions) async throws {
+        if code == .fetchMessages {
+            _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .offset(0))], count: 10, autoCommit: false, options: options)
+        } else {
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), count: 10, autoCommit: false, options: options)
+        }
+    }
     /// Longer than `shortOptions` allow, so a call they bound ends well
     /// before a request of the client would.
     private static let clientRequestTimeout: Duration = .seconds(8)
@@ -1697,11 +1707,70 @@ struct DeferredRequestTests {
             } else {
                 await expectCode(.transientNotAccepted) { _ = try await fetch() }
                 #expect(await requests(server, .fetchMessages).isEmpty)
+                #expect(await requests(server, .getPartitionRoute).count == 1, "the fetch was routed again with less than its reply margin left")
             }
             #expect(delayed.withLock { $0 })
             await client.shutdown()
             await server.stop()
         }
+    }
+
+    /// A refused read looks its route up again. A lookup without a reply must
+    /// not replace the refusal, and none starts within the reply margin.
+    @Test(arguments: [CommandCode.pollMessagesDeferred, .fetchMessages], [false, true])
+    func aRefusedReadKeepsItsRefusalWhenItsNextLookupGetsNoReply(code: CommandCode, refusedInItsReplyMargin: Bool) async throws {
+        let server = try await FakeVSRServer.started()
+        let routed = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.getPartitionRoute.rawValue, routed.exchange(true) {
+                try? await Task.sleep(for: .seconds(3))
+            }
+            guard request.code == code.rawValue else {
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+            if refusedInItsReplyMargin {
+                try? await Task.sleep(for: .milliseconds(1500))
+            }
+            return .status(IggyErrorCode.deferredPollCapacityExceeded.rawValue)
+        }
+        let client = try await signedInClient(server)
+        await expectCode(.deferredPollCapacityExceeded) {
+            try await Self.read(client, by: code, options: DeferredPollOptions(maxWait: .zero, requestTimeout: .seconds(2)))
+        }
+        #expect(await requests(server, code).count == 1)
+        #expect(await requests(server, .getPartitionRoute).count == (refusedInItsReplyMargin ? 1 : 2))
+        await client.shutdown()
+        await server.stop()
+    }
+
+    /// A refused read whose next lookup loses its connection goes on.
+    @Test(arguments: [CommandCode.pollMessagesDeferred, .fetchMessages])
+    func aRefusedReadGoesAgainAfterItsNextLookupLostTheConnection(code: CommandCode) async throws {
+        let server = try await FakeVSRServer.started()
+        let refused = Locked(false)
+        let lost = Locked(0)
+        await server.respond { request in
+            if request.code == code.rawValue, !refused.exchange(true) {
+                return .status(IggyErrorCode.deferredPollCapacityExceeded.rawValue)
+            }
+            // The client repeats a lost lookup once by itself.
+            if request.code == CommandCode.getPartitionRoute.rawValue, refused.withLock({ $0 }) {
+                let lookup = lost.withLock { count in
+                    count += 1
+                    return count
+                }
+                if lookup <= 2 {
+                    return .close
+                }
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await signedInClient(server)
+        try await Self.read(client, by: code, options: DeferredPollOptions(maxWait: .zero, requestTimeout: .seconds(10)))
+        #expect(await requests(server, code).count == 2)
+        #expect(lost.withLock { $0 } == 3)
+        await client.shutdown()
+        await server.stop()
     }
 
     /// A reply larger than a frame fails the connection that reads it, so the

@@ -171,6 +171,27 @@ impl ConsumerGroupClientState {
         if partitions_count == 0 {
             return 0;
         }
+        (self.advance_cursor(stream_id, topic_id) % partitions_count as usize) as u32
+    }
+
+    /// The next `Balanced` produce partition for a topic among `preferred`, advancing the
+    /// cursor. Without a preferred partition, the next one of all `partitions_count`.
+    #[must_use]
+    pub fn next_balanced_partition_among(
+        &self,
+        stream_id: &Identifier,
+        topic_id: &Identifier,
+        partitions_count: u32,
+        preferred: &[u32],
+    ) -> u32 {
+        if preferred.is_empty() {
+            return self.next_balanced_partition(stream_id, topic_id, partitions_count);
+        }
+        preferred[self.advance_cursor(stream_id, topic_id) % preferred.len()]
+    }
+
+    /// The balanced cursor of a topic before this call, which then moves on.
+    fn advance_cursor(&self, stream_id: &Identifier, topic_id: &Identifier) -> usize {
         let mut map = self
             .topic_partitions
             .lock()
@@ -179,9 +200,9 @@ impl ConsumerGroupClientState {
             .get_mut(stream_id)
             .and_then(|topics| topics.get_mut(topic_id))
         {
-            let partition = (topic.cursor % partitions_count as usize) as u32;
+            let cursor = topic.cursor;
             topic.cursor = topic.cursor.wrapping_add(1);
-            return partition;
+            return cursor;
         }
         let _: Option<TopicPartitions> = map.entry(stream_id.clone()).or_default().insert(
             topic_id.clone(),
@@ -429,6 +450,21 @@ mod tests {
         assert_eq!(state.partition_context(&stream, &numeric, 0), None);
         state.set_topic_partitions(&stream, &numeric, &partitions(3));
         assert_eq!(state.next_balanced_partition(&stream, &numeric, 3), 1);
+    }
+
+    #[test]
+    fn given_preferred_partitions_when_balancing_should_cycle_them_on_the_shared_cursor() {
+        let state = ConsumerGroupClientState::new();
+        let stream = Identifier::numeric(1).unwrap();
+        let topic = Identifier::numeric(2).unwrap();
+        let picks: Vec<u32> = (0..4)
+            .map(|_| state.next_balanced_partition_among(&stream, &topic, 6, &[1, 4]))
+            .collect();
+        assert_eq!(picks, [1, 4, 1, 4]);
+        assert_eq!(
+            state.next_balanced_partition_among(&stream, &topic, 6, &[]),
+            4
+        );
     }
 
     #[test]
