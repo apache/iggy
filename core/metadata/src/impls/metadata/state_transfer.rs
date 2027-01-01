@@ -646,6 +646,7 @@ where
                 pairing_durable,
             )
             .await?;
+            self.lower_dead_head(consensus, snapshot_seq, truncate_from, donor_view);
 
             // Commits may progress while the snapshot reaches disk. Its bytes remain
             // a valid checkpoint, but must not replace a newer in-memory state.
@@ -895,11 +896,13 @@ where
     /// the snapshot op itself goes.
     ///
     /// A log of a view older than `donor_view` does not vouch for its own
-    /// entry at the snapshot op: the donor's view can have committed another
-    /// prepare there. The view that this replica adopts next checks only the
-    /// ops above its commit point, and the install moves that point to the
-    /// snapshot op, so a replaced entry there would stay and contradict every
-    /// repair of the op above it.
+    /// entries from the snapshot op up: the donor's view can have committed
+    /// other prepares there. The view that this replica adopts next checks
+    /// only the ops above its commit point, and the install moves that point
+    /// to the snapshot op, so a replaced entry there would stay and
+    /// contradict every repair of the op above it. A dead suffix above it
+    /// would keep the log head above the commit point, and a voter enters a
+    /// new configuration only from a head at its commit point.
     fn wal_truncation(
         &self,
         consensus: &VsrConsensus<B>,
@@ -916,7 +919,9 @@ where
                     .or_else(|| consensus.adopted_view_log());
                 // Whatever the status: a replica that waits for the next view to
                 // start still votes with the log of its own `log_view`.
-                let log_proven = !consensus.view_log_unproven() && consensus.history_certified();
+                let log_proven = !consensus.view_log_unproven()
+                    && consensus.history_certified()
+                    && consensus.log_view() >= donor_view;
                 let named_by_view = |header: &PrepareHeader| {
                     pending.as_ref().is_some_and(|pending| {
                         pending
@@ -931,17 +936,10 @@ where
                         && header.op <= consensus.sequencer().current_sequence()
                         && (log_proven || named_by_view(header))
                 };
-                let boundary_vouched = |header: &PrepareHeader| {
-                    if consensus.log_view() >= donor_view {
-                        is_vouched(header)
-                    } else {
-                        header.checksum != CHECKSUM_UNSEALED && named_by_view(header)
-                    }
-                };
                 let remove_boundary = usize::try_from(snapshot_seq)
                     .ok()
                     .and_then(|slot| journal.header(slot))
-                    .is_some_and(|header| !boundary_vouched(&header));
+                    .is_some_and(|header| !is_vouched(&header));
                 let truncate_from = (snapshot_seq + 1..=head)
                     .find(|op| {
                         usize::try_from(*op)
@@ -1128,6 +1126,45 @@ where
             );
         }
         Ok(())
+    }
+
+    /// Move the log head down to the entries that an install kept of a log
+    /// older than the donor's, for [`Self::install_state_transfer`]. The floor
+    /// move only raises it, and a voter enters a new configuration only from
+    /// a head at its commit point. A head that the view being adopted names
+    /// stays, and so does one under an in-flight prepare.
+    fn lower_dead_head(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        truncate_from: u64,
+        donor_view: u32,
+    ) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        let named_head = consensus
+            .pending_view_log()
+            .or_else(|| consensus.adopted_view_log())
+            .and_then(|log| log.headers.iter().map(|header| header.op).max())
+            .unwrap_or(0);
+        let head = truncate_from
+            .saturating_sub(1)
+            .max(snapshot_seq)
+            .max(named_head);
+        if consensus.log_view() >= donor_view
+            || !consensus.pipeline_is_empty()
+            || consensus.sequencer().current_sequence() <= head
+        {
+            return;
+        }
+        consensus.sequencer().set_sequence(head);
+        if let Some(header) = usize::try_from(head)
+            .ok()
+            .and_then(|slot| journal.handle().header(slot))
+        {
+            consensus.set_last_prepare_checksum(header.checksum);
+        }
     }
 
     /// Restore the state machines and the change log from a transferred

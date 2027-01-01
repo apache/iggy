@@ -18,12 +18,19 @@
 //! Metadata state transfer installs that a fault cuts short or that meet a
 //! log of an older view, each driven through a real cluster.
 
+use super::membership_growth_tests::{
+    admit_and_bind, drive_membership, drive_voters, streams, wait,
+};
+use super::metadata_read_frontier_tests::commit_write;
 use super::partition_repair_driver_tests::step_until_true;
 use super::stale_prepare_commit_tests::isolate;
 use super::tests::checkpointing_sim;
 use super::*;
-use consensus::{StateTransferStage, Status};
-use iggy_binary_protocol::PrepareHeader;
+use consensus::{BootstrapPhase, Sequencer, StateTransferStage, Status};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, WireClusterAction, WirePromoteMetadataVoters,
+};
+use iggy_binary_protocol::{Operation, PrepareHeader, WireEncode};
 use journal::Journal;
 use metadata::impls::metadata::StreamsFrontend;
 use packet::{Packet, ProcessId};
@@ -148,11 +155,15 @@ fn given_a_failed_install_when_only_an_older_checkpoint_is_offered_should_catch_
     );
 }
 
-/// The replica of `replicas` that leads a view in normal status.
+/// The running replica of `replicas` that leads a view in normal status.
 fn normal_primary(sim: &Simulator, replicas: &[u8]) -> Option<u8> {
     replicas.iter().copied().find(|replica| {
-        sim.metadata_consensus(usize::from(*replica))
-            .is_some_and(|consensus| consensus.is_primary() && consensus.status() == Status::Normal)
+        !sim.is_crashed(*replica)
+            && sim
+                .metadata_consensus(usize::from(*replica))
+                .is_some_and(|consensus| {
+                    consensus.is_primary() && consensus.status() == Status::Normal
+                })
     })
 }
 
@@ -816,4 +827,202 @@ fn stream_names(sim: &Simulator, replica: u8) -> BTreeSet<String> {
                 .map(|(_, stream)| stream.name.to_string())
                 .collect()
         })
+}
+
+/// The primary of epoch 0 is cut off with writes in flight and restarts.
+/// The others promote a learner and checkpoint past the cut, and the stale
+/// voter installs that checkpoint over its dead suffix. It must enter epoch
+/// 1, or the group of four loses its quorum with one more voter down.
+#[test]
+fn given_a_dead_suffix_above_the_snapshot_when_installing_from_a_newer_epoch_should_enter_it() {
+    const STALE: u8 = 0;
+    const LEARNER: u8 = 3;
+    const WRITERS: u128 = 24;
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let client = SimClient::new(4_321);
+    let writers: Vec<SimClient> = (5_000..5_000 + WRITERS).map(SimClient::new).collect();
+    let mut sim = voters_with_learner(directory.path(), &client, &writers, LEARNER);
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        STALE,
+        client.create_stream("warm"),
+    );
+
+    split(&mut sim, &[STALE], &[1, 2, LEARNER], false);
+    let applied = metadata_commit(&sim, STALE);
+    submit_creates(&mut sim, STALE, &writers, "dead");
+    let dead_head = applied + u64::try_from(WRITERS).expect("a count");
+    wait(&mut sim, |sim| {
+        sim.replicas[usize::from(STALE)].metadata_journal.last_op() >= Some(dead_head)
+    });
+    sim.replica_crash(STALE);
+    sim.replica_restart(STALE);
+    drive_membership(&sim, STALE);
+
+    // A new primary takes requests once it committed the log of its view.
+    wait(&mut sim, |sim| {
+        normal_primary(sim, &[1, 2]).is_some_and(|leader| {
+            sim.metadata_consensus(usize::from(leader))
+                .is_some_and(|group| group.commit_min() == group.sequencer().current_sequence())
+        })
+    });
+    let leader = normal_primary(&sim, &[1, 2]).expect("a primary of the others");
+    let promotion = manage_via(
+        &mut sim,
+        &client,
+        leader,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: leader,
+        }),
+    );
+    let cut = applied_cut(&mut sim, leader, promotion);
+    assert!(cut < dead_head, "the cut {cut} is not below the dead head");
+    wait(&mut sim, |sim| {
+        [1, 2, LEARNER].iter().all(|node| epoch(sim, *node) == 1)
+    });
+    sim.set_metadata_journal_slots(80);
+    let mut sequence = 0;
+    while [1, 2, LEARNER]
+        .iter()
+        .any(|node| snapshot_floor(&sim, *node) <= cut)
+    {
+        assert!(sequence < 200, "the target never checkpointed past the cut");
+        let leader = normal_primary(&sim, &[1, 2, LEARNER]).expect("a target primary");
+        commit_write(
+            &mut sim,
+            client.client_id(),
+            leader,
+            client.create_stream(&format!("filler-{sequence}")),
+        );
+        sequence += 1;
+    }
+
+    split(&mut sim, &[STALE], &[1, 2, LEARNER], true);
+    assert!(
+        step_until_true(&mut sim, RECOVERY_STEPS, |sim| epoch(sim, STALE) == 1),
+        "the stale voter stayed in epoch 0 with its commit at {}, its sequencer at {} and \
+         its floor at {}",
+        metadata_commit(&sim, STALE),
+        sim.metadata_consensus(usize::from(STALE))
+            .map_or(0, |consensus| consensus.sequencer().current_sequence()),
+        snapshot_floor(&sim, STALE)
+    );
+
+    // An entered voter probes every other voter for the view before it
+    // acknowledges again.
+    assert!(
+        step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            let leader = normal_primary(sim, &[1, 2, LEARNER]);
+            sim.metadata_consensus(usize::from(STALE))
+                .is_some_and(|group| {
+                    group.is_normal()
+                        && group.recovery_view_awaited() == 0
+                        && leader.is_some_and(|leader| {
+                            group.commit_min() >= metadata_commit(sim, leader)
+                        })
+                })
+        }),
+        "the stale voter never settled in epoch 1"
+    );
+    let leader = normal_primary(&sim, &[1, 2, LEARNER]).expect("a target primary");
+    sim.replica_crash(leader);
+    assert!(
+        create_replies(
+            &mut sim,
+            &client,
+            &[STALE, 1, 2, LEARNER],
+            "with-the-primary-down"
+        ),
+        "a create with the target primary down got no reply"
+    );
+}
+
+/// Three voters of epoch 0 with static disks, `client` and `writers`
+/// registered, and `learner` started.
+fn voters_with_learner(
+    directory: &std::path::Path,
+    client: &SimClient,
+    writers: &[SimClient],
+    learner: u8,
+) -> Simulator {
+    let mut sim = Simulator::with_checkpoints(
+        3,
+        std::iter::once(client.client_id()).chain(writers.iter().map(SimClient::client_id)),
+        packet::PacketSimulatorOptions {
+            node_count: 5,
+            client_count: u8::try_from(writers.len() + 1).expect("a client count"),
+            seed: 0x5EED_1653,
+            ..packet::PacketSimulatorOptions::default()
+        },
+        false,
+        directory,
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(client);
+    for writer in writers {
+        sim.register_client_with_primary(writer);
+    }
+    wait(&mut sim, |sim| {
+        (0..3).all(|node| streams(sim, 0).static_binding(node).is_some())
+    });
+    drive_voters(&sim);
+    start_learner(&mut sim, client, learner);
+    sim
+}
+
+fn start_learner(sim: &mut Simulator, client: &SimClient, node: u8) {
+    let _admission = admit_and_bind(sim, client, node);
+    let voter = &sim.replicas[0];
+    let system_root = voter
+        .data_dir
+        .as_ref()
+        .and_then(|_| voter.system_path.parent())
+        .map(std::path::Path::to_path_buf);
+    sim.start_replica(1, system_root.as_deref(), false);
+    drive_membership(sim, node);
+}
+
+/// A cluster change through `leader`, which the simulator does not find
+/// while a cut off replica still claims the old view.
+fn manage_via(
+    sim: &mut Simulator,
+    client: &SimClient,
+    leader: u8,
+    action: WireClusterAction,
+) -> u64 {
+    let request = ManageClusterRequest {
+        request_id: 10,
+        expected_revision: streams(sim, usize::from(leader)).cluster_revision(),
+        action,
+    };
+    commit_write(
+        sim,
+        client.client_id(),
+        leader,
+        client.build_request(Operation::ManageCluster, &request.to_bytes()),
+    )
+}
+
+/// The cut op of transition `operation` once `node` applied it.
+fn applied_cut(sim: &mut Simulator, node: u8, operation: u64) -> u64 {
+    let cut = |sim: &Simulator| match streams(sim, usize::from(node))
+        .cluster_state()
+        .metadata_transitions
+        .get(&operation)?
+        .phase
+    {
+        BootstrapPhase::Cut { cut_op, .. } | BootstrapPhase::Confirmed { cut_op, .. } => {
+            Some(cut_op)
+        }
+        BootstrapPhase::Authorized | BootstrapPhase::Cancelled => None,
+    };
+    wait(sim, |sim| cut(sim).is_some());
+    cut(sim).expect("the applied cut")
+}
+
+fn epoch(sim: &Simulator, node: u8) -> u64 {
+    sim.metadata_consensus(usize::from(node))
+        .map_or(0, consensus::VsrConsensus::configuration_epoch)
 }
