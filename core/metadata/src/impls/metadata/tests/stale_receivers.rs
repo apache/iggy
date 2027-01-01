@@ -413,22 +413,7 @@ async fn given_an_install_past_the_cut_that_stopped_before_its_rewrite_when_boot
     consensus.certify_view_log(head.op, head.checksum);
     assert!(metadata.persist_superblock_if_needed(consensus).await);
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
-    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
-    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-    snapshot
-        .snapshot_mut()
-        .streams
-        .as_mut()
-        .unwrap()
-        .cluster
-        .metadata_configuration = Some(crate::stm::cluster::StoredConfiguration {
-        epoch: consensus.configuration_epoch() + 1,
-        members: vec![0, 1, 2],
-        incarnations: [0x10_u128, 0x11, 0x12]
-            .into_iter()
-            .map(iggy_common::StorageIncarnation::from)
-            .collect(),
-    });
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
     let wal_path = directory
         .path()
         .join(crate::impls::METADATA_DIR)
@@ -526,6 +511,38 @@ async fn given_a_damaged_entry_above_the_checkpoint_when_dropping_the_replaced_e
     assert_eq!(journal.poison_reason(), None);
 }
 
+/// The entry above the checkpoint is missing under a dead one that a past-cut
+/// install drops. The op below the dropped entry is that gap, so the head
+/// comes down to the highest entry that the WAL kept.
+#[compio::test]
+async fn given_a_gap_under_a_dead_entry_when_a_past_cut_install_drops_it_should_lower_the_head_to_the_kept_entries()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.set_log_view(CERTIFIED_VIEW);
+    adopt_receiver_log(&metadata);
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    assert_eq!(journal.remove_ops(&[TRANSFER_FLOOR + 1]).await.unwrap(), 1);
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
+
+    metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+
+    assert!(journal.last_op().is_none_or(|op| op <= TRANSFER_FLOOR));
+    assert_eq!(consensus.sequencer().current_sequence(), TRANSFER_FLOOR);
+}
+
 /// A past-cut install forgets the view, but its superblock write fails. The
 /// durable record still holds the view, so the install keeps the entries it
 /// names and fails, or a restart would resume the view over a head that the
@@ -542,26 +559,7 @@ async fn given_a_forgotten_view_when_the_install_superblock_write_fails_should_k
         .unwrap();
     // Bound below the floor, the certificate needs no lowering for the rewrite.
     consensus.certify_view_log(bound.op, bound.checksum);
-    let headers: Vec<_> = (TRANSFER_FLOOR..=TRANSFER_RECEIVER_HEAD)
-        .rev()
-        .map(|op| *journal.header(usize::try_from(op).unwrap()).unwrap())
-        .collect();
-    let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
-        .transmute_header(|_, header: &mut StartViewHeader| {
-            header.command = Command::StartView;
-            header.cluster = TRANSFER_RECEIVER.cluster;
-            header.replica = consensus.primary_index(ADOPTED_VIEW);
-            header.view = ADOPTED_VIEW;
-            header.op = TRANSFER_RECEIVER_HEAD;
-            header.commit = TRANSFER_FLOOR;
-            header.group = server_common::sharding::METADATA_GROUP;
-            header.size = u32::try_from(size_of::<StartViewHeader>()).unwrap();
-        });
-    consensus.handle_start_view(
-        PlaneKind::Metadata,
-        start_view.header(),
-        bytemuck::cast_slice(&headers),
-    );
+    adopt_receiver_log(&metadata);
     // The fixture's write used A, this one B. Refuse A's atomic rename; B
     // holds the newer record.
     assert!(metadata.persist_superblock_if_needed(consensus).await);
@@ -572,22 +570,7 @@ async fn given_a_forgotten_view_when_the_install_superblock_write_fails_should_k
     std::fs::remove_file(&blocked).unwrap();
     std::fs::create_dir(&blocked).unwrap();
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
-    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
-    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-    snapshot
-        .snapshot_mut()
-        .streams
-        .as_mut()
-        .unwrap()
-        .cluster
-        .metadata_configuration = Some(crate::stm::cluster::StoredConfiguration {
-        epoch: consensus.configuration_epoch() + 1,
-        members: vec![0, 1, 2],
-        incarnations: [0x10_u128, 0x11, 0x12]
-            .into_iter()
-            .map(iggy_common::StorageIncarnation::from)
-            .collect(),
-    });
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
 
     let installed = metadata
         .install_state_transfer(
@@ -674,26 +657,7 @@ async fn given_a_view_of_an_epoch_that_was_cut_when_a_newer_epoch_installs_past_
         let consensus = metadata.consensus.as_ref().unwrap();
         consensus.set_log_view(CERTIFIED_VIEW);
         let journal = metadata.journal.as_ref().unwrap().handle();
-        let headers: Vec<_> = (TRANSFER_FLOOR..=TRANSFER_RECEIVER_HEAD)
-            .rev()
-            .map(|op| *journal.header(usize::try_from(op).unwrap()).unwrap())
-            .collect();
-        let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
-            .transmute_header(|_, header: &mut StartViewHeader| {
-                header.command = Command::StartView;
-                header.cluster = TRANSFER_RECEIVER.cluster;
-                header.replica = consensus.primary_index(ADOPTED_VIEW);
-                header.view = ADOPTED_VIEW;
-                header.op = TRANSFER_RECEIVER_HEAD;
-                header.commit = TRANSFER_FLOOR;
-                header.group = server_common::sharding::METADATA_GROUP;
-                header.size = u32::try_from(size_of::<StartViewHeader>()).unwrap();
-            });
-        consensus.handle_start_view(
-            PlaneKind::Metadata,
-            start_view.header(),
-            bytemuck::cast_slice(&headers),
-        );
+        adopt_receiver_log(&metadata);
         assert!(consensus.view_log_unproven());
         let table = ClientTable::new(CLIENTS_TABLE_MAX);
         let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
@@ -829,4 +793,53 @@ fn start_view_of_the_donor(headers: &[PrepareHeader]) -> Message<StartViewHeader
         header.checksum_body = body_checksum;
         header.seal();
     })
+}
+
+/// A snapshot at `op` that holds the voters of the epoch above `epoch`, so
+/// its state is past the cut out of `epoch`.
+fn past_cut_snapshot(op: u64, epoch: u64, table: &ClientTable) -> IggySnapshot {
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), op, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+    snapshot
+        .snapshot_mut()
+        .streams
+        .as_mut()
+        .unwrap()
+        .cluster
+        .metadata_configuration = Some(crate::stm::cluster::StoredConfiguration {
+        epoch: epoch + 1,
+        members: vec![0, 1, 2],
+        incarnations: [0x10_u128, 0x11, 0x12]
+            .into_iter()
+            .map(iggy_common::StorageIncarnation::from)
+            .collect(),
+    });
+    snapshot
+}
+
+/// Adopt the `StartView` of [`ADOPTED_VIEW`] that names the receiver's
+/// entries from [`TRANSFER_FLOOR`] up to its head.
+fn adopt_receiver_log(metadata: &IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>) {
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let headers: Vec<_> = (TRANSFER_FLOOR..=TRANSFER_RECEIVER_HEAD)
+        .rev()
+        .map(|op| *journal.header(usize::try_from(op).unwrap()).unwrap())
+        .collect();
+    let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
+        .transmute_header(|_, header: &mut StartViewHeader| {
+            header.command = Command::StartView;
+            header.cluster = TRANSFER_RECEIVER.cluster;
+            header.replica = consensus.primary_index(ADOPTED_VIEW);
+            header.view = ADOPTED_VIEW;
+            header.op = TRANSFER_RECEIVER_HEAD;
+            header.commit = TRANSFER_FLOOR;
+            header.group = server_common::sharding::METADATA_GROUP;
+            header.size = u32::try_from(size_of::<StartViewHeader>()).unwrap();
+        });
+    consensus.handle_start_view(
+        PlaneKind::Metadata,
+        start_view.header(),
+        bytemuck::cast_slice(&headers),
+    );
 }

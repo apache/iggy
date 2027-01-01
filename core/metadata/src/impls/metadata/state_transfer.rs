@@ -647,7 +647,7 @@ where
                 pairing_durable,
             )
             .await?;
-            self.lower_dead_head(consensus, snapshot_seq, truncate_from, donor_view);
+            self.lower_dead_head(consensus, snapshot_seq, donor_view);
 
             // Commits may progress while the snapshot reaches disk. Its bytes remain
             // a valid checkpoint, but must not replace a newer in-memory state.
@@ -1094,18 +1094,13 @@ where
         Ok(())
     }
 
-    /// Move the log head down to the entries that an install kept of a log
-    /// older than the donor's, for [`Self::install_state_transfer`]. The floor
-    /// move only raises it, and a voter enters a new configuration only from
-    /// a head at its commit point. A head that the view being adopted names
-    /// stays, and so does one under an in-flight prepare.
-    fn lower_dead_head(
-        &self,
-        consensus: &VsrConsensus<B>,
-        snapshot_seq: u64,
-        truncate_from: u64,
-        donor_view: u32,
-    ) {
+    /// Move the log head down to the highest entry that an install kept of a
+    /// log older than the donor's, for [`Self::install_state_transfer`]. The
+    /// floor move only raises it, and a voter enters a new configuration only
+    /// from a head at its commit point. The op below the first dropped entry
+    /// can be a gap. The snapshot op and a head that the view being adopted
+    /// names are lower bounds, and a head under an in-flight prepare stays.
+    fn lower_dead_head(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64, donor_view: u32) {
         let Some(journal) = &self.journal else {
             return;
         };
@@ -1114,8 +1109,10 @@ where
             .or_else(|| consensus.adopted_view_log())
             .and_then(|log| log.headers.iter().map(|header| header.op).max())
             .unwrap_or(0);
-        let head = truncate_from
-            .saturating_sub(1)
+        let head = journal
+            .handle()
+            .last_op()
+            .unwrap_or(0)
             .max(snapshot_seq)
             .max(named_head);
         if consensus.log_view() >= donor_view
