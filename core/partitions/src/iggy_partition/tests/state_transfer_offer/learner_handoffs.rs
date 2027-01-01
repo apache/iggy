@@ -429,6 +429,41 @@ async fn given_pending_local_expiry_when_install_reuses_the_front_should_keep_th
 }
 
 #[compio::test]
+async fn given_a_local_expiry_that_unlinked_the_front_log_when_its_cleanup_waits_should_not_serve_the_front()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let mut donor = Box::pin(reserved_origin(&config)).await;
+    let offer = Box::pin(donor.state_transfer_offer(&config)).await.unwrap();
+    let front = offer.segments[0].entry.frontier;
+    assert!(donor.holds_segment_log(front));
+    let directory = config.get_partition_path(1, 1, 0);
+    let log = Path::new(&directory).join("00000000000000000000.log");
+    let index = log.with_extension("index");
+    std::fs::remove_file(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+
+    let removed = Box::pin(donor.remove_sealed_segments_up_to(0)).await;
+
+    assert_eq!(removed.segments, 0);
+    assert!(donor.local_expiry_pending());
+    assert!(!log.exists());
+    assert_eq!(
+        donor
+            .log
+            .segments()
+            .first()
+            .map(|segment| segment.start_offset),
+        Some(front),
+        "the front stays listed until its cleanup is accepted"
+    );
+    assert!(
+        !donor.holds_segment_log(front),
+        "a chunk read that lands now would serve the unlinked front"
+    );
+}
+
+#[compio::test]
 async fn given_a_reserved_tail_when_two_learners_install_should_preserve_offsets_and_the_gap() {
     let origin_root = tempfile::tempdir().unwrap();
     let origin_config = offsets_config(&origin_root);

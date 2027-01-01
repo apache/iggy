@@ -1179,6 +1179,15 @@ where
     #[must_use]
     pub fn holds_segment_log(&self, start_offset: u64) -> bool {
         let segments = self.log.segments();
+        // Local expiry unlinks the front log before its directory sync, and
+        // the front stays listed until the whole cleanup is accepted.
+        if self.local_expiry_pending()
+            && segments
+                .first()
+                .is_some_and(|front| front.start_offset == start_offset)
+        {
+            return false;
+        }
         segments
             .binary_search_by_key(&start_offset, |segment| segment.start_offset)
             .is_ok_and(|index| segments[index].location != SegmentLocation::Remote)
