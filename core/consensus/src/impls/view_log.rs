@@ -65,6 +65,35 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .is_some_and(|adopted| adopted.vouches_for(header))
     }
 
+    /// Whether the accepted `StartView` names a sealed prepare other than the
+    /// committed `header` at its op, above its `commit_max`.
+    #[must_use]
+    pub fn adopted_view_contradicts(&self, header: &PrepareHeader) -> bool {
+        self.adopted_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|adopted| adopted.contradicts(header))
+    }
+
+    /// Forget the accepted `StartView` once the committed `header` proves that
+    /// its view lost, and the parked copy of its log unless this replica
+    /// merged that log as primary-elect. Both outlive a proof that settled
+    /// against them, and a restart would resume the view from the adopted
+    /// log and raise the head back to one that no quorum stored. Returns
+    /// whether the adopted view went, which the superblock then records.
+    pub fn forget_superseded_view(&self, header: &PrepareHeader) -> bool {
+        if !self.adopted_view_contradicts(header) {
+            return false;
+        }
+        *self.adopted_view.borrow_mut() = None;
+        self.adopted_view_dirty.set(true);
+        if !self.is_primary_elect() {
+            *self.pending_view_log.borrow_mut() = None;
+        }
+        self.invalidate_local_dvc_suffix();
+        true
+    }
+
     /// Whether the accepted `StartView` names this sealed prepare at or below its `commit_max`.
     #[must_use]
     pub fn adopted_view_committed(&self, header: &PrepareHeader) -> bool {

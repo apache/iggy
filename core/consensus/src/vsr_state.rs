@@ -206,6 +206,19 @@ impl AdoptedView {
         })
     }
 
+    /// Whether the announced log names a sealed prepare other than the
+    /// committed `header` at its op, above the commit point it announced.
+    /// That view then lost from the op up.
+    #[must_use]
+    pub fn contradicts(&self, header: &PrepareHeader) -> bool {
+        header.op > self.commit_max
+            && self.headers.iter().any(|named| {
+                named.op == header.op
+                    && named.checksum != CHECKSUM_UNSEALED
+                    && named.checksum != header.checksum
+            })
+    }
+
     /// Validate the same header identities and chain accepted on the wire,
     /// together with their durable owner and advertised frontier.
     ///

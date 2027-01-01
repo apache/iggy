@@ -264,68 +264,81 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
 /// the backup never stands at its commit point to enter the newer epoch.
 #[compio::test]
 async fn given_a_superseded_view_with_ops_above_the_cut_history_when_it_lands_should_drop_them() {
-    const PEER: u8 = 1;
     let directory = tempfile::tempdir().unwrap();
-    let journal = PrepareJournal::open(&directory.path().join(METADATA_JOURNAL_FILE), 0)
-        .await
-        .unwrap();
-    let committed = metadata_prepares(4, 1);
-    let dead_at_cut = restamped(&committed[2], 2, committed[1].header().checksum);
-    let dead_head = restamped(&committed[3], 2, dead_at_cut.header().checksum);
-    for prepare in [&committed[0], &committed[1], &dead_head] {
-        journal.append(prepare.clone()).await.unwrap();
-    }
-    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
-    // Five voters: the cut-off primary and this backup hold no quorum.
-    let group = VsrConsensus::new(
-        1,
-        0,
-        5,
-        METADATA_GROUP,
-        Rc::clone(&owner.bus),
-        LocalPipeline::new(),
-    );
-    group.init_as_backup();
-    group.sequencer().set_sequence(2);
-    group.set_last_prepare_checksum(committed[1].header().checksum);
-    group.certify_view_log(2, committed[1].header().checksum);
-    let metadata = &mut owner.plane.inner_mut().0;
-    metadata.consensus = Some(group);
-    metadata.journal = Some(journal);
-    let metadata = owner.plane.metadata();
-    let group = metadata.consensus.as_ref().unwrap();
-    group.advance_commit_max(2);
-    metadata.commit_journal().await;
-    group.restore_adopted_view(Some(&consensus::AdoptedView {
-        view: 2,
-        group: METADATA_GROUP,
-        partition_incarnation: 0,
-        op_head: 4,
-        commit_max: 2,
-        headers: vec![*dead_head.header(), *dead_at_cut.header()],
-    }));
-    group.resume_adopted_view();
-    assert!(group.view_log_unproven());
+    let (owner, _inbox, committed) = superseded_view_backup(directory.path()).await;
+    let group = owner.plane.metadata().consensus.as_ref().unwrap();
     assert_eq!(group.sequencer().current_sequence(), 4);
-    let next = requested_cut_ops(&owner, PEER);
-    owner.request_metadata_cut_history(group, PEER).await;
-    let (op, nonce) = next.take().unwrap();
-    assert_eq!(op, 3);
 
-    owner
-        .install_metadata_cut_history(&cut_reply(PEER, nonce, &committed[2]), PEER)
-        .await;
+    let next = land_first_cut_op(&owner, &committed).await;
     assert_eq!(
         (group.commit_min(), group.sequencer().current_sequence()),
         (3, 3)
     );
     assert!(!group.view_log_unproven());
-    let journal = metadata.journal.as_ref().unwrap();
+    let journal = owner.plane.metadata().journal.as_ref().unwrap();
     assert_eq!(journal.last_op(), Some(3));
     assert_eq!(
         journal.header(3).unwrap().checksum,
         committed[2].header().checksum
     );
+    assert_eq!(next.take().unwrap().0, 4);
+}
+
+/// The lost view outlives the proof that settled against it unless it goes
+/// with it. A restart would resume it from the superblock and raise the head
+/// back to one that no quorum stored, and the cut history above it belongs
+/// to the newer epoch, so nothing would settle it again.
+#[compio::test]
+async fn given_a_superseded_view_when_cut_history_settles_it_should_forget_the_view_durably() {
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _inbox, committed) = superseded_view_backup(directory.path()).await;
+    let group = owner.plane.metadata().consensus.as_ref().unwrap();
+
+    let _next = land_first_cut_op(&owner, &committed).await;
+    assert_eq!(group.commit_min(), 3);
+    assert!(group.adopted_view_head().is_none());
+    assert!(group.pending_view_log().is_none());
+    let SuperblockContents::Present(bytes) =
+        PingPongSuperblock::inspect(directory.path()).await.unwrap()
+    else {
+        panic!("the forgotten view reaches the superblock");
+    };
+    let state = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert!(state.adopted_view.is_none());
+}
+
+/// A view change drops the parked copy of the lost view's log and keeps it
+/// unproven, so the adopted view stands in for it when the cut history
+/// lands.
+#[compio::test]
+async fn given_a_superseded_view_in_a_view_change_when_cut_history_lands_should_drop_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _inbox, committed) = superseded_view_backup(directory.path()).await;
+    let group = owner.plane.metadata().consensus.as_ref().unwrap();
+    for voter in [2, 3, 4] {
+        let svc = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+            .transmute_header(|_, header: &mut StartViewChangeHeader| {
+                header.command = Command::StartViewChange;
+                header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = METADATA_GROUP;
+                header.replica = voter;
+                header.view = 3;
+                header.seal();
+            });
+        let _: Vec<_> = group.handle_start_view_change(PlaneKind::Metadata, svc.header());
+    }
+    assert_eq!(group.status(), consensus::Status::ViewChange);
+    assert!(group.pending_view_log().is_none());
+    assert!(group.view_log_unproven());
+
+    let next = land_first_cut_op(&owner, &committed).await;
+    assert_eq!(
+        (group.commit_min(), group.sequencer().current_sequence()),
+        (3, 3)
+    );
+    assert!(!group.view_log_unproven());
+    assert!(group.adopted_view_head().is_none());
     assert_eq!(next.take().unwrap().0, 4);
 }
 
@@ -540,6 +553,81 @@ async fn given_a_certificate_above_a_replaced_floor_entry_when_the_entry_goes_sh
 }
 
 /// `prepare` as the primary of `view` stamps it on top of `parent`.
+/// A backup of five voters at commit point 2 that adopted view 2, whose
+/// primary was cut off with the prepares at ops 3 and 4 that no quorum
+/// stored. The backup holds the head but not the op below it. Returns the
+/// committed prepares.
+async fn superseded_view_backup(
+    directory: &Path,
+) -> (
+    crate::partition_placement_tests::PlacementShard,
+    Receiver<ShardFrame>,
+    Vec<Message<PrepareHeader>>,
+) {
+    let store = PingPongSuperblock::open(directory).await.unwrap();
+    let journal = PrepareJournal::open(&directory.join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let committed = metadata_prepares(4, 1);
+    let dead_at_cut = restamped(&committed[2], 2, committed[1].header().checksum);
+    let dead_head = restamped(&committed[3], 2, dead_at_cut.header().checksum);
+    for prepare in [&committed[0], &committed[1], &dead_head] {
+        journal.append(prepare.clone()).await.unwrap();
+    }
+    let (mut owner, inbox) = crate::partition_placement_tests::owner(0);
+    // Five voters: the cut-off primary and this backup hold no quorum.
+    let mut group = VsrConsensus::new(
+        1,
+        0,
+        5,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.set_view(2);
+    group.sequencer().set_sequence(2);
+    group.set_last_prepare_checksum(committed[1].header().checksum);
+    group.certify_view_log(2, committed[1].header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    metadata.superblock = Some(Rc::new(store));
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    group.advance_commit_max(2);
+    metadata.commit_journal().await;
+    group.restore_adopted_view(Some(&consensus::AdoptedView {
+        view: 2,
+        group: METADATA_GROUP,
+        partition_incarnation: 0,
+        op_head: 4,
+        commit_max: 2,
+        headers: vec![*dead_head.header(), *dead_at_cut.header()],
+    }));
+    group.resume_adopted_view();
+    assert!(group.view_log_unproven());
+    (owner, inbox, committed)
+}
+
+/// Request the first cut op of `owner` from its peer, land the committed
+/// prepare there, and return the requests that follow.
+async fn land_first_cut_op(
+    owner: &crate::partition_placement_tests::PlacementShard,
+    committed: &[Message<PrepareHeader>],
+) -> Rc<Cell<Option<(u64, u128)>>> {
+    const PEER: u8 = 1;
+    let group = owner.plane.metadata().consensus.as_ref().unwrap();
+    let next = requested_cut_ops(owner, PEER);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 3);
+    owner
+        .install_metadata_cut_history(&cut_reply(PEER, nonce, &committed[2]), PEER)
+        .await;
+    next
+}
+
 fn restamped(prepare: &Message<PrepareHeader>, view: u32, parent: u128) -> Message<PrepareHeader> {
     prepare
         .clone()

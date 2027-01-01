@@ -345,6 +345,33 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         consensus.note_journal_mutation();
     }
 
+    /// Settle the proof of an unproven view log that names a prepare other
+    /// than the committed `header` at its op, and forget that view. The donor
+    /// committed the op, so that view lost with every op it names above, and
+    /// a proof against it would remove the committed op and wait for a body
+    /// that no quorum stored.
+    async fn settle_superseded_view_log(&self, consensus: &VsrConsensus<B>, header: &PrepareHeader)
+    where
+        MJ: JournalHandle,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        let metadata = self.plane.metadata();
+        let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
+            return;
+        };
+        if !names_superseded_prepare(consensus, header) {
+            return;
+        }
+        consensus.settle_view_log_proof();
+        if consensus.is_normal() {
+            let (op, checksum) = metadata_wal_head(journal, u64::MAX);
+            consensus.certify_view_log(op, checksum);
+        }
+        if consensus.forget_superseded_view(header) {
+            let _: bool = metadata.persist_superblock_if_needed(consensus).await;
+        }
+    }
+
     pub(super) fn install_metadata_cut_history<'a>(
         &'a self,
         reply: &'a Message<RepairRangeReplyHeader>,
@@ -454,7 +481,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             }
             consensus.note_journal_mutation();
             consensus.advance_commit_max(header.op);
-            settle_superseded_view_log(consensus, journal, &header);
+            self.settle_superseded_view_log(consensus, &header).await;
             self.reconcile_metadata_view_divergence().await;
             let _: CommitWalkStop = metadata.commit_journal().await;
             if next_cut_op(consensus, journal) != header.op {
@@ -485,28 +512,6 @@ where
         .unwrap_or(missing)
 }
 
-/// Settle the proof of an unproven view log that names a prepare other than
-/// the committed `header` at its op. The donor committed the op, so that view
-/// lost with every op it names above, and a proof against it would remove the
-/// committed op and wait for a body that no quorum stored.
-fn settle_superseded_view_log<B, J>(
-    consensus: &VsrConsensus<B>,
-    journal: &J,
-    header: &PrepareHeader,
-) where
-    B: MessageBus,
-    J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-{
-    if !names_superseded_prepare(consensus, header) {
-        return;
-    }
-    consensus.settle_view_log_proof();
-    if consensus.is_normal() {
-        let (op, checksum) = metadata_wal_head(journal, u64::MAX);
-        consensus.certify_view_log(op, checksum);
-    }
-}
-
 /// Whether the unproven view log names a prepare other than the committed
 /// `header` at its op while the log reaches above that op. That view lost with
 /// every op that it names above, so its head and the entries above go with
@@ -526,7 +531,8 @@ where
 }
 
 /// Whether the unproven view log names a prepare other than the committed
-/// `header` at its op.
+/// `header` at its op. A view change drops the parked copy of that log but
+/// keeps it unproven, so the adopted one answers then.
 fn names_superseded_prepare<B: MessageBus>(
     consensus: &VsrConsensus<B>,
     header: &PrepareHeader,
@@ -540,7 +546,7 @@ fn names_superseded_prepare<B: MessageBus>(
                         && named.checksum != header.checksum
                 })
             })
-            .unwrap_or(false)
+            .unwrap_or_else(|| consensus.adopted_view_contradicts(header))
 }
 
 /// The checksum that the cut prepare after `previous` must name as its
