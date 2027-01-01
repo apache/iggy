@@ -21,6 +21,7 @@
     reason = "tests inspect the final state and stop at the first broken assumption"
 )]
 use super::*;
+use iggy::prelude::PolledMessages as RustPolledMessages;
 use iggy::prelude::{
     Checkpoint as RustCheckpoint, HeaderKey, HeaderValue, IggyTimestamp, OptionValue,
     ResourceOptions,
@@ -1097,8 +1098,13 @@ fn given_topic_partition_with_members_when_bridged_should_keep_members_and_in_sy
 fn should_keep_the_partition_context_of_polled_messages() {
     let polled = RustPolledMessages::new(CONTEXT, PARTITION, 8, 1, vec![message_at(7)]);
 
-    let bridged = ffi::PolledMessages::from(polled);
+    let bridged = crate::messages::PolledBatch::new(polled);
 
+    assert!(bridged.is_present());
+    assert_eq!(bridged.partition_id(), PARTITION);
+    assert_eq!(bridged.current_offset(), 8);
+    assert_eq!(bridged.len(), 1);
+    assert_eq!(bridged.message_header(0).offset, 7);
     assert_eq!(
         bridged.checkpoint().map(|checkpoint| checkpoint.0),
         Ok(RustCheckpoint::new(PARTITION, 7, CONTEXT)),
@@ -1117,7 +1123,7 @@ fn given_reader_batch_when_bridged_should_keep_its_checkpoints_and_continuation(
     let continuation = polled.continuation();
     assert_eq!(last.and_then(|checkpoint| checkpoint.stamp()), Some(STAMP));
 
-    let bridged = ffi::PolledMessages::from(polled);
+    let bridged = crate::messages::PolledBatch::new(polled);
 
     assert_eq!(
         bridged.checkpoint().map(|checkpoint| checkpoint.0).ok(),
@@ -1132,19 +1138,13 @@ fn given_reader_batch_when_bridged_should_keep_its_checkpoints_and_continuation(
 }
 
 #[test]
-fn given_bridged_batch_edited_by_the_caller_when_taking_checkpoints_should_keep_delivered_positions()
- {
+fn given_bridged_batch_when_taking_checkpoints_should_keep_delivered_positions() {
     let mut polled =
         RustPolledMessages::new(CONTEXT, PARTITION, 9, 2, vec![message_at(7), message_at(8)]);
     polled.set_stamp(STAMP);
     let last = polled.checkpoint();
     let first = polled.checkpoint_at(0);
-    let mut bridged = ffi::PolledMessages::from(polled);
-
-    bridged.partition_id = PARTITION + 1;
-    bridged.messages.reverse();
-    bridged.messages[0].offset = 100;
-    bridged.messages.pop();
+    let bridged = crate::messages::PolledBatch::new(polled);
 
     assert_eq!(
         bridged.checkpoint().map(|checkpoint| checkpoint.0).ok(),
@@ -1174,7 +1174,7 @@ fn given_empty_batch_when_bridged_should_continue_from_the_start_of_its_request(
         polled.set_request_start(&start);
         let continuation = polled.continuation();
 
-        let bridged = ffi::PolledMessages::from(polled);
+        let bridged = crate::messages::PolledBatch::new(polled);
 
         assert!(bridged.checkpoint().is_err(), "{start}");
         assert_eq!(bridged.continuation().0, continuation, "{start}");

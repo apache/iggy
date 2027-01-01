@@ -279,14 +279,11 @@ async fn given_a_commit_with_an_unknown_outcome_when_committing_again_should_sen
         .reader
         .commit(fed.checkpoint(PARTITION, LOWER_OFFSET, CONTEXT))
         .await;
-    let old = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
-        .header
-        .request;
     let checkpoint = fed.checkpoint(PARTITION, STORED_OFFSET, CONTEXT);
 
     let second = fed.reader.commit(checkpoint).await;
 
-    assert_eq!(first, Err(IggyError::OperationUncertain(old)));
+    assert_eq!(first, Err(IggyError::TransientNotCommitted));
     assert_eq!(second, Ok(()));
     assert_eq!(
         stored_offsets(&cluster),
@@ -328,10 +325,7 @@ async fn given_auto_commit_when_the_final_store_has_an_unknown_outcome_should_fa
         )
         .await;
 
-    assert!(
-        matches!(closed, Err(IggyError::OperationUncertain(_))),
-        "{closed:?}"
-    );
+    assert_eq!(closed, Err(IggyError::TransientNotCommitted));
     assert_eq!(later, Ok(()), "the close abandoned its store on the client");
     assert_eq!(stored_offsets(&cluster), [DELIVERED_OFFSET; 2]);
 }
@@ -371,10 +365,7 @@ async fn given_auto_commit_when_a_retired_store_has_an_unknown_outcome_should_fa
         )
         .await;
 
-    assert!(
-        matches!(flushed, Err(IggyError::OperationUncertain(_))),
-        "{flushed:?}"
-    );
+    assert_eq!(flushed, Err(IggyError::TransientNotCommitted));
     assert_eq!(later, Ok(()), "the flush abandoned its store on the client");
     assert_eq!(stored_offsets(&cluster), [DELIVERED_OFFSET; 2]);
 }
@@ -577,10 +568,7 @@ async fn given_an_outer_deadline_past_the_default_budget_when_a_commit_is_unansw
     )
     .await;
 
-    let op = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
-        .header
-        .request;
-    assert_eq!(result, Err(IggyError::OperationUncertain(op)));
+    assert_eq!(result, Err(IggyError::TransientNotCommitted));
     assert_eq!(started.elapsed(), OUTER_DEADLINE);
 }
 
@@ -2237,6 +2225,7 @@ impl FedReader {
             task: None,
             uncounted: None,
             committer,
+            _heartbeat: None,
         };
         Self {
             reader,

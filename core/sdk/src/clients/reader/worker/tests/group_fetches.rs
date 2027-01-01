@@ -474,7 +474,7 @@ async fn changed_groups_restart_only_the_fetches_that_commit_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn committing_shutdown_waits_for_its_fetch_and_cancels_its_checks() {
+async fn committing_shutdown_cancels_its_unsent_fetch_and_its_checks() {
     let (mut worker, receiver) = worker_of(committing(builder_for(group())));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.positions.insert(1, PollingStrategy::last());
@@ -496,8 +496,8 @@ async fn committing_shutdown_waits_for_its_fetch_and_cancels_its_checks() {
     assert!(worker.tasks.is_empty());
     assert_eq!(
         started.elapsed(),
-        worker.request_timeout(),
-        "close waits for the committing fetch until its deadline and no longer"
+        Duration::ZERO,
+        "close waits only for a committing fetch that left the client"
     );
     assert_eq!(
         worker.shared.progress.last_committed(0),

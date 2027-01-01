@@ -91,7 +91,7 @@ public final class GroupMetricsCalculator {
                 aggregateTimeSeries(latencySeries, TimeSeriesKind.LATENCY, true), globalCliArgs.movingAverageWindow());
 
         double count = individualMetrics.size();
-        double stdDevLatencyMs = StatsHelper.stdDev(avgLatencyTs).orElse(0.0);
+        double stdDevLatencyMs = StatsHelper.stdDev(allLatenciesMs).orElse(0.0);
         GroupMetricsSummary summary = new GroupMetricsSummary(
                 groupKind,
                 Math.round(totalThroughputMegabytesPerSecond * 1000.0) / 1000.0,

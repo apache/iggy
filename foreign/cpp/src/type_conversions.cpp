@@ -688,38 +688,22 @@ HeaderEntry HeaderEntry::FromFfi(ffi::HeaderEntry entry) {
     return HeaderEntry(HeaderField::FromFfi(std::move(entry.key)), HeaderField::FromFfi(std::move(entry.value)));
 }
 
-ffi::IggyMessageToSend IggyMessageToSend::ToFfi() const {
-    ffi::IggyMessageToSend ffi_message;
-    ffi_message.id_lo   = absl::Uint128Low64(id_);
-    ffi_message.id_hi   = absl::Uint128High64(id_);
-    ffi_message.payload = ffi::copy_bytes(rust::Slice<const std::uint8_t>(payload_.data(), payload_.size()), true);
-    ffi_message.user_headers.reserve(user_headers_.size());
-    for (const auto &entry : user_headers_) {
-        const auto &key   = entry.Key();
-        const auto &value = entry.Value();
-        ffi::HeaderEntry ffi_entry;
-        ffi_entry.key.kind = static_cast<std::uint8_t>(key.Kind());
-        ffi_entry.key.value =
-            ffi::copy_bytes(rust::Slice<const std::uint8_t>(key.Value().data(), key.Value().size()), false);
-        ffi_entry.value.kind = static_cast<std::uint8_t>(value.Kind());
-        ffi_entry.value.value =
-            ffi::copy_bytes(rust::Slice<const std::uint8_t>(value.Value().data(), value.Value().size()), false);
-        ffi_message.user_headers.push_back(std::move(ffi_entry));
-    }
-    return ffi_message;
-}
-
-IggyMessagePolled IggyMessagePolled::FromFfi(ffi::IggyMessagePolled message) {
+IggyMessagePolled IggyMessagePolled::FromHeaderSlice(const ffi::PolledMessageHeader &header,
+                                                     std::shared_ptr<const void> owner,
+                                                     rust::Slice<const std::uint8_t> payload,
+                                                     rust::Vec<ffi::HeaderEntry> ffi_user_headers) {
     std::vector<HeaderEntry> user_headers;
-    user_headers.reserve(message.user_headers.size());
-    for (auto &entry : message.user_headers) {
-        user_headers.push_back(HeaderEntry::FromFfi(std::move(entry)));
+    if (!ffi_user_headers.empty()) {
+        user_headers.reserve(ffi_user_headers.size());
+        for (auto &entry : ffi_user_headers) {
+            user_headers.push_back(HeaderEntry::FromFfi(std::move(entry)));
+        }
     }
 
-    return IggyMessagePolled(
-        message.checksum, absl::MakeUint128(message.id_hi, message.id_lo), message.offset, message.timestamp,
-        message.origin_timestamp, message.user_headers_length, message.payload_length, message.reserved,
-        std::vector<std::uint8_t>(message.payload.begin(), message.payload.end()), std::move(user_headers));
+    return IggyMessagePolled(header.checksum, absl::MakeUint128(header.id_hi, header.id_lo), header.offset,
+                             header.timestamp, header.origin_timestamp, header.user_headers_length,
+                             header.payload_length, header.reserved, std::move(owner),
+                             std::span<const std::uint8_t>(payload.data(), payload.size()), std::move(user_headers));
 }
 
 ResourceOptions ResourceOptions::FromFfi(rust::Vec<ffi::HeaderEntry> explicit_entries,

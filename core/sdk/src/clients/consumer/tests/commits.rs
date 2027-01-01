@@ -396,10 +396,7 @@ async fn given_a_commit_with_an_unknown_outcome_when_deleting_should_send_the_de
 
     let deleted = consumer.delete_offset(Some(POLLED_PARTITION)).await;
 
-    assert!(
-        matches!(committed, Err(IggyError::OperationUncertain(_))),
-        "{committed:?}"
-    );
+    assert_eq!(committed, Err(IggyError::TransientNotCommitted));
     assert!(deleted.is_ok(), "{deleted:?}");
     let mutations: Vec<_> = cluster
         .codes(&endpoint(PARTITION_PRIMARY))
@@ -414,6 +411,30 @@ async fn given_a_commit_with_an_unknown_outcome_when_deleting_should_send_the_de
     assert_eq!(
         mutations,
         [STORE_CONSUMER_OFFSET_CODE, DELETE_CONSUMER_OFFSET_CODE]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_an_uncertain_commit_when_abandoned_by_reader_should_return_transient_not_committed()
+{
+    let (consumer, cluster) = consumer_without_reader(&[POLLED_PARTITION], identity).await;
+    script_primary(&cluster, STORE_CONSUMER_OFFSET_CODE, [Answer::Silence]);
+
+    let committed = consumer
+        .commit(captured_checkpoint(
+            &consumer,
+            POLLED_PARTITION,
+            LOWER_OFFSET,
+        ))
+        .await;
+
+    assert_eq!(committed, Err(IggyError::TransientNotCommitted));
+    let op = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
+        .header
+        .request;
+    assert!(
+        !consumer.client.retains_operation(op),
+        "reader must still abandon the uncertain store on the client"
     );
 }
 

@@ -721,7 +721,11 @@ Use `async with` or call `shutdown()` before dropping the consumer. Shutdown wai
 
 Concurrent and repeated calls share the result, including errors. If a call is cancelled or times out, shutdown continues in the background. Await `shutdown()` again to observe the result.
 
-A timeout before dispatch raises `TransientNotAccepted`. If a store may have committed, shutdown can raise `TransientNotCommitted` or, after the reader abandons an uncertain binary store, `PendingOperationError` with kind `uncertain`. Closing the reader and leaving the group still run after the wait expires.
+A timeout before dispatch raises `TransientNotAccepted`. If a store may have committed, the reader
+or consumer abandons the uncertain store on the client and raises `TransientNotCommitted` without an
+operation ID (raw client offset writes still raise `PendingOperationError` with kind `uncertain` and
+a resolvable operation ID). Closing the reader and leaving the group still run after the wait
+expires.
 
 `shutdown()` ends a waiting `async for`. You can call `seek()` while another task waits for the next message from `iter_messages()` on an idle topic. During a `consume_messages()` run, `seek()` raises `RuntimeError`. Once shutdown starts, a seek raises `InvalidConfiguration` (2). An `OnRead` store or delete already sent can still change the stored position.
 

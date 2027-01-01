@@ -101,10 +101,7 @@ async fn given_a_lookup_or_check_in_flight_when_a_lost_seek_write_pins_the_posit
         yield_now().await;
         worker.apply_seeks();
         worker.answer_holds();
-        assert_eq!(
-            seek.await.unwrap(),
-            Err(IggyError::OperationUncertain(OPERATION))
-        );
+        assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
         worker.apply_seeks();
         assert_eq!(
             worker.position(0),
@@ -154,10 +151,7 @@ async fn given_http_when_a_lookup_ends_while_a_seek_holds_its_partition_should_d
     worker.answer_holds();
 
     worker.complete(old);
-    assert_eq!(
-        seek.await.unwrap(),
-        Err(IggyError::OperationUncertain(OPERATION))
-    );
+    assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
     worker.apply_seeks();
 
     assert_eq!(
@@ -294,10 +288,7 @@ async fn given_a_check_that_ends_while_a_seek_holds_its_partition_should_drop_it
     worker.answer_holds();
 
     worker.complete(check);
-    assert_eq!(
-        seek.await.unwrap(),
-        Err(IggyError::OperationUncertain(OPERATION))
-    );
+    assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
     worker.apply_seeks();
 
     assert_eq!(worker.position(0), PollingStrategy::last());
@@ -480,10 +471,7 @@ async fn given_a_lost_seek_write_when_its_partition_leaves_and_returns_should_no
     yield_now().await;
     worker.apply_seeks();
     worker.answer_holds();
-    assert_eq!(
-        seek.await.unwrap(),
-        Err(IggyError::OperationUncertain(OPERATION))
-    );
+    assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
     worker.apply_seeks();
 
     assert!(worker.apply(assigned(&worker, SESSION, VERSION + 1, Vec::new())));
@@ -525,10 +513,7 @@ async fn given_a_seek_write_in_flight_when_a_new_session_reassigns_its_partition
 
     assert!(worker.apply(assigned(&worker, NEW_SESSION, VERSION + 1, [0])));
     ended.notify_one();
-    assert_eq!(
-        seek.await.unwrap(),
-        Err(IggyError::OperationUncertain(OPERATION))
-    );
+    assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
     worker.apply_seeks();
     let rewound = worker.shared.progress.rewind(Vec::new(), None).await;
 
@@ -594,10 +579,7 @@ async fn given_a_lost_seek_write_when_an_empty_fetch_follows_should_keep_reading
         yield_now().await;
         worker.apply_seeks();
         worker.answer_holds();
-        assert_eq!(
-            seek.await.unwrap(),
-            Err(IggyError::OperationUncertain(OPERATION))
-        );
+        assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
         worker.apply_seeks();
         assert!(!worker.lost_operations.contains_key(&0));
         let target = (0, worker.position(0), worker.generation(0));
@@ -697,10 +679,7 @@ async fn given_a_lost_read_when_a_later_seek_write_has_an_unknown_outcome_should
     yield_now().await;
     worker.apply_seeks();
     worker.answer_holds();
-    assert_eq!(
-        seek.await.unwrap(),
-        Err(IggyError::OperationUncertain(OPERATION))
-    );
+    assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
     worker.apply_seeks();
 
     let rewound = worker.shared.progress.rewind(Vec::new(), None).await;
@@ -757,10 +736,7 @@ async fn given_a_checked_last_position_when_a_seek_write_has_an_unknown_outcome_
         if !checked_first {
             worker.complete(check(&worker));
         }
-        assert_eq!(
-            seek.await.unwrap(),
-            Err(IggyError::OperationUncertain(OPERATION))
-        );
+        assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
         worker.apply_seeks();
 
         let rewound = worker.shared.progress.rewind(Vec::new(), None).await;
@@ -820,10 +796,7 @@ async fn given_a_message_delivered_before_a_leave_when_a_seek_write_after_the_re
     yield_now().await;
     worker.apply_seeks();
     worker.answer_holds();
-    assert_eq!(
-        seek.await.unwrap(),
-        Err(IggyError::OperationUncertain(OPERATION))
-    );
+    assert_eq!(seek.await.unwrap(), Err(IggyError::TransientNotCommitted));
     worker.apply_seeks();
 
     let rewound = worker.shared.progress.rewind(Vec::new(), None).await;

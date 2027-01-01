@@ -26,6 +26,7 @@ use iggy_common::{
 };
 use tracing::error;
 
+use super::client::HeartbeatOwner;
 use super::reader::membership::Membership;
 use super::reader::progress::Progress;
 use super::reader::{Config, PartitionReader, Shared, first_as_offset};
@@ -57,6 +58,8 @@ pub struct ReaderBuilder {
     progress: Option<Arc<Progress>>,
     /// Set by `IggyConsumer`, which creates a missing group.
     membership: Option<Arc<Membership>>,
+    /// Keeps the owning client's heartbeat alive until the reader drops.
+    heartbeat: Option<Arc<HeartbeatOwner>>,
 }
 
 impl Debug for ReaderBuilder {
@@ -96,6 +99,14 @@ impl ReaderBuilder {
             retry_interval: DEFAULT_RETRY_INTERVAL,
             progress: None,
             membership: None,
+            heartbeat: None,
+        }
+    }
+
+    pub(crate) fn with_heartbeat(self, heartbeat: Arc<HeartbeatOwner>) -> Self {
+        Self {
+            heartbeat: Some(heartbeat),
+            ..self
         }
     }
 
@@ -201,6 +212,7 @@ impl ReaderBuilder {
     ///   outcome. The reader abandons that operation on the client at once, so a new `build()`
     ///   joins again. A join that landed keeps the member in the group until its session ends.
     pub async fn build(self) -> Result<PartitionReader, IggyError> {
+        let heartbeat = self.heartbeat.clone();
         let (config, mut shared) = self.into_parts()?;
         // A transport without group state must fail before the join, or the member
         // would hold partitions that it never reads.
@@ -219,6 +231,7 @@ impl ReaderBuilder {
             Arc::new(config),
             Arc::new(shared),
             Some(events),
+            heartbeat,
         ))
     }
 
@@ -296,6 +309,7 @@ impl ReaderBuilder {
             progress,
             epoch: AtomicU64::new(0),
             demand: AtomicBool::new(false),
+            cancel_idle: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             can_poll: AtomicBool::new(true),
             partitions: Mutex::new(partitions.clone()),
