@@ -2062,16 +2062,30 @@
             "schema": {
               "type": "string"
             }
-          }
-        ],
-        "security": [
-          {
-            "ssoSessionHttps": []
           },
           {
-            "ssoSessionHttp": []
+            "name": "session",
+            "in": "cookie",
+            "required": true,
+            "style": "form",
+            "explode": true,
+            "description": "The cookie that `/auth/callback` set for 60 seconds. Each key is the name of a cookie and its value is the access token, so `session` itself is never sent. The name is `iggy_oidc_session_` and the `attempt`, with `__Host-` in front when `http.oidc.public_url` uses HTTPS.",
+            "schema": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^(__Host-)?iggy_oidc_session_[0-9A-Za-z]{16}$"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "example": {
+              "__Host-iggy_oidc_session_q7Rk2mXbT9cLw4Zs": "eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJl"
+            }
           }
         ],
+        "security": [],
         "responses": {
           "200": {
             "description": "The access token of the user who signed in.",
@@ -5061,18 +5075,6 @@
         "scheme": "bearer",
         "bearerFormat": "JWT",
         "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login`, `POST /users/refresh-token` or `POST /auth/session`, or a raw personal access token. A token from `POST /auth/session` cannot be refreshed. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
-      },
-      "ssoSessionHttps": {
-        "type": "apiKey",
-        "in": "cookie",
-        "name": "__Host-iggy_oidc_session_{attempt}",
-        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` uses HTTPS. `{attempt}` stands for the `attempt` parameter."
-      },
-      "ssoSessionHttp": {
-        "type": "apiKey",
-        "in": "cookie",
-        "name": "iggy_oidc_session_{attempt}",
-        "description": "Set by `/auth/callback` for 60 seconds, when `http.oidc.public_url` is plain HTTP. `{attempt}` stands for the `attempt` parameter."
       }
     },
     "parameters": {
