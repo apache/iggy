@@ -396,17 +396,19 @@ fn send_during_fetch(
 const STAGING_BYTES: u64 = 4 * 1024 * 1024;
 
 fn blocked_pull() -> (Simulator, IggyNamespace, Acknowledged) {
-    let (sim, namespace, sent, _) = blocked_pull_with_client();
+    let (sim, namespace, sent, _) = blocked_pull_with_client(false);
     (sim, namespace, sent)
 }
 
-fn blocked_pull_with_client() -> (Simulator, IggyNamespace, Acknowledged, SimClient) {
+/// `ordered` keeps the send order on every link from the start, as TCP does.
+fn blocked_pull_with_client(ordered: bool) -> (Simulator, IggyNamespace, Acknowledged, SimClient) {
     // The first log needs two chunks, leaving a network boundary inside the file.
     const LOG_BYTES: usize = 320 * 1024;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let (mut sim, client) = file_cluster(
-        0x5EED_0240,
-        CLUSTER_REPLICAS,
+    let mut network = cluster_network(0x5EED_0240, CLUSTER_REPLICAS);
+    network.ordered = ordered;
+    let (mut sim, client) = file_cluster_on(
+        network,
         namespace,
         false,
         FileBackedConfig {
@@ -436,18 +438,21 @@ fn blocked_pull_with_client() -> (Simulator, IggyNamespace, Acknowledged, SimCli
 }
 
 fn start_pull() -> (Simulator, IggyNamespace, Acknowledged, TransferRecord) {
-    let (sim, namespace, sent, accepted, _) = start_pull_with_client();
+    let (sim, namespace, sent, accepted, _) = start_pull_with_client(false);
     (sim, namespace, sent, accepted)
 }
 
-fn start_pull_with_client() -> (
+/// `ordered` as in [`blocked_pull_with_client`].
+fn start_pull_with_client(
+    ordered: bool,
+) -> (
     Simulator,
     IggyNamespace,
     Acknowledged,
     TransferRecord,
     SimClient,
 ) {
-    let (mut sim, namespace, sent, client) = blocked_pull_with_client();
+    let (mut sim, namespace, sent, client) = blocked_pull_with_client(ordered);
     sim.network.heal();
     assert!(
         step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
@@ -765,8 +770,7 @@ fn given_a_complete_pull_when_a_slow_superblock_write_holds_the_install_should_k
         (consensus::STATE_TRANSFER_MAX_STALL_RETRIES + 3) * partitions::REPAIR_RETRY_TICKS;
     // Keeps the chunks in flight until the receiver records the new view.
     const CHUNK_DELAY: u64 = 40;
-    let (mut sim, namespace, sent, old) = start_pull();
-    deliver_in_send_order(&mut sim);
+    let (mut sim, namespace, sent, old, _) = start_pull_with_client(true);
     *sim.network
         .link_extra_delay(ProcessId::Replica(old.donor), ProcessId::Replica(LAGGING)) = CHUNK_DELAY;
     set_superblock_write_delay(&sim, namespace, CONSENSUS_TICK_INTERVAL * SLOW_WRITE_TICKS);
@@ -827,15 +831,6 @@ fn given_a_complete_pull_when_a_slow_superblock_write_holds_the_install_should_k
     assert_receiver_messages(&mut sim, namespace, &[sent]);
 }
 
-/// One TCP connection per link from here on: every frame arrives in send
-/// order, after the shortest delay plus any extra delay of its link.
-fn deliver_in_send_order(sim: &mut Simulator) {
-    sim.network.set_faults(&PacketSimulatorOptions {
-        ordered: true,
-        ..PacketSimulatorOptions::default()
-    });
-}
-
 fn set_superblock_write_delay(sim: &Simulator, namespace: IggyNamespace, delay: Duration) {
     sim.replicas[usize::from(LAGGING)]
         .partition_superblocks
@@ -854,8 +849,7 @@ fn given_an_accepted_offer_when_its_donor_renews_it_behind_the_new_primary_shoul
     // commit first.
     const LINK_DELAY: u64 = 60;
     const SENDS: usize = 6;
-    let (mut sim, namespace, sent, old, client) = start_pull_with_client();
-    deliver_in_send_order(&mut sim);
+    let (mut sim, namespace, sent, old, client) = start_pull_with_client(true);
     sim.storage_faults(LAGGING)
         .pause_next(StorageOperation::FileSync, StoragePhase::BeforeCompletion);
     assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
@@ -1032,9 +1026,10 @@ struct HeldSpill {
 fn held_spill_of_two_segments(replicas: u8) -> HeldSpill {
     const SEGMENT_BYTES: usize = 320 * 1024;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let (mut sim, client) = file_cluster(
-        0x5EED_0241,
-        replicas,
+    let mut network = cluster_network(0x5EED_0241, replicas);
+    network.ordered = true;
+    let (mut sim, client) = file_cluster_on(
+        network,
         namespace,
         false,
         FileBackedConfig {
@@ -1061,7 +1056,6 @@ fn held_spill_of_two_segments(replicas: u8) -> HeldSpill {
     ));
     lose_copy_with_transfers_blocked(&mut sim, namespace);
     assert_history_fenced(&mut sim, namespace);
-    deliver_in_send_order(&mut sim);
     sim.storage_faults(LAGGING)
         .pause_next(StorageOperation::FileSync, StoragePhase::BeforeCompletion);
     sim.network.heal();
