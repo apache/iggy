@@ -1519,7 +1519,11 @@ impl FakeCatalog {
             handle.send(partition, offsets);
         }
         world.opened.push((stream.to_owned(), Arc::clone(&handle)));
-        Ok(Box::new(FakeLog { handle, receiver }))
+        Ok(Box::new(FakeLog {
+            handle,
+            receiver,
+            buffered: None,
+        }))
     }
 
     fn listing(&self) -> Result<Arc<[ShadowStream]>, IggyError> {
@@ -1708,6 +1712,7 @@ impl LogHandle {
 }
 
 struct FakeLog {
+    buffered: Option<ReceivedMessage>,
     handle: Arc<LogHandle>,
     receiver: UnboundedReceiver<Result<ReceivedMessage, ReadError>>,
 }
@@ -1716,6 +1721,9 @@ impl Stream for FakeLog {
     type Item = Result<ReceivedMessage, ReadError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(message) = self.buffered.take() {
+            return Poll::Ready(Some(Ok(message)));
+        }
         self.handle.polls.fetch_add(1, Ordering::SeqCst);
         let polled = self.receiver.poll_next_unpin(cx);
         self.handle
@@ -1726,6 +1734,11 @@ impl Stream for FakeLog {
 }
 
 impl LogConsumer for FakeLog {
+    fn poll_available(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(), ReadError>>> {
+        self.poll_next_unpin(cx)
+            .map_ok(|message| self.buffered = Some(message))
+    }
+
     fn reader_id(&self) -> u64 {
         self.handle.reader
     }
@@ -1754,6 +1767,11 @@ impl LogConsumer for FakeLog {
 
     fn count_uncounted(&mut self) {
         self.handle.counted.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn pause_demand(&self) -> bool {
+        self.handle.on_read.load(Ordering::SeqCst)
+            && self.handle.waiting.swap(false, Ordering::SeqCst)
     }
 
     fn end_wait(&self) -> bool {

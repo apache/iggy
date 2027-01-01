@@ -89,10 +89,10 @@ under the License.
   {{- if not (and (kindIs "string" $cluster.name) (trim $cluster.name)) }}
     {{- fail "Set server.cluster.name to a nonempty string before installing a StatefulSet." }}
   {{- end }}
-  {{- /* Iggy infers the type of IGGY_CLUSTER_NAME even for quoted Helm strings. */}}
+  {{- /* Older servers infer the type of IGGY_CLUSTER_NAME even for quoted Helm strings. */}}
   {{- $number := `(?i)^[+-]?(([0-9]+[.]?[0-9]*|[.][0-9]+)(e[+-]?[0-9]+)?|inf(inity)?|nan)$` }}
   {{- if or (has (lower $cluster.name) (list "true" "false")) (regexMatch $number $cluster.name) (and (hasPrefix "[" $cluster.name) (hasSuffix "]" $cluster.name)) }}
-    {{- fail "Use a server.cluster.name such as iggy-2026. Iggy parses booleans, numbers and bracketed lists as non-string values." }}
+    {{- fail "Use a server.cluster.name such as iggy-2026. Older servers parse booleans, numbers and bracketed lists as non-string values." }}
   {{- end }}
   {{- if contains "$(" $cluster.name }}
     {{- fail "Use a literal server.cluster.name without variable references. All voters must share one cluster ID." }}

@@ -96,6 +96,79 @@ genrule(
 )
 
 genrule(
+    name = "cargo_build_test_util",
+    srcs = glob(["src/**/*.rs"]) + [
+        "Cargo.toml",
+        "build.rs",
+        "@iggy_source//:cpp_rust_dependencies",
+    ],
+    outs = [
+        "test_util/libiggy_cpp.a",
+        "test_util/include/lib.rs.h",
+        "test_util/cxxbridge/rust/cxx.h",
+        "test_util/cxxbridge/sources/lib.rs.cc",
+    ],
+    cmd = """
+        set -euo pipefail
+
+        EXECROOT="$$(pwd)"
+        CARGO="$$EXECROOT/$(execpath @rs_host_tools//:cargo)"
+        RUSTC="$$EXECROOT/$(execpath @rs_host_tools//:rustc)"
+        CARGO_TARGET_DIR="$$EXECROOT/$(@D)/cargo_test_util_target"
+        OUT_LIB="$$EXECROOT/$(location test_util/libiggy_cpp.a)"
+        OUT_RS="$$EXECROOT/$(location test_util/include/lib.rs.h)"
+        OUT_CXX="$$EXECROOT/$(location test_util/cxxbridge/rust/cxx.h)"
+        OUT_CC="$$EXECROOT/$(location test_util/cxxbridge/sources/lib.rs.cc)"
+
+        PROJECT_ROOT="$$(dirname $$(readlink -f $(location Cargo.toml)))"
+        cd "$$PROJECT_ROOT"
+
+        PROFILE="debug"
+        FLAGS="--features test-util"
+        if [ "$(COMPILATION_MODE)" = "opt" ]; then
+            PROFILE="release"
+            FLAGS="--release --features test-util"
+        fi
+
+        mkdir -p "$$CARGO_TARGET_DIR"
+        env -u PWD \
+            CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" \
+            RUSTC="$$RUSTC" \
+            "$$CARGO" build --quiet --lib $$FLAGS
+
+        cp "$$CARGO_TARGET_DIR/$$PROFILE/libiggy_cpp.a" "$$OUT_LIB"
+
+        RS_HDR="$$(find "$$CARGO_TARGET_DIR/$$PROFILE/build" -name lib.rs.h -print -quit)"
+        if [ -z "$$RS_HDR" ]; then
+            echo "ERROR: Failed to locate generated lib.rs.h under $$CARGO_TARGET_DIR/$$PROFILE/build" >&2
+            exit 1
+        fi
+        cp "$$RS_HDR" "$$OUT_RS"
+
+        CXX_HDR="$$(find "$$CARGO_TARGET_DIR/$$PROFILE/build" -name cxx.h -print -quit)"
+        if [ -z "$$CXX_HDR" ]; then
+            echo "ERROR: Failed to locate generated cxx.h under $$CARGO_TARGET_DIR/$$PROFILE/build" >&2
+            exit 1
+        fi
+        cp "$$CXX_HDR" "$$OUT_CXX"
+
+        CC_SRC="$$(find "$$CARGO_TARGET_DIR/$$PROFILE/build" -path '*/out/cxxbridge/sources/*/src/lib.rs.cc' -print -quit)"
+        if [ -z "$$CC_SRC" ]; then
+            echo "ERROR: Failed to locate generated lib.rs.cc under $$CARGO_TARGET_DIR/$$PROFILE/build" >&2
+            exit 1
+        fi
+        cp "$$CC_SRC" "$$OUT_CC"
+    """,
+    local = 1,
+    testonly = True,
+    tools = [
+        "@rs_host_tools//:cargo",
+        "@rs_host_tools//:rust_toolchain",
+        "@rs_host_tools//:rustc",
+    ],
+)
+
+genrule(
     name = "cargo_build_tests",
     srcs = glob(["src/**/*.rs"]) + [
         "Cargo.toml",
@@ -176,6 +249,12 @@ genrule(
 cc_import(
     name = "iggy_cpp_static",
     static_library = ":libiggy_cpp.a",
+)
+
+cc_import(
+    name = "iggy_cpp_test_static",
+    static_library = ":test_util/libiggy_cpp.a",
+    testonly = True,
 )
 
 cc_import(
@@ -275,6 +354,62 @@ test_suite(
     ],
 )
 
+cc_library(
+    name = "iggy-cpp-test",
+    testonly = True,
+    srcs = glob(
+        [
+            "src/*.cpp",
+        ],
+        allow_empty = True,
+    ) + [
+        ":test_util/cxxbridge/sources/lib.rs.cc",
+    ],
+    hdrs = [
+        "include/iggy.hpp",
+        "src/send_staging_test.hpp",
+        ":test_util/cxxbridge/rust/cxx.h",
+        ":test_util/include/lib.rs.h",
+    ],
+    copts = [
+        "-Wall",
+        "-Wpedantic",
+        "-Werror",
+        "-Wextra",
+    ] + select({
+        "@platforms//os:windows": ["/utf-8"],
+        "//conditions:default": [
+            "-finput-charset=UTF-8",
+            "-fexec-charset=UTF-8",
+        ],
+    }),
+    defines = ["IGGY_CPP_TEST_UTIL"],
+    includes = [
+        "include",
+        "test_util/cxxbridge",
+        "test_util/include",
+    ],
+    linkopts = [
+        "-ldl",
+        "-lpthread",
+    ] + select({
+        "@platforms//os:macos": [
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Security",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":iggy_cpp_test_static",
+        "@abseil-cpp//absl/numeric:int128",
+    ] + select({
+        ":coverage_enabled": [":profiler_rt"],
+        "//conditions:default": [],
+    }),
+)
+
 cc_test(
     name = "e2e",
     # The suite already takes about four of the default five minutes.
@@ -303,7 +438,7 @@ cc_test(
         "e2e",
     ],
     deps = [
-        ":iggy-cpp",
+        ":iggy-cpp-test",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

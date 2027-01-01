@@ -33,17 +33,29 @@ import (
 
 func TestClusterClientUsesWrappedTransport(t *testing.T) {
 	var wrapper iggcon.ClusterClient = &IggyClient{Client: struct{ iggcon.Client }{}}
+
 	_, err := wrapper.GetClusterMembersPage(t.Context(), iggcon.PageQuery{})
 	if !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("members without cluster support: %v", err)
 	}
+	if !strings.Contains(err.Error(), "ClusterClient") || !strings.Contains(err.Error(), "struct {") {
+		t.Fatalf("members error should name ClusterClient and transport type: %v", err)
+	}
+
 	_, err = wrapper.GetClusterOperation(t.Context(), iggcon.ClusterOperationSelector{}, iggcon.PageQuery{})
 	if !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("operation without cluster support: %v", err)
 	}
+	if !strings.Contains(err.Error(), "ClusterClient") || !strings.Contains(err.Error(), "struct {") {
+		t.Fatalf("operation error should name ClusterClient and transport type: %v", err)
+	}
+
 	_, err = wrapper.ActivateRelease(t.Context(), iggcon.ActivateRelease{})
 	if !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("mutation without cluster support: %v", err)
+	}
+	if !strings.Contains(err.Error(), "ClusterClient") || !strings.Contains(err.Error(), "struct {") {
+		t.Fatalf("mutation error should name ClusterClient and transport type: %v", err)
 	}
 }
 

@@ -660,6 +660,7 @@ fn given_a_link_when_its_server_node_is_gone_should_close_it_and_fail_its_reques
             gone + REQUEST_DEADLINE,
             &mut sent,
             None,
+            crate::links::PreDispatchCancel::Skip,
         );
         let (answer, ()) = tokio::join!(in_flight, async { drop(named) });
 
