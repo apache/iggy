@@ -1673,10 +1673,15 @@ where
                     .repair_header(op)
                     .is_some_and(|held| consensus.adopted_view_committed(&held)))
     };
-    // The vote of this view marked every journaled op outside the unproven
-    // range present, fence or not, so its candidate is owed the body. The
-    // merge chose the header and checks the body against it.
-    let offered = |op| repairing_view && !consensus.view_log_unproven_range().contains(&op);
+    // The vote of this view marked every journaled op from its commit point
+    // up and outside the unproven range present, fence or not, so its
+    // candidate is owed the body. The merge chose the header and checks the
+    // body against it. Below that point the merge took no header from this
+    // vote, and a fenced op there has nothing to check it against.
+    let vote_floor = consensus.dvc_commit();
+    let offered = |op| {
+        repairing_view && op >= vote_floor && !consensus.view_log_unproven_range().contains(&op)
+    };
     let mut from_op = header.from_op;
     if !can_serve(from_op) {
         return None;

@@ -97,6 +97,83 @@ async fn given_abandoned_prepares_when_a_backup_requests_repair_should_serve_onl
     }
 }
 
+/// A fenced donor votes for the ops from its commit point up, and the merge
+/// of the next view takes no header from it below that point. The candidate
+/// gets the voted ops and nothing from the fenced window below them, which
+/// the donor cannot vouch for.
+#[compio::test]
+async fn given_a_fenced_donor_when_the_candidate_asks_below_its_vote_window_should_serve_nothing_there()
+ {
+    const REPLICAS: u8 = 5;
+    const DONOR: u8 = 3;
+    const BACKUP: u8 = 4;
+    const NEXT_VIEW: u32 = 2;
+    const NEXT_PRIMARY: u8 = 2;
+    const VOTE_COMMIT: u64 = 3;
+    const HEAD: u64 = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if message.header().command == Command::RepairPrepare {
+            let prepare = Message::<iggy_binary_protocol::RepairPrepareHeader>::try_from(
+                Owned::copy_from_slice(frame.as_slice()),
+            )
+            .unwrap();
+            captured.borrow_mut().push(prepare.header().0);
+        }
+        Ok(())
+    }));
+    crate::test_support::connect_replica_on(&bus, NEXT_PRIMARY, 1);
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, HEAD).await;
+    let mut donor = repairing_replica(&bus, namespace, (DONOR, REPLICAS), REPAIR_PRIMARY, 0, 0);
+    donor.set_repair(None);
+    for prepare in prepares {
+        donor.on_replicate(prepare).await;
+    }
+    donor.consensus().advance_commit_max(VOTE_COMMIT);
+    donor.fence_view_window(HEAD, None);
+    assert!(donor.view_fenced());
+    assert_eq!(donor.fence_floor(), 0);
+    assert!(!donor.consensus().view_log_unproven());
+    for voter in [REPAIR_PRIMARY, BACKUP] {
+        let change = view_control_message(namespace, Command::StartViewChange, NEXT_VIEW, voter);
+        let MessageBag::StartViewChange(change) = change else {
+            unreachable!()
+        };
+        donor
+            .consensus()
+            .handle_start_view_change(consensus::PlaneKind::Partitions, change.header());
+    }
+    assert_eq!(donor.consensus().status(), consensus::Status::ViewChange);
+    assert_eq!(donor.consensus().dvc_commit(), VOTE_COMMIT);
+    owner.plane.partitions().remove(&namespace).unwrap();
+    owner.plane.partitions().insert(namespace, donor);
+
+    for (from_op, expected) in [(1, Vec::new()), (VOTE_COMMIT, vec![VOTE_COMMIT, HEAD])] {
+        let request = Message::<RequestPreparesHeader>::new(size_of::<RequestPreparesHeader>())
+            .transmute_header(|_, header: &mut RequestPreparesHeader| {
+                header.command = Command::RequestPrepares;
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.replica = NEXT_PRIMARY;
+                header.view = NEXT_VIEW;
+                header.from_op = from_op;
+                header.to_op = HEAD;
+                header.size = u32::try_from(size_of::<RequestPreparesHeader>()).unwrap();
+                header.seal();
+            });
+        sent.borrow_mut().clear();
+        owner.on_request_prepares(&request).await;
+        let served: Vec<_> = sent.borrow().iter().map(|header| header.op).collect();
+        assert_eq!(served, expected, "a request from op {from_op}");
+    }
+}
+
 /// A donor whose evicted ring released the bodies of ops 1..=3 to their
 /// segment serves them from the segment, byte for byte. It never serves a
 /// corrupt or a torn body: the round stops there, and from then on the
