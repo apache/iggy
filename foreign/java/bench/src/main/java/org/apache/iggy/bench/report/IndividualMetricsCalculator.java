@@ -132,7 +132,7 @@ public final class IndividualMetricsCalculator {
         }
         rawLatenciesMs.sort((left, right) -> Double.compare(left, right));
 
-        LatencyMetrics latencyMetrics = calculateLatencyMetrics(rawLatenciesMs, latencyTs);
+        LatencyMetrics latencyMetrics = calculateLatencyMetrics(rawLatenciesMs);
 
         return new IndividualMetrics(
                 new IndividualMetricsSummary(
@@ -334,13 +334,18 @@ public final class IndividualMetricsCalculator {
         return new TimeSeries(points, TimeSeriesKind.LATENCY);
     }
 
-    private LatencyMetrics calculateLatencyMetrics(List<Double> sortedLatenciesMs, TimeSeries latencyTs) {
+    private LatencyMetrics calculateLatencyMetrics(List<Double> sortedLatenciesMs) {
         double average = StatsHelper.mean(sortedLatenciesMs).orElse(0.0);
 
         int middle = sortedLatenciesMs.size() / 2;
         double median = sortedLatenciesMs.size() % 2 == 0
                 ? (sortedLatenciesMs.get(middle - 1) + sortedLatenciesMs.get(middle)) / 2.0
                 : sortedLatenciesMs.get(middle);
+
+        // The latency time series holds per-window averages, which hide the extremes.
+        double min = sortedLatenciesMs.get(0);
+        double max = sortedLatenciesMs.get(sortedLatenciesMs.size() - 1);
+        double stdDev = StatsHelper.stdDev(sortedLatenciesMs).orElse(0.0);
 
         return new LatencyMetrics(
                 StatsHelper.calculatePercentile(sortedLatenciesMs, 0.50),
@@ -351,8 +356,8 @@ public final class IndividualMetricsCalculator {
                 StatsHelper.calculatePercentile(sortedLatenciesMs, 0.9999),
                 average,
                 median,
-                StatsHelper.min(latencyTs).orElse(0.0),
-                StatsHelper.max(latencyTs).orElse(0.0),
-                StatsHelper.stdDev(latencyTs).orElse(0.0));
+                min,
+                max,
+                stdDev);
     }
 }
