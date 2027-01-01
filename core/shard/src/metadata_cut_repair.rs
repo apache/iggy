@@ -315,6 +315,13 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                     .get()
                     .is_some_and(|pull| pull.accepts(consensus, envelope, sender))
             };
+            // A newer epoch replaced the view that these prepares belong to,
+            // so no quorum can commit them. A primary that lost its quorum
+            // keeps them for its DoViewChange, and no peer of its epoch is left
+            // to clear them.
+            if authorized() && !consensus.is_acting_primary() && !consensus.pipeline_is_empty() {
+                consensus.clear_pipeline();
+            }
             if !authorized()
                 || envelope.op != next_cut_op(consensus, journal)
                 || !consensus.pipeline_is_empty()

@@ -22,15 +22,26 @@
 
 use super::metadata_membership::{
     RECOVERY_BOUND, await_output, await_voters, bind_learner, create_stream, logged_in,
-    metadata_primary, promote,
+    metadata_primary, promote, remove_voter,
 };
+use iggy::prelude::*;
+use integration::harness::{TestHarness, TestServerConfig, resolve_config_paths};
 use integration::iggy_harness;
+use serial_test::parallel;
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::time::timeout;
 
 const STATIC_NODES: [u8; 3] = [0, 1, 2];
 const GROWN_NODES: [u8; 5] = [0, 1, 2, 3, 4];
+/// Static voters, so that removing one moves the configuration epoch.
+const VOTERS: [u8; 5] = [0, 1, 2, 3, 4];
 /// With `metadata.journal_slots = 256`, a node starts a checkpoint once its
 /// commit is this many ops past its last one.
 const CHECKPOINT_EVERY: u64 = 128;
+/// How long a client waits for a write that a primary cut off from its
+/// voters journals but cannot commit.
+const STRANDED_WRITE: Duration = Duration::from_secs(3);
 
 #[iggy_harness(
     cluster_nodes = 3,
@@ -83,4 +94,75 @@ async fn given_a_voter_behind_a_checkpoint_when_the_cut_lands_above_it_should_en
         harness.stop_node(node).expect("stop a promoted voter");
     }
     create_stream(&writer, "with-the-returned-voter").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[parallel]
+async fn given_an_old_primary_with_a_pending_prepare_when_the_voters_change_without_it_should_enter_the_target_epoch()
+ {
+    let mut harness = relayed_voters();
+    harness.start().await.expect("start the cluster");
+    let old = metadata_primary(&harness, &VOTERS).await;
+    let stranded = logged_in(&harness, usize::from(old)).await;
+    harness
+        .isolate_node(usize::from(old))
+        .expect("cut the primary off");
+    let pending = timeout(
+        STRANDED_WRITE,
+        stranded.create_stream("never-committed", &StreamCreateOptions::default()),
+    )
+    .await;
+    assert!(
+        !matches!(pending, Ok(Ok(_))),
+        "a primary without its voters committed a write"
+    );
+    drop(stranded);
+
+    let rest: Vec<u8> = VOTERS.into_iter().filter(|node| *node != old).collect();
+    let primary = metadata_primary(&harness, &rest).await;
+    let removed = rest
+        .iter()
+        .copied()
+        .find(|node| *node != primary)
+        .expect("a backup to remove");
+    let writer = logged_in(&harness, usize::from(primary)).await;
+    harness.node_mut(usize::from(removed)).expect_exit();
+    remove_voter(&writer, removed, primary).await;
+    let target: Vec<u8> = VOTERS.into_iter().filter(|node| *node != removed).collect();
+    await_voters(&writer, &target).await;
+
+    let earlier = harness.node(usize::from(old)).stdout_plain();
+    harness
+        .heal_node(usize::from(old))
+        .expect("reconnect the old primary");
+    await_output(
+        &harness,
+        old,
+        &earlier,
+        "entered metadata configuration epoch",
+    )
+    .await;
+    let stopped = target
+        .iter()
+        .copied()
+        .find(|node| *node != old && *node != primary)
+        .expect("a voter to stop");
+    harness
+        .stop_node(usize::from(stopped))
+        .expect("stop a voter");
+    create_stream(&writer, "committed-with-the-old-primary").await;
+}
+
+fn relayed_voters() -> TestHarness {
+    let overrides = HashMap::from([("sharding.cpu_allocation".to_owned(), "0..1".to_owned())]);
+    TestHarness::builder()
+        .server(
+            TestServerConfig::builder()
+                .extra_envs(resolve_config_paths(&overrides).expect("valid server config paths"))
+                .build(),
+        )
+        .cluster_nodes(VOTERS.len())
+        .peer_relays()
+        .build()
+        .expect("build the harness")
 }
