@@ -444,7 +444,7 @@ where
     pub(crate) unreplayed_commit: u64,
     /// First op of a broken fenced window the I/O lane is truncating. The fence's
     /// follow-up runs when that truncation lands.
-    unproven_drop_from: Option<u64>,
+    unproven_drop_from: Option<NonZeroU64>,
     /// `(floor, bytes)`: the bytes that repair journaled above that floor
     /// (`fence_floor()` while view-fenced, else `commit_min()`) while the view
     /// log was unproven or any view fence held the window. See

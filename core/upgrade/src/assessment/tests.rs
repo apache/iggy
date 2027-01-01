@@ -1273,22 +1273,27 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
         &ReleaseKey::parse("0.10.1-edge.16", 23).unwrap(),
         "edge_16_wire_23",
         &[4, 11, 12, 13, 14, 15],
-        crate::catalog::STOPPED_CHAIN_EVIDENCE,
+        Some(crate::catalog::STOPPED_CHAIN_EVIDENCE),
     );
 }
 
 #[test]
-fn given_published_builds_when_qualifying_candidate_restarts_should_require_exact_directed_evidence()
- {
+fn given_published_builds_when_qualifying_wire_35_restarts_should_require_exact_directed_evidence()
+{
     assert_direct_restarts(
         &ReleaseKey::parse("0.10.1-edge.20", 35).unwrap(),
         "edge_20_wire_35",
         &[4, 11, 12, 13, 14, 15, 16],
-        crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
+        None,
     );
 }
 
-fn assert_direct_restarts(target: &ReleaseKey, target_name: &str, edges: &[u32], chain: &str) {
+fn assert_direct_restarts(
+    target: &ReleaseKey,
+    target_name: &str,
+    edges: &[u32],
+    chain: Option<&str>,
+) {
     let matrix = compiled_matrix().unwrap();
     for &edge in edges {
         let wire = match edge {
@@ -1314,8 +1319,14 @@ fn assert_direct_restarts(target: &ReleaseKey, target_name: &str, edges: &[u32],
         let expected = format!(
             "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_{target_name}_should_reopen_all_three_disks"
         );
-        assert!(evidence.contains(&expected), "{source}: {evidence:?}");
-        assert_eq!(evidence.iter().any(|test| test == chain), edge == 4);
+        let mut expected_evidence = Vec::new();
+        if edge == 4
+            && let Some(chain) = chain
+        {
+            expected_evidence.push(chain.to_owned());
+        }
+        expected_evidence.push(expected);
+        assert_eq!(evidence, &expected_evidence, "{source}");
         let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
         assert!(
             matrix

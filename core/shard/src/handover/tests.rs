@@ -1110,6 +1110,7 @@ async fn given_a_cancelling_move_with_replaced_learner_link_when_staging_should_
 async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_cut_confirmation_arrives_should_enter_target_without_waiting()
  {
     const LEARNER: u8 = 3;
+    const CUT_OP: u64 = 2;
     let (shard, _inbox) = owner(0);
     let namespace = insert(&shard, 0, 1, 0);
     connect_epoch(&shard.bus, LEARNER, 0);
@@ -1120,12 +1121,11 @@ async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_c
     let cut = group_cut(&record).expect("group cut");
     shard.stage_learners(&record).await;
 
-    // Seal the source copy locally at op 1 (cut_op = 1).
     {
         let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
         let mut handover = Handover::default();
         let _applied = handover.apply(
-            1,
+            CUT_OP,
             MachineCommand {
                 kind: CUT_GROUP,
                 payload: &cut.encode(),
@@ -1134,8 +1134,8 @@ async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_c
         partition
             .register_state_machine(Box::new(handover))
             .expect("registers handover");
-        partition.consensus().advance_commit_max(1);
-        partition.consensus().advance_commit_min(1);
+        partition.consensus().advance_commit_max(CUT_OP);
+        partition.consensus().set_commit_floor(CUT_OP);
         assert!(partition.sealed_source());
     }
 
@@ -1154,7 +1154,7 @@ async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_c
     // An unsolicited nonce = 0 report below cut_op is still ignored.
     let stale_op_reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, 0, 0, 0)
+        progress_reply_bag(partition.consensus(), 1, 0, 0, CUT_OP - 1)
     };
     let origin = FrameOrigin {
         link_node: LEARNER,
@@ -1172,13 +1172,14 @@ async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_c
             .partitions()
             .get_by_ns(&namespace)
             .unwrap()
-            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+            .learner_staged(LEARNER, 1, TARGET_READY_LAG_MAX),
+        "the source must not record a prefix one op short of the cut"
     );
 
     // A resent cut confirmation (nonce = 0, through == cut_op) on the current link credits it.
     let cut_reply = {
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        progress_reply_bag(partition.consensus(), 1, 0, 0, 1)
+        progress_reply_bag(partition.consensus(), 1, 0, 0, CUT_OP)
     };
     shard.on_replica_frame(cut_reply, origin).await;
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
@@ -1623,11 +1624,11 @@ async fn given_a_learner_staging_probe_when_move_id_is_absent_or_inactive_should
             capture_source.borrow_mut().push((replica, frame));
             Ok(())
         }));
-    let source_ns = insert(&source, 0, 1, 0);
+    let source_namespace = insert(&source, 0, 1, 0);
     crate::test_support::connect_replica_on(&source.bus, LEARNER, 1);
     let mut record = move_record(&[PRIMARY, 1, 2], &[PRIMARY, 1, LEARNER], PRIMARY);
     record.operation_id = 42;
-    record.namespace = source_ns.inner();
+    record.namespace = source_namespace.inner();
     record.partition_incarnation = 1;
     source.stage_learners(&record).await;
     let probes: Vec<PrepareProgressHeader> = source_sent
@@ -1721,13 +1722,13 @@ async fn given_a_learner_staging_probe_when_move_id_is_absent_or_inactive_should
     };
 
     // Zero or unknown move ID must be ignored before advancing commit_max or replying.
-    for (nonce, op_id) in [(1, 0), (2, unknown_move)] {
+    for (nonce, operation_id) in [(1, 0), (2, unknown_move)] {
         learner
-            .on_prepare_progress(&make_probe(nonce, op_id, 5))
+            .on_prepare_progress(&make_probe(nonce, operation_id, 5))
             .await;
         assert!(
             learner_sent.borrow().is_empty(),
-            "learner must ignore probe with inactive or zero move id {op_id}"
+            "learner must ignore probe with inactive or zero move id {operation_id}"
         );
         assert_eq!(
             learner

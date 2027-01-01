@@ -734,7 +734,8 @@ If a coordinated controller is still running, stop it before using `cancel`. The
 
 ## Move to an independent cluster
 
-Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run this build on replica wire revision 35 at activation level 2 and use authenticated replica links between three voters.
+Use `iggy-upgrade` on the host that supervises both deployments. Both clusters must run this build on replica wire revision 36 at activation level 2 and use authenticated replica links between three voters.
+
 Use the root account in both deployment files. Give each cluster its own identity, data directories and control journal. Keep the journals outside the data directories and out of any backup you might restore. Disable automatic restarts. The destination must be empty apart from its bootstrap user.
 
 Finish scaling before you start. A transfer uses the original membership and disk identities. To change capacity within one cluster, use [placement operations](/docs/sdk/cluster-placement#operations).

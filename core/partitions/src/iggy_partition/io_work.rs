@@ -961,7 +961,7 @@ where
             // marker stays for the proof that finds them again.
             let unproven_drop = self
                 .unproven_drop_from
-                .is_some_and(|marked| from_op <= marked);
+                .is_some_and(|marked| from_op <= marked.get());
             if unproven_drop {
                 self.unproven_drop_from = None;
             }

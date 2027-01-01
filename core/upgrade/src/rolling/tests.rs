@@ -520,8 +520,7 @@ async fn given_an_incompatible_target_when_accepting_should_refuse_before_any_wi
 
     // The search reports every restart that leaves the source, also the one
     // to edge.20 at wire 35, which does not reach the target.
-    let edge_20_wire_35 =
-        ReleaseKey::parse(crate::catalog::CANDIDATE_SERVER_RELEASE, 35).expect("edge.20 wire 35");
+    let edge_20_wire_35 = ReleaseKey::parse("0.10.1-edge.20", 35).expect("edge.20 wire 35");
     let from = &historical.key;
     let alternatives: Vec<RefusedRoute> = [&destination, &edge_20_wire_35]
         .into_iter()

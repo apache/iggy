@@ -47,8 +47,8 @@ use crate::{
     RepairConclusion, RepairMemoryBudget, RepairSession,
 };
 use consensus::{
-    ConfigurationEpoch, GroupConfiguration, LocalPipeline, ReplicaSet, Sequencer, VsrAction,
-    VsrConsensus, target_view_after,
+    ConfigurationEpoch, GroupConfiguration, LocalPipeline, PipelineEntry, ReplicaSet, Sequencer,
+    VsrAction, VsrConsensus, target_view_after,
 };
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -1666,15 +1666,15 @@ async fn given_a_staged_learner_when_cleared_or_past_max_age_should_not_count_it
 }
 
 #[compio::test]
-async fn given_a_former_primary_with_a_divergent_pipelined_prepare_when_shutdown_runs_under_cut_fence_should_not_apply_it()
+async fn given_an_acting_primary_with_a_divergent_prepare_when_shutdown_follows_a_refused_cut_should_not_apply_it()
  {
     let first = cut(0, 1, &[0, 1, 3], 0);
     let canonical = journal_floor_then_cut([2; 32], &first).await;
     let cut_checksum = canonical[1].0;
     let config = repair_config();
 
-    let mut former_primary = with_handover(test_partition_on_shared_bus(3));
-    let divergent_write = former_primary
+    let mut primary = with_handover(test_partition_on_shared_bus(3));
+    let divergent_write = primary
         .advance_tiered_floor_request(
             &AdvanceTieredFloor {
                 start: 0,
@@ -1684,27 +1684,31 @@ async fn given_a_former_primary_with_a_divergent_pipelined_prepare_when_shutdown
             1,
         )
         .expect("advance request");
-    Box::pin(former_primary.on_request(divergent_write, None)).await;
-    assert_eq!(former_primary.consensus().pipeline_len(), 1);
-    assert_eq!(former_primary.consensus().commit_min(), 0);
+    Box::pin(primary.on_request(divergent_write, None)).await;
+    assert_eq!(primary.consensus().pipeline_len(), 1);
+    assert_eq!(primary.consensus().commit_min(), 0);
 
     assert!(
-        !former_primary.commit_through_cut(2, cut_checksum),
+        !primary.commit_through_cut(2, cut_checksum),
         "a still-acting primary must not fence or raise commit_max on a divergent journal"
     );
-    assert!(!former_primary.view_fenced());
-    assert_eq!(former_primary.consensus().commit_max(), 0);
-    former_primary.begin_shutdown_io();
-    let _step = former_primary.resume_io(&config).await;
+    assert!(!primary.view_fenced());
+    assert_eq!(primary.consensus().commit_max(), 0);
+    primary.begin_shutdown_io();
+    let _step = primary.resume_io(&config).await;
     assert_eq!(
-        former_primary.consensus().commit_min(),
+        primary.consensus().commit_min(),
         0,
         "shutdown drain must not apply a divergent queued prepare"
     );
+}
 
-    let mut full_primary = with_handover(test_partition_on_shared_bus(3));
+#[compio::test]
+async fn given_two_pipelined_prepares_when_truncating_the_tail_should_rewind_the_sequencer_and_deny_parked_requests()
+ {
+    let mut primary = with_handover(test_partition_on_shared_bus(3));
     for seq in 1..=2u8 {
-        let request = full_primary
+        let request = primary
             .advance_tiered_floor_request(
                 &AdvanceTieredFloor {
                     start: 0,
@@ -1714,9 +1718,9 @@ async fn given_a_former_primary_with_a_divergent_pipelined_prepare_when_shutdown
                 u64::from(seq),
             )
             .expect("advance request");
-        Box::pin(full_primary.on_request(request, None)).await;
+        Box::pin(primary.on_request(request, None)).await;
     }
-    let parked = full_primary
+    let parked = primary
         .advance_tiered_floor_request(
             &AdvanceTieredFloor {
                 start: 0,
@@ -1727,46 +1731,43 @@ async fn given_a_former_primary_with_a_divergent_pipelined_prepare_when_shutdown
         )
         .expect("parked advance request");
     assert!(
-        full_primary
+        primary
             .consensus()
             .push_queued_request(consensus::RequestEntry::with_sender(parked, None))
             .is_ok()
     );
-    assert_eq!(full_primary.consensus().pipeline_len(), 2);
+    assert_eq!(primary.consensus().pipeline_len(), 2);
     assert_eq!(
-        full_primary
+        primary
             .consensus()
             .with_pipeline(consensus::Pipeline::request_queue_len),
         1,
         "one request must be parked behind the pipeline before truncation"
     );
-    let kept_checksum = full_primary
+    let kept_checksum = primary
         .log
         .journal()
         .inner
         .repair_header(1)
         .expect("kept op 1")
         .checksum;
-    let removed = full_primary
+    let removed = primary
         .truncate_uncommitted_from(2)
         .await
         .expect("truncates from op 2");
     assert!(removed > 0);
-    assert_eq!(full_primary.consensus().pipeline_len(), 1);
+    assert_eq!(primary.consensus().pipeline_len(), 1);
     assert_eq!(
-        full_primary
+        primary
             .consensus()
             .with_pipeline(consensus::Pipeline::request_queue_len),
         0,
         "truncation must deny parked requests"
     );
-    assert_eq!(full_primary.consensus().sequencer().current_sequence(), 1);
-    assert_eq!(
-        full_primary.consensus().last_prepare_checksum(),
-        kept_checksum
-    );
-    full_primary.drain_request_queue_into_prepares(1).await;
-    let replacement = full_primary
+    assert_eq!(primary.consensus().sequencer().current_sequence(), 1);
+    assert_eq!(primary.consensus().last_prepare_checksum(), kept_checksum);
+    primary.drain_request_queue_into_prepares(1).await;
+    let replacement = primary
         .advance_tiered_floor_request(
             &AdvanceTieredFloor {
                 start: 0,
@@ -1776,10 +1777,72 @@ async fn given_a_former_primary_with_a_divergent_pipelined_prepare_when_shutdown
             4,
         )
         .expect("replacement request");
-    Box::pin(full_primary.on_request(replacement, None)).await;
-    assert_eq!(full_primary.consensus().pipeline_len(), 2);
-    assert_eq!(full_primary.consensus().sequencer().current_sequence(), 2);
+    Box::pin(primary.on_request(replacement, None)).await;
+    assert_eq!(primary.consensus().pipeline_len(), 2);
+    assert_eq!(primary.consensus().sequencer().current_sequence(), 2);
+}
 
+#[compio::test]
+async fn given_a_divergent_pipelined_prepare_when_repaired_should_discard_it_and_chain_to_the_replacement()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([2; 32], &first).await;
+    let divergent = journal_floor_then_cut([1; 32], &first).await;
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    let stale =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(divergent[0].1.as_slice()))
+            .expect("stale prepare");
+    assert_ne!(stale.header().checksum, canonical[0].0);
+    backup
+        .consensus()
+        .with_pipeline_mut(|pipeline| pipeline.push(PipelineEntry::new(*stale.header())));
+    backup.consensus().sequencer().set_sequence(1);
+    backup
+        .consensus()
+        .set_last_prepare_checksum(stale.header().checksum);
+    assert_eq!(backup.consensus().pipeline_len(), 1);
+    assert!(backup.commit_through_cut(2, canonical[1].0));
+    backup.set_repair(Some(RepairSession {
+        nonce: 1,
+        view: 0,
+        from_op: 1,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(1),
+    }));
+    let replacement =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[0].1.as_slice()))
+            .expect("canonical prepare");
+    assert_eq!(
+        backup.apply_repaired_prepare(replacement).await,
+        crate::RepairIngest::Handled
+    );
+    assert_eq!(backup.consensus().pipeline_len(), 0);
+    assert_eq!(backup.consensus().sequencer().current_sequence(), 1);
+    assert_eq!(backup.consensus().last_prepare_checksum(), canonical[0].0);
+    assert_eq!(
+        backup
+            .log
+            .journal()
+            .inner
+            .repair_header(1)
+            .unwrap()
+            .checksum,
+        canonical[0].0
+    );
+}
+
+#[compio::test]
+async fn given_a_divergent_backup_when_the_cut_arrives_should_drop_the_broken_suffix_before_committing()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([2; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
     let mut repairing_backup = with_handover(test_backup_on_shared_bus(3));
     let divergent_entry = journal_floor_then_cut([1; 32], &first).await;
     repairing_backup
@@ -1975,16 +2038,23 @@ async fn given_a_cut_fenced_repair_when_memory_budget_is_exhausted_should_refuse
 }
 
 #[compio::test]
-async fn given_a_fenced_repair_below_recovered_commit_when_commit_min_climbs_should_keep_proof_walk_memory_charged()
+async fn given_a_fenced_repair_above_recovered_commit_when_commit_min_climbs_should_keep_proof_walk_memory_charged()
  {
     let first = cut(0, 1, &[0, 1, 3], 0);
     let canonical = journal_floor_then_cut([6; 32], &first).await;
-    let cut_checksum = canonical[1].0;
     let config = repair_config();
 
     let mut backup = with_handover(test_backup_on_shared_bus(3));
     backup.recovered_commit = 1;
-    assert!(backup.commit_through_cut(2, cut_checksum));
+    backup.consensus().advance_commit_max(2);
+    backup.fence_view_window(2, None);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(canonical[0].1.clone())
+        .await
+        .expect("recovered op 1");
     assert!(backup.view_fenced());
     assert_eq!(backup.fence_floor(), 1);
 
@@ -1993,18 +2063,22 @@ async fn given_a_fenced_repair_below_recovered_commit_when_commit_min_climbs_sho
     backup.set_repair(Some(RepairSession {
         nonce: 1,
         view: 0,
-        from_op: 1,
+        from_op: 2,
         commit_to_op: 2,
         fetch_to_op: 2,
         floor: None,
         peer: 0,
         idle_ticks: 0,
         floor_pulled_from: 0,
-        requested_from: Some(1),
+        requested_from: Some(2),
     }));
-    let op1 = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[0].1.as_slice()))
-        .expect("op 1");
-    let _ingest = backup.apply_repaired_prepare(op1).await;
+    let op2 = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+        .expect("op 2");
+    assert_eq!(
+        backup.apply_repaired_prepare(op2).await,
+        crate::RepairIngest::Handled
+    );
+    assert!(backup.log.journal().inner.holds_op(2));
     let charged_before_climb = backup
         .proof_walk_memory
         .as_ref()
@@ -2012,8 +2086,8 @@ async fn given_a_fenced_repair_below_recovered_commit_when_commit_min_climbs_sho
         .bytes();
     assert!(charged_before_climb > 0);
 
-    // Committing op 1 climbs `commit_min` to `recovered_commit` while the fence
-    // over `(1, 2]` still holds; the reservation must not reset during that climb.
+    backup.commit_journal(&config).await;
+    assert_eq!(backup.consensus().commit_min(), 1);
     backup.commit_journal(&config).await;
     assert_eq!(backup.consensus().commit_min(), 1);
     assert!(backup.view_fenced());
@@ -2108,6 +2182,34 @@ async fn given_a_discarded_prepare_below_a_missing_cut_op_when_repairing_should_
 }
 
 #[compio::test]
+async fn given_a_cut_fence_when_installing_a_checkpoint_below_the_cut_should_keep_the_cut_across_views()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([13; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    assert!(backup.commit_through_cut(2, cut_checksum));
+
+    backup
+        .consensus()
+        .install_checkpoint(1, Some(canonical[0].0));
+    backup.forget_recovered_commit();
+    assert_eq!(backup.fence_floor(), 1);
+    assert_eq!(backup.consensus().commit_max(), 2);
+    assert!(backup.commit_through_cut(2, cut_checksum));
+
+    backup.consensus_mut().set_view(1);
+    backup.consensus().set_log_view(1);
+    backup.fence_view_window(1, None);
+    assert!(backup.has_cut_fence(2, cut_checksum));
+
+    backup.consensus().install_checkpoint(2, Some(cut_checksum));
+    backup.forget_recovered_commit();
+    backup.fence_view_window(2, None);
+    assert!(!backup.has_cut_fence(2, cut_checksum));
+}
+
+#[compio::test]
 async fn given_a_cut_fence_when_a_late_start_view_replaces_the_fence_should_reinstall_cut_fence_and_refuse_divergent_commit()
  {
     let first = cut(0, 1, &[0, 1, 3], 0);
@@ -2128,7 +2230,7 @@ async fn given_a_cut_fence_when_a_late_start_view_replaces_the_fence_should_rein
     assert!(backup.has_cut_fence(2, cut_checksum));
     assert_eq!(backup.consensus().commit_max(), 2);
 
-    // Late StartView of a superseded view with an empty window would previously drop the cut fence.
+    // A late StartView from a superseded view must keep the cut fence even with an empty window.
     backup.consensus_mut().set_view(1);
     backup.consensus().set_log_view(1);
     backup.fence_view_window(0, None);

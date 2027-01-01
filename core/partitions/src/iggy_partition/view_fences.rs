@@ -26,6 +26,7 @@ use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::send_messages::decode_prepare_batch_trusted;
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use tracing::{debug, error, warn};
 
@@ -295,7 +296,13 @@ where
     pub(crate) fn forget_recovered_commit(&mut self) {
         self.recovered_commit = 0;
         self.unreplayed_commit = 0;
-        self.cut_fence = None;
+        if self
+            .cut_fence
+            .as_deref()
+            .is_some_and(|cut| cut.op <= self.fence_floor())
+        {
+            self.clear_cut_fence();
+        }
     }
 
     /// Whether a fenced walk still has recovered committed ops to take.
@@ -492,7 +499,7 @@ where
             // is in flight or a transition is queued the fence keeps holding, and
             // the next proof finds the same break.
             if !self.view_proof_deferred() {
-                self.unproven_drop_from = Some(op);
+                self.unproven_drop_from = NonZeroU64::new(op);
                 self.defer_view_truncation(op..=u64::MAX, Vec::new(), None);
             }
             return;
