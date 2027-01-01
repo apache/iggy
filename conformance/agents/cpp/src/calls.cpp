@@ -329,7 +329,7 @@ Json PollMessages(const ClientCall &call, Args &args) {
                                                    std::move(strategy), options);
         });
     });
-    auto view   = PolledJson(polled);
+    auto view   = PolledJson(*polled);
     // A cancel that the agent answered while the batch converted leaves the checkpoints alone.
     call.cancelled.RunRead([&] { call.last_poll.Keep(std::move(polled)); });
     return view;
@@ -1565,7 +1565,7 @@ Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cance
     const auto read = [&]() -> Json {
         const auto batch =
             SdkRead([&](ffi::ReadErrorInfo &info) { return reader.handle->next(kReadSliceMicros, info); });
-        return batch.messages.empty() ? Json() : PolledJson(batch);
+        return (!batch->is_present() || batch->len() == 0) ? Json() : PolledJson(*batch);
     };
     return reader.reads.Next(read, cancelled);
 }
@@ -1573,12 +1573,18 @@ Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cance
 Json NextMessage(ConsumerEntity &consumer, const Json &args, const Cancellation &cancelled) {
     Args(args).Finish();
     const auto read = [&]() -> Json {
+        ffi::ReceivedMessageInfo msg_info{};
         const auto received =
-            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kReadSliceMicros, info); });
-        if (received.empty()) {
+            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kReadSliceMicros, msg_info, info); });
+        if (!msg_info.present) {
             return nullptr;
         }
-        return {{"partition_id", received[0].partition_id}, {"message", MessageJson(received[0].message)}};
+        rust::Vec<ffi::HeaderEntry> headers;
+        if (msg_info.header.user_headers_length > 0) {
+            headers = received->user_headers();
+        }
+        return {{"partition_id", msg_info.partition_id},
+                {"message", MessageJson(msg_info.header, received->payload(), headers)}};
     };
     return consumer.reads.Next(read, cancelled);
 }

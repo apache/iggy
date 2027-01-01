@@ -18,7 +18,7 @@
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::consumer::{IggyConsumer, IggyConsumerState, ReceivedMessage};
 use crate::clients::consumer_builder::IggyConsumerBuilder;
-use crate::clients::reader::ReadError;
+use crate::clients::reader::{PartitionReaderState, ReadError};
 use crate::session_owner::SessionOwner;
 use futures::future::{BoxFuture, Shared};
 use futures::stream::FuturesUnordered;
@@ -42,6 +42,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::time::{Instant, Sleep, sleep_until};
 use tracing::{debug, error, info, warn};
+
+type WaitLogEntry = (u64, PartitionReaderState, Arc<LogWake>);
+type WaitLogs = Arc<Mutex<Vec<WaitLogEntry>>>;
 
 /// How often the consumer lists the streams for shadow topics unless its builder sets another
 /// interval.
@@ -292,7 +295,10 @@ pub struct IggyGeoConsumer {
     commits_on_read: bool,
     /// Whether a log waits for messages since the last [`Self::pause_logs`], with
     /// `commits_on_read`.
-    demanded: AtomicBool,
+    demanded: Arc<AtomicBool>,
+    /// Shared per-log wait handles so language bindings can end `OnRead` demand on timeout
+    /// without locking the geo consumer while a seek runs.
+    wait_logs: WaitLogs,
     catalog: Arc<dyn LogCatalog>,
     phase: Phase,
     /// The names that the shadow streams and topics derive from, known after `init` and
@@ -352,7 +358,8 @@ impl IggyGeoConsumer {
             sources,
             discovery_interval,
             commits_on_read,
-            demanded: AtomicBool::new(false),
+            demanded: Arc::new(AtomicBool::new(false)),
+            wait_logs: Arc::new(Mutex::new(Vec::new())),
             catalog,
             phase: Phase::New,
             names: None,
@@ -610,6 +617,10 @@ impl IggyGeoConsumer {
         self.last_yielded = None;
         self.joining.clear();
         self.removing.clear();
+        self.wait_logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         close(
             self.name.clone(),
             starting,
@@ -645,6 +656,12 @@ impl IggyGeoConsumer {
             ready: Arc::clone(&self.ready),
         });
         wake.enqueue();
+        if let Some(state) = consumer.reader_state() {
+            self.wait_logs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((key, state, Arc::clone(&wake)));
+        }
         self.logs.push(Log {
             key,
             origin,
@@ -673,6 +690,10 @@ impl IggyGeoConsumer {
             self.last_yielded = None;
         }
         let _: Option<GeoReadError> = self.missing.remove(&log.key);
+        self.wait_logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(key, ..)| *key != log.key);
         log
     }
 
@@ -981,7 +1002,11 @@ impl IggyGeoConsumer {
             log.wake.paused.store(false, Ordering::SeqCst);
             let mut log_cx = Context::from_waker(&log.waker);
             match log.consumer.poll_next_unpin(&mut log_cx) {
-                Poll::Pending => *self.demanded.get_mut() |= self.commits_on_read,
+                Poll::Pending => {
+                    if self.commits_on_read {
+                        self.demanded.store(true, Ordering::SeqCst);
+                    }
+                }
                 Poll::Ready(Some(Ok(received))) => {
                     // A ready poll leaves no wake behind.
                     log.wake.enqueue();
@@ -1061,18 +1086,30 @@ impl IggyGeoConsumer {
     }
 
     /// Queues each log whose reads commit and wait for a poll, because the next poll has to ask
-    /// for them again.
+    /// for them again. Only clears demand so idle logs keep their parked committing reads across
+    /// ready items from a busy log.
     fn pause_logs(&self) {
-        if !self.demanded.load(Ordering::Relaxed) {
+        if !self.demanded.swap(false, Ordering::SeqCst) {
             return;
         }
-        self.demanded.store(false, Ordering::Relaxed);
         // Queued at once, every idle log would ask for messages again after each message of a
         // busy one.
         for log in &self.logs {
-            if log.consumer.end_wait() {
+            if log.consumer.pause_demand() {
                 log.wake.pause();
             }
+        }
+    }
+
+    /// For the language bindings: returns a lock-free handle that ends `OnRead` demand on
+    /// timeout without acquiring exclusive access to the geo consumer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn wait_handle(&self) -> GeoWaitHandle {
+        GeoWaitHandle {
+            demanded: Arc::clone(&self.demanded),
+            logs: Arc::clone(&self.wait_logs),
+            ready: Arc::clone(&self.ready),
         }
     }
 
@@ -1088,12 +1125,43 @@ impl IggyGeoConsumer {
     }
 
     /// For the language bindings: the caller stopped waiting without a result. With
-    /// `CommitPolicy::OnRead`, no log starts another read until the next poll, as after a
-    /// message. A read would commit messages that nobody waits for.
+    /// `CommitPolicy::OnRead`, no log starts another read until the next poll and any parked
+    /// committing reads are cancelled.
     #[doc(hidden)]
     pub fn end_wait(&self) {
-        self.pause_logs();
+        if self.demanded.swap(false, Ordering::SeqCst) {
+            for log in &self.logs {
+                if log.consumer.end_wait() {
+                    log.wake.pause();
+                }
+            }
+        }
         // Another waiter can have polled since.
+        self.ready.task.wake();
+    }
+}
+
+/// Lock-free handle for language bindings to end `OnRead` demand on an [`IggyGeoConsumer`]
+/// without waiting behind an in-flight `seek`.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct GeoWaitHandle {
+    demanded: Arc<AtomicBool>,
+    logs: WaitLogs,
+    ready: Arc<ReadyLogs>,
+}
+
+impl GeoWaitHandle {
+    /// Stops `OnRead` demand on every open log and wakes the geo consumer task.
+    pub fn end_wait(&self) {
+        if self.demanded.swap(false, Ordering::SeqCst) {
+            let logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+            for (_, state, wake) in logs.iter() {
+                if state.end_wait() {
+                    wake.pause();
+                }
+            }
+        }
         self.ready.task.wake();
     }
 }
@@ -1368,8 +1436,14 @@ pub(crate) trait LogConsumer:
         start: PollingStrategy,
     ) -> BoxFuture<'_, Result<(), IggyError>>;
     fn count_uncounted(&mut self);
+    /// Clears `OnRead` demand without cancelling already-parked committing reads.
+    fn pause_demand(&self) -> bool;
     /// As [`IggyConsumer::end_wait`].
     fn end_wait(&self) -> bool;
+    /// Lock-free reader state handle for [`GeoWaitHandle::end_wait`].
+    fn reader_state(&self) -> Option<PartitionReaderState> {
+        None
+    }
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), IggyError>>;
 }
 
@@ -1456,8 +1530,16 @@ impl LogConsumer for IggyConsumer {
         Self::count_uncounted(self);
     }
 
+    fn pause_demand(&self) -> bool {
+        Self::pause_demand(self)
+    }
+
     fn end_wait(&self) -> bool {
         Self::end_wait(self)
+    }
+
+    fn reader_state(&self) -> Option<PartitionReaderState> {
+        Self::reader_state(self)
     }
 
     fn shutdown(&mut self) -> BoxFuture<'_, Result<(), IggyError>> {
