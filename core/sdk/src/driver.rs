@@ -20,9 +20,11 @@
 //! A frame that can have taken effect is never frozen again, so a retry never
 //! applies a request twice.
 
+pub use crate::links::{DEFERRED_CONSUMER_CAPACITY, DeferredLease};
 use crate::links::{
-    Frame, LateReply, Link, ReplicaLinks, Reply, Target, committing_cancel_requested,
-    committing_cancelled, lost_link, pause_before_retry, read_reply,
+    Frame, LateReply, Link, PreDispatchCancel, ReplicaLinks, Reply, Target,
+    committing_cancel_requested, committing_cancelled, lost_link, mark_committing_cancelled,
+    pause_before_retry, read_reply,
 };
 use crate::session_owner::{
     FetchSettlement, LaneKey, LaneTicket, RetainedOperation, SessionEpoch, SessionOwner, SignOut,
@@ -71,7 +73,9 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, watch};
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
 
@@ -93,7 +97,6 @@ const MAX_ROUTE_LOOKUPS_IN_FLIGHT: usize = 16;
 const ROUTE_PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
-    pub(crate) static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
     /// Optional shutdown drain deadline for background auto-commit offset stores.
     /// Ending the store inside the driver at this deadline ensures `OperationUncertain` is
     /// returned cleanly so the caller abandons the operation instead of leaking a lane block.
@@ -105,42 +108,6 @@ pub use route_cache::{PartitionKey, ROUTE_IDLE_MAX};
 pub use iggy_common::{
     binary_operation_deadline as operation_deadline, with_binary_deadline as with_deadline,
 };
-
-/// Readiness fanout and fetches share the consumer's wire admission limit.
-pub struct DeferredLease<'a> {
-    _client: SemaphorePermit<'a>,
-    _consumer: Option<OwnedSemaphorePermit>,
-}
-
-impl<'a> DeferredLease<'a> {
-    pub(crate) async fn acquire(
-        client: &'a Semaphore,
-        deadline: Instant,
-    ) -> Result<Self, IggyError> {
-        timeout_at(deadline, async {
-            // Queued work from one consumer must not reserve every client slot.
-            let consumer = match DEFERRED_CONSUMER_CAPACITY.try_with(Arc::clone) {
-                Ok(capacity) => Some(
-                    capacity
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| IggyError::ClientShutdown)?,
-                ),
-                Err(_) => None,
-            };
-            let client = client
-                .acquire()
-                .await
-                .map_err(|_| IggyError::ClientShutdown)?;
-            Ok(Self {
-                _client: client,
-                _consumer: consumer,
-            })
-        })
-        .await
-        .map_err(|_| IggyError::TransientNotAccepted)?
-    }
-}
 
 /// Where a binary client sends one request.
 #[derive(Debug, Clone, Copy)]
@@ -376,7 +343,7 @@ impl OperationDriver {
         with_deadline(deadline, async {
             let (code, payload, _lease) = match options {
                 Some(options) => {
-                    let lease = self.deferred_lease().await?;
+                    let lease = self.deferred_lease(request.auto_commit).await?;
                     // A link fails on a reply larger than it reads, so the
                     // server must not fill more.
                     let max_bytes =
@@ -541,7 +508,7 @@ impl OperationDriver {
             }
             // The choice of the replica follows the wait for the slot, so it
             // sees the pauses that other reads set meanwhile.
-            let _lease = self.deferred_lease().await?;
+            let _lease = self.deferred_lease(request.auto_commit).await?;
             let mut replica = self.replica_for(&stream_id, &topic_id, &request);
             if replica.is_some()
                 && let Err(error) = self
@@ -600,8 +567,8 @@ impl OperationDriver {
 
     /// Waits for one of the [`MAX_DEFERRED_REQUESTS`] slots. The wait spends
     /// the request budget, so a frame encodes its budget after the lease.
-    async fn deferred_lease(&self) -> Result<DeferredLease<'_>, IggyError> {
-        DeferredLease::acquire(&self.deferred_requests, operation_deadline()).await
+    async fn deferred_lease(&self, committing: bool) -> Result<DeferredLease<'_>, IggyError> {
+        DeferredLease::acquire(&self.deferred_requests, operation_deadline(), committing).await
     }
 
     pub(crate) async fn send_messages(
@@ -907,26 +874,31 @@ impl OperationDriver {
                 {
                     return Err(call.expire().into());
                 }
+                // The caller cancelled an unsent committing call before dispatch.
+                Next::Pause | Next::AwaitLink(_) | Next::Again
+                    if call.committing() && !call.uncertain && committing_cancel_requested() =>
+                {
+                    mark_committing_cancelled();
+                    return Err(call.end(IggyError::TransientNotAccepted).into());
+                }
                 Next::Again if Instant::now() < call.attempt_deadline() => {}
                 Next::Again => {
                     return Err(call.expire().into());
                 }
-                // The reader of the call cancelled it, so its refusal is the answer.
-                Next::Pause | Next::AwaitLink(_)
-                    if call.committing() && committing_cancel_requested() =>
-                {
-                    return Err(call.expire().into());
-                }
-                Next::Pause => {
-                    if !call.pause(pending()).await {
-                        return Err(call.expire().into());
+                Next::Pause => match call.pause(pending()).await {
+                    PauseOutcome::Continue => {}
+                    PauseOutcome::Expired => return Err(call.expire().into()),
+                    PauseOutcome::Cancelled => {
+                        return Err(call.end(IggyError::TransientNotAccepted).into());
                     }
-                }
-                Next::AwaitLink(ready_links) => {
-                    if !call.pause(link_ready(ready_links)).await {
-                        return Err(call.expire().into());
+                },
+                Next::AwaitLink(ready_links) => match call.pause(link_ready(ready_links)).await {
+                    PauseOutcome::Continue => {}
+                    PauseOutcome::Expired => return Err(call.expire().into()),
+                    PauseOutcome::Cancelled => {
+                        return Err(call.end(IggyError::TransientNotAccepted).into());
                     }
-                }
+                },
                 Next::Fail(error) => {
                     return Err(CallFailure {
                         cause: Some(Box::new(error.clone())),
@@ -981,8 +953,8 @@ impl OperationDriver {
     /// One attempt of `call`, from the choice of its replica to its reply.
     /// The call started in the session epoch `started`.
     #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lane ticket moves into the call, which holds it until the call ends"
+        clippy::too_many_lines,
+        reason = "keeps the pre-dispatch cancellation select and single attempt sequence together"
     )]
     async fn attempt(&self, call: &mut Call, started: SessionEpoch) -> Result<Bytes, Next> {
         match self.stopped() {
@@ -994,6 +966,11 @@ impl OperationDriver {
             }
             Some(error) => return Err(Next::Fail(error)),
             None => {}
+        }
+        let cancel_unsent = call.committing() && !call.uncertain;
+        if cancel_unsent && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(Next::Fail(IggyError::TransientNotAccepted));
         }
         Self::apply_store_deadline(call);
         if Instant::now() >= call.attempt_deadline() {
@@ -1007,22 +984,37 @@ impl OperationDriver {
             }
             call.frame = None;
         }
-        if call.frame.is_none() {
-            self.wait_for_session(call, started).await?;
-        }
-        let route = self.route_for(call, started.lineage).await?;
-        self.fence_targets(call, started.lineage).await?;
-        let context = self.context(call, route.as_ref());
-        // The lane comes first, so a blocked lane ends the call at once, also
-        // while no link is ready.
-        let mut ticket = self.ticket(call, &context).await?;
-        let hop = match self.prepare_hop(call, route, &mut ticket).await {
-            Ok(hop) => hop,
-            Err(next) => {
-                call.ticket = Some(ticket);
-                return Err(next);
+        let (context, ticket, hop) = tokio::select! {
+            biased;
+            () = committing_cancelled(), if cancel_unsent => {
+                mark_committing_cancelled();
+                return Err(Next::Fail(IggyError::TransientNotAccepted));
             }
+            ready = async {
+                if call.frame.is_none() {
+                    self.wait_for_session(call, started).await?;
+                }
+                let route = self.route_for(call, started.lineage).await?;
+                self.fence_targets(call, started.lineage).await?;
+                let context = self.context(call, route.as_ref());
+                // The lane comes first, so a blocked lane ends the call at once, also
+                // while no link is ready.
+                let mut ticket = self.ticket(call, &context).await?;
+                let hop = match self.prepare_hop(call, route, &mut ticket).await {
+                    Ok(hop) => hop,
+                    Err(next) => {
+                        call.ticket = Some(ticket);
+                        return Err(next);
+                    }
+                };
+                Ok((context, ticket, hop))
+            } => ready?,
         };
+        if cancel_unsent && committing_cancel_requested() {
+            call.ticket = Some(ticket);
+            mark_committing_cancelled();
+            return Err(Next::Fail(IggyError::TransientNotAccepted));
+        }
         let deadline = call.deadline;
         let fetch = call.fetch.is_some();
         let committing = call.committing();
@@ -1037,10 +1029,20 @@ impl OperationDriver {
             .then(|| ticket.settlement(Arc::downgrade(&hop.link)))
             .flatten()
             .map(|settlement| late_settlement(settlement, &request, fetch, Arc::clone(&hop.link)));
+        let pre_dispatch_cancel = if cancel_unsent {
+            PreDispatchCancel::Allow
+        } else {
+            PreDispatchCancel::Skip
+        };
         let answered = self
             .reply_or_move(
-                hop.link
-                    .send_settled(frame, deadline, ticket.sent_flag(), late),
+                hop.link.send_settled(
+                    frame,
+                    deadline,
+                    ticket.sent_flag(),
+                    late,
+                    pre_dispatch_cancel,
+                ),
                 watched,
                 started.lineage,
                 deadline,
@@ -1136,7 +1138,7 @@ impl OperationDriver {
         }
     }
 
-    fn current_store_deadline() -> Option<Instant> {
+    pub(crate) fn current_store_deadline() -> Option<Instant> {
         STORE_DEADLINE.try_with(|rx| *rx.borrow()).ok().flatten()
     }
 
@@ -1727,6 +1729,10 @@ impl OperationDriver {
         clippy::wildcard_enum_match_arm,
         reason = "IggyError has hundreds of variants, and each one not named here fails the call"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive per-error settlement table kept in one place"
+    )]
     async fn settle(
         &self,
         call: &mut Call,
@@ -1742,6 +1748,10 @@ impl OperationDriver {
             }
             Err(error) => error,
         };
+        if call.committing() && !sent && !call.uncertain && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(Next::Fail(IggyError::TransientNotAccepted));
+        }
         if call.committing() && sent && fetch_error_is_uncertain(&error) {
             call.uncertain = true;
             return Err(Next::Fail(error));
@@ -2512,6 +2522,13 @@ enum Next {
     Committed(IggyError),
 }
 
+/// How a retry pause ended.
+enum PauseOutcome {
+    Continue,
+    Expired,
+    Cancelled,
+}
+
 /// How an attempt failed before a definitive outcome.
 enum Failure {
     /// Refused with `TransientNotAccepted` in the view the reply named.
@@ -2802,23 +2819,37 @@ impl Call {
         }
     }
 
-    /// Sleeps before the next attempt, or less once `wake` resolves. Returns
-    /// false instead if the attempt cannot start before the deadline, or if
-    /// the reader of a committing call cancels it.
-    async fn pause(&mut self, wake: impl Future<Output = ()>) -> bool {
+    /// Sleeps before the next attempt, or less once `wake` resolves. Ends the
+    /// pause if the attempt cannot start before the deadline, or if the caller
+    /// of an unsent committing call cancels it.
+    async fn pause(&mut self, wake: impl Future<Output = ()>) -> PauseOutcome {
         let retry = self.retries;
         self.retries = retry.saturating_add(1);
         let deadline = self.attempt_deadline();
-        let committing = self.committing();
+        let cancel_unsent = self.committing() && !self.uncertain;
         let is_store = self.code == STORE_CONSUMER_OFFSET_CODE;
         tokio::select! {
             biased;
-            // The refusal of a cancelled call is its answer. The cancel is
-            // first, so no attempt starts after it.
-            () = committing_cancelled(), if committing => false,
-            () = OperationDriver::store_deadline_reached(), if is_store => false,
-            resumed = pause_before_retry(retry, deadline, rand::random()) => resumed,
-            () = wake => Instant::now() < deadline,
+            // Cancel is checked first so no attempt starts after it.
+            () = committing_cancelled(), if cancel_unsent => {
+                mark_committing_cancelled();
+                PauseOutcome::Cancelled
+            }
+            () = OperationDriver::store_deadline_reached(), if is_store => PauseOutcome::Expired,
+            resumed = pause_before_retry(retry, deadline, rand::random()) => {
+                if resumed {
+                    PauseOutcome::Continue
+                } else {
+                    PauseOutcome::Expired
+                }
+            }
+            () = wake => {
+                if Instant::now() < deadline {
+                    PauseOutcome::Continue
+                } else {
+                    PauseOutcome::Expired
+                }
+            }
         }
     }
 

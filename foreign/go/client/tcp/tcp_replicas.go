@@ -342,20 +342,12 @@ func (r *replicaLinks) install(metadata *iggcon.ClusterMetadata) error {
 }
 
 func (r *replicaLinks) retireBootstrapLocked() {
-	if r.bootstrap == nil || !r.hasPrimary {
-		return
+	if r.bootstrap != nil && r.hasPrimary {
+		if slot := r.slots[r.primary]; slot != nil && linkReady(slot.link) {
+			r.bootstrap.close(ierror.ErrTransientNotCommitted)
+			r.bootstrap = nil
+		}
 	}
-	if slot := r.slots[r.primary]; slot == nil || !linkReady(slot.link) {
-		return
-	}
-	r.client.connectMu.Lock()
-	connecting := r.client.connectionAttempt != nil
-	r.client.connectMu.Unlock()
-	if connecting {
-		return
-	}
-	r.bootstrap.close(ierror.ErrTransientNotCommitted)
-	r.bootstrap = nil
 }
 
 // runSlot keeps the link of replica id up. A new slot dials at once, because

@@ -200,7 +200,7 @@ Each topic is an ordinary group of the same name, with its own offsets and its o
 
 `startPollMessages()` starts a background poll. `cancel()` keeps a completed result for one `wait()`. On binary transports, a parked `onRead()` poll that accepts cancellation stores nothing. If the server can still commit, `cancel()` waits up to two seconds. Call `wait()` to receive the batch or error even if the reply arrives later. The original poll deadline still applies. Over HTTP, cancellation stops the local wait and the server can still commit. Check the stored offset before you resume.
 
-Retained mutation errors expose an operation ID. Use `resolveOperation()` on the same client to retry its retained identity, or `abandonOperation()` to accept the unknown result and release local state. A lost committing poll throws `FetchProgressUncertain` and blocks progress for the partition until a definitive late binary reply settles it or abandonment.
+Retained mutation errors expose an operation ID. Use `resolveOperation()` on the same client to retry its retained identity, or `abandonOperation()` to accept the unknown result and release local state. When a reader or consumer commit, seek, close or shutdown abandons an offset write with an unknown outcome, it throws `TransientNotCommitted` (57) without an operation ID, and a later commit can proceed. A lost committing poll throws `FetchProgressUncertain` and blocks progress for the partition until a definitive late binary reply settles it or abandonment.
 
 ## Examples
 

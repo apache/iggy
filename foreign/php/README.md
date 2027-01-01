@@ -589,6 +589,10 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   partition. `PolledMessages::checkpoint()` covers the whole batch.
 - PHP cannot cancel `commit()` and `seek()` of a reader or a consumer, or `storeOffset()`
   and `deleteOffset()` of a consumer, so each one ends at a deadline 10 s after its start.
+- When `commit()`, `seek()`, `PartitionReader::close()` or `Consumer::shutdown()` abandons an
+  offset write with an unknown outcome, it throws `TransientNotCommitted` (57) without an
+  operation ID, and a later write of the partition can go out. The offset calls of
+  `Iggy\Client` still throw `PendingOperationException` with kind `uncertain`.
 - `PolledMessages::continuation()` continues a poll after the batch, under the
   partition context of the batch. A read after a recreation fails with
   `HistoryUnavailable` (87). A continuation cannot move to another process: store a

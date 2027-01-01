@@ -61,7 +61,7 @@ use crate::page::{
     ConsumerGroupsPage, PageOrder, PartitionsPage, StreamsPage, TopicsPage, UsersPage,
     named_page_query, page_query,
 };
-use crate::pending_poll::PendingPoll;
+use crate::pending_poll::{CommittingCancel, PendingPoll};
 use crate::permissions::permissions_from_array;
 use crate::poll_options::PollOptions;
 use crate::reader::PartitionReader;
@@ -1222,23 +1222,29 @@ impl IggyClient {
         let options = options.map_or_else(RustPollOptions::default, |options| options.inner);
         let inner = self.inner.clone();
 
-        let (task, cancel_committing) =
-            if options.commit == RustCommitPolicy::OnRead && !self.is_http {
-                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-                let task = runtime().spawn(iggy::with_committing_cancel(cancel_rx, async move {
+        let (task, cancel_committing) = if options.commit == RustCommitPolicy::OnRead
+            && !self.is_http
+        {
+            let (cancel, cancel_rx) = CommittingCancel::new();
+            let triggered = cancel.triggered();
+            let task = runtime().spawn(iggy::with_committing_cancel(
+                cancel_rx,
+                triggered,
+                async move {
                     inner
                         .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
                         .await
-                }));
-                (task, Some(cancel_tx))
-            } else {
-                let task = runtime().spawn(async move {
-                    inner
-                        .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
-                        .await
-                });
-                (task, None)
-            };
+                },
+            ));
+            (task, Some(cancel))
+        } else {
+            let task = runtime().spawn(async move {
+                inner
+                    .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
+                    .await
+            });
+            (task, None)
+        };
         Ok(PendingPoll::new(task, cancel_committing))
     }
 

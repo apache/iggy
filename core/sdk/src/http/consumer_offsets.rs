@@ -16,7 +16,6 @@
 // under the License.
 
 use crate::http::http_client::{HttpClient, ProgressKey};
-use crate::http::http_transport::HttpTransport;
 use crate::http::path::encode_segment;
 use crate::prelude::Identifier;
 use crate::prelude::IggyError;
@@ -44,7 +43,7 @@ impl ConsumerOffsetClient for HttpClient {
             Some(checkpoint.context()),
         ))?;
         let _: reqwest::Response = self
-            .put(
+            .put_bounded(
                 &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
                 &StoreConsumerOffset {
                     consumer: consumer.clone(),
@@ -72,7 +71,7 @@ impl ConsumerOffsetClient for HttpClient {
             None,
         ))?;
         let _: reqwest::Response = self
-            .put(
+            .put_bounded(
                 &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
                 &StoreConsumerOffset {
                     consumer: consumer.clone(),
@@ -93,7 +92,7 @@ impl ConsumerOffsetClient for HttpClient {
         partition_id: Option<u32>,
     ) -> Result<Option<ConsumerOffsetInfo>, IggyError> {
         let response = self
-            .get_with_query(
+            .get_with_query_bounded(
                 &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
                 &GetConsumerOffset {
                     consumer: consumer.clone(),
@@ -135,7 +134,7 @@ impl ConsumerOffsetClient for HttpClient {
             encode_segment(&consumer.id.as_cow_str())
         );
         let _: reqwest::Response = self
-            .delete_with_query(
+            .delete_with_query_bounded(
                 &path,
                 &DeleteConsumerOffset {
                     consumer_kind: consumer.kind,

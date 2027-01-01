@@ -31,19 +31,6 @@ public final class StatsHelper {
 
     private StatsHelper() {}
 
-    public static Optional<Double> mean(TimeSeries series) {
-        if (series.points().isEmpty()) {
-            return Optional.empty();
-        }
-
-        double sum = 0.0;
-        for (TimePoint point : series.points()) {
-            sum += point.value();
-        }
-
-        return Optional.of(sum / series.points().size());
-    }
-
     public static Optional<Double> mean(List<Double> values) {
         if (values.isEmpty()) {
             return Optional.empty();
@@ -57,45 +44,19 @@ public final class StatsHelper {
         return Optional.of(sum / values.size());
     }
 
-    public static Optional<Double> min(TimeSeries series) {
-        if (series.points().isEmpty()) {
+    public static Optional<Double> stdDev(List<Double> values) {
+        if (values.size() < 2) {
             return Optional.empty();
         }
 
-        double minimum = Double.POSITIVE_INFINITY;
-        for (TimePoint point : series.points()) {
-            minimum = Math.min(minimum, point.value());
-        }
-
-        return Optional.of(minimum);
-    }
-
-    public static Optional<Double> max(TimeSeries series) {
-        if (series.points().isEmpty()) {
-            return Optional.empty();
-        }
-
-        double maximum = Double.NEGATIVE_INFINITY;
-        for (TimePoint point : series.points()) {
-            maximum = Math.max(maximum, point.value());
-        }
-
-        return Optional.of(maximum);
-    }
-
-    public static Optional<Double> stdDev(TimeSeries series) {
-        if (series.points().size() < 2) {
-            return Optional.empty();
-        }
-
-        double mean = mean(series).orElseThrow();
+        double mean = mean(values).orElseThrow();
         double variance = 0.0;
-        for (TimePoint point : series.points()) {
-            double diff = point.value() - mean;
+        for (Double value : values) {
+            double diff = value - mean;
             variance += diff * diff;
         }
 
-        variance /= series.points().size();
+        variance /= values.size();
         return Optional.of(Math.sqrt(variance));
     }
 

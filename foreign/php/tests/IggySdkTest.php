@@ -41,9 +41,9 @@ final class IggySdkTest extends TestCase
     private const GET_ME_CODE = 20;
     private const CONSUMER_ID = 1;
     private const INVALID_COMMAND_CODE = 3;
+    private const TRANSIENT_NOT_COMMITTED_CODE = 57;
     private const TRANSIENT_NOT_ACCEPTED_CODE = 58;
     private const HISTORY_UNAVAILABLE_CODE = 87;
-    private const OPERATION_UNCERTAIN_CODE = 14006;
     private const PARTITION_LANE_BLOCKED_CODE = 14009;
     private const FETCH_PROGRESS_UNCERTAIN_CODE = 14010;
     private const EMPTY_READ_TIMEOUT_MICROS = 100_000;
@@ -2014,8 +2014,9 @@ PHP;
             $error = assert_throws(static fn () => $reader->close());
             $elapsed = microtime(true) - $started;
 
-            assert_instance_of(PendingOperationException::class, $error);
-            assert_same(self::OPERATION_UNCERTAIN_CODE, $error->getCode());
+            // The reader abandons the store, so no operation ID is left to resolve.
+            assert_instance_of(IggyException::class, $error);
+            assert_same(self::TRANSIENT_NOT_COMMITTED_CODE, $error->getCode());
             assert_true(
                 $elapsed >= 9.5 && $elapsed <= 13.0,
                 sprintf('close() took %.2fs with a 10 s budget (%s)', $elapsed, $error->getMessage()),

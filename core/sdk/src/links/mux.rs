@@ -21,7 +21,10 @@
 //! each reply goes to the request with its id. So a caller that goes away
 //! never leaves a frame half written or half read on the connection.
 
-use crate::links::{Frame, LateReply, Reply, Transport, committing_cancelled};
+use crate::links::{
+    Frame, LateReply, PreDispatchCancel, Reply, Transport, committing_cancel_requested,
+    committing_cancelled, mark_committing_cancelled,
+};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id, response_size};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -314,29 +317,63 @@ impl MuxLink {
         reason = "the write permit stays held until the frame is queued, and then passes to the \
                   writer"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps permit acquisition, pre-enqueue cancellation, and reply wait in one scope"
+    )]
     pub(crate) async fn send(
         &self,
         frame: Frame,
         deadline: Instant,
         sent: &mut bool,
         late: Option<LateReply>,
+        pre_dispatch_cancel: PreDispatchCancel,
     ) -> Result<Reply, IggyError> {
         let request = frame.header.request;
         let unbound = frame.header.session == 0;
+        let cancel_header = frame.header.deferred_cancellation();
+        let cancel_unsent = matches!(pre_dispatch_cancel, PreDispatchCancel::Allow)
+            && cancel_header.is_some()
+            && late.is_some();
+        if cancel_unsent && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
         let _unbound_turn = if unbound {
-            let turn = timeout_at(deadline, self.shared.unbound.lock()).await;
-            Some(turn.map_err(|_| IggyError::NotConnected)?)
+            let turn = timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    () = committing_cancelled(), if cancel_unsent => {
+                        mark_committing_cancelled();
+                        Err(IggyError::TransientNotAccepted)
+                    }
+                    guard = self.shared.unbound.lock() => Ok(guard),
+                }
+            })
+            .await
+            .map_err(|_| IggyError::NotConnected)??;
+            Some(turn)
         } else {
             None
         };
-        let _permit = timeout_at(deadline, self.shared.permits.acquire())
-            .await
-            .map_err(|_| IggyError::NotConnected)?
-            .map_err(|_| IggyError::NotConnected)?;
+        let _permit = timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if cancel_unsent => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
+                }
+                permit = self.shared.permits.acquire() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)??;
         let (waiter, reply) = oneshot::channel();
-        let cancellation = if let Some(header) = frame.header.deferred_cancellation() {
+        let cancellation = if let Some(header) = cancel_header {
             Some((
-                self.reserve_cancel_slot(deadline).await?,
+                self.reserve_cancel_slot(deadline, cancel_unsent).await?,
                 Frame {
                     header,
                     body: Bytes::new(),
@@ -345,18 +382,36 @@ impl MuxLink {
         } else {
             None
         };
-        let write_permit = timeout_at(deadline, self.shared.write_permits.acquire())
-            .await
-            .map_err(|_| IggyError::NotConnected)?
-            .map_err(|_| IggyError::NotConnected)?;
+        let write_permit = timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if cancel_unsent => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
+                }
+                permit = self.shared.write_permits.acquire() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)??;
         let late = late.filter(|_| cancellation.is_some());
         let mut entry =
             self.shared
                 .wait_for(request, waiter, frame.response_body_limit(), late.is_some())?;
         entry.reply = Some(reply);
-        if !self.enqueue_frame(frame, deadline).await {
-            return Err(IggyError::NotConnected);
+        let queue_permit = self.reserve_frame_slot(deadline, cancel_unsent).await?;
+        // Final synchronous check right before handing the frame to the writer task so a
+        // committing poll cancelled while waiting for queue capacity never leaves the client.
+        if cancel_unsent && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
         }
+        queue_permit.send(QueuedFrame {
+            frame,
+            uses_write_permit: true,
+        });
         // A successful enqueue transfers the permit to the writer. A failed
         // or cancelled send still returns it through the borrowed guard.
         write_permit.forget();
@@ -374,7 +429,9 @@ impl MuxLink {
                 tokio::select! {
                     biased;
                     replied = &mut *pending_reply => return replied,
-                    () = committing_cancelled() => {}
+                    () = committing_cancelled() => {
+                        mark_committing_cancelled();
+                    }
                 }
                 // The server answers the request once more, which settles it.
                 if let Some((permit, cancel_frame)) = pending_cancellation.take() {
@@ -406,41 +463,50 @@ impl MuxLink {
         }
     }
 
-    async fn enqueue_frame(&self, frame: Frame, deadline: Instant) -> bool {
+    async fn reserve_frame_slot(
+        &self,
+        deadline: Instant,
+        is_committing: bool,
+    ) -> Result<mpsc::Permit<'_, QueuedFrame>, IggyError> {
         if *self.shared.closed.borrow() {
-            return false;
+            return Err(IggyError::NotConnected);
         }
-        let queued_frame = QueuedFrame {
-            frame,
-            uses_write_permit: true,
-        };
-        match self.queue.try_send(queued_frame) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-            Err(mpsc::error::TrySendError::Full(queued_frame)) => {
-                Box::pin(self.enqueue_frame_slow(queued_frame, deadline)).await
+        match self.queue.try_reserve() {
+            Ok(permit) => Ok(permit),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(IggyError::NotConnected),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                Box::pin(self.reserve_frame_slot_slow(deadline, is_committing)).await
             }
         }
     }
 
-    async fn enqueue_frame_slow(&self, queued_frame: QueuedFrame, deadline: Instant) -> bool {
+    async fn reserve_frame_slot_slow(
+        &self,
+        deadline: Instant,
+        is_committing: bool,
+    ) -> Result<mpsc::Permit<'_, QueuedFrame>, IggyError> {
         let closed = self.closed();
-        matches!(
-            timeout_at(deadline, async {
-                tokio::select! {
-                    biased;
-                    () = closed => false,
-                    enqueued = self.queue.send(queued_frame) => enqueued.is_ok(),
+        timeout_at(deadline, async {
+            tokio::select! {
+                biased;
+                () = committing_cancelled(), if is_committing => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
                 }
-            })
-            .await,
-            Ok(true)
-        )
+                () = closed => Err(IggyError::NotConnected),
+                permit = self.queue.reserve() => {
+                    permit.map_err(|_| IggyError::NotConnected)
+                }
+            }
+        })
+        .await
+        .map_err(|_| IggyError::NotConnected)?
     }
 
     async fn reserve_cancel_slot(
         &self,
         deadline: Instant,
+        is_committing: bool,
     ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
         if *self.shared.closed.borrow() {
             return Err(IggyError::NotConnected);
@@ -449,7 +515,7 @@ impl MuxLink {
             Ok(permit) => Ok(permit),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(IggyError::NotConnected),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                Box::pin(self.reserve_cancel_slot_slow(deadline)).await
+                Box::pin(self.reserve_cancel_slot_slow(deadline, is_committing)).await
             }
         }
     }
@@ -457,11 +523,16 @@ impl MuxLink {
     async fn reserve_cancel_slot_slow(
         &self,
         deadline: Instant,
+        is_committing: bool,
     ) -> Result<mpsc::OwnedPermit<QueuedFrame>, IggyError> {
         let closed = self.closed();
         timeout_at(deadline, async {
             tokio::select! {
                 biased;
+                () = committing_cancelled(), if is_committing => {
+                    mark_committing_cancelled();
+                    Err(IggyError::TransientNotAccepted)
+                }
                 () = closed => Err(IggyError::NotConnected),
                 permit = self.queue.clone().reserve_owned() => {
                     permit.map_err(|_| IggyError::NotConnected)
@@ -1120,7 +1191,8 @@ mod tests {
     }
 
     async fn send(link: &MuxLink, frame: Frame, deadline: Instant) -> Result<Reply, IggyError> {
-        link.send(frame, deadline, &mut false, None).await
+        link.send(frame, deadline, &mut false, None, PreDispatchCancel::Skip)
+            .await
     }
 
     #[tokio::test]
@@ -2059,5 +2131,276 @@ mod tests {
             answer.unwrap().unwrap(),
             Message::Pong(Bytes::from_static(PING))
         );
+    }
+
+    fn committing_frame(id: u64, session: u64) -> Frame {
+        let mut frame = request(id, session);
+        frame.header.reserved =
+            iggy_binary_protocol::codes::POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        frame
+    }
+
+    #[tokio::test]
+    async fn given_committing_poll_parked_on_unbound_turn_when_cancelled_should_not_write_frame() {
+        let (link, mut peer) = tcp_link();
+        let held_unbound = link.shared.unbound.lock().await;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let late: LateReply = Box::new(|_| panic!("unsent request must not invoke late"));
+        let mut left = false;
+        let result = {
+            let send_fut = crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send(
+                    committing_frame(1, UNBOUND_SESSION),
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                ),
+            );
+            tokio::pin!(send_fut);
+            assert!(
+                timeout(Duration::from_millis(20), &mut send_fut)
+                    .await
+                    .is_err(),
+                "committing send must park while unbound turn is held"
+            );
+            cancel_tx.send_replace(true);
+            timeout(TEST_BUDGET, &mut send_fut).await.unwrap()
+        };
+        drop(held_unbound);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left);
+        assert!(triggered.load(Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(30), peer.read_request())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_committing_poll_parked_on_in_flight_permits_when_cancelled_should_not_write_frame()
+     {
+        let (link, mut peer) = tcp_link();
+        let permits = link
+            .shared
+            .permits
+            .acquire_many(u32::try_from(link.shared.permits.available_permits()).unwrap())
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let late: LateReply = Box::new(|_| panic!("unsent request must not invoke late"));
+        let mut left = false;
+        let result = {
+            let send_fut = crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send(
+                    committing_frame(1, BOUND_SESSION),
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                ),
+            );
+            tokio::pin!(send_fut);
+            assert!(
+                timeout(Duration::from_millis(20), &mut send_fut)
+                    .await
+                    .is_err(),
+                "committing send must park while in-flight permits are exhausted"
+            );
+            cancel_tx.send_replace(true);
+            timeout(TEST_BUDGET, &mut send_fut).await.unwrap()
+        };
+        drop(permits);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left);
+        assert!(triggered.load(Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(30), peer.read_request())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_committing_poll_parked_on_cancel_slot_when_cancelled_should_not_write_frame() {
+        let (link, mut peer) = tcp_link();
+        let mut held_slots = Vec::new();
+        while let Ok(permit) = link.queue.clone().try_reserve_owned() {
+            held_slots.push(permit);
+        }
+        assert!(!held_slots.is_empty());
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let late: LateReply = Box::new(|_| panic!("unsent request must not invoke late"));
+        let mut left = false;
+        let result = {
+            let send_fut = crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send(
+                    committing_frame(1, BOUND_SESSION),
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                ),
+            );
+            tokio::pin!(send_fut);
+            assert!(
+                timeout(Duration::from_millis(20), &mut send_fut)
+                    .await
+                    .is_err(),
+                "committing send must park while queue is full at cancel-slot reservation"
+            );
+            cancel_tx.send_replace(true);
+            timeout(TEST_BUDGET, &mut send_fut).await.unwrap()
+        };
+        drop(held_slots);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left);
+        assert!(triggered.load(Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(30), peer.read_request())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_committing_poll_parked_on_write_permit_when_cancelled_should_not_write_frame() {
+        let (link, mut peer) = tcp_link();
+        let write_permits = link
+            .shared
+            .write_permits
+            .acquire_many(u32::try_from(link.shared.write_permits.available_permits()).unwrap())
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let late: LateReply = Box::new(|_| panic!("unsent request must not invoke late"));
+        let mut left = false;
+        let result = {
+            let send_fut = crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send(
+                    committing_frame(1, BOUND_SESSION),
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                ),
+            );
+            tokio::pin!(send_fut);
+            assert!(
+                timeout(Duration::from_millis(20), &mut send_fut)
+                    .await
+                    .is_err(),
+                "committing send must park while write permits are exhausted"
+            );
+            cancel_tx.send_replace(true);
+            timeout(TEST_BUDGET, &mut send_fut).await.unwrap()
+        };
+        drop(write_permits);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left);
+        assert!(triggered.load(Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(30), peer.read_request())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_committing_poll_parked_on_frame_slot_when_cancelled_should_not_write_frame() {
+        let (link, mut peer) = tcp_link();
+        // Leave exactly one queue slot so reserve_cancel_slot succeeds and reserve_frame_slot parks.
+        let mut held_slots = Vec::new();
+        while link.queue.capacity() > 1
+            && let Ok(permit) = link.queue.clone().try_reserve_owned()
+        {
+            held_slots.push(permit);
+        }
+        assert_eq!(link.queue.capacity(), 1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let late: LateReply = Box::new(|_| panic!("unsent request must not invoke late"));
+        let mut left = false;
+        let result = {
+            let send_fut = crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send(
+                    committing_frame(1, BOUND_SESSION),
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                ),
+            );
+            tokio::pin!(send_fut);
+            assert!(
+                timeout(Duration::from_millis(20), &mut send_fut)
+                    .await
+                    .is_err(),
+                "committing send must park while frame slot is unavailable"
+            );
+            cancel_tx.send_replace(true);
+            timeout(TEST_BUDGET, &mut send_fut).await.unwrap()
+        };
+        drop(held_slots);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left);
+        assert!(triggered.load(Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(30), peer.read_request())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_uncertain_committing_replay_with_skip_pre_dispatch_cancel_when_cancel_is_set_should_still_send()
+     {
+        let (link, mut peer) = tcp_link();
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+        let triggered = Arc::new(AtomicBool::new(false));
+        let late: LateReply = Box::new(|_| panic!("caller receives the reply"));
+        let mut left = false;
+        let answer = async {
+            let (header, _) = peer.read_request().await;
+            assert_eq!(header.request, 1);
+            peer.write(reply(1, b"replayed")).await;
+        };
+        let (result, ()) = tokio::join!(
+            crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send(
+                    committing_frame(1, BOUND_SESSION),
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Skip,
+                ),
+            ),
+            answer
+        );
+
+        assert!(left);
+        assert_eq!(result.unwrap().body[..], *b"replayed");
     }
 }

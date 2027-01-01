@@ -16,6 +16,8 @@
 // under the License.
 
 use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ext_php_rs::{exception::PhpResult, php_class, php_impl, types::Zval};
@@ -37,10 +39,38 @@ const COMMITTING_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 type PollResult = Result<RustPolledMessages, IggyError>;
 pub type PollTask = JoinHandle<PollResult>;
 
+/// Cancels a committing poll through its server, which still answers it once.
+pub struct CommittingCancel {
+    signal: watch::Sender<bool>,
+    /// Turned true only when the cancellation stopped an unsent poll or reached the server. An
+    /// independent `TransientNotAccepted` leaves it false.
+    triggered: Arc<AtomicBool>,
+}
+
+impl CommittingCancel {
+    pub(crate) fn new() -> (Self, watch::Receiver<bool>) {
+        let (signal, requested) = watch::channel(false);
+        let cancel = Self {
+            signal,
+            triggered: Arc::new(AtomicBool::new(false)),
+        };
+        (cancel, requested)
+    }
+
+    pub(crate) fn triggered(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.triggered)
+    }
+
+    fn ended_poll(&self, joined: &Result<PollResult, JoinError>) -> bool {
+        self.triggered.load(Ordering::Acquire)
+            && matches!(joined, Ok(Err(IggyError::TransientNotAccepted)))
+    }
+}
+
 enum PollState {
     Running {
         task: PollTask,
-        cancel_committing: Option<watch::Sender<bool>>,
+        cancel_committing: Option<CommittingCancel>,
     },
     /// A batch or error that arrived before or during `cancel()`, kept for one later `wait()`.
     Finished(Result<PollResult, JoinError>),
@@ -57,10 +87,7 @@ pub struct PendingPoll {
 }
 
 impl PendingPoll {
-    pub(crate) const fn new(
-        task: PollTask,
-        cancel_committing: Option<watch::Sender<bool>>,
-    ) -> Self {
+    pub(crate) const fn new(task: PollTask, cancel_committing: Option<CommittingCancel>) -> Self {
         Self {
             state: PollState::Running {
                 task,
@@ -105,8 +132,7 @@ impl PendingPoll {
                     };
                     return Ok(None);
                 };
-                let cancelled = cancel_committing.is_some_and(|signal| *signal.borrow());
-                if cancelled && matches!(joined, Ok(Err(IggyError::TransientNotAccepted))) {
+                if cancel_committing.is_some_and(|cancel| cancel.ended_poll(&joined)) {
                     return Err(to_php_exception(ENDED));
                 }
                 joined
@@ -132,10 +158,10 @@ impl PendingPoll {
         else {
             return;
         };
-        let joined = if let Some(signal) = cancel_committing
+        let joined = if let Some(cancel) = cancel_committing
             && !task.is_finished()
         {
-            if signal.send_replace(true) {
+            if cancel.signal.send_replace(true) {
                 return;
             }
             let Ok(result) = runtime()
@@ -150,9 +176,9 @@ impl PendingPoll {
         };
         let cancelled = cancel_committing
             .as_ref()
-            .is_some_and(|signal| *signal.borrow());
+            .is_some_and(|cancel| cancel.ended_poll(&joined));
         self.state = match joined {
-            Ok(Err(IggyError::TransientNotAccepted)) if cancelled => PollState::Ended,
+            _ if cancelled => PollState::Ended,
             Err(error) if error.is_cancelled() => PollState::Ended,
             result => PollState::Finished(result),
         };
@@ -213,7 +239,7 @@ mod tests {
 
     #[test]
     fn given_a_committing_reply_during_cancel_when_waiting_should_return_the_batch_once() {
-        let (cancel, mut request) = watch::channel(false);
+        let (cancel, mut request) = CommittingCancel::new();
         let task = runtime().spawn(async move {
             request.changed().await.unwrap();
             Ok(RustPolledMessages::new(
@@ -234,7 +260,7 @@ mod tests {
 
     #[test]
     fn given_a_committing_task_panic_when_cancelling_should_keep_the_failure_for_wait() {
-        let (cancel, mut request) = watch::channel(false);
+        let (cancel, mut request) = CommittingCancel::new();
         let task = runtime().spawn(async move {
             request.changed().await.unwrap();
             panic!("committing poll failed");
@@ -247,7 +273,7 @@ mod tests {
 
     #[test]
     fn given_a_late_committing_reply_when_cancel_times_out_should_keep_the_result_for_wait() {
-        let (cancel, mut request) = watch::channel(false);
+        let (cancel, mut request) = CommittingCancel::new();
         let (reply, received) = tokio::sync::oneshot::channel();
         let task = runtime().spawn(async move {
             request.changed().await.unwrap();
@@ -260,6 +286,27 @@ mod tests {
         assert!(reply.send(Ok(batch)).is_ok());
         assert!(poll.wait(None).unwrap().is_some());
         assert!(matches!(poll.state, PollState::Ended));
+    }
+
+    #[test]
+    fn given_a_refused_committing_poll_when_cancelled_should_end_only_a_triggered_cancellation() {
+        for cancellation_reached_the_poll in [true, false] {
+            let (cancel, mut request) = CommittingCancel::new();
+            let triggered = cancel.triggered();
+            let task = runtime().spawn(async move {
+                request.changed().await.unwrap();
+                triggered.store(cancellation_reached_the_poll, Ordering::Release);
+                Err(IggyError::TransientNotAccepted)
+            });
+            let mut poll = PendingPoll::new(task, Some(cancel));
+
+            poll.cancel();
+            assert_eq!(
+                matches!(poll.state, PollState::Ended),
+                cancellation_reached_the_poll
+            );
+            assert!(poll.wait(None).is_err());
+        }
     }
 
     #[test]

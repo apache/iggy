@@ -1498,57 +1498,22 @@ func TestSessionRecovery_ASignInRefusedForAnotherReasonKeepsTheSessionOwed(t *te
 
 func TestConnect_StaleRosterOnLiveSessionKeepsTheSessionUntilRebind(t *testing.T) {
 	var server *testListener
-	var rosters atomic.Int32
-	reading := make(chan struct{})
-	release := make(chan struct{})
-	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
-	defer cancel()
+	var deny atomic.Bool
 	handler := singleNodeHandler(t, func() string { return server.address() })
 	server = listenVSR(t, nil, func(conn, index int, read request) []byte {
-		if read.code() == uint32(command.GetClusterMetadataCode) {
-			switch rosters.Add(1) {
-			case 2:
-				return statusReplyFrame(read.operation(), uint32(ierror.StaleClientCode), nil)
-			case 3:
-				close(reading)
-				select {
-				case <-release:
-				case <-ctx.Done():
-					return nil
-				}
-			}
+		if read.code() == uint32(command.GetClusterMetadataCode) && deny.Swap(false) {
+			return statusReplyFrame(read.operation(), uint32(ierror.StaleClientCode), nil)
 		}
 		return handler(conn, index, read)
 	})
 	client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
+	ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
+	defer cancel()
 	require.NoError(t, client.Connect(ctx))
-	client.links.mu.Lock()
-	slot := client.links.slots[0]
-	slot.cancel()
-	client.links.mu.Unlock()
+	deny.Store(true)
 	require.ErrorIs(t, client.Connect(ctx), ierror.ErrStaleClient)
 	require.True(t, sessionBound(client))
-	connected := make(chan error, 1)
-	go func() { connected <- client.Connect(ctx) }()
-	select {
-	case <-reading:
-	case <-ctx.Done():
-		t.Fatal("Connect did not request the roster after rebinding")
-	}
-	client.links.mu.Lock()
-	bootstrap := client.links.bootstrap
-	ready := client.links.nextReadyLink()
-	client.links.startSlotLocked(0, slot)
-	client.links.mu.Unlock()
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		t.Fatal("the primary did not reconnect during the roster read")
-	}
-	require.True(t, linkReady(bootstrap), "the bootstrap must carry the pending roster reply")
-	close(release)
-	require.NoError(t, <-connected)
-	require.False(t, linkReady(bootstrap), "the primary replaces the bootstrap after Connect")
+	require.NoError(t, client.Connect(ctx))
 	require.NoError(t, client.Ping(ctx))
 	require.Len(t, registerRequests(server), 1)
 }

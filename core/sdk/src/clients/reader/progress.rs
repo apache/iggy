@@ -998,7 +998,9 @@ impl Progress {
     ///
     /// # Errors
     ///
-    /// [`IggyError::InvalidConfiguration`] once the close started, also while it waits.
+    /// [`IggyError::InvalidConfiguration`] once the close started, also while it waits, or
+    /// [`IggyError::TransientNotAccepted`] if a caller-imposed binary deadline expires before the
+    /// turn is free.
     pub(crate) async fn take_turn(self: &Arc<Self>, partition: u32) -> Result<SeekHold, IggyError> {
         let assignment = self.assignment(partition, None);
         let deadline = binary_deadline_in_force();
@@ -1410,6 +1412,7 @@ impl Progress {
         let _guard = tokio::select! {
             biased;
             () = OperationDriver::store_deadline_reached() => return Err(IggyError::TransientNotAccepted),
+            () = caller_deadline_reached() => return Err(IggyError::TransientNotAccepted),
             guard = lane.lock() => guard,
         };
         if (check_generation && !self.is_current(&checkpoint)) || self.commit_covers(&checkpoint) {
@@ -1422,7 +1425,8 @@ impl Progress {
 
     /// A write of the reader with an unknown outcome stays open on the client, which keeps every
     /// later write of its partition out. The reader or the application writes the partition
-    /// again, so the reader abandons it, as the fetch loop does for a lost read. The error stays.
+    /// again, so the reader abandons it, as the fetch loop does for a lost read, and reports
+    /// [`IggyError::TransientNotCommitted`] rather than a dead operation id.
     async fn abandon_unknown(&self, result: Result<(), IggyError>) -> Result<(), IggyError> {
         if let Err(IggyError::OperationUncertain(operation)) = result {
             // An operation that the client no longer retains is already free.
@@ -1433,6 +1437,7 @@ impl Progress {
                 .abandon_operation(operation)
                 .await
                 .ok();
+            return Err(IggyError::TransientNotCommitted);
         }
         result
     }
@@ -2636,7 +2641,7 @@ impl SeekHold {
         let (sender, receiver) = oneshot::channel();
         drop(tokio::spawn(async move {
             let partition = self.partition;
-            let result = match deadline {
+            let mut result = match deadline {
                 Some(deadline) => with_deadline(deadline, write).await,
                 None => write.await,
             };
@@ -2652,6 +2657,9 @@ impl SeekHold {
                         self.before,
                     )
                     .await;
+                if matches!(result, Err(IggyError::OperationUncertain(_))) {
+                    result = Err(IggyError::TransientNotCommitted);
+                }
             }
             drop(self);
             if let Err(Err(error)) = sender.send(result) {
@@ -2719,6 +2727,14 @@ const fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
         IggyError::OperationUncertain(operation) => Some(Some(*operation)),
         IggyError::TransientNotCommitted => Some(None),
         _ => None,
+    }
+}
+
+/// Resolves when the caller's deadline in force expires, or stays pending when none is set.
+async fn caller_deadline_reached() {
+    match binary_deadline_in_force() {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2836,7 +2852,7 @@ async fn run_http_with_deadline<T>(
     tokio::select! {
         biased;
         () = OperationDriver::store_deadline_reached() => Err(on_timeout),
-        () = async { if let Some(end) = caller { sleep_until(end).await } }, if caller.is_some() => Err(on_timeout),
+        () = caller_deadline_reached() => Err(on_timeout),
         result = future => result,
     }
 }
