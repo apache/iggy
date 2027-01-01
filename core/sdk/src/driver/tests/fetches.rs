@@ -1952,3 +1952,57 @@ async fn given_89_for_a_fetch_or_one_of_its_sections_when_settled_should_mark_th
         assert_eq!(usable(REFUSED), None, "{refusal:?}");
     }
 }
+
+#[tokio::test]
+async fn given_a_cancelled_committing_poll_when_retrying_in_a_tight_loop_should_let_another_task_run()
+ {
+    let f = Fixture::new().await;
+    let request = poll_request(true, WirePollingStrategy::next());
+    let options = Some(DeferredPollOptions::default());
+
+    retry_cancelled(async || {
+        f.driver
+            .poll_with_options(&request, None, options)
+            .await
+            .err()
+    })
+    .await;
+
+    assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 0);
+    // The refusals left the lane and the slots free.
+    f.driver
+        .poll_with_options(&request, None, options)
+        .await
+        .unwrap();
+    assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+}
+
+#[tokio::test]
+async fn given_a_cancelled_committing_fetch_when_retrying_in_a_tight_loop_should_let_another_task_run()
+ {
+    let f = Fixture::new().await;
+    let request = fetch([PARTITION_ID], true, &WirePollingStrategy::next());
+
+    retry_cancelled(async || f.driver.fetch_sections(&request).await.err()).await;
+
+    assert_eq!(f.cluster.count(FETCH_MESSAGES_CODE), 0);
+}
+
+/// Repeats `call` at once under a cancel that was already requested, until another task runs.
+async fn retry_cancelled(mut call: impl AsyncFnMut() -> Option<IggyError>) {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (_cancel, cancelled) = watch::channel(true);
+    let other = tokio::spawn(async {});
+
+    let mut attempts = 0;
+    while !other.is_finished() {
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused =
+            crate::links::with_committing_cancel(cancelled.clone(), Arc::clone(&triggered), call())
+                .await;
+        assert_eq!(refused, Some(IggyError::TransientNotAccepted));
+        assert!(triggered.load(Ordering::Acquire));
+        attempts += 1;
+        assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+    }
+}

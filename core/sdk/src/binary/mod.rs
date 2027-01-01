@@ -40,6 +40,9 @@ macro_rules! impl_binary_client {
         #[async_trait::async_trait]
         impl iggy_common::Client for $client {
             async fn connect(&self) -> Result<(), iggy_common::IggyError> {
+                // A shut-down client refuses this without waiting, so a caller that retries at once
+                // would never yield.
+                tokio::task::coop::consume_budget().await;
                 self.driver.links().connect().await
             }
 
@@ -69,7 +72,13 @@ macro_rules! impl_binary_client {
             }
 
             async fn abandon_operation(&self, op: u64) -> Result<(), iggy_common::IggyError> {
-                self.driver.abandon(op)
+                let abandoned = self.driver.abandon(op);
+                if abandoned.is_err() {
+                    // The refusal waits for nothing, so a caller that retries at once would never
+                    // yield.
+                    tokio::task::coop::consume_budget().await;
+                }
+                abandoned
             }
         }
 
@@ -80,9 +89,9 @@ macro_rules! impl_binary_client {
             }
 
             async fn get_state(&self) -> iggy_common::ClientState {
-                // In any other state than `Authenticated`, the caller refuses its request without
-                // waiting, so the yield is here. The state is read before it, because a login
-                // during the yield must not admit that request.
+                // `fail_if_not_authenticated` refuses a request in any state but `Authenticated`
+                // without waiting, so a caller that retries at once would never yield. The state
+                // is read before the yield, because a login during it must not admit that request.
                 let state = self.driver.links().state();
                 if state != iggy_common::ClientState::Authenticated {
                     tokio::task::coop::consume_budget().await;
@@ -248,6 +257,10 @@ macro_rules! impl_binary_client {
                 &self,
                 credentials: iggy_common::Credentials,
             ) -> Result<iggy_common::IdentityInfo, iggy_common::IggyError> {
+                // A shut-down client refuses this without waiting, so a caller that retries at once
+                // would never yield. The attempt begins after the yield, so a call dropped during it
+                // replaces no other sign-in.
+                tokio::task::coop::consume_budget().await;
                 let attempt = self.driver.begin_sign_in()?;
                 let result = iggy_common::with_binary_lineage(Some(attempt.lineage()), async {
                     tokio::time::timeout_at(

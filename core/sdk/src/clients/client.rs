@@ -1434,8 +1434,9 @@ mod tests {
     };
     use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
     use iggy_common::{
-        BatchProducer, IggyMessage, MessageClient, Partitioning, StreamClient, StreamCreateOptions,
-        TcpClientConfig, TcpClientReconnectionConfig, UserClient,
+        BatchProducer, IggyMessage, MessageClient, Partitioning, PersonalAccessTokenClient,
+        StreamClient, StreamCreateOptions, TcpClientConfig, TcpClientReconnectionConfig,
+        UserClient,
     };
     use std::iter::repeat_n;
     use std::str::FromStr;
@@ -2225,6 +2226,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_signed_in_client_when_another_user_signs_in_before_a_readiness_lookup_should_refuse_the_lookup()
+     {
+        let (cluster, client) = signed_in_client().await;
+        *cluster.route.lock().unwrap() = Some(ONE_PARTITION);
+        let handle = client.client();
+        let id = Identifier::numeric(1).unwrap();
+        let mut lookup = Box::pin(handle.readiness_groups(&id, &id, &[0]));
+
+        // Force the next budget check to suspend the lookup before it starts.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures::poll!(&mut lookup).is_pending());
+        client.logout_user().await.unwrap();
+        client.login_user("other", "other").await.unwrap();
+
+        assert_eq!(lookup.await, Err(IggyError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn given_a_shut_down_client_when_connecting_in_a_tight_loop_should_let_another_task_run()
+    {
+        let client = shut_down_client().await;
+
+        refuse_until_another_task_runs(&IggyError::ClientShutdown, async || client.connect().await)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_shut_down_client_when_logging_in_in_a_tight_loop_should_let_another_task_run()
+    {
+        let client = shut_down_client().await;
+
+        refuse_until_another_task_runs(&IggyError::ClientShutdown, async || {
+            client.login_user("iggy", "iggy").await.map(drop)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_shut_down_client_when_logging_in_with_a_token_in_a_tight_loop_should_let_another_task_run()
+     {
+        let client = shut_down_client().await;
+
+        refuse_until_another_task_runs(&IggyError::ClientShutdown, async || {
+            client
+                .login_with_personal_access_token("token")
+                .await
+                .map(drop)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn given_an_unknown_operation_when_abandoning_it_in_a_tight_loop_should_let_another_task_run()
+     {
+        const UNKNOWN: u64 = 1_000;
+        let (_cluster, client) = signed_in_client().await;
+
+        refuse_until_another_task_runs(&IggyError::OperationNotRetained(UNKNOWN), async || {
+            client.abandon_operation(UNKNOWN).await
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn given_a_client_that_gave_up_when_looking_up_readiness_groups_in_a_tight_loop_should_let_another_task_reconnect()
      {
         let (cluster, client) = client_that_gave_up().await;
@@ -2374,6 +2441,27 @@ mod tests {
         let cluster = FakeCluster::new(1);
         let tcp = TcpClient::from_links(connected(&cluster, 1).await);
         (cluster, Arc::new(IggyClient::new(ClientWrapper::Tcp(tcp))))
+    }
+
+    async fn shut_down_client() -> Arc<IggyClient> {
+        let (_cluster, client) = signed_in_client().await;
+        client.shutdown().await.unwrap();
+        client
+    }
+
+    /// Repeats `call` at once until another task runs. Each call must end with `refusal`.
+    async fn refuse_until_another_task_runs(
+        refusal: &IggyError,
+        mut call: impl AsyncFnMut() -> Result<(), IggyError>,
+    ) {
+        const MAX_ATTEMPTS: usize = 10_000;
+        let other = spawn(async {});
+        let mut attempts = 0;
+        while !other.is_finished() {
+            assert_eq!(call().await.as_ref(), Err(refusal));
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
     }
 
     /// Loses the reply of `call`, which sends `code`, so its operation blocks the lane. Then

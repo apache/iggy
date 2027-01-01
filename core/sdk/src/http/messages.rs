@@ -304,6 +304,7 @@ mod tests {
     };
     use std::iter;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
 
@@ -946,6 +947,53 @@ mod tests {
                 .await
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_cancelled_committing_poll_when_retrying_in_a_tight_loop_should_let_another_task_run()
+     {
+        const MAX_ATTEMPTS: usize = 10_000;
+        let server = ScriptedServer::start(Vec::new()).await;
+        let client = server.client();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(true);
+        let other = tokio::spawn(async {});
+
+        let mut attempts = 0;
+        while !other.is_finished() {
+            let triggered = Arc::new(AtomicBool::new(false));
+            let refused = crate::links::with_committing_cancel(
+                cancelled.clone(),
+                Arc::clone(&triggered),
+                poll(&client, &PollingStrategy::next(), CommitPolicy::OnRead),
+            )
+            .await;
+            assert_eq!(refused.map(drop), Err(IggyError::TransientNotAccepted));
+            assert!(triggered.load(Ordering::Acquire));
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_an_unknown_operation_when_abandoning_it_in_a_tight_loop_should_let_another_task_run()
+     {
+        const MAX_ATTEMPTS: usize = 10_000;
+        const UNKNOWN: u64 = 1_000;
+        let server = ScriptedServer::start(Vec::new()).await;
+        let client = server.client();
+        let other = tokio::spawn(async {});
+
+        let mut attempts = 0;
+        while !other.is_finished() {
+            assert_eq!(
+                client.abandon_operation(UNKNOWN).await,
+                Err(IggyError::OperationNotRetained(UNKNOWN))
+            );
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
     }
 
     /// Loses the reply of an `OnRead` poll, so its partition is blocked. Then repeats `call` at

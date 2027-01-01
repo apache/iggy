@@ -212,10 +212,16 @@ impl Client for HttpClient {
     }
 
     async fn abandon_operation(&self, op: u64) -> Result<(), IggyError> {
-        self.progress_blocks()
+        let abandoned = self
+            .progress_blocks()
             .remove(&op)
             .map(drop)
-            .ok_or(IggyError::OperationNotRetained(op))
+            .ok_or(IggyError::OperationNotRetained(op));
+        if abandoned.is_err() {
+            // The refusal waits for nothing, so a caller that retries at once would never yield.
+            tokio::task::coop::consume_budget().await;
+        }
+        abandoned
     }
 }
 
@@ -401,6 +407,9 @@ impl HttpClient {
         }
         if poll.auto_commit && committing_cancel_requested() {
             mark_committing_cancelled();
+            // Nothing before this refusal has to wait, so a caller that retries at once would
+            // never yield to another task.
+            tokio::task::coop::consume_budget().await;
             return Err(DecodeError::without_record(IggyError::TransientNotAccepted));
         }
         let _lane = if progress {

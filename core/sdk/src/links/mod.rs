@@ -123,6 +123,9 @@ impl<'a> DeferredLease<'a> {
     ) -> Result<Self, IggyError> {
         if committing && committing_cancel_requested() {
             mark_committing_cancelled();
+            // Nothing before this refusal has to wait, so a caller that retries at once would
+            // never yield to another task.
+            tokio::task::coop::consume_budget().await;
             return Err(IggyError::TransientNotAccepted);
         }
         timeout_at(deadline, async {
