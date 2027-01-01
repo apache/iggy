@@ -16,6 +16,7 @@
 // under the License.
 
 mod evicted_abort;
+mod install_pairing;
 
 use super::journal_store::{CrashableDisk, StoreFault};
 use super::{

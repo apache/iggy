@@ -919,6 +919,12 @@ where
                     "state transfer superblock write failed; the transferred \
                      checkpoint is not durable yet"
                 );
+                // A quiet group commits nothing that would capture a new
+                // checkpoint, so the retry of a forced job is the only write
+                // left that pairs this one, and it retries only a pending one.
+                if let Some(coordinator) = &self.coordinator {
+                    coordinator.checkpoint_pending.set(true);
+                }
             }
         }
         Ok(pairing_durable)
