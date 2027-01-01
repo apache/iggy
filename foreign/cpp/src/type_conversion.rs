@@ -26,14 +26,15 @@ use bytes::Bytes;
 use iggy::prelude::{
     AutoCommit as RustAutoCommit, CommitAfter as RustCommitAfter, CommitEvery as RustCommitEvery,
     CommitPolicy as RustCommitPolicy, CompressionAlgorithm as RustCompressionAlgorithm,
-    ConnectionInfo as RustConnectionInfo, ConsumerGroupDetails as RustConsumerGroupDetails,
+    ConnectionInfo as RustConnectionInfo, Consumer as RustConsumer,
+    ConsumerGroupDetails as RustConsumerGroupDetails, ConsumerKind as RustConsumerKind,
     GeoMode as RustGeoMode, GeoTopicDurations as RustGeoTopicDurations, IdKind,
     Identifier as RustIdentifier, IggyByteSize as RustIggyByteSize,
     IggyDuration as RustIggyDuration, IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage,
     MaxTopicSize as RustMaxTopicSize, NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey,
     OptionSpec as RustOptionSpec, Partition as RustPartition,
     PartitionContext as RustPartitionContext, PollOptions as RustPollOptions,
-    PolledMessages as RustPolledMessages, PollingStrategy as RustPollingStrategy,
+    PollingStrategy as RustPollingStrategy,
     SendMessagesConfirmationResponse as RustSendMessagesConfirmationResponse,
     SendMessagesResponse as RustSendMessagesResponse, Stream as RustStream,
     StreamDetails as RustStreamDetails, StreamEncryptionKey,
@@ -44,7 +45,6 @@ use iggy::prelude::{
     TopicUpdateOptions as RustTopicUpdateOptions, UserCreateOptions as RustUserCreateOptions,
     UserUpdateOptions as RustUserUpdateOptions, Validatable,
 };
-use iggy_binary_protocol::WireUserHeaders;
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireMemberLeftReason, WireMetadataChangeGroup, WireMetadataChangeKind, WireMetadataChangePhase,
     WireMetadataChangeStatus, WirePermissionsUpdatedReason, WireSessionClosedReason,
@@ -74,7 +74,7 @@ use iggy_common::{
     UserInfo as RustUserInfo, UserInfoDetails as RustUserInfoDetails, UserStatus as RustUserStatus,
 };
 
-use crate::{ffi, messages::BatchPositions};
+use crate::{ffi, messages::low_u64};
 
 impl From<RustIdentifier> for ffi::Identifier {
     fn from(identifier: RustIdentifier) -> Self {
@@ -117,6 +117,29 @@ impl TryFrom<ffi::Identifier> for RustIdentifier {
             .map_err(|error| format!("invalid identifier: {error}"))?;
 
         Ok(rust_identifier)
+    }
+}
+
+impl TryFrom<ffi::ConsumerKind> for RustConsumerKind {
+    type Error = String;
+
+    fn try_from(kind: ffi::ConsumerKind) -> Result<Self, Self::Error> {
+        match kind {
+            ffi::ConsumerKind::Consumer => Ok(Self::Consumer),
+            ffi::ConsumerKind::ConsumerGroup => Ok(Self::ConsumerGroup),
+            _ => Err(format!("unsupported consumer kind '{}'", kind.repr)),
+        }
+    }
+}
+
+impl TryFrom<ffi::Consumer> for RustConsumer {
+    type Error = String;
+
+    fn try_from(consumer: ffi::Consumer) -> Result<Self, Self::Error> {
+        Ok(Self {
+            kind: RustConsumerKind::try_from(consumer.kind)?,
+            id: RustIdentifier::try_from(consumer.id)?,
+        })
     }
 }
 
@@ -1163,54 +1186,6 @@ impl From<RustConsumerGroupDetails> for ffi::ConsumerGroupDetails {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the C++ bridge carries the high 64 bits in a separate field"
-)]
-const fn low_u64(value: u128) -> u64 {
-    value as u64
-}
-
-impl From<RustIggyMessage> for ffi::IggyMessagePolled {
-    fn from(message: RustIggyMessage) -> Self {
-        let id_lo = low_u64(message.header.id);
-        let id_hi = (message.header.id >> 64) as u64;
-        // Preserve unknown header kinds. A malformed header must not hide the rest of the batch.
-        let user_headers = message
-            .user_headers
-            .and_then(|bytes| WireUserHeaders::from_bytes(bytes).ok())
-            .map_or_else(Vec::new, |wire_headers| {
-                wire_headers
-                    .iter()
-                    .map(|entry| ffi::HeaderEntry {
-                        key: ffi::HeaderField {
-                            kind: entry.key_kind.0,
-                            value: entry.key.to_vec(),
-                        },
-                        value: ffi::HeaderField {
-                            kind: entry.value_kind.0,
-                            value: entry.value.to_vec(),
-                        },
-                    })
-                    .collect()
-            });
-
-        Self {
-            checksum: message.header.checksum,
-            id_lo,
-            id_hi,
-            offset: message.header.offset,
-            timestamp: message.header.timestamp,
-            origin_timestamp: message.header.origin_timestamp,
-            user_headers_length: message.header.user_headers_length,
-            payload_length: message.header.payload_length,
-            reserved: message.header.reserved,
-            payload: message.payload.to_vec(),
-            user_headers,
-        }
-    }
-}
-
 impl TryFrom<ffi::HeaderEntry> for RustHeaderEntry {
     type Error = String;
 
@@ -1220,6 +1195,101 @@ impl TryFrom<ffi::HeaderEntry> for RustHeaderEntry {
             value: decode_field(entry.value.kind, entry.value.value)?,
         })
     }
+}
+
+fn decode_scalar_field<T: HeaderFieldMarker>(
+    kind: RustHeaderKind,
+    value: &[u8],
+) -> Result<RustHeaderField<T>, String> {
+    match kind {
+        RustHeaderKind::Bool => match value {
+            [0] => Ok(RustHeaderField::from(false)),
+            [1] => Ok(RustHeaderField::from(true)),
+            _ => {
+                Err("Could not convert header field: bool values must encode as 0 or 1".to_owned())
+            }
+        },
+        RustHeaderKind::Int8 => Ok(RustHeaderField::from(i8::from_le_bytes(
+            header_bytes_slice(value, "int8")?,
+        ))),
+        RustHeaderKind::Int16 => Ok(RustHeaderField::from(i16::from_le_bytes(
+            header_bytes_slice(value, "int16")?,
+        ))),
+        RustHeaderKind::Int32 => Ok(RustHeaderField::from(i32::from_le_bytes(
+            header_bytes_slice(value, "int32")?,
+        ))),
+        RustHeaderKind::Int64 => Ok(RustHeaderField::from(i64::from_le_bytes(
+            header_bytes_slice(value, "int64")?,
+        ))),
+        RustHeaderKind::Int128 => Ok(RustHeaderField::from(i128::from_le_bytes(
+            header_bytes_slice(value, "int128")?,
+        ))),
+        RustHeaderKind::Uint8 => Ok(RustHeaderField::from(u8::from_le_bytes(
+            header_bytes_slice(value, "uint8")?,
+        ))),
+        RustHeaderKind::Uint16 => Ok(RustHeaderField::from(u16::from_le_bytes(
+            header_bytes_slice(value, "uint16")?,
+        ))),
+        RustHeaderKind::Uint32 => Ok(RustHeaderField::from(u32::from_le_bytes(
+            header_bytes_slice(value, "uint32")?,
+        ))),
+        RustHeaderKind::Uint64 => Ok(RustHeaderField::from(u64::from_le_bytes(
+            header_bytes_slice(value, "uint64")?,
+        ))),
+        RustHeaderKind::Uint128 => Ok(RustHeaderField::from(u128::from_le_bytes(
+            header_bytes_slice(value, "uint128")?,
+        ))),
+        RustHeaderKind::Float32 => Ok(RustHeaderField::from(f32::from_le_bytes(
+            header_bytes_slice(value, "float32")?,
+        ))),
+        RustHeaderKind::Float64 => Ok(RustHeaderField::from(f64::from_le_bytes(
+            header_bytes_slice(value, "float64")?,
+        ))),
+        RustHeaderKind::Raw | RustHeaderKind::String => {
+            unreachable!("variable-length fields are handled by the caller")
+        }
+    }
+}
+
+pub fn decode_field_slice<T: HeaderFieldMarker>(
+    kind: u8,
+    value: &[u8],
+) -> Result<RustHeaderField<T>, String> {
+    let kind = RustHeaderKind::from_code(kind)
+        .map_err(|error| format!("Could not convert header field: {error}"))?;
+
+    match kind {
+        RustHeaderKind::Raw => RustHeaderField::try_from(value.to_vec())
+            .map_err(|error| format!("Could not convert header field: {error}")),
+        RustHeaderKind::String => {
+            let value = std::str::from_utf8(value)
+                .map_err(|_| "Could not convert header field: invalid UTF-8 string".to_owned())?;
+            RustHeaderField::try_from(value.to_owned())
+                .map_err(|error| format!("Could not convert header field: {error}"))
+        }
+        other @ (RustHeaderKind::Bool
+        | RustHeaderKind::Int8
+        | RustHeaderKind::Int16
+        | RustHeaderKind::Int32
+        | RustHeaderKind::Int64
+        | RustHeaderKind::Int128
+        | RustHeaderKind::Uint8
+        | RustHeaderKind::Uint16
+        | RustHeaderKind::Uint32
+        | RustHeaderKind::Uint64
+        | RustHeaderKind::Uint128
+        | RustHeaderKind::Float32
+        | RustHeaderKind::Float64) => decode_scalar_field(other, value),
+    }
+}
+
+fn header_bytes_slice<const N: usize>(value: &[u8], kind: &str) -> Result<[u8; N], String> {
+    value.try_into().map_err(|_| {
+        format!(
+            "Could not convert header field: {kind} values require exactly {N} bytes, got {}",
+            value.len()
+        )
+    })
 }
 
 fn decode_field<T: HeaderFieldMarker>(
@@ -1234,62 +1304,85 @@ fn decode_field<T: HeaderFieldMarker>(
             .map_err(|error| format!("Could not convert header field: {error}")),
         RustHeaderKind::String => {
             let value = String::from_utf8(value)
-                .map_err(|_| "Could not convert header field: invalid UTF-8 string".to_string())?;
+                .map_err(|_| "Could not convert header field: invalid UTF-8 string".to_owned())?;
             RustHeaderField::try_from(value)
                 .map_err(|error| format!("Could not convert header field: {error}"))
         }
-        RustHeaderKind::Bool => match value.as_slice() {
-            [0] => Ok(RustHeaderField::from(false)),
-            [1] => Ok(RustHeaderField::from(true)),
-            _ => {
-                Err("Could not convert header field: bool values must encode as 0 or 1".to_string())
-            }
-        },
-        RustHeaderKind::Int8 => Ok(RustHeaderField::from(i8::from_le_bytes(header_bytes(
-            value, "int8",
-        )?))),
-        RustHeaderKind::Int16 => Ok(RustHeaderField::from(i16::from_le_bytes(header_bytes(
-            value, "int16",
-        )?))),
-        RustHeaderKind::Int32 => Ok(RustHeaderField::from(i32::from_le_bytes(header_bytes(
-            value, "int32",
-        )?))),
-        RustHeaderKind::Int64 => Ok(RustHeaderField::from(i64::from_le_bytes(header_bytes(
-            value, "int64",
-        )?))),
-        RustHeaderKind::Int128 => Ok(RustHeaderField::from(i128::from_le_bytes(header_bytes(
-            value, "int128",
-        )?))),
-        RustHeaderKind::Uint8 => Ok(RustHeaderField::from(u8::from_le_bytes(header_bytes(
-            value, "uint8",
-        )?))),
-        RustHeaderKind::Uint16 => Ok(RustHeaderField::from(u16::from_le_bytes(header_bytes(
-            value, "uint16",
-        )?))),
-        RustHeaderKind::Uint32 => Ok(RustHeaderField::from(u32::from_le_bytes(header_bytes(
-            value, "uint32",
-        )?))),
-        RustHeaderKind::Uint64 => Ok(RustHeaderField::from(u64::from_le_bytes(header_bytes(
-            value, "uint64",
-        )?))),
-        RustHeaderKind::Uint128 => Ok(RustHeaderField::from(u128::from_le_bytes(header_bytes(
-            value, "uint128",
-        )?))),
-        RustHeaderKind::Float32 => Ok(RustHeaderField::from(f32::from_le_bytes(header_bytes(
-            value, "float32",
-        )?))),
-        RustHeaderKind::Float64 => Ok(RustHeaderField::from(f64::from_le_bytes(header_bytes(
-            value, "float64",
-        )?))),
+        other @ (RustHeaderKind::Bool
+        | RustHeaderKind::Int8
+        | RustHeaderKind::Int16
+        | RustHeaderKind::Int32
+        | RustHeaderKind::Int64
+        | RustHeaderKind::Int128
+        | RustHeaderKind::Uint8
+        | RustHeaderKind::Uint16
+        | RustHeaderKind::Uint32
+        | RustHeaderKind::Uint64
+        | RustHeaderKind::Uint128
+        | RustHeaderKind::Float32
+        | RustHeaderKind::Float64) => decode_scalar_field(other, &value),
     }
 }
 
-fn header_bytes<const N: usize>(value: Vec<u8>, kind: &str) -> Result<[u8; N], String> {
-    value.try_into().map_err(|value: Vec<u8>| {
+pub fn convert_legacy_message(
+    message: ffi::IggyMessageToSend,
+    origin_timestamp: u64,
+) -> Result<RustIggyMessage, String> {
+    // TODO: Document in the C++ SDK that user headers are unordered and keys must be unique.
+    // The BTreeMap sorts entries by kind and value, discards Vec insertion order on send and
+    // poll, and rejects duplicate keys.
+    let payload_len = message.payload.len();
+    if payload_len > iggy_common::MAX_PAYLOAD_SIZE as usize {
+        return Err(format!(
+            "Could not convert message: {}",
+            IggyError::TooBigMessagePayload
+        ));
+    }
+    let payload_length = u32::try_from(payload_len).map_err(|_| {
         format!(
-            "Could not convert header field: {kind} values require exactly {N} bytes, got {}",
-            value.len()
+            "Could not convert message: {}",
+            IggyError::TooBigMessagePayload
         )
+    })?;
+    let (user_headers, user_headers_length) = if message.user_headers.is_empty() {
+        (None, 0)
+    } else {
+        let mut map = BTreeMap::new();
+        for entry in message.user_headers {
+            let header_entry = RustHeaderEntry::try_from(entry)
+                .map_err(|error| format!("Could not convert message user headers: {error}"))?;
+            if map.insert(header_entry.key, header_entry.value).is_some() {
+                return Err(
+                    "Could not convert message user headers: duplicate header key".to_owned(),
+                );
+            }
+        }
+        let wire = iggy_common::wire_conversions::user_headers_to_wire(&map);
+        let len = u32::try_from(wire.as_bytes().len())
+            .ok()
+            .filter(|len| *len <= iggy_common::MAX_USER_HEADERS_SIZE)
+            .ok_or_else(|| {
+                format!(
+                    "Could not convert message: {}",
+                    IggyError::TooBigUserHeaders
+                )
+            })?;
+        (Some(wire.into_bytes()), len)
+    };
+    let id = (u128::from(message.id_hi) << 64) | u128::from(message.id_lo);
+    Ok(RustIggyMessage {
+        header: iggy_common::IggyMessageHeader {
+            checksum: 0,
+            id,
+            offset: 0,
+            timestamp: 0,
+            origin_timestamp,
+            user_headers_length,
+            payload_length,
+            reserved: 0,
+        },
+        payload: Bytes::from(message.payload),
+        user_headers,
     })
 }
 
@@ -1297,47 +1390,7 @@ impl TryFrom<ffi::IggyMessageToSend> for RustIggyMessage {
     type Error = String;
 
     fn try_from(message: ffi::IggyMessageToSend) -> Result<Self, Self::Error> {
-        // TODO: Document in the C++ SDK that user headers are unordered and keys must be unique.
-        // The BTreeMap sorts entries by kind and value, discards Vec insertion order on send and
-        // poll, and rejects duplicate keys.
-        let mut user_headers = BTreeMap::new();
-        for entry in message.user_headers {
-            let header_entry = RustHeaderEntry::try_from(entry)
-                .map_err(|error| format!("Could not convert message user headers: {error}"))?;
-            if user_headers
-                .insert(header_entry.key, header_entry.value)
-                .is_some()
-            {
-                return Err(
-                    "Could not convert message user headers: duplicate header key".to_string(),
-                );
-            }
-        }
-        let id = (u128::from(message.id_hi) << 64) | u128::from(message.id_lo);
-        let payload = Bytes::from(message.payload);
-        Self::builder()
-            .id(id)
-            .payload(payload)
-            .maybe_user_headers((!user_headers.is_empty()).then_some(user_headers))
-            .build()
-            .map_err(|error| format!("Could not convert message: {error}"))
-    }
-}
-
-impl From<RustPolledMessages> for ffi::PolledMessages {
-    fn from(messages: RustPolledMessages) -> Self {
-        let positions = Box::new(BatchPositions::from(&messages));
-        Self {
-            partition_id: messages.partition_id,
-            current_offset: messages.current_offset,
-            count: messages.count,
-            messages: messages
-                .messages
-                .into_iter()
-                .map(ffi::IggyMessagePolled::from)
-                .collect(),
-            positions,
-        }
+        convert_legacy_message(message, iggy_common::IggyTimestamp::now().as_micros())
     }
 }
 

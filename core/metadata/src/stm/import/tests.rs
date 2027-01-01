@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::stm::StateHandler;
+use crate::stm::consumer_group::CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest;
 use crate::stm::migration::{
     ExportPhase, ExportRecord, FrozenMetadata, ImportRecord, MigrationRequest, MigrationRole,
 };
@@ -119,10 +120,13 @@ fn given_a_topic_whose_highest_group_was_deleted_when_installing_should_keep_the
     assert_eq!(state.catalog_counts.consumer_groups, 2);
 
     let reply = StateHandler::apply(
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(1),
-            topic_id: WireIdentifier::numeric(0),
-            name: name("later"),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                name: name("later"),
+            },
+            created_revision: None,
         },
         &mut state,
         IggyTimestamp::from(9_000),
@@ -609,10 +613,13 @@ fn given_an_exhausted_imported_counter_when_creating_a_group_should_leave_the_ca
     )
     .expect("counter");
     let reply = StateHandler::apply(
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(1),
-            topic_id: WireIdentifier::numeric(0),
-            name: name("later"),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                name: name("later"),
+            },
+            created_revision: None,
         },
         &mut state,
         IggyTimestamp::from(9_000),

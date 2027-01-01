@@ -22,7 +22,8 @@
 use super::grants::CededView;
 use super::{
     GRANT_TIMEOUT, LocalRebalance, MovePhase, PROBE_TIMEOUT, Peer, PendingMove, PrimaryRebalance,
-    consensus_ready, coordinator_ready, node_mask, partition_history_ready, partition_ready,
+    consensus_ready, coordinator_ready, named_target, node_mask, partition_history_ready,
+    partition_ready, takers, witness_ready,
 };
 use crate::{
     IggyShard, RestorableMetadataStm, ShardsTable, dispatch_partition_journal_actions,
@@ -227,7 +228,7 @@ where
             .get(usize::from(target))
             .is_some_and(|backoff| backoff.blocks(now))
             || state.lost_primaries.iter().any(|lost| lost.node == target);
-        if held_back {
+        if held_back || self.node_drains(target) {
             return false;
         }
         if target == consensus.node_id() {
@@ -291,8 +292,23 @@ where
                                 && partition_history_ready(partition, &header)
                                 && partition.consensus().is_primary()
                         } else {
-                            self.accepts_primary_placement()
-                                && partition_ready(partition, &header, self.primary_probation())
+                            match named_target(header.nonce) {
+                                Some(target) if target != partition.consensus().node_id() => {
+                                    !self.is_leaving() && witness_ready(partition, &header, target)
+                                }
+                                // A drained voter still counts toward the
+                                // quorum of the move. The coordinator and the
+                                // source refuse a drained target on their own.
+                                _ => {
+                                    self.accepts_primary_placement()
+                                        && self.partition_admission_open()
+                                        && partition_ready(
+                                            partition,
+                                            &header,
+                                            self.primary_probation(),
+                                        )
+                                }
+                            }
                         }
                 }));
                 if let Some(partition) = partition {
@@ -300,6 +316,9 @@ where
                     header.replica = partition.consensus().node_id();
                     header.kind = if capture {
                         header.commit = partition.consensus().commit_max();
+                        if header.ready == 1 {
+                            self.expect_grant(namespace, partition.consensus());
+                        }
                         PrimaryRebalanceKind::SourceReply
                     } else {
                         PrimaryRebalanceKind::PartitionReply
@@ -333,11 +352,40 @@ where
             || self.bus.monotonic_now() >= request.expires_at
             // The link can drop after the last turn of the drain.
             || !self.bus.replica_is_up(request.target)
+            // The target can enter maintenance while the drain runs.
+            || self.node_drains(request.target)
         {
             return;
         }
         refresh_partition_dvc_suffix(partition);
         let consensus = partition.consensus();
+        // A primary commits with fewer voters than a view change needs, and
+        // the grant can outwait pending work while a backup goes away or
+        // restarts. Recheck the voters the handoff counts on before giving
+        // leadership away, so the partition is not left with a view change
+        // that nobody can finish. A node that leaves gives it away regardless.
+        if !self.is_leaving() {
+            let Some(takers) = self.transfer_takers(consensus, namespace, &request) else {
+                tracing::info!(
+                    namespace_raw = namespace.inner(),
+                    target = request.target,
+                    origin = %request.origin,
+                    "primary keeps a partition: the handoff that granted it ended"
+                );
+                return;
+            };
+            if !takers::takes_transfer(consensus, takers, request.target) {
+                tracing::info!(
+                    namespace_raw = namespace.inner(),
+                    target = request.target,
+                    origin = %request.origin,
+                    takers,
+                    quorum = consensus.quorum_view_change(),
+                    "primary keeps a partition: its target or a view change quorum no longer takes it"
+                );
+                return;
+            }
+        }
         let actions = consensus.request_primary_transfer(request.expected_view, request.target);
         if actions.is_empty() {
             return;
@@ -350,7 +398,7 @@ where
             previous_view = request.expected_view,
             view = consensus.view(),
             target = request.target,
-            origin = self.primary_transfer_origin(namespace, &request),
+            origin = %request.origin,
             "moving a partition primary to its target"
         );
         partition

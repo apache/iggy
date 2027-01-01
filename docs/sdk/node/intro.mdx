@@ -201,6 +201,7 @@ The client constructor accepts a few options:
 
   > Unreleased: while heartbeats are enabled, the client also checks on each heartbeat tick whether a replica link has received no bytes for 30 seconds and closes it so half-open connections fail over. Detection follows `heartbeatInterval`, and setting `heartbeatInterval` to `0` disables this silence check as well.
 - **maxResponseFrameSize**: response frames larger than this limit (default 64 MiB) are rejected and close the connection. Raise it when polling very large batches.
+- **clientRack**: the rack, or zone, of the client, so it [reads and sends in its rack](/docs/clustering/client-failover#read-and-send-in-the-clients-rack). The connection string key is `client_rack`. An empty rack throws `TypeError`.
 - **poolSize**: the client currently supports exactly one pooled connection. `min`/`max` above 1 throw.
 - **TLS**: set `transport: 'TLS'` and pass Node `tls.ConnectionOptions` in `options`. See the [tcp-tls example](https://github.com/apache/iggy/tree/server-0.10.0/examples/node/src/tcp-tls).
 

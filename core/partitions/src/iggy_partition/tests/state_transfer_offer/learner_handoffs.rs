@@ -16,8 +16,11 @@
 // under the License.
 
 use super::*;
+use crate::LinkGeneration;
+use crate::offset_storage::{decode_offset_generation, persist_offset_with_generation};
 use crate::segment_anchor::{SegmentAnchor, anchor_path, read_anchor, write_anchor};
 use crate::state_transfer::{
+    AppendReservation, CONSUMER_OFFSETS_LINKED_VERSION, CONSUMER_OFFSETS_MAGIC,
     ConsumerOffsetsWire, ConsumerOffsetsWireError, LocalExpiry, PartitionInstallError,
     PartitionStateTransferOffer,
 };
@@ -523,6 +526,83 @@ async fn given_a_reserved_tail_when_two_learners_install_should_preserve_offsets
     ))
     .await;
     Box::pin(assert_unproven_offers_refused(&mut first, &first_config)).await;
+}
+
+#[compio::test]
+async fn given_a_reserved_tail_and_a_peer_link_position_when_a_learner_installs_should_keep_both() {
+    const LINK_GROUP: u32 = 3;
+    const PULLED: LinkGeneration = LinkGeneration {
+        revision: 7,
+        view: 4,
+    };
+    let origin_root = tempfile::tempdir().unwrap();
+    let origin_config = offsets_config(&origin_root);
+    let mut origin = Box::pin(reserved_origin(&origin_config)).await;
+    let link_offset = origin
+        .persisted_offset_path(ConsumerKind::ExternalGroup, LINK_GROUP)
+        .unwrap();
+    persist_offset_with_generation(&DiskStorage::default(), &link_offset, 0, PULLED, true)
+        .await
+        .unwrap();
+    let namespace = origin.namespace();
+    crate::partition_storage::recover_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut origin,
+        &origin_config,
+        namespace,
+    )
+    .await
+    .unwrap();
+
+    let offer = Box::pin(origin.state_transfer_offer(&origin_config))
+        .await
+        .unwrap();
+    assert_eq!(
+        offer.offsets.1[CONSUMER_OFFSETS_MAGIC.len()],
+        CONSUMER_OFFSETS_LINKED_VERSION
+    );
+    let offered = ConsumerOffsetsWire::decode(&offer.offsets.1).unwrap();
+    assert_eq!(
+        offered.reserved_append_offset,
+        Some(AppendReservation {
+            offset: ANCHOR.planted_start,
+            sealed_start: Some(ANCHOR.sealed_start),
+        })
+    );
+    assert_eq!(offered.link_generation(LINK_GROUP), PULLED);
+
+    let learner_root = tempfile::tempdir().unwrap();
+    let learner_config = offsets_config(&learner_root);
+    let mut learner = learner_of(&origin, 1);
+    Box::pin(open_disk_partition(&mut learner, &learner_config)).await;
+    Box::pin(install_offer(
+        &mut learner,
+        &learner_config,
+        &offer,
+        &offer.offsets.1,
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (learner.offset_frontier(), learner.mint_frontier()),
+        (1, 100)
+    );
+    assert_eq!(learner.handover_append_reservation(), Some(100));
+    let learner_dir = learner_config.get_partition_path(1, 1, 0);
+    assert_eq!(read_anchor(&learner_dir, 100).await.unwrap(), Some(ANCHOR));
+    assert_eq!(learner.external_group_offset(LINK_GROUP), Some(0));
+    assert_eq!(
+        learner.durable_consumer_offsets.link_generation(LINK_GROUP),
+        PULLED
+    );
+    let file = std::fs::read(
+        learner
+            .persisted_offset_path(ConsumerKind::ExternalGroup, LINK_GROUP)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decode_offset_generation(&file), Some(PULLED));
 }
 
 async fn assert_unproven_installs_refused(

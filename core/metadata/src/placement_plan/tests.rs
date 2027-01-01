@@ -18,9 +18,9 @@
 use super::*;
 use crate::stm::cluster::StoredConfiguration;
 use crate::stm::cluster::tests::{
-    STATIC_ROSTER, admit_move, apply_at, assert_refused, cancel, client, confirm, cut, disks,
-    learner_fixture, movable, move_partition, movement, partition, partition_mut, reply, report,
-    resolved_request, stored_move,
+    START_US, STATIC_ROSTER, admit_move, apply_at, assert_refused, cancel, client, confirm, cut,
+    disks, learner_fixture, movable, move_partition, movement, partition, partition_mut, reply,
+    report, resolved_request, stored_move,
 };
 use crate::stm::result::ManageClusterResult;
 use crate::stm::stamped_slab::WITHOUT_OP;
@@ -292,6 +292,48 @@ fn given_a_redistribution_awaiting_voters_when_reading_status_should_name_the_mi
     );
     assert_eq!(status.choices, choices::CANCEL | choices::WAIT);
     assert_eq!(status.groups_remaining, 1);
+}
+
+#[test]
+fn given_an_evacuation_whose_voter_removal_is_cut_when_reading_status_should_not_offer_a_cancel() {
+    let mut inner = movable();
+    start(&mut inner, 20, WireClusterAction::EvacuateNode { node: 3 });
+    inner.cluster.placements.get_mut(&20).unwrap().phase =
+        PlacementPhase::AwaitingMetadataMembership {
+            include: 0,
+            exclude: 1 << 3,
+        };
+    inner
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the removal starts");
+    let status_in = |phase| {
+        let mut inner = inner.clone();
+        inner
+            .cluster
+            .metadata_transitions
+            .get_mut(&21)
+            .unwrap()
+            .phase = phase;
+        let record = inner.cluster.placement(20).unwrap();
+        placement_status(&inner, record, None, &[]).0
+    };
+
+    let authorized = status_in(BootstrapPhase::Authorized);
+    assert!(authorized.cancellable);
+    assert_ne!(authorized.choices & choices::CANCEL, 0);
+    let cut = status_in(BootstrapPhase::Cut {
+        cut_op: 22,
+        cut_view: 0,
+        target_view: 1,
+    });
+    assert!(!cut.cancellable, "no cancel stops a cut removal");
+    assert_eq!(cut.choices & choices::CANCEL, 0);
 }
 
 #[test]
@@ -1368,6 +1410,38 @@ fn given_a_refused_copy_on_a_ready_node_when_assessing_a_stop_of_another_member_
             Some(namespace(0)),
             Some(1),
         ))
+    );
+}
+
+#[test]
+fn given_a_report_from_before_a_copy_rebooted_when_assessing_a_stop_should_not_count_the_copy() {
+    let inner = movable();
+    let directory = inner.stats_registry.directory();
+    let received = Instant::now();
+    let reports = || [status(&inner, 0, &[0, 1, 2]), status(&inner, 1, &[0, 1, 2])];
+    directory.record(reports(), received);
+    let ready = context(0b1111);
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        None
+    );
+
+    directory.record_boot(1, received + Duration::from_millis(600));
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        Some(blocked(
+            WireClusterBlocker::UnavailableVoter,
+            Some(namespace(0)),
+            Some(1),
+        )),
+        "a report from before the boot says nothing of the copy that boot recovers"
+    );
+
+    directory.record(reports(), received + Duration::from_secs(1));
+    assert_eq!(
+        assess_stop(&inner, 2, STATIC_ROSTER, 0, &ready).blocker,
+        None,
+        "a report from after the boot counts the copy again"
     );
 }
 

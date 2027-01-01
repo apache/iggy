@@ -54,6 +54,7 @@ tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+consensus = { workspace = true }
 server = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

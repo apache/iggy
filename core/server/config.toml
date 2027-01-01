@@ -548,7 +548,8 @@ name = "iggy-cluster"
 #   4294967295ms (about 49.7 days).
 
 # Interval between grid ticks (duration). Heartbeats join a batch only on grid
-# ticks.
+# ticks, except one that a partition primary sends at once before it hands the
+# partition to another node, so that its backups answer sooner.
 commit_heartbeat_grid = "100ms"
 
 # Interval between the heartbeats of a busy group (duration). A group is busy
@@ -779,11 +780,13 @@ attestation_key_file = ""
 # late the consensus ticks of its message pump run, for example when a CPU quota
 # or a noisy neighbour starves the process. The CPU time of the password checks
 # of clients that sign in does not count. While any shard is overloaded, the
-# node hands off a partition primary only if the in-sync backups that accept
-# the handoff form a view-change quorum with it. The node stays a backup and
-# takes no new primaries until it recovers. The metadata primary does not
-# move, and the HTTP readiness probe still reports the node ready. The
-# metric pump_overloaded is 1 on each overloaded shard.
+# node hands off a partition primary only if an in-sync backup accepts the
+# handoff and the backups with a healthy copy form a view-change quorum with
+# it. The node stays a backup and declines new primaries until it recovers,
+# but a peer whose quorum credit stayed out can still hand it a partition that
+# no backup accepts. The metadata primary does not move, and the HTTP
+# readiness probe still reports the node ready. The metric pump_overloaded is
+# 1 on each overloaded shard.
 # Older server binaries reject a TOML config containing this section. Remove
 # it before a rollback to one.
 [cluster.overload]
@@ -837,18 +840,27 @@ skip_shard_zero_for_replicas = true
 # placement. By default, every shard can accept delegated client sockets.
 skip_shard_zero_for_clients = false
 
-# Place no partition on shard 0, so a stall of the metadata plane there cannot
-# stop the heartbeats of partition groups. Keep skip_shard_zero_for_replicas
-# on with it, or a replica link can still sit on shard 0. With two shards
-# every partition lands on shard 1. A server with one shard refuses to start
-# with this on, because no shard would own a partition. Placement is
-# recomputed at every boot and no shard id is stored, so a restart may change
-# this freely. Run the same value on every node: a node that differs still
-# routes correctly, but frames between it and its peers can take an extra hop
-# between shards, as with differing shard counts. In both cases a peer can
-# send partition frames over link 0, and a node keeps that link on shard 0
-# when the shard range of the link holds only shard 0. Nodes with the same
-# shard count and the same value never do that.
+# Place no partition on shard 0, so a short stall of the metadata plane there
+# cannot stop the heartbeats of partition groups. A stall that keeps the quorum
+# credit of the node out, about commit_busy_heartbeat_timeout plus 5 seconds,
+# makes the node hand off its partition primaries. For a partition that no
+# backup accepts, the node attempts a handoff to one that declines it, once per
+# partition while the credit stays out, which bounds the churn when every node
+# loses its credit. The attempt starts only when the backups with a healthy
+# copy that answered form a view-change quorum with the node. Keep
+# skip_shard_zero_for_replicas on with it, or a replica link can still sit on
+# shard 0. With two shards every partition lands on shard 1. The rounds that
+# store the consumer positions of geo topics move to shard 1 too, so no
+# position round waits for shard 0. A client connected to shard 0 still gets
+# the reply to its offset store through that shard. A server with one shard
+# refuses to start with this on, because no shard would own a partition.
+# Placement is recomputed at every boot and no shard id is stored, so a
+# restart may change this freely. Run the same value on every node: a node
+# that differs still routes correctly, but frames between it and its peers can
+# take an extra hop between shards, as with differing shard counts. In both
+# cases a peer can send partition frames over link 0, and a node keeps that
+# link on shard 0 when the shard range of the link holds only shard 0. Nodes
+# with the same shard count and the same value never do that.
 # Older server binaries reject a TOML config containing this key. Remove the
 # key before a rollback to one.
 skip_shard_zero_for_partitions = false
@@ -1962,9 +1974,11 @@ handshake_grace = "10 s"
 # and at least 16 MiB/s in all. Polls that read from the store are demand
 # fetches, and readahead ('read_ahead') takes the speculative fetch caps.
 # 'fresh_uploads' are the uploads that producers of geo topics wait for. They
-# have slots of their own and never wait behind 'uploads'. Housekeeping jobs,
-# such as sweeps and the merges of long-term segments, start only while no
-# fetch or upload waits.
+# have slots of their own and never wait behind 'uploads'. The puts of the
+# consumer positions of geo topics, which offset stores wait for, have as many
+# slots again, apart from them, so a round that stores many logs does not
+# delay producers. Housekeeping jobs, such as sweeps and the merges of
+# long-term segments, start only while no fetch or upload waits.
 # 'second_attempts' are the second attempts at slow create-only puts that run
 # at once (see 'second_attempt_after'). They take no slot of 'fresh_uploads',
 # and a slow put that finds none free waits for its first attempt.
@@ -2125,8 +2139,9 @@ handshake_grace = "10 s"
 # How much longer than a geo_link topic's message_expiry the position of a
 # peer keeps the messages that the peer did not pull yet. Past it, retention
 # removes them whatever the peer's position, and the peer skips them when it
-# returns. Only the primary of each partition reads it. No effect on a topic
-# that never expires. "0 s" keeps nothing past the expiry.
+# returns. Every replica reads it and link_hold_max_size, so give both the
+# same values on every node. No effect on a topic that never expires. "0 s"
+# keeps nothing past the expiry.
 #link_hold_max_age = "7 days"
 # How many bytes more than its share of max_topic_size each partition of a
 # geo_link topic keeps for a peer that did not pull them yet. "unlimited", the
@@ -2135,27 +2150,44 @@ handshake_grace = "10 s"
 #link_hold_max_size = "unlimited"
 # The cluster_uid of a cluster that lost every disk, as the store identity
 # object "<prefix>/meta/identity" names it, whose geo topics this cluster
-# takes back from that store. Only replica 0 reads it: set it there, in the
-# cluster rebuilt on empty disks with the same origin and [tiered_storage]
-# section as the lost cluster, only after that cluster is stopped for good.
-# Replica 0 then retires the lost cluster, restores its geo topics with their
-# ids, and claims the store. The other nodes learn from metadata which
-# partitions to take back. Empty, the default, takes nothing back, and a
-# cluster refuses a store that another cluster claimed. Remove it once the
-# recovery report is written. GEO_TOPICS.md describes the procedure.
+# takes back from that store. Set it on every node of the cluster rebuilt on
+# empty disks with the same origin and [tiered_storage] section as the lost
+# cluster, only after that cluster is stopped for good. Replica 0, the lowest
+# metadata voter, then retires the lost cluster, restores its geo topics with
+# their ids, and claims the store. Until it does, every metadata primary that
+# names the lost cluster refuses placement operations and metadata voter
+# changes. The other nodes learn from metadata which partitions to take back.
+# Empty, the default, takes nothing back, and a cluster refuses a store that
+# another cluster claimed. Remove it from every node once the recovery report
+# is written. GEO_TOPICS.md describes the procedure.
 #recover_cluster_uid = ""
 # Whether the recovery also takes the batches that no proof in the store
 # names, at the offsets their writer expected: false takes back exactly the
 # messages the store proves committed and drops the rest.
 #recover_unproven = true
 # Whether the recovery takes the geo_link topics back while a linked peer
-# gives no answer. Only the shadow topics of the peers hold the messages a
-# geo_link topic committed past its last sealed segment in the store, and any
-# peer may hold the most. With false, the default, the recovery waits: it
-# restores nothing, retries every 5 s and logs why, until every peer answers.
-# With true it takes the longest tail of the peers that answered, or restarts
-# at the end of the store, and the shadows that hold more report
-# "origin_lost_tail". Set it only once those peers cannot come back.
+# gives no answer, or holds a shadow whose copy breaks, so that it gives no
+# tail. Only the shadow topics of the peers hold the messages a geo_link topic
+# committed past its last sealed segment in the store, and any peer may hold
+# the most. With false, the default, the recovery waits: it restores nothing,
+# retries every 5 s and logs why, until every peer answers. A broken copy
+# holds it back only while that copy goes on past the longest whole tail of
+# the other peers, else the recovery takes that tail. After a walk of the
+# store's segments that stopped before a segment the store still lists, a
+# shadow that holds nothing past the segments the walk took counts as no
+# answer too, since its peer may still take the rest from the store, unless
+# every node of that peer named the shadow and one named it unsettled, which
+# shows that each stopped taking from the store when asked.
+# With true it takes the longest tail of the peers that answered whole, or
+# restarts at the end of the store, and the shadows that hold more report
+# "origin_lost_tail". A broken copy gives nothing, so what that peer holds
+# past the cutover is lost. Set it only once those peers cannot come back,
+# their copies cannot be repaired, or, after a walk that stopped early, those
+# peers cannot take the segment where the walk stopped. A peer that the store
+# records as one that pulled a geo_link topic, and that this cluster has no
+# link settings for in [[geo.peers]] or [[geo.recover_links]], makes the
+# recovery wait too: give it a link, or once that peer holds no shadow of the
+# topic, delete its record, which the log names, rather than accept the loss.
 #recover_accept_link_loss = false
 # One table per peer, at most 16. A peer's store is the [tiered_storage] store
 # of the other cluster, with the same keys. The server only reads it: it never
@@ -2301,6 +2333,35 @@ handshake_grace = "10 s"
 # of the peer must carry; empty verifies each node against the host the link
 # dialled.
 #[geo.peers.link.tls]
+#enabled = false
+#ca_file = ""
+#domain = ""
+# The links of the peers that only the recovery of recover_cluster_uid dials,
+# at most 16, which count apart from the 16 of [[geo.peers]]. The recovery
+# asks every peer that the store records as a puller of a geo_link topic
+# where it holds the shadow of each partition, and takes the tail from the
+# one that holds the most. A puller that this cluster neither reads nor pulls
+# from needs only such a link, with the keys of [geo.peers.link]. Its user
+# needs the permission to poll the shadow topics of the lost cluster's topics
+# in that peer. Nothing is pulled over the link, the node dials it only while
+# recover_cluster_uid is set, and the recovery asks it about every geo_link
+# topic, as it asks a peer of [[geo.peers]] with a link. A peer that gives no
+# answer makes the recovery wait as any other peer does, unless
+# recover_accept_link_loss is set. An origin or an address that this cluster,
+# [[geo.peers]] or another entry names is refused: a peer of [[geo.peers]]
+# takes its link in its own table. As environment variables, for the first
+# entry: IGGY_GEO_RECOVER_LINKS_0_ORIGIN,
+# IGGY_GEO_RECOVER_LINKS_0_LINK_ADDRESSES, IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN
+# and the other keys of the link under the same prefix. A variable for one key
+# of an entry replaces the whole list of this file.
+#[[geo.recover_links]]
+#origin = "dc-q"
+#[geo.recover_links.link]
+#addresses = ["dc-q-1.example.com:8090"]
+#username = ""
+#password = ""
+#token = ""
+#[geo.recover_links.link.tls]
 #enabled = false
 #ca_file = ""
 #domain = ""

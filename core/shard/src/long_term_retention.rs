@@ -50,8 +50,8 @@ where
 {
     /// Stage a retention pass for `namespace`, a partition that places its
     /// batches, on this shard's pump. `created_revision` is the incarnation
-    /// the policy belongs to. A refused frame is picked up by the cleaner's
-    /// next tick.
+    /// the policy belongs to. Returns `false` when this shard's inbox refused
+    /// the pass, so the cleaner starts its next pass there.
     pub fn request_retain_long_term(
         &self,
         namespace: IggyNamespace,
@@ -59,14 +59,14 @@ where
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
-    ) {
+    ) -> bool {
         self.stage_retain_long_term(
             namespace,
             created_revision,
             now,
             (message_expiry, max_bytes),
             None,
-        );
+        )
     }
 
     /// [`Self::request_retain_long_term`] for a topic that keeps `local` of
@@ -78,8 +78,8 @@ where
         now: IggyTimestamp,
         retention: (IggyExpiry, Option<u64>),
         local: LocalEnvelope,
-    ) {
-        self.stage_retain_long_term(namespace, created_revision, now, retention, Some(local));
+    ) -> bool {
+        self.stage_retain_long_term(namespace, created_revision, now, retention, Some(local))
     }
 
     fn stage_retain_long_term(
@@ -89,21 +89,19 @@ where
         now: IggyTimestamp,
         (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
         local: Option<LocalEnvelope>,
-    ) {
-        let Some(sender) = self.senders.get(self.id as usize) else {
-            return;
-        };
-        // The cleaner's next tick stages a refused pass again.
-        let _: Option<()> = sender
-            .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainLongTerm {
-                namespace,
-                created_revision,
-                now,
-                message_expiry,
-                max_bytes,
-                local,
-            }))
-            .ok();
+    ) -> bool {
+        self.senders.get(self.id as usize).is_some_and(|sender| {
+            sender
+                .try_send(ShardFrame::lifecycle(LifecycleFrame::RetainLongTerm {
+                    namespace,
+                    created_revision,
+                    now,
+                    message_expiry,
+                    max_bytes,
+                    local,
+                }))
+                .is_ok()
+        })
     }
 
     /// Run a retention pass over `namespace` on the pump, when its partition
@@ -126,7 +124,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let (trim, expiry) = {
+        let (trim, expiry, budget_spent) = {
             // The policy belongs to `created_revision`. Judged against any
             // other incarnation it would trim a topic that never had it.
             let Some(partition) = self
@@ -159,16 +157,17 @@ where
                     "removed the local segments below the long-term trim point or floor"
                 );
             }
-            if removal.budget_spent {
-                // A clean pass over this partition only follows the trim
-                // point, so the rest goes without a second trim.
-                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-            }
             (
                 partition.long_term_retention_end(now, message_expiry, max_bytes),
                 partition.long_term_registrations_expiry(now),
+                removal.budget_spent,
             )
         };
+        if budget_spent {
+            // A clean pass over this partition only follows the trim
+            // point, so the rest goes without a second trim.
+            let _: bool = self.request_clean_partition(namespace, now, message_expiry, max_bytes);
+        }
         if let Some(up_to_offset) = trim {
             self.metrics.record_long_term_trim();
             self.trim_segments(namespace, up_to_offset).await;

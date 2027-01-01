@@ -931,6 +931,15 @@ where
         ) {
             self.check_pending_placement_changes()
                 .map_err(|_| MetadataSubmitError::InProgress)?;
+        } else if matches!(
+            request,
+            ReportClusterTransitionRequest::AdvancePlacement {
+                step: WirePlacementStep::MetadataVoters { .. },
+                ..
+            }
+        ) {
+            self.check_pending_membership_changes()
+                .map_err(|_| MetadataSubmitError::InProgress)?;
         }
         self.check_departing_duties(request)?;
         if self
@@ -1040,8 +1049,9 @@ where
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
-    /// retention of a tiered topic, decided by the partition primary), not by
-    /// a client `DeleteSegments`.
+    /// retention of a tiered topic, decided by the partition primary, or a
+    /// deletion floor every voter's retained start covers), not by a client
+    /// `DeleteSegments`.
     ///
     /// Same in-process path as the PAT cleaner's delete: the reserved
     /// internal client `0`, no request preflight, no receipt. The watermark
@@ -1097,6 +1107,14 @@ where
             build_prepare_message(consensus, &header, operation, body),
             consensus.retry_capacity(&self.client_table.borrow()),
         );
+        // A retention start takes an empty placement reservation, so the
+        // creates admitted while it waits are placed. A body of this node's
+        // own encoding always decodes.
+        let _: Option<Option<u64>> = self
+            .placement
+            .borrow_mut()
+            .remember(&prepare, consensus.replica_count())
+            .ok();
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)

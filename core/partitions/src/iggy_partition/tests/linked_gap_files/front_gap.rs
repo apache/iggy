@@ -58,6 +58,7 @@ async fn given_a_first_segment_above_a_gap_and_no_chain_when_its_loss_is_decided
         front: booted.front,
         watermark: None,
         floor: None,
+        consumer_barrier: crate::ConsumerBarrier::None,
         stems_without_log: &booted.stems_without_log,
         replica_count: 3,
         front_gap_start: booted.front_gap_start,

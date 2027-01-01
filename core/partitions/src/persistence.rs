@@ -403,6 +403,9 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     queue: RefCell<VecDeque<Mutation<S>>>,
     offset_files: RetainedOffsetFiles<S::File>,
     accepted: RefCell<AcceptedPrepares>,
+    /// Ops whose prepares need persistence, with the checksum this WAL took,
+    /// in op order, from the oldest one it may not hold durable yet.
+    unsynced_required: RefCell<VecDeque<(u64, u128)>>,
     // A waiting copy keeps the recovered WAL but skips loading its messages
     // into the live journal. Retain only the ranges needed to protect it.
     unreplayed_messages: RefCell<Vec<UnreplayedWalBatch>>,
@@ -721,6 +724,7 @@ struct AcceptedPrepares {
 }
 
 impl AcceptedPrepares {
+    /// The history a WAL recovered above its checkpoint at `base`.
     fn recovered(base: u64, prepares: &[Message<PrepareHeader>]) -> Self {
         let mut checksums = VecDeque::with_capacity(prepares.len());
         checksums.extend(
@@ -1110,6 +1114,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             queue: RefCell::new(VecDeque::new()),
             offset_files: RetainedOffsetFiles::default(),
             accepted: RefCell::new(accepted),
+            unsynced_required: RefCell::new(VecDeque::new()),
             queued_bytes: PendingBytes::default(),
             in_flight_bytes: PendingBytes::default(),
             waiters: RefCell::new(Vec::new()),
@@ -1461,6 +1466,36 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.is_written_through(op) && op <= self.durable_head.get()
     }
 
+    /// Remember `op`, whose prepare needs persistence and which the last
+    /// [`Self::append`] took as a new head, until the WAL makes it durable.
+    /// Only [`Self::truncate_from`] and a reset drop later ops: a prepare the
+    /// WAL already held queues nothing and must not forget the ops after it.
+    pub(crate) fn note_required(&self, op: u64) {
+        let Some(checksum) = self.checksum(op) else {
+            return;
+        };
+        let mut unsynced = self.unsynced_required.borrow_mut();
+        if unsynced.back().is_none_or(|&(held, _)| held < op) {
+            unsynced.push_back((op, checksum));
+        }
+    }
+
+    /// The first op that needs persistence and is not durable yet. Drops the
+    /// entries the WAL made durable on the way, and any entry the WAL no
+    /// longer holds with its checksum, which names history this replica does
+    /// not have any more.
+    pub(crate) fn first_unsynced_required(&self) -> Option<u64> {
+        let durable = self.durable_op();
+        let mut unsynced = self.unsynced_required.borrow_mut();
+        while let Some(&(op, checksum)) = unsynced.front() {
+            if op > durable && self.checksum(op) == Some(checksum) {
+                return Some(op);
+            }
+            let _: Option<(u64, u128)> = unsynced.pop_front();
+        }
+        None
+    }
+
     /// Reports the queued and in-flight bytes of this WAL to `reserve` as
     /// pending, whatever the role of the replica: a backup writes what it
     /// journals to the same disk.
@@ -1486,6 +1521,9 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 <= self.capacity
     }
 
+    /// Take `prepare` as the next op. A prepare the WAL already holds with the
+    /// same checksum queues nothing and leaves the head where it is.
+    ///
     /// # Errors
     /// Returns an error if persistence fails, capacity is exhausted, or history is invalid.
     pub fn append(&self, prepare: Frozen<4096>, durable: bool) -> io::Result<()> {
@@ -1826,6 +1864,9 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 | Mutation::Reset { .. } => false,
             });
         self.accepted.borrow_mut().truncate_from(from_op);
+        self.unsynced_required
+            .borrow_mut()
+            .retain(|&(op, _)| op < from_op);
         let _: BTreeMap<u64, SegmentReference> =
             self.segment_references.borrow_mut().split_off(&from_op);
         self.accepted_head.set(from_op.saturating_sub(1));
@@ -1893,6 +1934,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             base: op,
             checksums: VecDeque::new(),
         };
+        self.unsynced_required.borrow_mut().clear();
         self.accepted_head.set(op);
         self.written_head.set(0);
         self.durable_head.set(0);
