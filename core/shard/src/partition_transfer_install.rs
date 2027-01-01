@@ -660,7 +660,8 @@ where
             return;
         }
         if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
+            self.defer_partition_transfer_target(partition, msg, &header)
+                .await;
             return;
         }
         // Offers only: a refusal is sent by whoever was asked, primary or not,
@@ -738,6 +739,36 @@ where
             consensus.set_state_transfer_stage(consensus::StateTransferStage::Fetching);
         }
         self.on_partition_transfer_progress(header.group).await;
+    }
+
+    /// Holds a descriptor until the partition's history writes land. The pull
+    /// keeps asking for chunks meanwhile, and a donor that swapped the
+    /// accepted offer serves them from its new one, so a repeat of that offer
+    /// restarts the pull at once.
+    async fn defer_partition_transfer_target(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        msg: &Message<StateTransferTargetHeader>,
+        header: &StateTransferTargetHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        if header.available == 1
+            && partition
+                .transfer()
+                .is_some_and(|session| session.target_accepted)
+        {
+            self.on_repeated_partition_offer(partition, msg, header)
+                .await;
+            if partition
+                .transfer()
+                .is_none_or(|session| session.nonce != header.nonce)
+            {
+                return;
+            }
+        }
+        partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
     }
 
     /// A repeat of the offer that the session accepted. A donor that lost

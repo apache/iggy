@@ -951,6 +951,24 @@ fn given_a_held_spill_when_the_donor_removes_its_oldest_segment_should_not_pull_
 #[test]
 fn given_a_held_spill_when_the_donor_restarts_and_leads_again_should_restart_the_pull_without_a_charge()
  {
+    restart_donor_during_a_held_spill(Duration::ZERO);
+}
+
+/// The receiver records the view that the restarted donor leads with a slow
+/// superblock write, and the swapped offer arrives while that write holds the
+/// receiver's history. A pull that waited for the write would ask for its
+/// next chunk meanwhile and get it from the swapped offer.
+#[test]
+fn given_a_held_spill_when_the_donor_swaps_the_offer_during_a_slow_view_write_should_restart_the_pull_without_a_charge()
+ {
+    const SLOW_WRITE_TICKS: u32 = 4 * partitions::REPAIR_RETRY_TICKS;
+    restart_donor_during_a_held_spill(CONSENSUS_TICK_INTERVAL * SLOW_WRITE_TICKS);
+}
+
+/// The donor restarts while the receiver syncs the first segment of its
+/// pull, leads again and answers the renewal with a new offer under the same
+/// nonce. `view_write_delay` holds the receiver's write of that view.
+fn restart_donor_during_a_held_spill(view_write_delay: Duration) {
     // Five, so the others keep a quorum while the donor recovers.
     const REPLICAS: u8 = 5;
     const OTHER: u8 = 1;
@@ -990,14 +1008,18 @@ fn given_a_held_spill_when_the_donor_restarts_and_leads_again_should_restart_the
         let reply = tests::submit_and_wait_for_reply(sim, CLIENT_ID, OTHER, request);
         assert_eq!(reply.header().status, 0, "the offset store must commit");
     }
+    set_superblock_write_delay(sim, namespace, view_write_delay);
     grant_primary(sim, namespace, donor);
     assert!(
         step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
             sim.partition_consensus_state(usize::from(donor), namespace)
                 .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+                && (view_write_delay.is_zero()
+                    || partition_copy(sim, LAGGING, namespace).view_persist_pending())
         }),
         "the restarted donor never led again"
     );
+    set_superblock_write_delay(sim, namespace, Duration::ZERO);
     *sim.network
         .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(donor)) |= renewals;
     renew_and_resume(sim);
