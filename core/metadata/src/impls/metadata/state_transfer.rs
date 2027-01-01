@@ -25,6 +25,7 @@ use super::{
     verified_artifact, verify_state_transfer_manifest,
 };
 use crate::stm::StateMachine;
+use crate::stm::cluster::{BootstrapPhase, ClusterState};
 use crate::stm::snapshot::{
     MetadataSnapshot, RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
 };
@@ -617,10 +618,22 @@ where
                 );
             }
 
+            // State of a newer epoch at or past the cut out of this node's
+            // epoch proves that every view of that epoch lost above the cut,
+            // so no view keeps the entries there and no vote can count them.
+            let past_cut = donor_view == u32::MAX
+                && snapshot.snapshot().streams.as_ref().is_some_and(|streams| {
+                    passed_metadata_cut(&streams.cluster, consensus.configuration_epoch())
+                });
+            if past_cut {
+                consensus.forget_adopted_view();
+            }
             let (truncate_from, remove_boundary) =
                 self.wal_truncation(consensus, snapshot_seq, donor_view);
 
-            self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
+            if !past_cut {
+                self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
+            }
             self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
             pairing_durable = self
                 .persist_installed_pairing(consensus, snapshot_seq, commit_op)
@@ -1316,4 +1329,21 @@ where
             }
         }
     }
+}
+
+/// Whether `cluster` shows that the metadata group committed the cut out of
+/// configuration `epoch`: voters of a later epoch, or a cut or confirmed
+/// change out of it or out of a later one. The cut is the last op of its
+/// epoch, so state that holds it holds every op of that epoch.
+fn passed_metadata_cut(cluster: &ClusterState, epoch: u64) -> bool {
+    cluster
+        .metadata_configuration()
+        .is_some_and(|configuration| configuration.epoch > epoch)
+        || cluster.metadata_transitions.values().any(|record| {
+            record.source.epoch >= epoch
+                && matches!(
+                    record.phase,
+                    BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+                )
+        })
 }

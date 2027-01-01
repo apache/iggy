@@ -76,22 +76,31 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     /// Forget the accepted `StartView` once the committed `header` proves that
-    /// its view lost, and the parked copy of its log unless this replica
-    /// merged that log as primary-elect. Both outlive a proof that settled
-    /// against them, and a restart would resume the view from the adopted
-    /// log and raise the head back to one that no quorum stored. Returns
-    /// whether the adopted view went, which the superblock then records.
+    /// its view lost. Both it and the parked copy of its log outlive a proof
+    /// that settled against them, and a restart would resume the view from
+    /// the adopted log and raise the head back to one that no quorum stored.
+    /// Returns whether the adopted view went, which the superblock then
+    /// records.
     pub fn forget_superseded_view(&self, header: &PrepareHeader) -> bool {
         if !self.adopted_view_contradicts(header) {
             return false;
         }
-        *self.adopted_view.borrow_mut() = None;
-        self.adopted_view_dirty.set(true);
+        self.forget_adopted_view();
+        true
+    }
+
+    /// Forget the accepted `StartView`, and the parked copy of its log unless
+    /// this replica merged that log as primary-elect, once committed state of
+    /// a newer configuration epoch proves that the view lost. The next
+    /// superblock write records it.
+    pub fn forget_adopted_view(&self) {
+        if self.adopted_view.borrow_mut().take().is_some() {
+            self.adopted_view_dirty.set(true);
+        }
         if !self.is_primary_elect() {
             *self.pending_view_log.borrow_mut() = None;
         }
         self.invalidate_local_dvc_suffix();
-        true
     }
 
     /// Whether the accepted `StartView` names this sealed prepare at or below its `commit_max`.
