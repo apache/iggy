@@ -52,7 +52,7 @@ The simulator controls placement and runs partition construction and recovery on
 | `network` | delays, drops, replays, partitions, clogs | a workload change must not move the packet trace |
 | `workload` | which action, which entity, which argument | it shared a stream with `network` once, which is why children are drawn from a parent rather than salted off the seed |
 | `executor` | task-poll and timer-fire order | shaking out order dependence must not perturb traffic |
-| `entry_shard` | which shard receives each inbound packet | one draw per delivered packet, the highest-rate stream |
+| `entry_shard` | the shard draw of each inbound packet; a client connection under `--shell` keeps its first draw | one draw per delivered packet, the highest-rate stream |
 | `faults` | crash and restart scheduling | both probabilities at zero draws nothing, so a fault-free run replays bit-identically |
 | `swarm` | `--faults swarm`'s parameter draw | correlating the loss probability with the loss events would collapse the explored space to a diagonal |
 | `storage_faults` | partition or metadata file loss on restart | loss decisions use a separate stream from crash and restart decisions |
@@ -66,7 +66,8 @@ Time never flows on its own. `DetExecutor::advance_time` is the only thing that 
 `Simulator::step()` returns the client replies delivered during it, in four phases:
 
 1. Fire the consensus tick timer (`CONSENSUS_TICK_INTERVAL`: view change, retransmits) and run every pump to quiescence.
-2. Deliver ready packets into the shard routers. The receiving shard is a seeded draw and so usually not the owner, which makes the frame take the real router hop, as production does when the coordinator homes a peer connection on an arbitrary shard. Under `--shell` a client packet enters through `deliver_client_request` instead of raw `dispatch`.
+2. Deliver ready packets into the shard routers. Each packet draws its receiving shard from the seed. That shard is usually not the owner, which makes the frame take the real router hop, as production does when the coordinator homes a peer connection on an arbitrary shard.
+   Under `--shell` a client packet enters through `deliver_client_request` instead of raw `dispatch`, on the shard that the first packet of that client to the replica drew. The client keeps that shard until the replica stops. Its later packets still draw, so the shards of all other packets stay the same.
 3. Run the pumps again over the delivered frames and their loopback follow-ups, then drain each replica's outbox into the network.
 4. Advance network time.
 

@@ -390,11 +390,12 @@ pub struct Simulator {
     /// Drives every shard pump. Scheduling picks and virtual time both derive from
     /// the seed, so the schedule replays with it.
     executor: DetExecutor,
-    /// Picks which shard receives each inbound packet, modelling the coordinator's
+    /// Draws a shard for each inbound packet, modelling the coordinator's
     /// connection homing: production round-robins inbound connections, so the shard
-    /// receiving a peer's bytes is unrelated to the one owning the target group. Own
-    /// stream ([`SimSeeds::entry_shard`]) so one draw per delivered packet cannot
-    /// perturb the network or workload traces.
+    /// receiving a peer's bytes is unrelated to the one owning the target group. A
+    /// shell client connection keeps its first draw, see [`Self::client_homes`].
+    /// Own stream ([`SimSeeds::entry_shard`]) so one draw per delivered packet
+    /// cannot perturb the network or workload traces.
     entry_rng: Xoshiro256PlusPlus,
     /// Network seed, kept for livelock diagnostics.
     seed: u64,
@@ -420,6 +421,16 @@ pub struct Simulator {
     /// re-commits, so they are parked here with their senders and returned by the
     /// next [`Self::step_with_senders`].
     deferred_client_replies: Vec<(u8, Message<ReplyHeader>)>,
+    /// Clients that ping every voter on a fixed period, as an SDK pings each
+    /// of its connections. See [`Self::start_client_heartbeats`].
+    client_heartbeats: Vec<ClientHeartbeat>,
+    /// The shard that serves the connection of a client on a voter in shell
+    /// mode, chosen at its first frame. Production homes a socket on one shard,
+    /// so the login, the requests and the pings of a connection share the
+    /// session state of that shard. A stop of the voter ends the connection.
+    client_homes: HashMap<(u128, u8), usize>,
+    /// A check that runs after every step, see [`Self::observe_steps`].
+    step_observer: Option<StepObserver>,
     /// Dispatch-shell mode: inbound client packets go through the real
     /// `on_client_request` handler (see
     /// [`shard::IggyShard::deliver_client_request`]) instead of raw `dispatch`
@@ -445,6 +456,17 @@ pub struct Simulator {
     steps: u64,
     // The liveness fence directory survives replica restarts and is removed last.
     system_directory: Option<tempfile::TempDir>,
+}
+
+/// A check that runs after every step of a [`Simulator`].
+type StepObserver = Box<dyn FnMut(&Simulator)>;
+
+/// The `PING` of one client and the network tick of its next round.
+struct ClientHeartbeat {
+    client_id: u128,
+    ping: Message<GenericHeader>,
+    period: u64,
+    next: u64,
 }
 
 /// The pumps of a replica run on `run` of every `every` steps.
@@ -678,6 +700,9 @@ impl Simulator {
             partition_durabilities: HashMap::new(),
             partition_sent_views: HashMap::new(),
             deferred_client_replies: Vec::new(),
+            client_heartbeats: Vec::new(),
+            client_homes: HashMap::new(),
+            step_observer: None,
             seed,
             shell,
             cluster_mode,
@@ -1237,7 +1262,14 @@ impl Simulator {
     pub fn step_with_senders(&mut self) -> Vec<(u8, Message<ReplyHeader>)> {
         // Phase 0: Fire the pumps' consensus-tick timers.
         self.tick_consensus();
-        self.exchange_packets()
+        let client_replies = self.exchange_packets();
+
+        if let Some(mut observer) = self.step_observer.take() {
+            observer(self);
+            self.step_observer = Some(observer);
+        }
+
+        client_replies
     }
 
     /// Phases 1 to 3 of [`Self::step_with_senders`] without the consensus tick
@@ -1262,10 +1294,11 @@ impl Simulator {
                     if !self.crashed.contains(&id)
                         && let Some(replica) = self.replicas.get(id as usize)
                     {
-                        // Seeded homing: the receiving shard is usually NOT the
+                        // Seeded homing: each packet draws a shard, usually NOT the
                         // owner, so the frame takes the real router hop (dispatch,
                         // mesh, owning pump), as when the coordinator homes a peer
-                        // connection on an arbitrary shard.
+                        // connection on an arbitrary shard. A shell client
+                        // connection keeps the draw of its first packet.
                         let entry = self.entry_rng.random_range(0..replica.shards.len());
                         match packet.from {
                             // Shell mode: client requests enter through the real
@@ -1276,7 +1309,11 @@ impl Simulator {
                             // `resolve_partition_request_namespace` decodes them
                             // here. Replica-sourced consensus frames route raw.
                             ProcessId::Client(client_id) if self.shell => {
-                                replica.shards[entry]
+                                // The draw above still happens, so pinning a
+                                // connection leaves every other homing unchanged.
+                                let home =
+                                    *self.client_homes.entry((client_id, id)).or_insert(entry);
+                                replica.shards[home]
                                     .deliver_client_request(client_id, packet.message);
                             }
                             ProcessId::Client(_) => {
@@ -1365,10 +1402,24 @@ impl Simulator {
             }
         }
 
+        // Phase 2b: the pings of the clients whose round is due.
+        self.send_client_heartbeats();
+
         // Phase 3: Advance network time.
         self.network.tick();
 
         client_replies
+    }
+
+    /// Run `observer` after every step until [`Self::stop_observing_steps`], so
+    /// a check sees every state that a driver helper steps through.
+    pub fn observe_steps(&mut self, observer: impl FnMut(&Self) + 'static) {
+        self.step_observer = Some(Box::new(observer));
+    }
+
+    /// Stop the check of [`Self::observe_steps`].
+    pub fn stop_observing_steps(&mut self) {
+        self.step_observer = None;
     }
 
     /// Stamp a metadata snapshot watermark on one replica, standing in for a
@@ -1424,6 +1475,59 @@ impl Simulator {
         let header = reply.header();
         let session = if self.shell { header.op } else { header.commit };
         (session > 0).then_some(session)
+    }
+
+    /// Ping every voter from `client` every `period` network ticks, as an SDK
+    /// pings each of its connections. No ping leaves while the client is down.
+    ///
+    /// The server counts any frame as liveness of a connection. Its session
+    /// timeout is 1.2 times `heartbeat.interval`, 36 s at the default 30 s. A
+    /// connection that is silent for that long stops renewing its session, and
+    /// the server evicts it if it belongs to a group. The session itself ends
+    /// about 2.4 intervals after the last frame, and its groups revoke its
+    /// partitions. Call this again after the client binds a new session, so
+    /// that the ping carries it.
+    ///
+    /// # Panics
+    /// If the simulator runs without the dispatch shell, or `period` is zero.
+    pub fn start_client_heartbeats(&mut self, client: &SimClient, period: u64) {
+        assert!(
+            self.shell,
+            "client heartbeats need the dispatch shell, because a raw replica answers PING with InvalidCommand"
+        );
+        assert!(period > 0, "a heartbeat needs a period");
+        let client_id = client.client_id();
+        self.client_heartbeats
+            .retain(|heartbeat| heartbeat.client_id != client_id);
+        self.client_heartbeats.push(ClientHeartbeat {
+            client_id,
+            ping: client.ping().into_generic(),
+            period,
+            next: self.network.current_tick().saturating_add(period),
+        });
+    }
+
+    /// Stop the pings of `client_id`.
+    pub fn stop_client_heartbeats(&mut self, client_id: u128) {
+        self.client_heartbeats
+            .retain(|heartbeat| heartbeat.client_id != client_id);
+    }
+
+    fn send_client_heartbeats(&mut self) {
+        let now = self.network.current_tick();
+        for heartbeat in &mut self.client_heartbeats {
+            let client = ProcessId::Client(heartbeat.client_id);
+            // The pings that a client sent before it went down still arrive.
+            if now < heartbeat.next || !self.network.is_process_up(client) {
+                continue;
+            }
+            heartbeat.next = now.saturating_add(heartbeat.period);
+            for replica in 0..self.replica_count {
+                let voter = ProcessId::Replica(replica);
+                self.network
+                    .submit(client, voter, heartbeat.ping.deep_copy());
+            }
+        }
     }
 
     /// Take the evicted clients and refusing replicas since the last call.
@@ -1882,6 +1986,8 @@ impl Simulator {
         // Block all network links to/from this process.
         self.network
             .process_disable(ProcessId::Replica(replica_index));
+        self.client_homes
+            .retain(|(_, replica), _| *replica != replica_index);
         for outbox in &self.outboxes {
             outbox.set_replica_down(replica_index, true);
         }

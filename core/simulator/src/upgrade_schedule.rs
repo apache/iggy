@@ -34,9 +34,9 @@ use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::responses::cluster::WireNodeStop;
 use iggy_binary_protocol::responses::messages::{PollMessagesResponse, SendMessagesResponse};
 use iggy_binary_protocol::{
-    AckLevel, Command, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
+    Command, ConsumerGroupOwner, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP,
     Operation, PartitionContext, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
-    WireIdentifier, WireName, WirePollingStrategy, result_code,
+    WireError, WireIdentifier, WireName, WirePollingStrategy, result_code,
 };
 use iggy_common::{ConsumerKind, Durability, IggyError, TopicCreateOptions};
 use journal::Journal;
@@ -56,9 +56,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use upgrade::catalog::candidate_identity;
 use upgrade::release::{LinkRefusal, LinkVerdict, ReleaseIdentity};
 
+mod activation_faults;
+mod client_liveness;
 mod controller;
 mod evidence;
 mod journal_store;
+mod network_faults;
 mod restart;
 mod stop_evidence;
 mod transfer;
@@ -972,6 +975,8 @@ struct Counts {
     recovery_entries_cut: usize,
     auto_commits: usize,
     owner_installations: usize,
+    session_changes: usize,
+    group_rejoins: usize,
 }
 
 /// One acknowledged send: what it carried and where its receipt put it.
@@ -1032,6 +1037,11 @@ struct Cluster {
     /// The voter a shell client's connection is bound to.
     connected: Option<u8>,
     offset_kinds: Vec<u8>,
+    /// Whether a shell run reads with auto-commit while a node is down.
+    auto_commit_reads: bool,
+    /// Set when the client bound a new session after it joined the group, and
+    /// cleared once it joined the group again.
+    group_rejoin_due: bool,
     next_request_id: u128,
     payloads: usize,
     snapshot_floors: Vec<u64>,
@@ -1343,7 +1353,10 @@ impl Cluster {
         let client = SimClient::new(CLIENT);
         match topology {
             Topology::Checkpointing => sim.register_client_with_primary(&client),
-            Topology::Shell | Topology::ClusterShell => sim.shell_login(&client),
+            Topology::Shell | Topology::ClusterShell => {
+                sim.shell_login(&client);
+                sim.start_client_heartbeats(&client, client_liveness::HEARTBEAT_STEPS);
+            }
         }
         Self {
             sim,
@@ -1358,6 +1371,8 @@ impl Cluster {
             topology,
             connected: (topology != Topology::Checkpointing).then_some(0),
             offset_kinds: RAW_OFFSET_KINDS.to_vec(),
+            auto_commit_reads: true,
+            group_rejoin_due: false,
             next_request_id: 0,
             payloads: 0,
             snapshot_floors: vec![0; usize::from(NODES)],
@@ -1639,7 +1654,7 @@ impl Cluster {
         for namespace in namespaces.clone() {
             self.send_producer_batch(namespace).map_err(stalled)?;
         }
-        if self.topology == Topology::Shell {
+        if self.topology == Topology::Shell && self.auto_commit_reads {
             for namespace in namespaces {
                 self.auto_commit_read(namespace).map_err(stalled)?;
             }
@@ -2024,15 +2039,7 @@ impl Cluster {
             (KIND_CONSUMER, _) | (_, None) => CONSUMER_ID,
             (_, Some(group_id)) => u32::try_from(group_id).expect("a group id fits the wire"),
         };
-        self.sim.discover_partition_contexts(&self.client);
-        if kind == KIND_CONSUMER_GROUP {
-            self.stamp_owner_generation(namespace);
-        }
-        let request =
-            self.client
-                .store_consumer_offset(namespace, kind, consumer, offset, AckLevel::Quorum);
-        self.sim.discover_partition_contexts(&self.client);
-        let reply = self.submit(Some(namespace), &request, "offset store")?;
+        let (request, reply) = self.submit_store(namespace, kind, consumer, offset)?;
         if reply.header().status != 0 {
             return Err(Violation::Refused {
                 what: format!("store of kind {kind}"),
@@ -2075,16 +2082,10 @@ impl Cluster {
                 code: reply.header().status,
             });
         }
-        let delivered = PollMessagesResponse::decode(reply.body())
-            .ok()
-            .and_then(|response| {
-                response
-                    .messages
-                    .filter_map(Result::ok)
-                    .map(|message| message.offset)
-                    .last()
-            });
-        if let Some(last) = delivered {
+        let delivered = polled_offsets(&reply).unwrap_or_else(|error| {
+            panic!("malformed auto-commit read: {error}: {}", self.describe())
+        });
+        if let Some(&last) = delivered.last() {
             let consumer = u32::try_from(CLIENT).expect("the client id fits a consumer id");
             self.ledger
                 .stores
@@ -2382,21 +2383,28 @@ impl Cluster {
             return true;
         }
         self.sim.submit_handshake(&self.client, target);
+        // A replayed login reply of another voter can arrive meanwhile.
         let session = (0..REPLY_STEPS).find_map(|_| {
-            self.sim.step().into_iter().find_map(|reply| {
-                (reply.header().client == CLIENT
-                    && reply.header().operation == Operation::Register
-                    && reply.header().status == 0)
-                    .then(|| self.sim.handshake_session(&reply))
-                    .flatten()
-            })
+            self.sim
+                .step_with_senders()
+                .into_iter()
+                .find_map(|(from, reply)| {
+                    (from == target
+                        && reply.header().client == CLIENT
+                        && reply.header().operation == Operation::Register
+                        && reply.header().status == 0)
+                        .then(|| self.sim.handshake_session(&reply))
+                        .flatten()
+                })
         });
         let Some(session) = session else {
             return false;
         };
+        let previous = self.client.session_id();
         self.client.bind_session(session);
         self.connected = Some(target);
         self.trace(format!("connected to node {target} in session {session}"));
+        self.note_session_change(previous);
         true
     }
 
@@ -2744,6 +2752,15 @@ fn given_reordered_records_when_checking_receipts_should_reject_the_permutation(
 fn producer_of(namespace: IggyNamespace, sequence: u32) -> BatchProducer {
     BatchProducer::new(PRODUCER_BASE + namespace.partition_id() as u64, 0, sequence)
         .expect("a producer within the field limits")
+}
+
+/// The offset of every message in a poll reply. One record that does not
+/// decode fails the whole reply.
+fn polled_offsets(reply: &Message<ReplyHeader>) -> Result<Vec<u64>, WireError> {
+    PollMessagesResponse::decode(reply.body())?
+        .messages
+        .map(|message| message.map(|message| message.offset))
+        .collect()
 }
 
 fn base_offset(reply: &Message<ReplyHeader>) -> Option<u64> {

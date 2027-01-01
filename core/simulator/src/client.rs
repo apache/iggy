@@ -21,8 +21,8 @@
 use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::codes::{
-    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, GET_STREAM_CODE, POLL_MESSAGES_CODE,
-    POLL_MESSAGES_DEFERRED_CODE,
+    CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, GET_STREAM_CODE, PING_CODE,
+    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
 };
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -80,6 +80,12 @@ use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{Message, iobuf::Owned};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+
+/// The request id of every `PING` with a session, outside the range a client
+/// counts through.
+const PING_REQUEST: u64 = u64::MAX;
+/// The request id of a `PING` before login, as the SDK sends it.
+const UNBOUND_PING_REQUEST: u64 = 0;
 
 /// Key-encryption key [`SIM_STREAM_WRAP_SET`] is sealed under.
 pub const SIM_STREAM_KEK: &str = "c2ltdWxhdG9yLXN0cmVhbS1rZXktZW5jcnlwdGlvbi0=";
@@ -229,9 +235,9 @@ impl SimClient {
     /// nothing, because `ClientTable` admits anything above the watermark
     /// (`client_table.rs`: "There is no `RequestGap`").
     ///
-    /// The server ignores the id of a `NonReplicated` read. The SDK still spends
-    /// one per bound read, so a link can match each reply to its request, and
-    /// [`Self::poll_messages_at`] does the same.
+    /// The server ignores the id of a `NonReplicated` read. A bound SDK session
+    /// still spends one per read, so each reply names one request, and every
+    /// bound read here does the same.
     fn next_request_id(&self) -> u64 {
         let next = self.request_counter.get() + 1;
         self.request_counter.set(next);
@@ -275,7 +281,7 @@ impl SimClient {
             iggy_binary_protocol::codes::BIND_SESSION_CODE,
             METADATA_GROUP,
             &request.to_bytes(),
-            self.request_counter.get(),
+            self.next_request_id(),
         )
     }
 
@@ -954,9 +960,24 @@ impl SimClient {
     /// Build a `NonReplicated` request: `code` in the header's `reserved`
     /// prefix, `group` as the routing namespace, `body` already encoded.
     ///
-    /// The server ignores `request` for ops its `ClientTable` never sees. The
-    /// setup and fixture reads echo the current counter without advancing it, so
-    /// the request ids their hand-written scenarios pin stay put.
+    /// The server ignores `request` for ops its `ClientTable` never sees. A read
+    /// passes a fresh id, so a late reply to an earlier request, such as a
+    /// `PING` before login, cannot answer it.
+    ///
+    /// # Panics
+    /// Panics if no session is bound or the request buffer is invalid.
+    fn non_replicated_request(
+        &self,
+        code: u32,
+        group: u64,
+        body: &[u8],
+        request: u64,
+    ) -> Message<RoutedRequestHeader> {
+        self.non_replicated_frame(code, group, body, self.session_id(), request)
+    }
+
+    /// [`Self::non_replicated_request`] under an explicit `session`, which is
+    /// 0 for a frame sent before login.
     ///
     /// # Panics
     /// Panics if the request buffer is invalid.
@@ -964,11 +985,12 @@ impl SimClient {
         clippy::cast_possible_truncation,
         reason = "a sim request carries one request body, far below the 4 GiB of a `u32` size"
     )]
-    fn non_replicated_request(
+    fn non_replicated_frame(
         &self,
         code: u32,
         group: u64,
         body: &[u8],
+        session: u64,
         request: u64,
     ) -> Message<RoutedRequestHeader> {
         let header_size = std::mem::size_of::<RoutedRequestHeader>();
@@ -979,7 +1001,7 @@ impl SimClient {
             operation: Operation::NonReplicated,
             size: total_size as u32,
             client: self.client_id,
-            session: self.session_id(),
+            session,
             request,
             reserved,
             group,
@@ -1022,7 +1044,7 @@ impl SimClient {
             POLL_MESSAGES_CODE,
             group.inner(),
             &body,
-            self.request_counter.get(),
+            self.next_request_id(),
         )
     }
 
@@ -1201,6 +1223,26 @@ impl SimClient {
         )
     }
 
+    /// Build a `PING`, the heartbeat an SDK sends on each of its connections.
+    ///
+    /// The server answers it without consensus and counts it as liveness of
+    /// the connection. Before login it carries session 0 and request 0, as the
+    /// SDK sends it, and the server answers it without auth. With a session,
+    /// the SDK spends its next request id on a ping and waits for the reply.
+    /// The simulator repeats one frame and waits for nothing, so this ping
+    /// carries an id that no request uses, and its reply never matches a
+    /// request that waits for an answer.
+    ///
+    /// # Panics
+    /// Panics if the request buffer is invalid.
+    pub fn ping(&self) -> Message<RoutedRequestHeader> {
+        let (session, request) = match self.session.get() {
+            0 => (0, UNBOUND_PING_REQUEST),
+            session => (session, PING_REQUEST),
+        };
+        self.non_replicated_frame(PING_CODE, METADATA_GROUP, &[], session, request)
+    }
+
     /// Build a `GET_STREAM` read for `name`.
     ///
     /// A metadata read, so it is answered from whichever replica's state
@@ -1220,7 +1262,7 @@ impl SimClient {
             GET_STREAM_CODE,
             METADATA_GROUP,
             &body,
-            self.request_counter.get(),
+            self.next_request_id(),
         )
     }
 
@@ -1421,5 +1463,39 @@ mod tests {
             .collect();
 
         assert_eq!(ids, vec![1, 2, 3, 4, 5], "plane must not fork the sequence");
+    }
+
+    #[test]
+    fn given_a_new_client_when_pinging_should_send_session_0_and_request_0() {
+        let client = SimClient::new(7);
+
+        let unbound = client.ping();
+        client.bind_session(1);
+        let bound = client.ping();
+
+        assert_eq!(unbound.header().operation, Operation::NonReplicated);
+        assert_eq!(u32::from_le_bytes(unbound.header().reserved), PING_CODE);
+        assert_eq!((unbound.header().session, unbound.header().request), (0, 0));
+        assert_eq!(
+            (bound.header().session, bound.header().request),
+            (1, PING_REQUEST)
+        );
+    }
+
+    /// The late reply to a ping before login names request 0, so no read of
+    /// the new session may use it.
+    #[test]
+    fn given_a_new_session_when_reading_should_spend_a_request_id_per_read() {
+        let client = SimClient::new(7);
+        client.bind_session(1);
+
+        let ids = [
+            client.bind_session_request(0),
+            client.get_stream("stream"),
+            client.poll_messages(IggyNamespace::new(0, 0, 0), 1),
+        ]
+        .map(|read| read.header().request);
+
+        assert_eq!(ids, [1, 2, 3]);
     }
 }
