@@ -66,6 +66,11 @@ internal sealed partial class BackgroundMessageProcessor
         Message = "Background task did not complete within timeout")]
     private partial void LogBackgroundTaskTimeout();
 
+    [LoggerMessage(EventId = 302,
+        Level = LogLevel.Warning,
+        Message = "Event handlers did not finish within timeout, events still queued are dropped")]
+    private partial void LogEventDrainTimeout();
+
     [LoggerMessage(EventId = 403,
         Level = LogLevel.Error,
         Message = "Failed to send batch of {Count} messages")]

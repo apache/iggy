@@ -215,6 +215,8 @@ public class IggyPublisherConfig
     ///     Gets or sets the graceful timeout to wait for the background processor to finish queued sends during
     ///     disposal. If a send is still in flight when this timeout expires, disposal cancels it and waits up to
     ///     five additional seconds so an interrupted send can still report its outcome.
+    ///     Disposal always waits until the event handlers processed the queued events, also after a clean stop. Both
+    ///     waits share the five seconds, and disposal drops the events that are still queued when they end.
     ///     Only used when <see cref="EnableBackgroundSending" /> is true.
     ///     Default is 5 seconds.
     /// </summary>

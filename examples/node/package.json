@@ -43,7 +43,7 @@
     "eslint": "^10.17.0",
     "jiti": "^2.7.0",
     "tsx": "^4.23.16",
-    "typescript-eslint": "^8.76.0"
+    "typescript-eslint": "^8.77.0"
   },
   "overrides": {
     "flatted": "^3.4.2"
