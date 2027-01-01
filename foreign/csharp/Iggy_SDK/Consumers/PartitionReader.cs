@@ -2244,11 +2244,6 @@ public sealed class PartitionReader : IAsyncDisposable
             {
                 _fetching--;
             }
-
-            if (!OnRead)
-            {
-                Wake();
-            }
         }
     }
 

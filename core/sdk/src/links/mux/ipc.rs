@@ -707,7 +707,14 @@ pub mod tests {
 
     async fn exchange(link: &MuxLink, frame: Frame) -> Result<Reply, IggyError> {
         let deadline = Instant::now() + REQUEST_DEADLINE;
-        link.send(frame, deadline, &mut false, None).await
+        link.send(
+            frame,
+            deadline,
+            &mut false,
+            None,
+            crate::links::PreDispatchCancel::Skip,
+        )
+        .await
     }
 
     /// One request, and its reply in a chunk of its own with the body of

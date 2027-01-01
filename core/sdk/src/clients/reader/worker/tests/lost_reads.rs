@@ -1396,14 +1396,18 @@ async fn given_two_unverified_owners_when_the_first_probe_stalls_should_share_th
     let (client, cluster) = connect_to_one_replica().await;
     let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
-    let deadline = Instant::now() + Duration::from_secs(1);
-    worker.shared.progress.close_deadline.set(deadline).unwrap();
+    let start = Instant::now();
+    let deadlines = worker
+        .shared
+        .progress
+        .close_deadlines(Some(start + Duration::from_secs(1)));
     cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
     for partition in [0, 1] {
         worker.start_catch_up(partition, 5, 13, NEW_OWNER, Some(12));
     }
     worker.resolve_unverified_catch_ups().await;
-    assert_eq!(Instant::now(), deadline);
+    assert_eq!(Instant::now(), start + Duration::from_millis(750));
+    assert_eq!(Instant::now(), deadlines.writes);
     assert_eq!(cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
     let unresolved = worker.shared.progress.unresolved_probes.get().unwrap();
     assert!(unresolved.contains_key(&0) && unresolved.contains_key(&1));
@@ -1416,4 +1420,20 @@ async fn given_two_unverified_owners_when_the_first_probe_stalls_should_share_th
         Err(IggyError::FetchProgressUncertain(0))
     );
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_no_close_deadline_when_final_probes_start_should_set_the_deadline_for_rewinds() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let (mut worker, _receiver) = worker_of(committing(builder_on(client, group())));
+    assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
+    cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+    worker.start_catch_up(0, 5, 13, NEW_OWNER, Some(12));
+    let start = Instant::now();
+    worker.resolve_unverified_catch_ups().await;
+    let deadlines = worker.shared.progress.close_deadlines(None);
+    let budget = crate::clients::reader::CLOSE_BUDGET;
+    assert_eq!(deadlines.leave, start + budget);
+    assert_eq!(deadlines.writes, start + budget * 3 / 4);
+    assert_eq!(Instant::now(), deadlines.writes);
 }

@@ -3530,13 +3530,14 @@ class IggyClient:
         """
     def shutdown(self) -> collections.abc.Awaitable[None]:
         r"""
-        Closes the connection. Shut down background producers with
+        Closes the connection and stops the heartbeat task on every transport,
+        including HTTP. Shut down background producers with
         `IggyProducer.shutdown()` and stop iterating consumers before this call,
         because they share the connection. Otherwise background producers drop
         queued messages and consumer iterators hang. Later requests fail with
-        `RuntimeError`. Repeated calls are safe. Over HTTP there is no
-        connection to close, but the heartbeat that `connect` started keeps
-        sending pings until the client is dropped.
+        `RuntimeError`. Repeated calls are safe. In contrast, `disconnect()`
+        leaves the HTTP heartbeat active until `shutdown()` or until the client
+        and every handle built from it are dropped.
 
         Raises:
             `RuntimeError`: If the client cannot be shut down.

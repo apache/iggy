@@ -35,7 +35,7 @@ use futures::FutureExt;
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::codes::{
     DELETE_CONSUMER_OFFSET_CODE, GET_CONSUMER_OFFSET_CODE, JOIN_CONSUMER_GROUP_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+    LEAVE_CONSUMER_GROUP_CODE, POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
@@ -210,6 +210,38 @@ async fn given_auto_commit_every_n_messages_when_counting_should_make_a_store_du
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn given_a_store_in_flight_when_seeking_should_preserve_the_new_generation_count() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let every = CommitEvery::Messages(NonZeroU32::new(2).unwrap());
+    let (_, shared) = standalone_on(client, [PARTITION])
+        .options(auto(Some(every), CommitAfter::Processing))
+        .into_parts()
+        .unwrap();
+    let progress = shared.progress;
+    progress.assign(&[PARTITION], &[]);
+    let at = |offset| {
+        let generation = progress.generation(PARTITION).unwrap();
+        Checkpoint::stamped(PARTITION, offset, CONTEXT, Some(progress.stamp(generation)))
+    };
+    progress.count(at(10), 1, false);
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let seek = async {
+        eventually("the first store reaches the primary", || {
+            cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        })
+        .await;
+        progress.seek(PARTITION, PollingStrategy::offset(1));
+        progress.count(at(1), 1, false);
+        cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    };
+    let (stored, ()) = tokio::join!(progress.flush_counted(), seek);
+    stored.unwrap();
+    assert!(progress.store_due().now_or_never().is_none());
+    progress.count(at(2), 1, false);
+    assert!(progress.store_due().now_or_never().is_some());
+}
+
 #[tokio::test]
 async fn given_a_checkpoint_of_the_generation_before_a_seek_when_committing_should_store_nothing() {
     let mut fed = FedReader::new(standalone([PARTITION]));
@@ -280,14 +312,11 @@ async fn given_a_commit_with_an_unknown_outcome_when_committing_again_should_sen
         .reader
         .commit(fed.checkpoint(PARTITION, LOWER_OFFSET, CONTEXT))
         .await;
-    let old = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
-        .header
-        .request;
     let checkpoint = fed.checkpoint(PARTITION, STORED_OFFSET, CONTEXT);
 
     let second = fed.reader.commit(checkpoint).await;
 
-    assert_eq!(first, Err(IggyError::OperationUncertain(old)));
+    assert_eq!(first, Err(IggyError::TransientNotCommitted));
     assert_eq!(second, Ok(()));
     assert_eq!(
         stored_offsets(&cluster),
@@ -331,10 +360,7 @@ async fn given_auto_commit_when_the_final_store_has_an_unknown_outcome_should_fa
         )
         .await;
 
-    assert!(
-        matches!(closed, Err(IggyError::OperationUncertain(_))),
-        "{closed:?}"
-    );
+    assert_eq!(closed, Err(IggyError::TransientNotCommitted));
     assert_eq!(later, Ok(()), "the close abandoned its store on the client");
     assert_eq!(stored_offsets(&cluster), [DELIVERED_OFFSET; 2]);
 }
@@ -376,10 +402,7 @@ async fn given_auto_commit_when_a_retired_store_has_an_unknown_outcome_should_fa
         )
         .await;
 
-    assert!(
-        matches!(flushed, Err(IggyError::OperationUncertain(_))),
-        "{flushed:?}"
-    );
+    assert_eq!(flushed, Err(IggyError::TransientNotCommitted));
     assert_eq!(later, Ok(()), "the flush abandoned its store on the client");
     assert_eq!(stored_offsets(&cluster), [DELIVERED_OFFSET; 2]);
 }
@@ -584,10 +607,7 @@ async fn given_an_outer_deadline_past_the_default_budget_when_a_commit_is_unansw
     )
     .await;
 
-    let op = cluster.received(STORE_CONSUMER_OFFSET_CODE)[0]
-        .header
-        .request;
-    assert_eq!(result, Err(IggyError::OperationUncertain(op)));
+    assert_eq!(result, Err(IggyError::TransientNotCommitted));
     assert_eq!(started.elapsed(), OUTER_DEADLINE);
 }
 
@@ -793,6 +813,27 @@ async fn given_a_queued_batch_of_the_delivered_history_when_closing_should_store
         [DELIVERED_OFFSET],
         "the server stored the offset of the queued batch, so the delivered offset is stored again"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stalled_lookup_when_closing_should_still_store_the_other_partial_batch() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let mut fed = FedReader::new(committing(standalone_on(
+        client,
+        [PARTITION, OTHER_PARTITION],
+    )));
+    fed.send(Ok(vec![
+        fed.batch(PARTITION, DELIVERED_OFFSET..=DELIVERED_OFFSET + 1, CONTEXT),
+        fed.batch(OTHER_PARTITION, START_OFFSET..=START_OFFSET + 1, CONTEXT),
+    ]));
+    let (batch, hold) = poll_fn(|cx| fed.reader.poll_held(cx)).await.unwrap();
+    fed.reader.delivered(&batch.checkpoint_at(0).unwrap());
+    drop(hold);
+    cluster.hold(GET_CONSUMER_OFFSET_CODE);
+    let started = Instant::now();
+    assert!(fed.reader.close().await.is_err());
+    assert_eq!(stored_offsets(&cluster), [DELIVERED_OFFSET]);
+    assert!(started.elapsed() <= CLOSE_BUDGET + Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -1580,9 +1621,9 @@ async fn given_a_refused_seek_store_when_its_read_for_the_owner_holds_a_message_
     );
 }
 
-/// The end of the close budget ends the read for the owner of a rewind refused as not owned,
-/// and that refusal stands. A rewind that did not go yet still goes, under its own request
-/// timeout.
+/// The close sends rewinds of different partitions side by side within the close budget:
+/// a partition whose owner probe stays refused until the budget ends fails with its refusal at
+/// the budget, while another partition still rewinds cleanly within the same budget.
 #[tokio::test(start_paused = true)]
 async fn given_a_refused_rewind_whose_read_for_the_owner_is_refused_for_now_past_the_close_budget_when_closing_should_still_rewind_the_next_partition()
  {
@@ -1605,27 +1646,104 @@ async fn given_a_refused_rewind_whose_read_for_the_owner_is_refused_for_now_past
             REFUSED_READS,
         ),
     );
+    cluster.hold(LEAVE_CONSUMER_GROUP_CODE);
     let started = Instant::now();
+    let mut closing = pin!(fed.reader.close());
+    let before_leave = (CLOSE_BUDGET * 3 / 4).saturating_sub(Duration::from_millis(1));
+    assert!(timeout(before_leave, &mut closing).await.is_err());
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 0);
 
-    let closed = fed.reader.close().await;
+    let closed = closing.await;
 
     assert!(
         matches!(closed, Err(IggyError::ConsumerGroupPartitionNotOwned(..))),
         "{closed:?}"
     );
     assert!(
-        (CLOSE_BUDGET..OPERATION_TIMEOUT).contains(&started.elapsed()),
+        (CLOSE_BUDGET..=CLOSE_BUDGET + Duration::from_secs(1)).contains(&started.elapsed()),
         "the close took {:?}",
         started.elapsed()
     );
-    assert_eq!(
-        stored_offsets(&cluster),
-        [BATCH.start() - 1, NEXT_BATCH.start() - 1]
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
+    let mut stored = stored_offsets(&cluster);
+    stored.sort_unstable();
+    assert_eq!(stored, [BATCH.start() - 1, NEXT_BATCH.start() - 1]);
+    let mut sent_histories = histories(&cluster, STORE_CONSUMER_OFFSET_CODE);
+    sent_histories.sort_unstable();
+    let mut expected_histories = vec![history(REPLACED_OWNER), history(CURRENT_OWNER)];
+    expected_histories.sort_unstable();
+    assert_eq!(sent_histories, expected_histories);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_binary_deadline_when_holding_a_partition_past_the_deadline_should_fail_and_release_hold()
+ {
+    let (client, _cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    fed.progress().attach();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+
+    let held = with_deadline(deadline, fed.reader.shared.progress.hold(PARTITION)).await;
+
+    assert_eq!(held.err(), Some(IggyError::TransientNotAccepted));
+    assert_eq!(started.elapsed(), Duration::from_secs(2));
+    assert!(
+        fed.progress().held().is_empty(),
+        "timed-out hold must drop SeekHold and release the partition"
     );
-    assert_eq!(
-        histories(&cluster, STORE_CONSUMER_OFFSET_CODE),
-        [history(REPLACED_OWNER), history(CURRENT_OWNER)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_lane_blocked_during_rewind_when_closing_should_skip_its_remaining_writes() {
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(standalone_on(client, [PARTITION])));
+    let progress = Arc::clone(&fed.reader.shared.progress);
+    fed.send(Ok(vec![fed.batch(PARTITION, BATCH, CONTEXT)]));
+    fed.send(Ok(vec![fed.batch(PARTITION, BATCH, RECREATED)]));
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+
+    let (closed, ()) = tokio::join!(fed.reader.close(), async {
+        eventually("the first rewind is in flight", || {
+            cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        })
+        .await;
+        progress.block(PARTITION, 42);
+        cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    });
+
+    assert_eq!(closed, Err(IggyError::PartitionLaneBlocked(PARTITION, 42)));
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_silent_server_when_closing_multiple_partitions_should_end_at_the_close_budget() {
+    const NEXT_BATCH: RangeInclusive<u64> = SEEK_OFFSET..=SEEK_OFFSET + 1;
+    let (client, cluster) = connect_to_one_replica().await;
+    let fed = FedReader::new(committing(builder_on(client, group())));
+    fed.assign(&[PARTITION, OTHER_PARTITION]);
+    fed.send(Ok(vec![fed.batch(PARTITION, BATCH, CURRENT_OWNER)]));
+    fed.send(Ok(vec![fed.batch(
+        OTHER_PARTITION,
+        NEXT_BATCH,
+        CURRENT_OWNER,
+    )]));
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    cluster.hold(LEAVE_CONSUMER_GROUP_CODE);
+    let started = Instant::now();
+
+    let closed = fed.reader.close().await;
+
+    assert!(
+        closed.is_err(),
+        "expected close against silent server to fail"
     );
+    assert!(
+        (CLOSE_BUDGET..=CLOSE_BUDGET + Duration::from_secs(1)).contains(&started.elapsed()),
+        "close against silent server took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
 }
 
 /// The close start ends the retries of a write outside the close, also of a write of the
@@ -2203,6 +2321,7 @@ impl FedReader {
             task: None,
             uncounted: None,
             committer,
+            _heartbeat: None,
         };
         Self {
             reader,

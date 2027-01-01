@@ -16,15 +16,18 @@
 // under the License.
 
 use bytes::Bytes;
-use ext_php_rs::{binary::Binary, exception::PhpResult, php_class, php_impl, types::Zval};
+use ext_php_rs::{
+    binary_slice::BinarySlice, exception::PhpResult, php_class, php_impl, types::Zval,
+};
 use iggy::prelude::{
-    IggyMessage as RustIggyMessage, IggyMessageHeader,
+    IggyError, IggyMessage as RustIggyMessage, IggyMessageHeader, IggyTimestamp, MAX_PAYLOAD_SIZE,
     SendMessagesConfirmationResponse as RustSendMessagesConfirmationResponse,
     SendMessagesResponse as RustSendMessagesResponse,
 };
 
 use crate::client::unsigned_argument;
 use crate::error::to_php_exception;
+use crate::receive_message::{PhpBytes, PhpDecimal, copy_message};
 use crate::user_header::{UserHeader, header_map, user_headers};
 
 /// A PHP class representing a message to be sent.
@@ -37,20 +40,7 @@ pub struct SendMessage {
 impl Clone for SendMessage {
     fn clone(&self) -> Self {
         Self {
-            inner: RustIggyMessage {
-                header: IggyMessageHeader {
-                    checksum: self.inner.header.checksum,
-                    id: self.inner.header.id,
-                    offset: self.inner.header.offset,
-                    timestamp: self.inner.header.timestamp,
-                    origin_timestamp: self.inner.header.origin_timestamp,
-                    user_headers_length: self.inner.header.user_headers_length,
-                    payload_length: self.inner.header.payload_length,
-                    reserved: self.inner.header.reserved,
-                },
-                payload: self.inner.payload.clone(),
-                user_headers: self.inner.user_headers.clone(),
-            },
+            inner: copy_message(&self.inner),
         }
     }
 }
@@ -64,40 +54,63 @@ impl SendMessage {
     /// `id` is an unsigned 128-bit number, as an int or a decimal string. Null and 0 give the
     /// message a random id when it is sent.
     #[php(constructor)]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ext-php-rs extracts BinarySlice by value"
+    )]
     pub fn __construct(
-        data: Binary<u8>,
+        data: BinarySlice<'_, u8>,
         user_headers: Option<Vec<&UserHeader>>,
         id: Option<&Zval>,
     ) -> PhpResult<Self> {
-        let user_headers = user_headers
-            .filter(|headers| !headers.is_empty())
-            .map(|headers| header_map(&headers))
-            .transpose()?;
         let id: Option<u128> = id
             .filter(|id| !id.is_null())
             .map(|id| unsigned_argument(id, "id"))
             .transpose()?;
-        // `Binary` already owns the PHP string bytes; `Bytes::from(Vec<_>)` reuses that buffer.
-        let inner = RustIggyMessage::builder()
-            .maybe_id(id)
-            .payload(Bytes::from(Vec::<u8>::from(data)))
-            .maybe_user_headers(user_headers)
-            .build()
-            .map_err(to_php_exception)?;
+        let user_headers = user_headers.filter(|headers| !headers.is_empty());
+        let bytes: &[u8] = &data;
+        let inner = if let Some(headers) = user_headers {
+            let parsed_headers = header_map(&headers)?;
+            RustIggyMessage::builder()
+                .maybe_id(id)
+                .payload(Bytes::copy_from_slice(bytes))
+                .user_headers(parsed_headers)
+                .build()
+                .map_err(to_php_exception)?
+        } else {
+            let payload_length = u32::try_from(bytes.len())
+                .ok()
+                .filter(|length| *length <= MAX_PAYLOAD_SIZE)
+                .ok_or_else(|| to_php_exception(IggyError::TooBigMessagePayload))?;
+            RustIggyMessage {
+                header: IggyMessageHeader {
+                    checksum: 0,
+                    id: id.unwrap_or(0),
+                    offset: 0,
+                    timestamp: 0,
+                    origin_timestamp: IggyTimestamp::now().as_micros(),
+                    user_headers_length: 0,
+                    payload_length,
+                    reserved: 0,
+                },
+                payload: Bytes::copy_from_slice(bytes),
+                user_headers: None,
+            }
+        };
 
         Ok(Self { inner })
     }
 
     #[php(getter)]
-    pub fn id(&self) -> String {
-        self.inner.header.id.to_string()
+    pub const fn id(&self) -> PhpDecimal {
+        PhpDecimal(self.inner.header.id)
     }
 
     #[php(getter)]
     /// The bytes are copied into a PHP string on each getter call; cache the result in PHP if
     /// the payload will be read repeatedly.
-    pub fn payload(&self) -> Binary<u8> {
-        Binary::new(self.inner.payload.to_vec())
+    pub fn payload(&self) -> PhpBytes {
+        PhpBytes(self.inner.payload.clone())
     }
 
     /// The user headers in the order of their keys, rebuilt on each getter call.
