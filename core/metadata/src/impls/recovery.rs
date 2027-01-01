@@ -948,24 +948,17 @@ where
     let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
     let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
     let journal = PrepareJournal::open_with_slots(&journal_path, watermark, journal_slots).await?;
-    if let Some(entered) = interrupted_entry(
+    // Before anything reads or cuts the WAL under the views of the source.
+    settle_interrupted_entry(
+        &superblock,
         &recovery_identity,
-        &restore,
-        recovered_state.as_ref(),
+        &metadata_dir,
+        &journal,
         (snapshot_op, snapshot_checksum),
-        &journal,
-    ) {
-        // Before anything reads or cuts the WAL under the views of the source.
-        restore = finish_entry(&superblock, &entered, &recovery_identity, &metadata_dir).await?;
-        recovered_state = Some(entered);
-    }
-    let dead_from = dead_source_entries(
-        &recovery_identity,
-        recovered_state.as_ref(),
-        snapshot_op,
-        &journal,
-    );
-    drop_dead_source_entries(&journal, dead_from).await?;
+        &mut restore,
+        &mut recovered_state,
+    )
+    .await?;
     let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
@@ -1202,6 +1195,37 @@ fn journal_history(
         },
         |headers| history.retain_adopted_suffix(adopted, headers),
     )
+}
+
+/// Finish the entry that [`interrupted_entry`] proves, then cut the WAL where
+/// [`dead_source_entries`] says, for [`recover`]. Updates what the replica
+/// restores and the record that it recovers from.
+async fn settle_interrupted_entry(
+    superblock: &PingPongSuperblock,
+    recovery_identity: &MetadataRecoveryIdentity,
+    metadata_dir: &Path,
+    journal: &PrepareJournal,
+    checkpoint: (u64, u128),
+    restore: &mut MetadataRestore,
+    recovered_state: &mut Option<VsrState>,
+) -> Result<(), RecoveryError> {
+    if let Some(entered) = interrupted_entry(
+        recovery_identity,
+        restore,
+        recovered_state.as_ref(),
+        checkpoint,
+        journal,
+    ) {
+        *restore = finish_entry(superblock, &entered, recovery_identity, metadata_dir).await?;
+        *recovered_state = Some(entered);
+    }
+    let dead_from = dead_source_entries(
+        recovery_identity,
+        recovered_state.as_ref(),
+        checkpoint.0,
+        journal,
+    );
+    drop_dead_source_entries(journal, dead_from).await
 }
 
 /// The record of a target that this node entered before the restart while its
