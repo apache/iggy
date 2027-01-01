@@ -430,21 +430,27 @@ func TestDriverUncertainMutationStaysUncertainWhenTheFenceChangesBeforeItsReplay
 			return nil
 		}
 		if index == 0 {
-			link.bindGate <- struct{}{}
 			firstID <- read.requestID()
 		}
 		return statusReplyFrame(read.operation(), uint32(ierror.TransientNotCommittedCode), nil)
 	})
+	plugged := make(chan struct{})
+	fill := sync.OnceFunc(func() {
+		// The server holds the first plug and the writer the second, the rest fill
+		// the queue, so the replay waits in the link without being written.
+		for plug := range cap(link.writes) + 2 {
+			link.writes <- linkTestFrame(uint64(plug))
+		}
+		close(plugged)
+	})
+	client.testHookPause = func(delay time.Duration) time.Duration {
+		fill()
+		return delay
+	}
 	done := make(chan error, 1)
 	go func() { _, err := client.do(context.Background(), &command.CreateStream{Name: "orders"}); done <- err }()
 	id := <-firstID
-	// The server holds the first plug and the writer the second, the rest fill
-	// the queue, so the replay waits in the link without being written.
-	for plug := range cap(link.writes) + 2 {
-		link.writes <- linkTestFrame(uint64(plug))
-	}
-	require.Eventually(t, func() bool { link.mu.Lock(); defer link.mu.Unlock(); return len(link.pending) == 0 }, time.Second, time.Millisecond)
-	<-link.bindGate
+	<-plugged
 	require.Eventually(t, func() bool { link.mu.Lock(); defer link.mu.Unlock(); return link.pending[id] != nil }, time.Second, time.Millisecond)
 	client.mtx.Lock()
 	fence := client.sessionFence
@@ -1160,6 +1166,47 @@ func TestDriverEndsARestartedReadWith58AfterItsContextEnds(t *testing.T) {
 	})
 
 	require.ErrorIs(t, client.Ping(ctx), ierror.ErrTransientNotAccepted)
+}
+
+// A session loss resets the session before it closes the links. A read that
+// goes out in between fails with a transient error, so its caller waits for
+// the recovery, and not with the error of a closed client.
+func TestDriverAReadOnALinkThatASessionLossClosesIsTransient(t *testing.T) {
+	client, peer := newPipeClient(t)
+	link := client.links.metadata()
+	client.mtx.Lock()
+	client.session.Reset()
+	client.invalidateSessionLocked()
+	closeLinks := client.links.detach()
+	client.mtx.Unlock()
+	serve(peer, func(_ int, _ request) []byte {
+		closeLinks(false)
+		return nil
+	})
+
+	_, err := client.readOnLink(t.Context(), link, command.GetPartitionRouteCode, nil, nil)
+
+	require.ErrorIs(t, err, ierror.ErrTransientNotCommitted)
+}
+
+// endingContext runs end each time its error is read.
+type endingContext struct {
+	context.Context
+	end func()
+}
+
+func (c endingContext) Err() error {
+	c.end()
+	return c.Context.Err()
+}
+
+// context.Cause reads the cause before the error. An epoch that ends between
+// the two reads still ends its calls with 40 and not with context.Canceled.
+func TestSignInEpochThatEndsDuringTheReadOfItsErrorReports40(t *testing.T) {
+	epoch := newSignInEpoch()
+	epoch.ctx = endingContext{epoch.ctx, func() { epoch.cancel(ierror.ErrUnauthenticated) }}
+
+	require.ErrorIs(t, epoch.err(), ierror.ErrUnauthenticated)
 }
 
 // readWhileASignInBinds sends a read after a sign-in raised the fence and
