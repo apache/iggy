@@ -2937,6 +2937,9 @@ mod metadata_repair_driver_tests;
 mod metadata_acked_suffix_tests;
 
 #[cfg(test)]
+mod metadata_install_tests;
+
+#[cfg(test)]
 mod metadata_primary_tests;
 
 #[cfg(test)]

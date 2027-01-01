@@ -342,6 +342,8 @@ enum CheckpointBoundary {
     DirectorySynced,
     SuperblockWritten,
     WalDrained,
+    /// The pairing of a state transfer is durable, and its WAL cut has not run.
+    TransferPaired,
 }
 
 /// Where the write of a segment file stops, see [`STOP_SEGMENT_WRITE_AFTER`].

@@ -181,6 +181,10 @@ pub struct SimJournal<S: Storage> {
     sync_delay: RefCell<Option<(TimerHandle, u64)>>,
     #[cfg(test)]
     sync_waiters: RefCell<Vec<Waker>>,
+    /// Rewrites refuse to keep an entry without a body while set. See
+    /// [`SimJournal::verify_kept_bodies`].
+    #[cfg(test)]
+    kept_bodies_verified: Cell<bool>,
     /// Debug-only single-accessor tripwire. `entry` / `append` hold a
     /// [`JournalAccessGuard`] across their whole body, including the storage
     /// `.await`, so if a suspending storage tier ever let a second task touch
@@ -219,6 +223,8 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             sync_delay: RefCell::new(None),
             #[cfg(test)]
             sync_waiters: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            kept_bodies_verified: Cell::new(false),
             #[cfg(debug_assertions)]
             accessing: Cell::new(false),
         }
@@ -296,6 +302,31 @@ impl<S: Storage> SimJournal<S> {
                 ),
             ))
         })
+    }
+
+    /// Refuse a rewrite that keeps an entry without a body, as a
+    /// `PrepareJournal` rewrite reads back each entry that it keeps.
+    #[cfg(test)]
+    fn refuse_unreadable_kept(
+        &self,
+        headers: &HashMap<u64, PrepareHeader>,
+        offsets: &HashMap<u64, usize>,
+        removed: impl Fn(u64) -> bool,
+    ) -> std::io::Result<()> {
+        if !self.kept_bodies_verified.get() {
+            return Ok(());
+        }
+        headers
+            .keys()
+            .copied()
+            .filter(|op| !removed(*op))
+            .find(|op| !offsets.contains_key(op))
+            .map_or(Ok(()), |op| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("the rewrite keeps op {op}, whose body does not read back"),
+                ))
+            })
     }
 }
 
@@ -398,6 +429,8 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         if doomed.is_empty() {
             return Ok(0);
         }
+        #[cfg(test)]
+        self.refuse_unreadable_kept(headers, offsets, |op| ops.contains(&op))?;
         self.rewrite_from_index();
         for op in &doomed {
             headers.remove(op);
@@ -440,6 +473,8 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         if doomed.is_empty() {
             return Ok(0);
         }
+        #[cfg(test)]
+        self.refuse_unreadable_kept(headers, offsets, |op| sorted.binary_search(&op).is_ok())?;
         self.rewrite_from_index();
         for op in &doomed {
             headers.remove(op);
@@ -647,6 +682,10 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         let end_op = *ops.end();
         let headers = unsafe { &mut *self.headers.get() };
         let offsets = unsafe { &mut *self.offsets.get() };
+        #[cfg(test)]
+        if headers.keys().any(|op| ops.contains(op)) {
+            self.refuse_unreadable_kept(headers, offsets, |op| ops.contains(&op))?;
+        }
         self.rewrite_from_index();
         let held = headers.len();
         headers.retain(|op, _| !ops.contains(op));
@@ -852,6 +891,14 @@ impl SimJournal<MemStorage> {
     #[cfg(test)]
     pub fn fail_next_truncate(&self) {
         self.fail_next_truncate.set(true);
+    }
+
+    /// Refuse every later rewrite that keeps an entry whose body
+    /// [`Self::forget_body`] took, with `InvalidData`, as a WAL rewrite does
+    /// for an entry that does not read back.
+    #[cfg(test)]
+    pub fn verify_kept_bodies(&self) {
+        self.kept_bodies_verified.set(true);
     }
 
     /// Park every append from now on until [`Self::release_appends`]: a write

@@ -1401,7 +1401,7 @@ async fn given_a_crash_after_the_transfer_truncate_when_restarting_should_stay_c
         let mut outcome = None;
         for _ in 0..INSTALL_POLL_BUDGET {
             let polled = futures::poll!(&mut install);
-            if image.is_none() && journal.last_op() == Some(TRANSFER_FLOOR - 1) {
+            if image.is_none() && journal.last_op() == transfer_restart(coordinated).1 {
                 image = Some(crash_image(dir.path()));
             }
             if let std::task::Poll::Ready(result) = polled {
@@ -1804,7 +1804,7 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
 
     // The truncate fails after the new snapshot and its superblock pairing have
     // reached disk.
-    let failed = with_damaged_wal(
+    let failed = with_failed_wal_cut(
         &wal_path,
         md.install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0),
     )
@@ -1818,10 +1818,12 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     let before = std::fs::read(metadata_dir.join("snapshot.bin")).unwrap();
     let failed_image = crash_image(directory.path());
 
+    // An older offer must not replace the newer durable checkpoint. The
+    // install finishes from that checkpoint instead, and leaves it on disk.
     let older_table = ClientTable::new(CLIENTS_TABLE_MAX);
     let mut older = IggySnapshot::create(&TestMux::default(), OLDER, 1).unwrap();
     older.snapshot_mut().client_table = Some(older_table.to_snapshot());
-    let refused = md
+    let finished = md
         .install_state_transfer(
             &older.encode().unwrap(),
             Vec::new(),
@@ -1830,18 +1832,28 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
             OLDER,
             0,
         )
-        .await;
-    assert!(
-        matches!(refused, Err(SnapshotError::InvalidState(_))),
-        "an older offer must not replace a newer durable checkpoint: {refused:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(finished.installed_frontier, TRANSFER_FLOOR);
     assert_eq!(
         std::fs::read(metadata_dir.join("snapshot.bin")).unwrap(),
         before
     );
-    assert_eq!(consensus.commit_min(), 0);
-    let refused_image = crash_image(directory.path());
-    for image in [failed_image, refused_image] {
+    assert_eq!(consensus.commit_min(), TRANSFER_FLOOR);
+    assert_eq!(
+        IggySnapshot::create(&*md.mux_stm, TRANSFER_FLOOR, 1)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        IggySnapshot::create(&incoming_state, TRANSFER_FLOOR, 1)
+            .unwrap()
+            .encode()
+            .unwrap()
+    );
+    // The finished install also made the WAL cut that failed, which drops
+    // the entries that the checkpoint replaces.
+    let finished_image = crash_image(directory.path());
+    for (image, wal_head) in [(failed_image, Some(TRANSFER_FLOOR)), (finished_image, None)] {
         let recovered = recover::<TestMux>(
             image.path(),
             TRANSFER_RECEIVER,
@@ -1853,7 +1865,7 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
         .await
         .unwrap();
         assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
-        assert_eq!(recovered.journal.last_op(), Some(TRANSFER_FLOOR));
+        assert_eq!(recovered.journal.last_op(), wal_head);
     }
 
     // The durable floor must not make an equal retry skip the STM restore.
@@ -1916,7 +1928,7 @@ async fn given_a_failed_install_when_an_offer_of_the_same_op_arrives_should_keep
     // The truncate fails after the snapshot and its superblock pairing have
     // reached disk.
     let (first, table) = offer(1);
-    let failed = with_damaged_wal(
+    let failed = with_failed_wal_cut(
         &wal_path,
         md.install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR, 0),
     )
@@ -1994,7 +2006,7 @@ async fn given_a_pending_checkpoint_after_failed_transfer_when_retried_should_ke
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
     let mut snapshot = IggySnapshot::create(&TestMux::default(), INSTALLED, 1).unwrap();
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-    let failed = with_damaged_wal(
+    let failed = with_failed_wal_cut(
         &wal_path,
         md.install_state_transfer(
             &snapshot.encode().unwrap(),
@@ -2503,34 +2515,43 @@ async fn given_a_superblock_retry_deadline_when_the_clock_reaches_it_should_writ
 }
 
 /// The unvouched boundary is removed too. A durable snapshot can anchor the
-/// certificate through that floor; without it, only the retained WAL can.
+/// certificate through that floor, and it replaces the entries below it;
+/// without it, only the retained WAL can.
 const fn transfer_restart(coordinated: bool) -> (HistoryRecovery, Option<u64>) {
-    (
-        HistoryRecovery::Certified {
-            view: CERTIFIED_VIEW,
-            truncate_from: Some(if coordinated {
-                TRANSFER_FLOOR + 1
-            } else {
-                TRANSFER_FLOOR
-            }),
-        },
-        Some(TRANSFER_FLOOR - 1),
-    )
+    if coordinated {
+        (
+            HistoryRecovery::Certified {
+                view: CERTIFIED_VIEW,
+                truncate_from: Some(TRANSFER_FLOOR + 1),
+            },
+            None,
+        )
+    } else {
+        (
+            HistoryRecovery::Certified {
+                view: CERTIFIED_VIEW,
+                truncate_from: Some(TRANSFER_FLOOR),
+            },
+            Some(TRANSFER_FLOOR - 1),
+        )
+    }
 }
 
-/// Runs `install` while the first entry of the WAL does not verify. Its truncate
-/// then fails before the rename, which leaves the journal usable for a retry. A
-/// failed rename would poison it.
-async fn with_damaged_wal<F: Future>(wal_path: &Path, install: F) -> F::Output {
+/// Runs `install` with its WAL cut failing once its pairing is durable. The
+/// cut fails before it rewrites the WAL, which leaves the journal usable for
+/// a retry.
+async fn with_failed_wal_cut<F: Future>(wal_path: &Path, install: F) -> F::Output {
     let intact = std::fs::read(wal_path).unwrap();
-    let mut damaged = intact.clone();
-    damaged[0] ^= DAMAGE_MASK;
-    std::fs::write(wal_path, damaged).unwrap();
+    STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::TransferPaired));
     let output = install.await;
+    assert_eq!(
+        STOP_CHECKPOINT_AFTER.take(),
+        None,
+        "the install must reach its WAL cut"
+    );
     assert!(
-        std::fs::read(wal_path).unwrap()[1..] == intact[1..],
+        std::fs::read(wal_path).unwrap() == intact,
         "the install must fail before it replaces the WAL"
     );
-    std::fs::write(wal_path, intact).unwrap();
     output
 }
