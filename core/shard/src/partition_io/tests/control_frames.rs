@@ -2190,6 +2190,11 @@ async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_is_refused_sho
             crate::ServedOffer::Metadata(_) => panic!("a partition offer was served"),
         })
         .expect("the first request is served");
+    assert_eq!(
+        Rc::strong_count(&offer),
+        3,
+        "the served entry and the partition's offer cache hold the offer"
+    );
     // Another group waits for the one slot, so the next request is refused.
     owner
         .partition_transfer_waiters

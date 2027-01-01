@@ -267,7 +267,8 @@ fn renewal_answer(
 /// next one at once, also while the sessions of other groups fill the shard's
 /// ceiling: the refused session no longer counts against it.
 #[compio::test]
-async fn given_a_refused_merged_log_repair_at_the_session_ceiling_should_ask_the_next_source() {
+async fn given_a_merged_log_repair_at_the_session_ceiling_when_its_source_refuses_should_ask_the_next_source()
+ {
     /// Led by [`REPAIR_BACKUP`], the candidate.
     const VOTE_VIEW: u32 = REPAIR_VIEW + 1;
     const OFFERED_OP: u64 = 1;
