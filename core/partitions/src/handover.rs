@@ -837,20 +837,26 @@ where
     }
 
     /// Advance to the cut directly when every entry in `(fence_floor, cut_op]`
-    /// is resident and chains cleanly from `cut_checksum`. Otherwise install a
-    /// cut-anchored proof fence over `(fence_floor, cut_op]` and advance
-    /// `commit_max` so repair fetches the missing range without applying
-    /// unproven ops until the full chain from `cut_checksum` is verified.
+    /// is resident and chains cleanly from `cut_checksum`. Otherwise, on a
+    /// replica that is not acting as a normal primary, install a cut-anchored
+    /// proof fence over `(fence_floor, cut_op]` and advance `commit_max` only
+    /// when no resident entry contradicts `cut_checksum`, so repair fetches
+    /// missing ops without applying unproven entries or letting a former
+    /// primary stamp `cut_op` onto divergent writes.
     pub fn commit_through_cut(&mut self, cut_op: u64, cut_checksum: u128) -> bool {
         if cut_checksum == CHECKSUM_UNSEALED || cut_op <= self.consensus().commit_min() {
             return false;
         }
-        if self.has_cut_fence(cut_op, cut_checksum) {
-            self.consensus().advance_commit_max(cut_op);
+        let acting_primary = self.consensus().is_primary() && self.consensus().is_normal();
+        if !acting_primary
+            && self.has_cut_fence(cut_op, cut_checksum)
+            && self.consensus().commit_max() >= cut_op
+        {
             return true;
         }
         let first = self.fence_floor().saturating_add(1);
         let mut needs_fence = self.view_fence_unanchored();
+        let mut contradicted = false;
         if !needs_fence && first <= cut_op {
             let journal = &self.log.journal().inner;
             let mut expected = cut_checksum;
@@ -861,13 +867,20 @@ where
                 };
                 if header.checksum != expected {
                     needs_fence = true;
+                    contradicted = true;
                     break;
                 }
                 expected = header.parent;
             }
         }
+        if acting_primary && needs_fence {
+            return false;
+        }
         if needs_fence {
             self.fence_cut_window(cut_op, cut_checksum);
+            if contradicted {
+                return false;
+            }
         }
         self.consensus().advance_commit_max(cut_op);
         true

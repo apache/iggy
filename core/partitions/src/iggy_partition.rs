@@ -441,8 +441,9 @@ where
     /// First op of a broken fenced window the I/O lane is truncating. The fence's
     /// follow-up runs when that truncation lands.
     unproven_drop_from: Option<u64>,
-    /// `(commit_min, bytes)`: the bytes that repair journaled above that
-    /// `commit_min` while the view log was unproven. See
+    /// `(floor, bytes)`: the bytes that repair journaled above that floor
+    /// (`fence_floor()` while view-fenced, else `commit_min()`) while the view
+    /// log was unproven or any view fence held the window. See
     /// [`Self::proof_walk_over_budget`].
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,

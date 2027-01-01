@@ -20,6 +20,7 @@ use super::*;
 use crate::membership_growth_tests::{drive_membership, manage};
 use iggy_binary_protocol::ConsensusHeader;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
+use message_bus::{MessageBus, ReplicaLinkId};
 use metadata::placement_plan::placement_status;
 use metadata::stm::placement_operation::PlacementPhase;
 use partitions::handover::ABANDON_MOVE;
@@ -806,7 +807,7 @@ fn placed_off_metadata_primary(
     let meta_primary = sim.metadata_primary_index().unwrap_or(0);
     let mut chosen = None;
     for partition_id in 0..2u32 {
-        let ns = sim.replicas[0].shards[0]
+        let namespace = sim.replicas[0].shards[0]
             .plane
             .metadata()
             .mux_stm
@@ -824,7 +825,7 @@ fn placed_off_metadata_primary(
                     .metadata()
                     .mux_stm
                     .streams()
-                    .created_revision_for_namespace(ns)
+                    .created_revision_for_namespace(namespace)
                     .is_some()
             })
         };
@@ -840,13 +841,13 @@ fn placed_off_metadata_primary(
             .metadata()
             .mux_stm
             .streams()
-            .members_for_namespace(ns)
+            .members_for_namespace(namespace)
             .flatten()
             .expect("partition members")
             .nodes()
             .to_vec();
         if source[0] != meta_primary {
-            chosen = Some((ns, source));
+            chosen = Some((namespace, source));
             break;
         }
     }
@@ -879,12 +880,12 @@ fn placed_off_metadata_primary(
 fn stage_and_abandon_with_paused_primary(moving: &mut Moving) -> (Vec<u8>, u8) {
     moving.send_stored_prefix();
     let incoming = moving.incoming();
-    let m1 = moving.admit();
+    let cancelled_move = moving.admit();
 
     let mut primary = None;
     let staged = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
-        let record = moving.record(m1);
+        let record = moving.record(cancelled_move);
         assert_eq!(record.phase, MovePhase::Staging);
         if let Some(source_primary) = moving.source_primary(&record) {
             primary = Some(source_primary);
@@ -905,13 +906,15 @@ fn stage_and_abandon_with_paused_primary(moving: &mut Moving) -> (Vec<u8>, u8) {
         &mut moving.sim,
         &moving.client,
         CANCEL_REQUEST + 10,
-        WireClusterAction::CancelAdmission { operation_id: m1 },
+        WireClusterAction::CancelAdmission {
+            operation_id: cancelled_move,
+        },
     );
     let abandoned_locally = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
         moving.with_copy(primary, |copy| {
             copy.handover()
-                .and_then(|handover| handover.abandoned_move(m1))
+                .and_then(|handover| handover.abandoned_move(cancelled_move))
                 .is_some()
         }) == Some(true)
     });
@@ -921,7 +924,7 @@ fn stage_and_abandon_with_paused_primary(moving: &mut Moving) -> (Vec<u8>, u8) {
     let mut abandoned = false;
     let dropped = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
-        if !abandoned && moving.record(m1).phase == MovePhase::Abandoned {
+        if !abandoned && moving.record(cancelled_move).phase == MovePhase::Abandoned {
             abandoned = true;
             set_metadata_link_paused(&mut moving.sim, primary, true, true);
         }
@@ -959,13 +962,13 @@ fn given_a_replacement_move_right_after_cancellation_when_source_applies_both_to
             );
         }
     }
-    let m2 = moving.admit();
+    let replacement_move = moving.admit();
     let heard = (0..SETUP_STEPS).any(|_| {
         moving.sim.step();
         moving
             .sim
             .metadata_consensus(usize::from(primary))
-            .is_some_and(|consensus| consensus.commit_max() >= m2)
+            .is_some_and(|consensus| consensus.commit_max() >= replacement_move)
     });
     assert!(heard, "source primary never heard second move commit");
     for _ in 0..10 {
@@ -975,7 +978,7 @@ fn given_a_replacement_move_right_after_cancellation_when_source_applies_both_to
 
     for _ in 0..400 {
         moving.sim.step();
-        let record = moving.record(m2);
+        let record = moving.record(replacement_move);
         assert_eq!(
             record.phase,
             MovePhase::Staging,
@@ -992,12 +995,12 @@ fn given_a_replacement_move_right_after_cancellation_when_source_applies_both_to
     }
     let completed = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
-        moving.record(m2).phase == MovePhase::Completed
+        moving.record(replacement_move).phase == MovePhase::Completed
     });
     assert!(
         completed,
         "replacement move must complete once learners catch up: {:?}",
-        moving.record(m2)
+        moving.record(replacement_move)
     );
 }
 
@@ -1043,7 +1046,7 @@ fn given_delayed_progress_from_a_cancelled_move_when_replacement_registers_same_
         set_metadata_link_paused(&mut moving.sim, learner, true, true);
     }
     set_metadata_link_paused(&mut moving.sim, primary, false, false);
-    let m2 = moving.admit();
+    let replacement_move = moving.admit();
     let registered = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
         moving.with_copy(primary, |copy| {
@@ -1059,11 +1062,22 @@ fn given_delayed_progress_from_a_cancelled_move_when_replacement_registers_same_
 
     for (learner, report) in delayed_reports {
         let shard = moving.sim.replicas[usize::from(primary)].partition_shard(moving.namespace);
-        shard.dispatch_from_replica(learner, report.into_generic());
+        let epoch = shard
+            .bus
+            .replica_link_epoch(learner)
+            .expect("connected learner link epoch");
+        shard.dispatch_from_replica_link(
+            ReplicaLinkId {
+                replica: learner,
+                link: 1,
+                epoch,
+            },
+            report.into_generic(),
+        );
     }
     for _ in 0..400 {
         moving.sim.step();
-        let record = moving.record(m2);
+        let record = moving.record(replacement_move);
         assert_eq!(
             record.phase,
             MovePhase::Staging,
@@ -1080,11 +1094,11 @@ fn given_delayed_progress_from_a_cancelled_move_when_replacement_registers_same_
     }
     let completed = (0..MOVE_STEPS).any(|_| {
         moving.sim.step();
-        moving.record(m2).phase == MovePhase::Completed
+        moving.record(replacement_move).phase == MovePhase::Completed
     });
     assert!(
         completed,
         "replacement move must complete once learners rebuild and answer the new probe: {:?}",
-        moving.record(m2)
+        moving.record(replacement_move)
     );
 }

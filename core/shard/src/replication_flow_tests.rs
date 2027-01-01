@@ -31,10 +31,21 @@ use consensus::{
 use iggy_binary_protocol::{ConsensusHeader, Operation, PrepareProgressHeader};
 use iggy_common::StorageIncarnation;
 
+use crate::shards_table::PapayaShardsTable;
 use journal::prepare_journal::PrepareJournal;
-use message_bus::{IggyMessageBus, ReplicaLinkId};
+use journal::superblock::PingPongSuperblock;
+use message_bus::{
+    BusMessage, ConnectionLostFn, IggyMessageBus, JoinHandle, MessageBus, ReplicaForwardFn,
+    ReplicaLinkId, SendError,
+};
+use metadata::MuxStateMachine;
+use metadata::impls::metadata::IggySnapshot;
+use metadata::stm::stream::Streams;
+use metadata::stm::user::Users;
+use partitions::{PartitionPathLayout, PartitionsConfig};
 use server_common::iobuf::Owned;
 use server_common::sharding::METADATA_GROUP;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -111,6 +122,7 @@ async fn given_a_learner_confirmation_when_binding_its_sender_should_only_credit
     const STRANGER: u8 = 4;
     let (shard, _) = recording_shard();
     crate::test_support::connect_replica_on(&shard.bus, LEARNER, 1);
+    crate::test_support::connect_replica_on(&shard.bus, STRANGER, 1);
     let namespace = insert(&shard, 0, 1, 0);
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     let consensus = partition.consensus();
@@ -587,12 +599,103 @@ async fn given_a_queued_learner_progress_from_a_closed_link_when_delivered_after
     );
 }
 
+#[derive(Clone)]
+struct CountingSendBus {
+    inner: Rc<IggyMessageBus>,
+    send_calls: Rc<Cell<usize>>,
+}
+
+impl MessageBus for CountingSendBus {
+    async fn send_to_client(
+        &self,
+        client_id: u128,
+        data: impl Into<BusMessage>,
+    ) -> Result<(), SendError> {
+        self.inner.send_to_client(client_id, data).await
+    }
+
+    async fn send_to_replica(
+        &self,
+        replica: u8,
+        data: Frozen<MESSAGE_ALIGN>,
+    ) -> Result<(), SendError> {
+        self.send_calls.set(self.send_calls.get() + 1);
+        self.inner.send_to_replica(replica, data).await
+    }
+
+    fn set_connection_lost_fn(&self, f: ConnectionLostFn) {
+        self.inner.set_connection_lost_fn(f);
+    }
+
+    fn set_replica_forward_fn(&self, f: ReplicaForwardFn) {
+        self.inner.set_replica_forward_fn(f);
+    }
+
+    fn track_background(&self, handle: JoinHandle<()>) {
+        self.inner.track_background(handle);
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.inner.replica_is_up(replica)
+    }
+
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.inner.replica_link_epoch(replica)
+    }
+}
+
+type CountingShard = IggyShard<
+    CountingSendBus,
+    PrepareJournal,
+    IggySnapshot,
+    MuxStateMachine<variadic!(Users, Streams)>,
+    PapayaShardsTable,
+    PingPongSuperblock,
+>;
+
 #[compio::test]
 async fn given_an_unready_learner_with_disconnected_primary_when_confirming_history_should_send_immediately_on_reconnect()
  {
     const PRIMARY: u8 = 4;
     const LEARNER: u8 = 3;
-    let (shard, sent) = recording_shard();
+    let inner_bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    inner_bus.set_replica_forward_fn(Box::new(move |replica, _, frame| {
+        captured.borrow_mut().push((replica, frame));
+        Ok(())
+    }));
+    let send_calls = Rc::new(Cell::new(0));
+    let bus = CountingSendBus {
+        inner: Rc::clone(&inner_bus),
+        send_calls: Rc::clone(&send_calls),
+    };
+    let segment_size = iggy_common::IggyByteSize::from(1_048_576_u64);
+    let config = PartitionsConfig {
+        messages_required_to_save: 100,
+        size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
+        validate_checksum: true,
+        segment_size,
+        preallocate_segments: false,
+        key_context: Arc::default(),
+        path_layout: PartitionPathLayout::default(),
+    };
+    let shard = CountingShard::without_inbox(
+        ShardIdentity::new(0, "counting-send-test".to_string()),
+        bus.clone(),
+        IggyMetadata::new(
+            None,
+            None,
+            None,
+            None,
+            MuxStateMachine::<variadic!(Users, Streams)>::default(),
+            None,
+        ),
+        IggyPartitions::new(ShardId::new(0), config),
+        PapayaShardsTable::new(),
+        PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 3), bus.clone()),
+    );
     let namespace = IggyNamespace::new(0, 0, 9);
     let members = consensus::ReplicaSet::new(&[PRIMARY, 1, 2]).unwrap();
     let learner = Learner {
@@ -605,7 +708,7 @@ async fn given_an_unready_learner_with_disconnected_primary_when_confirming_hist
         consensus::GroupConfiguration::derived(members),
         LearnerSet::new(&members, &[learner]).unwrap(),
         namespace.inner(),
-        shard.bus.clone(),
+        bus,
         consensus::LocalPipeline::new(),
         consensus::ConsensusClock::system(),
     )
@@ -627,15 +730,18 @@ async fn given_an_unready_learner_with_disconnected_primary_when_confirming_hist
     sent.borrow_mut().clear();
     let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     shard.confirm_staged_history(partition).await;
-    assert!(
-        sent.borrow().is_empty(),
-        "an unready learner must not build or send frames while its primary is disconnected"
+    assert_eq!(
+        send_calls.get(),
+        0,
+        "an unready learner must not build or invoke send_to_replica while its primary is disconnected"
     );
+    assert!(sent.borrow().is_empty());
 
-    crate::test_support::connect_replica_on(&shard.bus, PRIMARY, 1);
+    crate::test_support::connect_replica_on(&inner_bus, PRIMARY, 1);
     assert!(shard.bus.replica_is_up(PRIMARY));
 
     shard.confirm_staged_history(partition).await;
+    assert_eq!(send_calls.get(), 1);
     let frames = sent.borrow();
     assert_eq!(
         frames.len(),

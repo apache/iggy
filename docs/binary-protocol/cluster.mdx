@@ -256,6 +256,7 @@ Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENC
 | 212 | 44 | `reserved` |
 
 Kinds 0 and 1 carry a replication progress probe and reply. During a partition move, a learner sends kind 1 with `replica = 255` to report staging readiness to the source primary, both unsolicited (`nonce = 0`) and in answer to a source primary's kind 0 probe (echoing `nonce`).
+The source counts an unsolicited `ready = 1` report (`nonce = 0`) only after the learner has answered one of its kind 0 probes on the same replica link and view, or when confirming the locally committed cut operation on the current replica link after sealing. Before that it drops unsolicited `ready = 1` reports, so a learner that only sends unsolicited reports never stages.
 When ready, it sets `ready = 1` and sets both `held_op` and `received_op` to the last operation it has applied and made durable, which can be zero for an empty history. When it is not ready or loses its copy, it withdraws readiness with `replica = 255`, `ready = 0`, `held_op = 0` and `received_op = 0`.
 
 Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.

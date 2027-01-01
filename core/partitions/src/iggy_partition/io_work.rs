@@ -387,7 +387,7 @@ where
 
     /// Why the partition refuses the transfer of `request` now, `None` while
     /// it can start.
-    fn primary_transfer_refusal(
+    pub(crate) fn primary_transfer_refusal(
         &self,
         request: &crate::PreparedPrimaryTransfer,
     ) -> Option<TransferCancel> {

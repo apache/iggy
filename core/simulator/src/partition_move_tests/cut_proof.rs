@@ -195,7 +195,7 @@ fn given_a_partial_move_when_the_only_learner_with_the_cut_loses_its_copy_should
         assert!(moved_primary, "a leaving voter must lead the source");
         moving.sim.replica_restart(staying);
     }
-    let src_primary = moving
+    let source_primary = moving
         .source_primary(&moving.record(op_id))
         .expect("leaving source primary");
 
@@ -206,13 +206,13 @@ fn given_a_partial_move_when_the_only_learner_with_the_cut_loses_its_copy_should
             moving.set_source_drops(staying, Some(is_moved_group));
             moving.set_source_drops(learner_b, Some(is_moved_group));
             for peer in 0..moving.sim.replica_count {
-                if peer != src_primary {
+                if peer != source_primary {
                     let drop: fn(&Packet) -> bool = if peer == staying || peer == learner_b {
                         is_moved_or_non_moved_request
                     } else {
                         is_non_moved_request
                     };
-                    set_link_drops(&mut moving.sim, src_primary, peer, Some(drop));
+                    set_link_drops(&mut moving.sim, source_primary, peer, Some(drop));
                 }
             }
         }
@@ -220,14 +220,14 @@ fn given_a_partial_move_when_the_only_learner_with_the_cut_loses_its_copy_should
     });
     assert!(drained, "partial move never drained");
 
-    let confirmed_by_la = (0..SETUP_STEPS).any(|_| {
+    let confirmed_by_learner_a = (0..SETUP_STEPS).any(|_| {
         moving.sim.step();
-        moving.committed_cut(src_primary).is_some()
-            && moving.with_copy(src_primary, |copy| {
+        moving.committed_cut(source_primary).is_some()
+            && moving.with_copy(source_primary, |copy| {
                 copy.learner_staged(learner_a, 0, partitions::handover::TARGET_READY_LAG_MAX)
             }) == Some(true)
     });
-    assert!(confirmed_by_la, "learner_a must confirm cut_op");
+    assert!(confirmed_by_learner_a, "learner_a must confirm cut_op");
     assert_eq!(moving.record(op_id).phase, MovePhase::Staging);
     assert_eq!(moving.committed_cut(staying), None);
     assert_eq!(moving.committed_cut(learner_b), None);
@@ -245,15 +245,15 @@ fn given_a_partial_move_when_the_only_learner_with_the_cut_loses_its_copy_should
         );
     }
 
-    // Reopen metadata requests from src_primary while keeping staying and learner_b isolated.
+    // Reopen metadata requests from source_primary while keeping staying and learner_b isolated.
     for peer in 0..moving.sim.replica_count {
-        if peer != src_primary {
+        if peer != source_primary {
             let drop: Option<fn(&Packet) -> bool> = if peer == staying || peer == learner_b {
                 Some(is_moved_group)
             } else {
                 None
             };
-            set_link_drops(&mut moving.sim, src_primary, peer, drop);
+            set_link_drops(&mut moving.sim, source_primary, peer, drop);
         }
     }
 
@@ -588,13 +588,13 @@ fn prepare_partial_cut_with_retired_holder(moving: &mut Moving) -> (u64, u64, u6
         Some(is_moved_frame),
     );
     moving.sim.discover_partition_contexts(&moving.client);
-    let stale_req = moving
+    let stale_request = moving
         .client
         .send_messages(moving.namespace, &[Bytes::from_static(b"stale-at-cut")]);
     moving.sim.submit_request(
         moving.client.client_id(),
         old_primary,
-        stale_req.into_generic(),
+        stale_request.into_generic(),
     );
     let cut_op_expected = last_committed + 1;
     let prepared = (0..MOVE_STEPS).any(|_| {

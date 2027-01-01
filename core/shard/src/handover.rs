@@ -733,7 +733,18 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                     challenge.proved = Some((link_epoch, view));
                     partition.note_staged(node, op, link_epoch);
                 }
-                Some(op) if nonce == 0 && challenge.proved == Some((link_epoch, view)) => {
+                Some(op)
+                    if nonce == 0
+                        && (challenge.proved == Some((link_epoch, view))
+                            || (partition.sealed_source()
+                                && partition
+                                    .handover()
+                                    .and_then(Handover::open_cut)
+                                    .is_some_and(|open| {
+                                        open.cut.authorized_op == staging.operation_id
+                                            && open.op == op
+                                    }))) =>
+                {
                     partition.note_staged(node, op, link_epoch);
                 }
                 None if nonce == 0 || nonce == challenge.nonce => {
@@ -863,6 +874,13 @@ where
                 HandoverAction::Idle => {}
                 HandoverAction::Repair(namespace) => {
                     if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
+                        if partition.view_fenced()
+                            && !partition.history_is_busy()
+                            && !partition.view_truncation_pending()
+                        {
+                            let _: Option<partitions::ViewWindowVerdict> =
+                                partition.prove_view_window().await;
+                        }
                         let consensus = partition.consensus();
                         let primary = consensus.primary_index(consensus.view());
                         if let Some(peer) = crate::gap_repair_peer(
@@ -987,7 +1005,7 @@ where
             || !consensus.is_normal()
             || !matches!(
                 record.phase,
-                MovePhase::Staging | MovePhase::CutCommitted { .. }
+                MovePhase::Staging | MovePhase::Cancelling | MovePhase::CutCommitted { .. }
             )
         {
             return;
@@ -1251,7 +1269,9 @@ fn drive_post_cut<B: MessageBus + Clone, SB: SuperblockStore>(
     // A restarted target can replay the cut prepare without the heartbeat
     // that committed it. Metadata proves the same cut in either epoch.
     if partition.consensus().commit_min() < cut_op {
-        return if partition.commit_through_cut(cut_op, cut_checksum) {
+        return if partition.commit_through_cut(cut_op, cut_checksum)
+            || partition.has_cut_fence(cut_op, cut_checksum)
+        {
             HandoverAction::Repair(namespace)
         } else {
             HandoverAction::Idle

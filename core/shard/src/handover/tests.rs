@@ -18,13 +18,43 @@
 use super::*;
 use crate::partition_placement_tests::{PlacementShard, insert, owner};
 use crate::sender_binding::{Delivery, FrameOrigin};
-use consensus::{ConsensusClock, Learner, LocalPipeline, ReplicaSet, VsrConsensus};
-use iggy_common::{PartitionStats, StorageIncarnation};
-use message_bus::ReplicaLinkId;
+use crate::shards_table::PapayaShardsTable;
+use crate::{
+    PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology, ShardIdentity,
+    channel,
+};
+use consensus::{
+    ConsensusClock, Learner, LocalPipeline, ReplicaSet, VsrConsensus, target_view_after,
+};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, ManageClusterResolvedRequest, WireClusterAction,
+};
+use iggy_binary_protocol::{Operation, PrepareHeader, RequestStateTransferHeader, WireEncode};
+use iggy_common::{
+    Durability, IggyByteSize, IggyError, PartitionStats, StorageIncarnation, variadic,
+};
+use journal::prepare_journal::PrepareJournal;
+use journal::superblock::PingPongSuperblock;
+use message_bus::{
+    BusMessage, ConnectionLostFn, IggyMessageBus, JoinHandle, MessageBus, ReplicaForwardFn,
+    ReplicaLinkId, SendError,
+};
+use metadata::MuxStateMachine;
+use metadata::impls::metadata::{IggyMetadata, IggySnapshot, StreamsFrontend};
+use metadata::stm::State;
 use metadata::stm::cluster::{
     BootstrapPhase, ClusterState, MetadataTransitionRecord, StoredConfiguration,
 };
-use server_common::MessageBag;
+use metadata::stm::stream::Streams;
+use metadata::stm::user::Users;
+use partitions::handover::CUT_GROUP;
+use partitions::state_machine::{MachineCommand, PartitionStateMachine};
+use partitions::state_transfer::TransferPeer;
+use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
+use server_common::iobuf::{Frozen, Owned};
+use server_common::sharding::ShardId;
+use server_common::{MESSAGE_ALIGN, MessageBag};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -794,21 +824,71 @@ fn given_an_expired_store_probe_when_refresh_is_inflight_should_keep_last_result
     assert_eq!(probes.len(), 3);
 }
 
+fn progress_reply_bag<B: MessageBus>(
+    consensus: &VsrConsensus<B>,
+    ready: u8,
+    nonce: u64,
+    through: u64,
+) -> MessageBag {
+    MessageBag::PrepareProgress(
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+                header.cluster = consensus.cluster();
+                header.group = consensus.group();
+                header.view = consensus.view();
+                header.replica = u8::MAX;
+                header.partition_incarnation = consensus.partition_incarnation();
+                header.configuration_epoch = consensus.configuration_epoch();
+                header.kind = PrepareProgressHeader::REPLY;
+                header.ready = ready;
+                header.nonce = nonce;
+                header.held_op = through;
+                header.received_op = through;
+                header.seal();
+            },
+        ),
+    )
+}
+
+fn connect_epoch(bus: &IggyMessageBus, replica: u8, epoch: u32) {
+    let _claimed = bus.owner_table().try_claim(
+        ReplicaLinkId {
+            replica,
+            link: 0,
+            epoch,
+        },
+        0,
+    );
+    bus.refresh_replica_bundle(replica);
+}
+
 #[compio::test]
 async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stages_same_learner_should_require_fresh_probe()
  {
     const LEARNER: u8 = 3;
+    const ROSTER: u32 = 0b1111;
     let (shard, _inbox) = owner(0);
     let namespace = insert(&shard, 0, 1, 0);
-    let _claimed = shard.bus.owner_table().try_claim(
-        ReplicaLinkId {
-            replica: LEARNER,
-            link: 0,
-            epoch: 0,
-        },
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace_on(
+        namespace,
+        namespace.inner(),
         0,
+        Durability::Persisted,
+        &[0, 1, 2],
     );
-    shard.bus.refresh_replica_bundle(LEARNER);
+    let created_revision = streams
+        .created_revision_for_namespace(namespace)
+        .expect("seeded partition");
+    shard
+        .plane
+        .partitions()
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .set_created_revision(created_revision);
+    connect_epoch(&shard.bus, LEARNER, 0);
     let link_epoch = shard
         .bus
         .replica_link_epoch(LEARNER)
@@ -822,40 +902,16 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
             epoch: link_epoch,
         }),
     };
-    let reply_with_nonce = |nonce: u64| {
-        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
-        let consensus = partition.consensus();
-        MessageBag::PrepareProgress(
-            Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
-                |_, header: &mut PrepareProgressHeader| {
-                    header.command = Command::PrepareProgress;
-                    header.size = u32::try_from(HEADER_SIZE).unwrap();
-                    header.cluster = consensus.cluster();
-                    header.group = namespace.inner();
-                    header.view = consensus.view();
-                    header.replica = u8::MAX;
-                    header.partition_incarnation = consensus.partition_incarnation();
-                    header.configuration_epoch = consensus.configuration_epoch();
-                    header.kind = PrepareProgressHeader::REPLY;
-                    header.ready = 1;
-                    header.nonce = nonce;
-                    header.held_op = 0;
-                    header.received_op = 0;
-                    header.seal();
-                },
-            ),
-        )
-    };
 
-    let mut first = move_record(&[0, 1, 2], &[0, 1, LEARNER], 0);
-    first.operation_id = OPERATION;
-    first.namespace = namespace.inner();
-    first.partition_incarnation = 1;
-    shard.stage_learners(&first).await;
+    streams.seed_partition_move(namespace, ROSTER, &[0, 1, LEARNER], 10);
+    let first_op = streams.active_moves()[0].operation_id;
+    shard.drive_handovers().await;
     let first_nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
-    shard
-        .on_replica_frame(reply_with_nonce(first_nonce), origin)
-        .await;
+    let first_reply = {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        progress_reply_bag(partition.consensus(), 1, first_nonce, 0)
+    };
+    shard.on_replica_frame(first_reply, origin).await;
     assert!(
         shard
             .plane
@@ -865,16 +921,66 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
             .learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX)
     );
 
-    let mut replacement = first;
-    replacement.operation_id = OPERATION + 1;
-    shard.stage_learners(&replacement).await;
+    let cancel_op = first_op + 1;
+    let expected_revision = streams.read(|inner| inner.cluster.revision);
+    let cancel_body = ManageClusterResolvedRequest {
+        static_roster: ROSTER,
+        request: ManageClusterRequest {
+            request_id: u128::from(cancel_op),
+            expected_revision,
+            action: WireClusterAction::CancelOperation {
+                operation_id: first_op,
+            },
+        },
+    }
+    .to_bytes();
+    let mut cancel_header = PrepareHeader {
+        command: Command::Prepare,
+        operation: Operation::ManageClusterResolved,
+        op: cancel_op,
+        timestamp: 1,
+        size: u32::try_from(HEADER_SIZE + cancel_body.len()).unwrap(),
+        ..Default::default()
+    };
+    cancel_header.checksum = cancel_header.identity_checksum();
+    let mut raw = vec![0u8; HEADER_SIZE + cancel_body.len()];
+    raw[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&cancel_header));
+    raw[HEADER_SIZE..].copy_from_slice(&cancel_body);
+    let cancel_prepare =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(&raw)).expect("cancel prepare");
+    assert!(streams.apply(cancel_prepare).is_ok());
+    assert_eq!(streams.active_moves()[0].phase, MovePhase::Cancelling);
+    streams.seed_cluster_report(
+        ReportClusterTransitionRequest::MoveAbandoned {
+            operation_id: first_op,
+            namespace: namespace.inner(),
+            partition_incarnation: created_revision,
+            source_epoch: 0,
+            abandon_op: 1,
+            abandon_checksum: 1,
+        },
+        cancel_op + 1,
+    );
+    assert_eq!(streams.active_moves().len(), 0);
+
+    streams.seed_partition_move(namespace, ROSTER, &[0, 1, LEARNER], cancel_op + 2);
+    let replacement_op = streams.active_moves()[0].operation_id;
+    assert_ne!(replacement_op, first_op);
+    shard.handovers.borrow_mut().next_pass = None;
+    shard.drive_handovers().await;
+    assert_eq!(
+        shard.handovers.borrow().staging[&namespace].operation_id,
+        replacement_op
+    );
     let replacement_nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
     assert_ne!(replacement_nonce, first_nonce);
 
     for stale_nonce in [0, first_nonce] {
-        shard
-            .on_replica_frame(reply_with_nonce(stale_nonce), origin)
-            .await;
+        let stale_reply = {
+            let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+            progress_reply_bag(partition.consensus(), 1, stale_nonce, 0)
+        };
+        shard.on_replica_frame(stale_reply, origin).await;
         assert!(
             !shard
                 .plane
@@ -886,9 +992,11 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
         );
     }
 
-    shard
-        .on_replica_frame(reply_with_nonce(replacement_nonce), origin)
-        .await;
+    let replacement_reply = {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        progress_reply_bag(partition.consensus(), 1, replacement_nonce, 0)
+    };
+    shard.on_replica_frame(replacement_reply, origin).await;
     assert!(
         shard
             .plane
@@ -898,4 +1006,562 @@ async fn given_delayed_progress_from_a_cancelled_move_when_replacement_move_stag
             .learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX),
         "answering the replacement move's probe must credit the learner"
     );
+}
+
+#[compio::test]
+async fn given_a_cancelling_move_with_replaced_learner_link_when_staging_should_probe_learner_again()
+ {
+    const LEARNER: u8 = 3;
+    let (shard, _inbox) = owner(0);
+    let sent = Rc::new(RefCell::new(Vec::<(u8, Frozen<MESSAGE_ALIGN>)>::new()));
+    let captured = Rc::clone(&sent);
+    shard
+        .bus
+        .set_replica_forward_fn(Box::new(move |replica, _, frame| {
+            captured.borrow_mut().push((replica, frame));
+            Ok(())
+        }));
+    let namespace = insert(&shard, 0, 1, 0);
+    crate::test_support::connect_replica_on(&shard.bus, LEARNER, 1);
+
+    let mut record = move_record(&[0, 1, 2], &[0, 1, LEARNER], 0);
+    record.namespace = namespace.inner();
+    record.partition_incarnation = 1;
+    shard.stage_learners(&record).await;
+    let nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
+    let epoch0 = shard.bus.replica_link_epoch(LEARNER).expect("epoch 0");
+    let reply = {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        progress_reply_bag(partition.consensus(), 1, nonce, 0)
+    };
+    shard
+        .on_replica_frame(
+            reply,
+            FrameOrigin {
+                link_node: LEARNER,
+                queued_at: consensus::configuration_installs(),
+                link: Some(ReplicaLinkId {
+                    replica: LEARNER,
+                    link: 0,
+                    epoch: epoch0,
+                }),
+            },
+        )
+        .await;
+    assert!(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+    );
+
+    // Replace the learner link and transition the move into Cancelling.
+    assert!(shard.bus.owner_table().release(
+        ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: epoch0,
+        },
+        1,
+    ));
+    shard.bus.refresh_replica_bundle(LEARNER);
+    let epoch1 = epoch0 + 1;
+    let _claimed = shard.bus.owner_table().try_claim(
+        ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: epoch1,
+        },
+        1,
+    );
+    shard.bus.refresh_replica_bundle(LEARNER);
+    sent.borrow_mut().clear();
+
+    record.phase = MovePhase::Cancelling;
+    shard.stage_learners(&record).await;
+    assert_eq!(
+        sent.borrow().len(),
+        1,
+        "Cancelling must keep probing staged learners after a link replacement"
+    );
+    let probe = Message::<PrepareProgressHeader>::try_from(Owned::copy_from_slice(
+        sent.borrow()[0].1.as_slice(),
+    ))
+    .expect("probe header");
+    assert_eq!(probe.header().kind, PrepareProgressHeader::PROBE);
+    assert_eq!(probe.header().nonce, nonce);
+}
+
+#[compio::test]
+async fn given_a_sealed_source_after_learner_link_replacement_when_unsolicited_cut_confirmation_arrives_should_enter_target_without_waiting()
+ {
+    const LEARNER: u8 = 3;
+    let (shard, _inbox) = owner(0);
+    let namespace = insert(&shard, 0, 1, 0);
+    connect_epoch(&shard.bus, LEARNER, 0);
+
+    let mut record = move_record(&[0, 1, 2], &[0, 1, LEARNER], 0);
+    record.namespace = namespace.inner();
+    record.partition_incarnation = 1;
+    let cut = group_cut(&record).expect("group cut");
+    shard.stage_learners(&record).await;
+
+    // Seal the source copy locally at op 1 (cut_op = 1).
+    {
+        let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        let mut handover = Handover::default();
+        let _applied = handover.apply(
+            1,
+            MachineCommand {
+                kind: CUT_GROUP,
+                payload: &cut.encode(),
+            },
+        );
+        partition
+            .register_state_machine(Box::new(handover))
+            .expect("registers handover");
+        partition.consensus().advance_commit_max(1);
+        partition.consensus().advance_commit_min(1);
+        assert!(partition.sealed_source());
+    }
+
+    // Replace the learner link so its previous probe proof no longer matches.
+    assert!(shard.bus.owner_table().release(
+        ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: 0,
+        },
+        0,
+    ));
+    shard.bus.refresh_replica_bundle(LEARNER);
+    connect_epoch(&shard.bus, LEARNER, 1);
+
+    // An unsolicited nonce = 0 report below cut_op is still ignored.
+    let stale_op_reply = {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        progress_reply_bag(partition.consensus(), 1, 0, 0)
+    };
+    let origin = FrameOrigin {
+        link_node: LEARNER,
+        queued_at: consensus::configuration_installs(),
+        link: Some(ReplicaLinkId {
+            replica: LEARNER,
+            link: 0,
+            epoch: 1,
+        }),
+    };
+    shard.on_replica_frame(stale_op_reply, origin).await;
+    assert!(
+        !shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+    );
+
+    // A resent cut confirmation (nonce = 0, through == cut_op) on the current link credits it.
+    let cut_reply = {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        progress_reply_bag(partition.consensus(), 1, 0, 1)
+    };
+    shard.on_replica_frame(cut_reply, origin).await;
+    let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+    let mut handovers = Handovers::default();
+    assert!(
+        learners_hold_cut(
+            &mut handovers,
+            &record,
+            partition,
+            shard.bus.monotonic_now()
+        ),
+        "a resent nonce-0 cut confirmation on the current link must let the source enter immediately"
+    );
+    assert!(handovers.cut_waits.is_empty());
+}
+
+#[compio::test]
+async fn given_a_parked_learner_transfer_request_when_reserved_should_preserve_staging_challenge() {
+    const LEARNER: u8 = 3;
+    let (shard, _inbox) = owner(0);
+    let namespace = insert(&shard, 0, 1, 0);
+    connect_epoch(&shard.bus, LEARNER, 0);
+
+    let mut record = move_record(&[0, 1, 2], &[0, 1, LEARNER], 0);
+    record.namespace = namespace.inner();
+    record.partition_incarnation = 1;
+    shard.stage_learners(&record).await;
+    let initial_nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
+    let sent_at = shard.bus.monotonic_now();
+    shard
+        .handovers
+        .borrow_mut()
+        .staging
+        .get_mut(&namespace)
+        .unwrap()
+        .learners
+        .get_mut(&LEARNER)
+        .unwrap()
+        .sent = Some((0, 0, sent_at));
+
+    let request = Message::<RequestStateTransferHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut RequestStateTransferHeader| {
+            header.command = Command::RequestStateTransfer;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.partition_incarnation = 1;
+            header.configuration_epoch = 0;
+            header.nonce = 77;
+        },
+    );
+    let request_header = *request.header();
+    shard
+        .serve_partition_transfer_request(request_header, TransferPeer::Learner(LEARNER), Some(1))
+        .await;
+    {
+        let handovers = shard.handovers.borrow();
+        let challenge = &handovers.staging[&namespace].learners[&LEARNER];
+        assert_eq!(
+            challenge.nonce, initial_nonce,
+            "re-serving a parked transfer request must not rotate the learner challenge"
+        );
+        assert_eq!(challenge.sent, Some((0, 0, sent_at)));
+    }
+
+    shard
+        .serve_partition_transfer_request(request_header, TransferPeer::Learner(LEARNER), None)
+        .await;
+    {
+        let handovers = shard.handovers.borrow();
+        let challenge = &handovers.staging[&namespace].learners[&LEARNER];
+        assert_ne!(
+            challenge.nonce, initial_nonce,
+            "a wire transfer request must invalidate and rotate the learner challenge"
+        );
+        assert_eq!(challenge.sent, None);
+    }
+}
+
+#[compio::test]
+async fn given_an_unconfirmed_target_epoch_without_open_cut_when_authority_lookup_runs_should_reject()
+ {
+    let (shard, _inbox) = owner(0);
+    let namespace = insert(&shard, 0, 1, 0);
+    let record = move_record(&[0, 1, 2], &[0, 1, 3], 0);
+    let cut = group_cut(&record).expect("group cut");
+    {
+        let partition = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        partition
+            .register_state_machine(Box::new(Handover::default()))
+            .expect("registers handover");
+        let target_view = target_view_after(
+            partition.consensus().view(),
+            cut.target.members().nodes(),
+            record.primary_node,
+        )
+        .expect("target view");
+        partition
+            .consensus()
+            .enter_configuration_in_place(cut.target, target_view)
+            .expect("enters target epoch without open cut");
+        partition
+            .consensus()
+            .mark_superblock_durable(target_view, partition.consensus().log_view());
+        crate::test_support::grant_quorum_lease(
+            partition.consensus(),
+            consensus::PlaneKind::Partitions,
+        );
+        assert_eq!(partition.open_cut(), None);
+        assert!(partition.awaiting_epoch_confirmation());
+    }
+
+    for read in [
+        PartitionRead::Primary,
+        PartitionRead::ResolveSegmentDeleteOffset { count: 1 },
+    ] {
+        let (reply_tx, reply_rx) = channel(1);
+        shard
+            .on_partition_read(namespace, read, reply_tx, None)
+            .await;
+        let reply = reply_rx.try_recv().expect("authority lookup reply");
+        assert!(
+            matches!(
+                reply,
+                PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
+            ),
+            "unconfirmed configuration epoch without open cut must reject authority lookup, got {reply:?}"
+        );
+    }
+}
+
+#[derive(Clone)]
+struct AdvancingClockBus {
+    inner: Rc<IggyMessageBus>,
+    offset: Rc<Cell<Duration>>,
+}
+
+impl MessageBus for AdvancingClockBus {
+    async fn send_to_client(
+        &self,
+        client_id: u128,
+        data: impl Into<BusMessage>,
+    ) -> Result<(), SendError> {
+        self.inner.send_to_client(client_id, data).await
+    }
+
+    async fn send_to_replica(
+        &self,
+        replica: u8,
+        data: Frozen<MESSAGE_ALIGN>,
+    ) -> Result<(), SendError> {
+        self.inner.send_to_replica(replica, data).await
+    }
+
+    fn set_connection_lost_fn(&self, f: ConnectionLostFn) {
+        self.inner.set_connection_lost_fn(f);
+    }
+
+    fn set_replica_forward_fn(&self, f: ReplicaForwardFn) {
+        self.inner.set_replica_forward_fn(f);
+    }
+
+    fn track_background(&self, handle: JoinHandle<()>) {
+        self.inner.track_background(handle);
+    }
+
+    fn monotonic_now(&self) -> Instant {
+        self.inner.monotonic_now() + self.offset.get()
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.inner.replica_is_up(replica)
+    }
+
+    fn replica_link_epoch(&self, replica: u8) -> Option<u32> {
+        self.inner.replica_link_epoch(replica)
+    }
+}
+
+type ClockShard = IggyShard<
+    AdvancingClockBus,
+    PrepareJournal,
+    IggySnapshot,
+    MuxStateMachine<variadic!(Users, Streams)>,
+    PapayaShardsTable,
+    PingPongSuperblock,
+>;
+
+#[compio::test]
+async fn given_stale_learner_progress_past_target_ready_lag_max_when_checking_handover_gates_should_reject_at_all_call_sites()
+ {
+    const LEARNER_A: u8 = 3;
+    const LEARNER_B: u8 = 4;
+    let inner_bus = Rc::new(IggyMessageBus::new(0));
+    let offset = Rc::new(Cell::new(Duration::ZERO));
+    let bus = AdvancingClockBus {
+        inner: Rc::clone(&inner_bus),
+        offset: Rc::clone(&offset),
+    };
+    let segment_size = IggyByteSize::from(1_048_576_u64);
+    let config = PartitionsConfig {
+        messages_required_to_save: 100,
+        size_of_messages_required_to_save: segment_size,
+        disk_io: server_common::disk_io::DiskIo::Buffered,
+        validate_checksum: true,
+        segment_size,
+        preallocate_segments: false,
+        key_context: Arc::default(),
+        path_layout: PartitionPathLayout::default(),
+    };
+    let shard = ClockShard::without_inbox(
+        ShardIdentity::new(0, "freshness-test".to_string()),
+        bus.clone(),
+        IggyMetadata::new(
+            None,
+            None,
+            None,
+            None,
+            MuxStateMachine::<variadic!(Users, Streams)>::default(),
+            None,
+        ),
+        IggyPartitions::new(ShardId::new(0), config),
+        PapayaShardsTable::new(),
+        PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 3), bus.clone()),
+    );
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        3,
+        namespace.inner(),
+        bus.clone(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut initial_partition = partitions::IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        segment_size,
+    );
+    initial_partition.set_created_revision(1);
+    let _inserted = shard
+        .plane
+        .partitions()
+        .insert(namespace, initial_partition);
+    connect_epoch(&inner_bus, LEARNER_A, 0);
+    connect_epoch(&inner_bus, LEARNER_B, 0);
+
+    // Partial replacement [0, 1, 2] -> [2, 3, 4]: leaving quorum [0, 1] can miss
+    // retained voter 2, and primary 0 leaves, so target_keeps_cut, drive_cut, and
+    // learners_hold_cut all depend on fresh learner progress.
+    let mut record = move_record(&[0, 1, 2], &[2, LEARNER_A, LEARNER_B], LEARNER_A);
+    record.namespace = namespace.inner();
+    record.partition_incarnation = 1;
+    assert!(record.cut_can_miss_retained_voters());
+    shard.stage_learners(&record).await;
+    for learner in [LEARNER_A, LEARNER_B] {
+        let nonce = shard.handovers.borrow().staging[&namespace].learners[&learner].nonce;
+        shard.on_learner_progress(namespace.inner(), learner, 0, Some(0), nonce);
+    }
+
+    // Fresh reports: drive_cut reports Staged, target_keeps_cut is true, learners_hold_cut is true.
+    let now = bus.monotonic_now();
+    let expected_mask = (1 << LEARNER_A) | (1 << LEARNER_B);
+    let fresh_action = shard.handover_action(&record, now);
+    assert!(
+        matches!(
+            fresh_action,
+            HandoverAction::Report(ReportClusterTransitionRequest::Staged { staged_nodes, .. })
+                if staged_nodes == expected_mask
+        ),
+        "fresh learner progress must be reported as staged by drive_cut"
+    );
+    {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        assert!(target_keeps_cut(&record, partition));
+        let mut handovers = Handovers::default();
+        assert!(learners_hold_cut(&mut handovers, &record, partition, now));
+    }
+
+    // Advance past TARGET_READY_LAG_MAX: all three call sites must reject the stale reports.
+    offset.set(TARGET_READY_LAG_MAX + Duration::from_secs(1));
+    let later = bus.monotonic_now();
+    record.staged_nodes = expected_mask;
+    let stale_action = shard.handover_action(&record, later);
+    assert!(
+        matches!(
+            stale_action,
+            HandoverAction::Report(ReportClusterTransitionRequest::Staged {
+                staged_nodes: 0,
+                ..
+            })
+        ),
+        "stale learner progress must clear staged_nodes in drive_cut"
+    );
+    {
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        assert!(
+            !target_keeps_cut(&record, partition),
+            "target_keeps_cut must reject stale learner progress"
+        );
+        let mut handovers = Handovers::default();
+        assert!(
+            !learners_hold_cut(&mut handovers, &record, partition, later),
+            "learners_hold_cut must reject stale learner progress"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_an_active_staging_move_when_learner_withdraws_readiness_should_rotate_nonce_and_clear_progress()
+ {
+    const LEARNER: u8 = 3;
+    let (shard, _inbox) = owner(0);
+    let namespace = insert(&shard, 0, 1, 0);
+    connect_epoch(&shard.bus, LEARNER, 0);
+
+    let mut record = move_record(&[0, 1, 2], &[0, 1, LEARNER], 0);
+    record.namespace = namespace.inner();
+    record.partition_incarnation = 1;
+    shard.stage_learners(&record).await;
+    let first_nonce = shard.handovers.borrow().staging[&namespace].learners[&LEARNER].nonce;
+    let sent_at = shard.bus.monotonic_now();
+    shard
+        .handovers
+        .borrow_mut()
+        .staging
+        .get_mut(&namespace)
+        .unwrap()
+        .learners
+        .get_mut(&LEARNER)
+        .unwrap()
+        .sent = Some((0, 0, sent_at));
+    shard.on_learner_progress(namespace.inner(), LEARNER, 0, Some(0), first_nonce);
+    assert!(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+    );
+
+    // Unsolicited withdrawal (nonce = 0) clears progress, rotates nonce, and resets sent.
+    shard.on_learner_progress(namespace.inner(), LEARNER, 0, None, 0);
+    assert!(
+        !shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+    );
+    let second_nonce = {
+        let handovers = shard.handovers.borrow();
+        let challenge = &handovers.staging[&namespace].learners[&LEARNER];
+        assert_ne!(challenge.nonce, first_nonce);
+        assert_eq!(challenge.proved, None);
+        assert_eq!(challenge.sent, None);
+        challenge.nonce
+    };
+
+    // Re-prove with the rotated nonce, then withdraw with that challenge nonce.
+    shard
+        .handovers
+        .borrow_mut()
+        .staging
+        .get_mut(&namespace)
+        .unwrap()
+        .learners
+        .get_mut(&LEARNER)
+        .unwrap()
+        .sent = Some((0, 0, sent_at));
+    shard.on_learner_progress(namespace.inner(), LEARNER, 0, Some(0), second_nonce);
+    assert!(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+    );
+
+    shard.on_learner_progress(namespace.inner(), LEARNER, 0, None, second_nonce);
+    assert!(
+        !shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .unwrap()
+            .learner_staged(LEARNER, 0, TARGET_READY_LAG_MAX)
+    );
+    let handovers = shard.handovers.borrow();
+    let challenge = &handovers.staging[&namespace].learners[&LEARNER];
+    assert_ne!(challenge.nonce, second_nonce);
+    assert_eq!(challenge.proved, None);
+    assert_eq!(challenge.sent, Some((0, 0, sent_at)));
 }

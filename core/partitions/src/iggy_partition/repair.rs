@@ -607,23 +607,38 @@ where
         }
     }
 
-    /// Bytes that repair journaled above `commit_min` while the view log was
-    /// unproven.
-    const fn proof_walk_bytes(&self) -> u64 {
-        let (commit_min, bytes) = self.proof_walk;
-        if commit_min == self.consensus().commit_min() {
+    /// Floor keying the active proof-walk memory charge: `fence_floor()` while
+    /// view-fenced so commits climbing to `recovered_commit` do not reset the
+    /// charge, and `commit_min()` otherwise.
+    fn proof_walk_floor(&self) -> u64 {
+        if self.view_fenced() {
+            self.fence_floor()
+        } else {
+            self.consensus().commit_min()
+        }
+    }
+
+    /// Bytes that repair journaled above [`Self::proof_walk_floor`] while the
+    /// view log was unproven or any view fence (post-view-change or
+    /// cut-anchored) held the window.
+    fn proof_walk_bytes(&self) -> u64 {
+        let (floor, bytes) = self.proof_walk;
+        if floor == self.proof_walk_floor() {
             bytes
         } else {
             0
         }
     }
 
+    /// Whether repair frames must stay bounded against the WAL and shared node
+    /// memory budgets: covers both unproven view logs and any active view fence
+    /// (post-view-change or cut-anchored).
     fn proof_walk_active(&self) -> bool {
         self.consensus.view_log_unproven() || self.view_fenced()
     }
 
     pub(super) fn refresh_proof_walk_memory(&mut self) {
-        if !self.proof_walk_active() || self.proof_walk.0 != self.consensus.commit_min() {
+        if !self.proof_walk_active() || self.proof_walk.0 != self.proof_walk_floor() {
             self.reset_proof_walk_memory();
         }
     }
@@ -632,20 +647,22 @@ where
         if let Some(memory) = &mut self.proof_walk_memory {
             memory.clear();
         }
-        self.proof_walk = (self.consensus.commit_min(), 0);
+        self.proof_walk = (self.proof_walk_floor(), 0);
     }
 
-    /// Whether an unproven repair exceeded its WAL budget or exhausted the
-    /// shared allocation budget before accepting another frame.
+    /// Whether an unproven or view-fenced repair (post-view-change or
+    /// cut-anchored) exceeded its WAL budget or exhausted the shared allocation
+    /// budget before accepting another frame.
     ///
-    /// The walk fetches ops from the adopted head down, and nothing above
-    /// `commit_min` commits before it reaches `commit_min`, so every body it
-    /// fetches stays in memory until then. The WAL budget already caps the
-    /// prepares that a partition holds above its WAL checkpoint, so the walk
-    /// can hold as much, plus the one body that crosses it. Past that, state
-    /// transfer takes the window. Bodies that a later truncation drops still
-    /// count, so the bound errs toward transfer. The node's allocation budget
-    /// also applies without a WAL and never admits the body that exceeds it.
+    /// Nothing above `fence_floor()` commits while a view fence holds, and
+    /// nothing above `commit_min()` commits while the view log is unproven, so
+    /// every body repair fetches stays in memory until the proof lifts. The WAL
+    /// budget already caps the prepares that a partition holds above its WAL
+    /// checkpoint, so the walk can hold as much, plus the one body that crosses
+    /// it. Past that, state transfer takes the window. Bodies that a later
+    /// truncation drops still count, so the bound errs toward transfer. The
+    /// node's allocation budget also applies without a WAL and never admits the
+    /// body that exceeds it.
     fn proof_walk_over_budget(&self) -> bool {
         self.proof_walk_active()
             && (self
@@ -858,7 +875,7 @@ where
                 .message_by_op(header.op)
                 .is_some_and(|entry| entry.header.checksum != header.checksum)
         }) {
-            let _: usize = self.consensus.truncate_pipeline_prepares_from(header.op);
+            self.truncate_pipeline_from(header.op).await;
         }
         let applied = if header.operation == Operation::SendMessages {
             self.append_repaired_send_messages(message).await
@@ -885,7 +902,7 @@ where
         self.restart_repair_budget();
         if self.proof_walk_active() {
             self.proof_walk = (
-                self.consensus().commit_min(),
+                self.proof_walk_floor(),
                 self.proof_walk_bytes() + u64::from(header.size),
             );
         }

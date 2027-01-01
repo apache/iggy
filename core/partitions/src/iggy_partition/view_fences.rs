@@ -110,7 +110,7 @@ where
     /// Whether an active fence already proves `(fence_floor, cut_op]` against
     /// `cut_checksum` in the current view.
     #[must_use]
-    pub(crate) fn has_cut_fence(&self, cut_op: u64, cut_checksum: u128) -> bool {
+    pub fn has_cut_fence(&self, cut_op: u64, cut_checksum: u128) -> bool {
         self.view_fence.as_deref().is_some_and(|fence| {
             fence.view == self.consensus.view()
                 && fence.through == cut_op
@@ -573,6 +573,48 @@ where
         Ok(())
     }
 
+    /// Drop in-flight prepares from `from_op`, rewind the primary sequencer and
+    /// prepare checksum to the kept tail when entries were removed, and deny any
+    /// parked requests so later projections stay consecutive and offset resync
+    /// observes an empty request queue.
+    pub(super) async fn truncate_pipeline_from(&self, from_op: u64) {
+        let removed = self.consensus.truncate_pipeline_prepares_from(from_op);
+        if removed > 0 {
+            let kept_op = self
+                .consensus
+                .with_pipeline(|pipeline| pipeline.prepare_tail().map(|entry| entry.header.op))
+                .unwrap_or_else(|| {
+                    self.consensus
+                        .commit_min()
+                        .max(self.log.journal().inner.last_op().unwrap_or(0))
+                        .min(from_op.saturating_sub(1))
+                });
+            self.consensus.sequencer().set_sequence(kept_op);
+            let checksum = if kept_op == 0 {
+                0
+            } else {
+                self.consensus
+                    .with_pipeline(|pipeline| {
+                        pipeline
+                            .prepare_tail()
+                            .filter(|entry| entry.header.op == kept_op)
+                            .map(|entry| entry.header.checksum)
+                    })
+                    .or_else(|| {
+                        self.log
+                            .journal()
+                            .inner
+                            .repair_header(kept_op)
+                            .map(|header| header.checksum)
+                    })
+                    .or_else(|| self.applied_header(kept_op).map(|header| header.checksum))
+                    .unwrap_or(0)
+            };
+            self.consensus.set_last_prepare_checksum(checksum);
+        }
+        self.deny_queued_requests("partition truncation").await;
+    }
+
     pub(super) async fn remove_resident_range(
         &mut self,
         ops: std::ops::RangeInclusive<u64>,
@@ -652,7 +694,7 @@ where
                 self.offset_space.committed_seeded = false;
             }
         }
-        let _: usize = self.consensus.truncate_pipeline_prepares_from(*ops.start());
+        self.truncate_pipeline_from(*ops.start()).await;
         self.consensus.note_journal_mutation();
         if *ops.start() <= self.recovered_commit {
             let lowered = ops.start().saturating_sub(1);
