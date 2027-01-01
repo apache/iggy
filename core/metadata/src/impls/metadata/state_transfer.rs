@@ -999,6 +999,13 @@ where
         self.change_log.restore(change_log).map_err(|_| {
             SnapshotError::InvalidState("change log restore reached a read-only view")
         })?;
+        // The restored partitions came without their prepares, and this replica
+        // can lead before it journals another create.
+        self.allocator.observe(
+            self.mux_stm
+                .streams()
+                .highest_partition_consensus_group_id(),
+        );
         Ok(())
     }
 

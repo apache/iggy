@@ -151,12 +151,21 @@ pub struct SimJournal<S: Storage> {
     slot_count: Cell<Option<usize>>,
     #[cfg(test)]
     fail_next_truncate: Cell<bool>,
+    /// Appends into the slot of an op above the watermark fail while set, as
+    /// they do in a WAL ring. See [`SimJournal::refuse_slot_collisions`].
+    #[cfg(test)]
+    slot_collisions_refused: Cell<bool>,
     /// Appends park while set, the way a write in flight stays unfinished in a
     /// stopped process. See [`SimJournal::hold_appends`].
     #[cfg(test)]
     append_hold: Cell<bool>,
     #[cfg(test)]
     append_waiters: RefCell<Vec<Waker>>,
+    /// Entry reads park while set, the way a read of the WAL waits on a busy
+    /// disk. See [`SimJournal::hold_reads`].
+    read_hold: Cell<bool>,
+    #[cfg(test)]
+    read_waiters: RefCell<Vec<Waker>>,
     /// Appends waiting for their sync to complete, including cancelled ones.
     /// A process restart discovers the writes in the page cache. Only writes
     /// that reached disk survive power loss.
@@ -194,9 +203,14 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             #[cfg(test)]
             fail_next_truncate: Cell::new(false),
             #[cfg(test)]
+            slot_collisions_refused: Cell::new(false),
+            #[cfg(test)]
             append_hold: Cell::new(false),
             #[cfg(test)]
             append_waiters: RefCell::new(Vec::new()),
+            read_hold: Cell::new(false),
+            #[cfg(test)]
+            read_waiters: RefCell::new(Vec::new()),
             unsynced: RefCell::new(Vec::new()),
             cached: RefCell::default(),
             lost_to_power: Cell::new(0),
@@ -255,6 +269,33 @@ impl<S: Storage> SimJournal<S> {
         offsets.insert(header.op, offset);
         let head = self.last_op.get().map_or(header.op, |op| op.max(header.op));
         self.last_op.set(Some(head));
+    }
+
+    #[cfg(test)]
+    fn refuse_slot_collision(&self, op: u64) -> std::io::Result<()> {
+        let Some(slots) = self
+            .slot_count
+            .get()
+            .filter(|_| self.slot_collisions_refused.get())
+        else {
+            return Ok(());
+        };
+        let headers = unsafe { &*self.headers.get() };
+        let snapshot_op = self.snapshot_op.get();
+        let resident = std::iter::successors(op.checked_sub(slots as u64), |earlier| {
+            earlier.checked_sub(slots as u64)
+        })
+        .take_while(|earlier| *earlier > snapshot_op)
+        .find(|earlier| headers.contains_key(earlier));
+        resident.map_or(Ok(()), |resident| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "journal slot collision: appending op {op} would evict op {resident} \
+                     which has not been snapshotted (snapshot_op={snapshot_op})"
+                ),
+            ))
+        })
     }
 }
 
@@ -438,6 +479,25 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
     // header - currently this looks up by op only, ignoring the checksum.
     // A real journal implementation must reject mismatches.
     async fn entry(&self, header: &Self::Header) -> Option<Self::Entry> {
+        // Parked before the guard and the borrows below, so a held read
+        // spans no access to the maps.
+        #[cfg(test)]
+        std::future::poll_fn(|context| {
+            if self.read_hold.get() {
+                // One entry per task, however often a held read is polled.
+                let mut waiters = self.read_waiters.borrow_mut();
+                if !waiters
+                    .iter()
+                    .any(|waiter| waiter.will_wake(context.waker()))
+                {
+                    waiters.push(context.waker().clone());
+                }
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
         // Single-accessor invariant: the `UnsafeCell` shared borrows below are
         // sound only because journal access is single-task (the pump serializes
         // it; the off-pump poll path reads an owned PollPlan, never this cell)
@@ -492,6 +552,8 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         })
         .await;
         let header = *entry.header();
+        #[cfg(test)]
+        self.refuse_slot_collision(header.op)?;
         let offset = {
             // Held across the write `.await`; see `entry` for the single-accessor
             // invariant this tripwire guards.
@@ -738,6 +800,14 @@ impl SimJournal<MemStorage> {
         self.last_op.get()
     }
 
+    /// Refuse an append whose slot in a ring of `slot_count` still holds an op
+    /// above the watermark, as `PrepareJournal::append` does, instead of
+    /// keeping every op.
+    #[cfg(test)]
+    pub fn refuse_slot_collisions(&self) {
+        self.slot_collisions_refused.set(true);
+    }
+
     /// Bound this journal to `slots`, so running low forces a checkpoint. Unbounded
     /// by default (see `slot_count`), and then nothing produces the snapshot a state
     /// transfer serves.
@@ -799,6 +869,35 @@ impl SimJournal<MemStorage> {
         for waiter in self.append_waiters.borrow_mut().drain(..) {
             waiter.wake();
         }
+    }
+
+    /// Park every entry read from now on until [`Self::release_reads`]: a read
+    /// that waits on the disk while other tasks of the process run.
+    #[cfg(test)]
+    pub fn hold_reads(&self) {
+        self.read_hold.set(true);
+    }
+
+    /// Let the parked reads finish, in the order they parked.
+    #[cfg(test)]
+    pub fn release_reads(&self) {
+        self.read_hold.set(false);
+        for waiter in self.read_waiters.borrow_mut().drain(..) {
+            waiter.wake();
+        }
+    }
+
+    /// Tasks whose entry read [`Self::hold_reads`] parked.
+    #[cfg(test)]
+    #[must_use]
+    pub fn parked_reads(&self) -> usize {
+        self.read_waiters.borrow().len()
+    }
+
+    /// Whether entry reads park, which parks the pump that awaits one too.
+    #[must_use]
+    pub const fn reads_held(&self) -> bool {
+        self.read_hold.get()
     }
 
     /// The committed frontier proved by the contiguous chain above the local checkpoint.

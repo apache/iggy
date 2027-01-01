@@ -746,7 +746,7 @@ const COMMIT_WALK_OPS_MAX: usize = 64;
 pub enum CommitWalkStop {
     /// `commit_min` reached `commit_max`.
     CaughtUp,
-    /// The view's log is not yet proven, so the walk did not start.
+    /// The view's log is not proven, so the walk did not start or stopped.
     ViewLogUnproven,
     /// The per-call walk cap was reached; the next call resumes.
     WalkCap,

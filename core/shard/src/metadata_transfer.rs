@@ -54,6 +54,9 @@ pub struct MetadataTransferSession {
     /// View of the accepted descriptor when the donor answered, at or above the
     /// view that committed `commit_op`.
     pub donor_view: u32,
+    /// Configuration epoch of the accepted descriptor. Views restart in each
+    /// epoch, so `donor_view` compares only with views of the same epoch.
+    pub donor_epoch: u64,
     /// Snapshot generation of the ACCEPTED descriptor, the key the decode
     /// budget is charged against.
     ///
@@ -533,6 +536,7 @@ where
             session.target_accepted = true;
             session.commit_op = header.commit_op;
             session.donor_view = header.view;
+            session.donor_epoch = header.configuration_epoch;
             session.generation = generation;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -811,6 +815,30 @@ where
         }
     }
 
+    /// Drop a metadata transfer that has not started to install, on a
+    /// primary-elect about to start its view, which must not install one.
+    pub(super) fn abandon_metadata_fetch(&self, consensus: &VsrConsensus<B>) {
+        let stage = consensus.state_transfer_stage();
+        let fetching = matches!(
+            stage,
+            consensus::StateTransferStage::AwaitingTarget | consensus::StateTransferStage::Fetching
+        );
+        if !fetching && self.metadata_transfer.borrow().is_none() {
+            return;
+        }
+        tracing::info!(
+            target: "shard",
+            shard = self.id,
+            ?stage,
+            view = consensus.view(),
+            "dropping the metadata state transfer of a replica about to lead"
+        );
+        *self.metadata_transfer.borrow_mut() = None;
+        if fetching {
+            consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        }
+    }
+
     /// Arm a fresh metadata transfer session against `node` and request its
     /// descriptor.
     ///
@@ -829,6 +857,7 @@ where
             node,
             commit_op: 0,
             donor_view: 0,
+            donor_epoch: 0,
             // Set when a descriptor is accepted; a session with no accepted
             // descriptor never reaches the install path that reads it.
             generation: 0,
@@ -1351,7 +1380,7 @@ where
                 table,
                 table_frontier,
                 commit_op,
-                session.donor_view,
+                comparable_donor_view(consensus, session.donor_view, session.donor_epoch),
             )
             .await
         {
@@ -1525,4 +1554,24 @@ where
         })
         .into_generic()
         .into_frozen()
+}
+
+/// The donor view that an install compares this replica's `log_view` with.
+/// A donor of a newer configuration epoch outranks every view of this log:
+/// views restart in each epoch, so a log of an older one can claim a view at
+/// or above the donor's over entries that the newer epoch never held.
+fn comparable_donor_view<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    donor_view: u32,
+    donor_epoch: u64,
+) -> u32
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    if donor_epoch > consensus.configuration_epoch() {
+        u32::MAX
+    } else {
+        donor_view
+    }
 }

@@ -298,8 +298,9 @@ where
         // After successful journal write, send prepare_ok to primary.
         self.send_prepare_ok(&header).await;
 
-        // If follower, commit any newly committable entries.
-        if consensus.is_follower() {
+        // If follower, commit any newly committable entries. Not mid-transfer,
+        // as the pump's walks: the install replaces the state those ops build.
+        if consensus.is_follower() && !consensus.is_transferring() {
             // A walk that stops early resumes on the next metadata tick.
             let _: CommitWalkStop = self.commit_journal().await;
         }
