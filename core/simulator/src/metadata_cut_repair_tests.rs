@@ -502,11 +502,6 @@ fn given_a_learner_that_adopted_a_dead_head_when_the_cut_history_replaces_it_sho
     );
     let caught_up =
         |sim: &Simulator| epoch(sim, FOLLOWER) == 1 && commit_min(sim, FOLLOWER) >= write;
-    if !step_until_true(&mut sim, QUIET_STEPS, caught_up) {
-        sim.replica_crash(FOLLOWER);
-        sim.replica_restart(FOLLOWER);
-        drive_membership(&sim, FOLLOWER);
-    }
     assert!(
         step_until_true(&mut sim, QUIET_STEPS, caught_up),
         "the learner stayed in epoch {} at commit {} of {write}",
