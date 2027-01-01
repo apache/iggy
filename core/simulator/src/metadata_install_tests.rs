@@ -599,22 +599,24 @@ impl TableAhead {
             Self::OLD_DONOR,
             change.into_generic(),
         );
-        let mut answered = Vec::new();
+        // An error reply commits no change, and without the password change
+        // the client table never runs ahead of the applied state.
+        let mut committed = Vec::with_capacity(pending.len());
         for _ in 0..STEPS_PER_CREATE * 10 {
             for reply in sim.step() {
                 let key = (reply.header().client, reply.header().request);
-                if pending.contains(&key) {
-                    answered.push(key);
+                if pending.contains(&key) && !committed.contains(&key) && committed_ok(&reply) {
+                    committed.push(key);
                 }
             }
-            if answered.len() == pending.len() {
+            if committed.len() == pending.len() {
                 break;
             }
         }
         assert_eq!(
-            answered.len(),
+            committed.len(),
             pending.len(),
-            "the create or the change got no reply"
+            "the create or the change did not commit"
         );
         let table_op = metadata_commit(sim, Self::OLD_DONOR);
         let backup_commit = Self::BACKUPS
