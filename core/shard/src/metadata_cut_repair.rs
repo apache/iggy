@@ -350,6 +350,12 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
             };
             let header = *prepare.header();
             let previous = header.op - 1;
+            // An install that stopped after its superblock write keeps the
+            // entry that its checkpoint replaced, and the committed prepare
+            // that the donor serves chains to the checkpoint instead.
+            if previous == consensus.commit_min() && previous == journal.snapshot_op() {
+                let _: bool = metadata.drop_replaced_floor_entry(consensus, &header).await;
+            }
             let parent = cut_parent(consensus, journal, previous, header.parent);
             if parent != Some(header.parent) {
                 tracing::debug!(

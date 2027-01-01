@@ -258,6 +258,59 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
     assert_eq!(group.commit_min(), 3);
 }
 
+/// An install that stopped between its superblock write and its WAL cut left
+/// the entry that its checkpoint replaced at the snapshot op. The cut history
+/// above that op chains to the checkpoint, so the entry goes and the history
+/// lands.
+#[compio::test]
+async fn given_a_replaced_entry_at_the_snapshot_op_when_cut_history_lands_above_it_should_drop_the_entry()
+ {
+    const PEER: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let committed = metadata_prepares(3, 1);
+    let replaced = restamped(&committed[1], 0, committed[0].header().checksum);
+    journal.append(committed[0].clone()).await.unwrap();
+    journal.append(replaced.clone()).await.unwrap();
+    journal.set_snapshot_op(2);
+    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    let group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.set_commit_floor(2);
+    group.sequencer().set_sequence(2);
+    group.set_last_prepare_checksum(replaced.header().checksum);
+    group.certify_view_log(2, replaced.header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    let next = requested_cut_ops(&owner, PEER);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 3);
+
+    owner
+        .install_metadata_cut_history(&cut_reply(PEER, nonce, &committed[2]), PEER)
+        .await;
+    assert_eq!(group.commit_min(), 3);
+    let journal = metadata.journal.as_ref().unwrap();
+    assert!(journal.header(2).is_none());
+    assert_eq!(
+        journal.header(3).unwrap().checksum,
+        committed[2].header().checksum
+    );
+}
+
 /// Repair drops the entry that an interrupted install left at the snapshot
 /// op while the history certificate binds an entry above it. The binding
 /// stays there, or the next boot after a view change would cut the entries
@@ -318,6 +371,31 @@ fn restamped(prepare: &Message<PrepareHeader>, view: u32, parent: u128) -> Messa
             *header = original;
         })
 }
+
+/// The op and nonce of the last cut history request that `owner` sends to
+/// `peer`.
+fn requested_cut_ops(
+    owner: &crate::partition_placement_tests::PlacementShard,
+    peer: u8,
+) -> Rc<Cell<Option<(u64, u128)>>> {
+    let next = Rc::new(Cell::new(None));
+    let requested = Rc::clone(&next);
+    owner
+        .bus
+        .set_replica_forward_fn(Box::new(move |to, _, frame| {
+            assert_eq!(to, peer);
+            let request = Message::<RequestPreparesHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            let header = request.header();
+            requested.set(Some((header.from_op, header.nonce)));
+            Ok(())
+        }));
+    connect_replica_on(&owner.bus, peer, 1);
+    next
+}
+
 #[compio::test]
 async fn given_delayed_old_repair_when_a_probe_announces_an_appending_head_should_not_commit_it() {
     const REPLICAS: u8 = 5;
