@@ -38,7 +38,10 @@ use crate::{
     PartitionReadReply, ReadHold, Sender, ShardFrame,
 };
 use consensus::client_table::SessionAttachment;
-use consensus::{Consensus, MetadataHandle, PartitionsHandle, is_partition_receipt_operation};
+use consensus::{
+    Consensus, MetadataHandle, PartitionsHandle, Pipeline, Sequencer,
+    is_partition_receipt_operation,
+};
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::system::SessionIdentity;
@@ -165,8 +168,10 @@ impl HeldRead {
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => 1,
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => 1,
         }
     }
 }
@@ -447,11 +452,7 @@ where
         if let Some(waited_for) = hold.and_then(|hold| hold.created_revision) {
             let incarnation = awaited
                 .map(|(_, created_revision)| created_revision)
-                .or_else(|| {
-                    self.plane
-                        .partitions()
-                        .with_partition(&namespace, IggyPartition::created_revision)
-                });
+                .or_else(|| self.mounted_revision(namespace));
             if incarnation.is_some_and(|incarnation| incarnation != waited_for) {
                 // The only reply on this channel of one slot: an error means
                 // that the requester stopped waiting.
@@ -487,6 +488,12 @@ where
             // The only reply on this channel of one slot: an error means that
             // the requester stopped waiting.
             let _: Option<()> = reply.try_send(self.primary_answer(namespace, &read)).ok();
+            return;
+        }
+        if matches!(read, PartitionRead::Uncommitted) {
+            // The only reply on this channel of one slot: an error means that
+            // the requester stopped waiting.
+            let _: Option<()> = reply.try_send(self.uncommitted_reply(namespace)).ok();
             return;
         }
         let partitions = self.plane.partitions();
@@ -575,8 +582,8 @@ where
                 debt_op,
             } => self.retirement_debt_reply(namespace, created_revision, debt_op),
             PartitionRead::DeferredPoll(_) => unreachable!("deferred admission handled above"),
-            PartitionRead::Primary | PartitionRead::PrimaryNow => {
-                unreachable!("primary read answered above")
+            PartitionRead::Primary | PartitionRead::PrimaryNow | PartitionRead::Uncommitted => {
+                unreachable!("lookup answered above")
             }
             // Answered above, entry by entry.
             PartitionRead::ConsumerOffsetsOnPrimary { .. } => {
@@ -624,6 +631,11 @@ where
             PartitionRead::ExternalGroupOffsetOnPrimary { group, .. } => {
                 self.external_group_offset_reply(namespace, group)
             }
+            PartitionRead::EndOnPrimary { .. } => partitions
+                .with_partition(&namespace, |partition| PartitionReadReply::End {
+                    end: partition.offset_frontier(),
+                })
+                .unwrap_or(PartitionReadReply::NotFound),
             PartitionRead::GroupOffsetState { group_id } => partitions
                 .group_offset_state(&namespace, group_id)
                 .map_or(PartitionReadReply::NotFound, |(last_polled, committed)| {
@@ -792,6 +804,50 @@ where
         })
     }
 
+    /// The reply to a [`PartitionRead::Uncommitted`]. Only a settled acting
+    /// primary with no uncommitted message batches, no unapplied committed
+    /// operations outside its pipeline, and no parked or in-flight linked
+    /// handovers answers `pending: false`. A backup, a replica in view change
+    /// or state transfer, or one whose linked log holds uncommitted writes
+    /// answers `pending: true`: a backup can become primary and commit an
+    /// already-prepared batch before the caller reads the shadow.
+    fn uncommitted_reply(&self, namespace: IggyNamespace) -> PartitionReadReply {
+        self.plane
+            .partitions()
+            .with_partition(&namespace, |partition| {
+                let created_revision = partition.created_revision();
+                let consensus = partition.consensus();
+                let (commit_min, commit_max) = (consensus.commit_min(), consensus.commit_max());
+                let seq = consensus.sequencer().current_sequence();
+                let pending = !consensus.is_acting_primary()
+                    || !consensus.applied_view_start()
+                    || consensus.is_transferring()
+                    || consensus.view_log_is_pending()
+                    || consensus.view_log_unproven()
+                    || consensus.has_observed_newer_view()
+                    || partition.view_fenced()
+                    || partition.requires_state_transfer()
+                    || partition.read_history_is_changing()
+                    || partition.sealed_source()
+                    || partition.fatal().is_some()
+                    || (partition.is_linked()
+                        && partition.mint_frontier() > partition.offset_frontier())
+                    || self.link_handovers.has_pending(namespace, created_revision)
+                    || consensus.with_pipeline(|pipeline| {
+                        pipeline.holds_operation(Operation::SendMessages)
+                            || (commit_min < commit_max
+                                && (pipeline.entry_by_op(commit_min + 1).is_none()
+                                    || pipeline.entry_by_op(commit_max).is_none()))
+                            || (seq > commit_max && pipeline.entry_by_op(seq).is_none())
+                    });
+                PartitionReadReply::Uncommitted {
+                    pending,
+                    created_revision,
+                }
+            })
+            .unwrap_or(PartitionReadReply::NotFound)
+    }
+
     /// The reply to a [`PartitionRead::ResolveSegmentDeleteOffset`].
     fn segment_delete_offset_reply(
         &self,
@@ -871,10 +927,7 @@ where
     /// whose messages nobody receives.
     fn release_held_reads(&self, namespace: IggyNamespace) {
         let released = self.held_reads.borrow_mut().take(namespace);
-        let built = self
-            .plane
-            .partitions()
-            .with_partition(&namespace, IggyPartition::created_revision);
+        let built = self.mounted_revision(namespace);
         let now = self.bus.monotonic_micros();
         for held in released {
             if matches!(held.read, PartitionRead::Primary) {
@@ -1089,8 +1142,10 @@ where
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. }) => read
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted) => read
                 .reads_messages_or_offset()
                 .then(|| hold(read_namespace, read.requires_primary()))
                 .flatten(),
@@ -1195,8 +1250,10 @@ where
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {}
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {}
         }
         let held_read = HeldRead {
             read: partition_read,
@@ -1245,8 +1302,10 @@ where
             | PartitionRead::ConsumerOffset { .. }
             | PartitionRead::ConsumerOffsetOnPrimary { .. }
             | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
             | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {
                 PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
             }
         };
@@ -1258,11 +1317,7 @@ where
     /// The answer to a held lookup: that of the partition that is here when
     /// it is the incarnation the lookup waited for, and `NotFound` otherwise.
     fn lookup_answer(&self, namespace: IggyNamespace, created_revision: u64) -> PartitionReadReply {
-        let built_revision = self
-            .plane
-            .partitions()
-            .with_partition(&namespace, IggyPartition::created_revision);
-        (built_revision == Some(created_revision))
+        self.mounts_incarnation(namespace, created_revision)
             .then(|| self.primary_read_reply(namespace))
             .flatten()
             .unwrap_or(PartitionReadReply::NotFound)
@@ -1289,7 +1344,8 @@ where
                     return Some(error);
                 }
                 if let PartitionRead::ConsumerOffsetOnPrimary { metadata, .. }
-                | PartitionRead::ExternalGroupOffsetOnPrimary { metadata, .. } = &read
+                | PartitionRead::ExternalGroupOffsetOnPrimary { metadata, .. }
+                | PartitionRead::EndOnPrimary { metadata } = &read
                 {
                     if !metadata
                         .is_valid_for_offset(self.plane.metadata().mux_stm.streams(), namespace)
@@ -1368,7 +1424,7 @@ where
         ) {
             return None;
         }
-        if partition.sealed_source() {
+        if partition.handover_blocks_reads() {
             return Some(IggyError::TransientNotAccepted);
         }
         partition
@@ -1569,9 +1625,11 @@ where
         if partition.requires_state_transfer() || partition.read_history_is_changing() {
             return Some(IggyError::TransientNotAccepted);
         }
-        // A learner holds history it was only served, and a sealed source
-        // hands the partition to its target at the cut.
-        if reads_messages_or_offset && (consensus.is_learner() || partition.sealed_source()) {
+        // A learner holds history it was only served, a sealed source hands
+        // the partition to its target at the cut, and an unconfirmed target
+        // epoch cannot serve before confirming its cut.
+        if reads_messages_or_offset && (consensus.is_learner() || partition.handover_blocks_reads())
+        {
             return Some(IggyError::TransientNotAccepted);
         }
         // The merged log of a new view can hold a message append or an offset
@@ -1683,8 +1741,10 @@ fn split_poll_attachment(read: PartitionRead) -> (PartitionRead, Option<PollAtta
         | PartitionRead::ConsumerOffsetOnPrimary { .. }
         | PartitionRead::ConsumerOffsetsOnPrimary { .. }
         | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+        | PartitionRead::EndOnPrimary { .. }
         | PartitionRead::GroupOffsetState { .. }
-        | PartitionRead::ResolveSegmentDeleteOffset { .. }) => (read, None),
+        | PartitionRead::ResolveSegmentDeleteOffset { .. }
+        | PartitionRead::Uncommitted) => (read, None),
     }
 }
 

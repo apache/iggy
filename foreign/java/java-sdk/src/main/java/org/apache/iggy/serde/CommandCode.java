@@ -41,6 +41,7 @@ public interface CommandCode {
         GET_ME(20),
         GET_CLIENT(21),
         GET_ALL_CLIENTS(22),
+        GET_NODE_RACKS(24),
         GET_CLUSTER_MEMBERS(700),
         GET_CLUSTER_OPERATION(701),
         MANAGE_CLUSTER(702),
@@ -110,7 +111,8 @@ public interface CommandCode {
         POLL_DEFERRED(106),
         CANCEL_DEFERRED_REQUEST(108),
         FETCH_MESSAGES(109),
-        GET_PARTITION_EPOCH_ROUTE(110);
+        GET_PARTITION_EPOCH_ROUTE(110),
+        FETCH_MESSAGES_FROM_REPLICA(111);
 
         private final int value;
 

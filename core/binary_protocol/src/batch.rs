@@ -822,7 +822,7 @@ impl<'a> BatchVerifier<'a> {
     }
 }
 
-fn write_batch_header_fields(hasher: &mut XxHash3_64, header: &BatchHeader) {
+pub(crate) fn write_batch_header_fields(hasher: &mut XxHash3_64, header: &BatchHeader) {
     hasher.write(&header.partition_id.to_le_bytes());
     hasher.write(&header.base_offset.to_le_bytes());
     hasher.write(&header.base_timestamp.to_le_bytes());

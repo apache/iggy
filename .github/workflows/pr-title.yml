@@ -29,7 +29,11 @@ jobs:
   pr-title:
     name: PR Title
     if: github.event.action != 'edited' || github.event.changes.title
-    runs-on: ubuntu-slim
+    runs-on: ${{
+      github.repository == 'apache/iggy' && vars.ASF_INFRA_RUNNER != 'false' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      fromJSON('["self-hosted", "asf-infra-public-runner"]') || 'ubuntu-slim'
+      }}
     timeout-minutes: 5
     steps:
       - name: Validate PR Title

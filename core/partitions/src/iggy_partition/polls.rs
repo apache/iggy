@@ -17,17 +17,21 @@
 
 use super::{
     IggyPartition, PendingCommit, PendingConsumerOffsetCommit, PollCompletion, PollReplication,
-    PollVisibility, peek_operation, send_confirmation_body, upsert_offset_max,
+    PollVisibility, send_confirmation_body, upsert_offset_max,
 };
 use crate::PollingConsumer;
 use crate::consumer_offset_capacity::ConsumerOffsetCapacityError;
+use crate::journal::HeldSend;
 use crate::poll_plan::PollReadResult;
-use crate::producer_state::{ProducerAdmission, StampedBatch};
+use crate::producer_state::{
+    InFlightProducer, ProducerAdmission, SendForecast, StampedBatch, UncommittedBatches,
+};
 use consensus::client_table::CachedReply;
 use consensus::{
     AutoCommitRequestContext, Consensus, LocalRequestOrder, Pipeline, PlaneKind, Project,
     Sequencer, build_reply_from_request,
 };
+use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
@@ -323,6 +327,7 @@ where
             || self.refuses_prepares()
             || self.handover_drain.is_some()
             || self.open_cut().is_some()
+            || self.awaiting_epoch_confirmation()
         {
             return Err(IggyError::TransientNotAccepted);
         }
@@ -563,36 +568,21 @@ where
     ) -> bool {
         let header = message.header();
         let refusal = match self.check_producer_batch(message) {
-            Ok(ProducerAdmission::Append) => return true,
             Ok(ProducerAdmission::Duplicate { base_offset }) => {
-                // The batch committed, so the answer is a committed result,
-                // which also settles a send the client holds as uncertain.
-                let duplicate = build_reply_from_request(
-                    &self.consensus,
-                    header,
-                    send_confirmation_body(header.group, base_offset),
-                )
-                .transmute_header(|mut duplicate, output: &mut ReplyHeader| {
-                    duplicate.reserved[0] = ReplyHeader::COMMITTED_RESULT;
-                    duplicate.partition_incarnation = header.partition_incarnation;
-                    *output = duplicate;
-                });
                 Self::deliver_reply_or_log(
                     &self.consensus,
                     header,
-                    CachedReply::from(duplicate),
+                    CachedReply::from(self.producer_duplicate_reply(header, base_offset)),
                     reply.take(),
                     "producer duplicate reply send failed",
                 )
                 .await;
                 return false;
             }
-            // The first copy can still commit, so the outcome of this send
-            // stays unknown, as for a request that is still pending.
-            Ok(ProducerAdmission::DuplicateInFlight) => IggyError::TransientNotCommitted,
-            Ok(ProducerAdmission::OutOfOrder) => IggyError::ProducerSequenceOutOfOrder,
-            Ok(ProducerAdmission::Unknown) => IggyError::ProducerUnknown,
-            Ok(ProducerAdmission::StaleEpoch) => IggyError::ProducerEpochFenced,
+            Ok(admission) => match admission.refusal() {
+                Some(error) => error,
+                None => return true,
+            },
             Err(error) => error,
         };
         Self::send_partition_deny_or_log(
@@ -606,7 +596,27 @@ where
         false
     }
 
-    fn check_producer_batch(
+    /// The answer to a batch that the partition committed at `base_offset`.
+    /// It is a committed result, which also settles a send the client holds
+    /// as uncertain.
+    pub(super) fn producer_duplicate_reply(
+        &self,
+        header: &RoutedRequestHeader,
+        base_offset: u64,
+    ) -> Message<ReplyHeader> {
+        build_reply_from_request(
+            &self.consensus,
+            header,
+            send_confirmation_body(header.group, base_offset),
+        )
+        .transmute_header(|mut duplicate, output: &mut ReplyHeader| {
+            duplicate.reserved[0] = ReplyHeader::COMMITTED_RESULT;
+            duplicate.partition_incarnation = header.partition_incarnation;
+            *output = duplicate;
+        })
+    }
+
+    pub(super) fn check_producer_batch(
         &self,
         message: &Message<RoutedRequestHeader>,
     ) -> Result<ProducerAdmission, IggyError> {
@@ -618,50 +628,120 @@ where
             .get(std::mem::size_of::<RoutedRequestHeader>()..)
             .and_then(|body| stored_header(body).ok())
             .ok_or(IggyError::InvalidCommand)?;
+        self.check_producer_header(&batch)
+    }
+
+    /// The admission of the batch of a send whose header is `batch`, against
+    /// the committed state of its producer and its uncommitted batches.
+    pub(super) fn check_producer_header(
+        &self,
+        batch: &BatchHeader,
+    ) -> Result<ProducerAdmission, IggyError> {
         let Some(producer) = batch.producer else {
             return Ok(ProducerAdmission::Append);
         };
-        let in_flight = self.in_flight_producer_batches(producer.producer_id())?;
         Ok(self
-            .producers
-            .admit(producer, batch.message_count, &in_flight))
+            .in_flight_producer(producer.producer_id())?
+            .admit(producer, batch.message_count))
     }
 
-    /// The batches of `producer_id` in the uncommitted prepares, in op order.
-    /// A prepare this replica cannot read leaves the answer unknown, so the
-    /// sender is told to retry.
-    fn in_flight_producer_batches(&self, producer_id: u64) -> Result<Vec<StampedBatch>, IggyError> {
-        let head = self.consensus.sequencer().current_sequence();
-        let mut batches = Vec::new();
-        for op in self.consensus.commit_min().saturating_add(1)..=head {
-            let entry = self
-                .log
-                .journal()
-                .inner
-                .repair_entry(op)
-                .filter(|entry| !entry.is_empty())
-                .ok_or(IggyError::TransientNotAccepted)?;
-            if peek_operation(&entry) != Operation::SendMessages {
-                continue;
+    /// Where the sends that wait in the request queue leave the offsets of
+    /// this partition. Each is checked as its promotion checks its producer,
+    /// in the order they wait, so one that the partition refuses then takes
+    /// no offset.
+    #[must_use]
+    pub fn send_forecast(&self) -> SendForecast {
+        let mut forecast = SendForecast::starting_at(self.mint_frontier());
+        self.consensus.with_pipeline(|pipeline| {
+            let queued = pipeline
+                .pending_requests()
+                .filter(|entry| entry.message.header().operation == Operation::SendMessages)
+                .filter_map(|entry| stored_header(entry.message.body()).ok());
+            for batch in queued {
+                let _: Option<ProducerAdmission> = forecast
+                    .take(&batch, &self.producers, || self.uncommitted_batches())
+                    .ok();
             }
-            let batch = entry
-                .as_slice()
-                .get(std::mem::size_of::<PrepareHeader>()..)
-                .and_then(|body| stored_header(body).ok())
-                .ok_or(IggyError::TransientNotAccepted)?;
-            if let Some(producer) = batch
-                .producer
-                .filter(|producer| producer.producer_id() == producer_id)
-            {
-                batches.push(StampedBatch {
-                    producer,
-                    message_count: batch.message_count,
-                    base_offset: batch.base_offset,
-                    timestamp: batch.base_timestamp,
-                });
+        });
+        forecast
+    }
+
+    /// Fold in the send of `header` and `batch`, a send of the node's upload
+    /// path that reaches the partition after the sends of `forecast`, and
+    /// return the admission that the producer check of its promotion gives
+    /// it, see [`Self::answer_to_producer_check`].
+    ///
+    /// # Errors
+    /// [`IggyError::TransientNotAccepted`] for a send whose client gets no
+    /// slot of retry protection once the sends of `forecast` took theirs, as
+    /// admission refuses it, and for a batch of an epoch older than one that
+    /// only the staged sends of `forecast` carry. The error that the producer
+    /// check refuses the send with while this replica cannot read an
+    /// uncommitted prepare.
+    pub fn forecast_send(
+        &self,
+        forecast: &mut SendForecast,
+        header: &RoutedRequestHeader,
+        batch: &BatchHeader,
+    ) -> Result<ProducerAdmission, IggyError> {
+        if !forecast
+            .retry_slots(|| self.consensus.retry_slots(&self.dedup))
+            .admit(&self.dedup, header.client)
+        {
+            return Err(IggyError::TransientNotAccepted);
+        }
+        forecast.take_staged(batch, &self.producers, || self.uncommitted_batches())
+    }
+
+    /// The committed state of `producer_id` with its uncommitted batches
+    /// folded in, in op order.
+    fn in_flight_producer(&self, producer_id: u64) -> Result<InFlightProducer, IggyError> {
+        let mut in_flight = self.producers.in_flight(producer_id);
+        for batch in self.uncommitted_producer_batches() {
+            let batch = batch?;
+            if batch.producer.producer_id() == producer_id {
+                in_flight.record(&batch);
             }
         }
-        Ok(batches)
+        Ok(in_flight)
+    }
+
+    /// The batches of idempotent producers in the uncommitted prepares, read
+    /// once and grouped by producer, so a forecast over many producers
+    /// decodes each prepare once.
+    fn uncommitted_batches(&self) -> Result<UncommittedBatches, IggyError> {
+        let mut by_producer = UncommittedBatches::new();
+        for batch in self.uncommitted_producer_batches() {
+            let batch = batch?;
+            by_producer
+                .entry(batch.producer.producer_id())
+                .or_default()
+                .push(batch);
+        }
+        Ok(by_producer)
+    }
+
+    /// The batches of idempotent producers in the uncommitted prepares, in op
+    /// order, each read where the journal holds it. A prepare this replica
+    /// cannot read leaves the answer unknown, so the sender is told to retry.
+    fn uncommitted_producer_batches(
+        &self,
+    ) -> impl Iterator<Item = Result<StampedBatch, IggyError>> + '_ {
+        let journal = &self.log.journal().inner;
+        (self.consensus.commit_min().saturating_add(1)
+            ..=self.consensus.sequencer().current_sequence())
+            .filter_map(move |op| match journal.held_send(op) {
+                Some(HeldSend::Batch(batch)) => batch.producer.map(|producer| {
+                    Ok(StampedBatch {
+                        producer,
+                        message_count: batch.message_count,
+                        base_offset: batch.base_offset,
+                        timestamp: batch.base_timestamp,
+                    })
+                }),
+                Some(HeldSend::Other) => None,
+                Some(HeldSend::Unreadable) | None => Some(Err(IggyError::TransientNotAccepted)),
+            })
     }
 
     pub(super) fn local_pipeline_full(&self) -> bool {

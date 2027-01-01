@@ -32,6 +32,8 @@ const GROUP: u32 = 3;
 const CONSUMER: u32 = 7;
 const MEMBER: u128 = 42;
 const LAST_OFFSET: u64 = 1_000;
+/// Above every group id here, so the metadata proves each missing group deleted.
+const NEXT_GROUP_ID: u64 = 8;
 
 struct Primary {
     partition: IggyPartition<RecordingBus>,
@@ -124,7 +126,7 @@ impl Primary {
     }
 
     async fn fold(&mut self, groups: &[LocalGroup]) {
-        let notes = self.partition.geo_notes(groups);
+        let notes = self.partition.geo_notes(groups, NEXT_GROUP_ID);
         self.propose(NOTE_GEO_POSITIONS, encode_notes(&notes)).await;
     }
 
@@ -549,7 +551,7 @@ async fn given_a_stale_local_note_after_delete_when_submitted_should_be_refused(
     let mut primary = Primary::of(3);
     primary.store(ConsumerKind::Consumer, CONSUMER, 50).await;
     primary.commit().await;
-    let stale_notes = primary.partition.geo_notes(&[]);
+    let stale_notes = primary.partition.geo_notes(&[], NEXT_GROUP_ID);
     assert_eq!(stale_notes.len(), 1);
     let stale_payload = encode_notes(&stale_notes).pop().unwrap();
 
@@ -662,14 +664,14 @@ async fn given_busy_readers_when_folding_should_prepare_only_stable_rows_ahead_o
     primary.commit().await;
     primary.store(kind, CONSUMER + 1, 10).await;
     primary.commit().await;
-    let stale = primary.partition.geo_notes(&[]);
+    let stale = primary.partition.geo_notes(&[], NEXT_GROUP_ID);
     let depth = consensus::PIPELINE_PREPARE_QUEUE_MAX;
     for client in 1..=depth {
         let id = CONSUMER + u32::try_from(client).unwrap();
         let request = store_offset_request(100 + client as u128, 1, kind, id, 15, AckLevel::Quorum);
         primary.partition.on_request(request, None).await;
     }
-    assert_eq!(primary.partition.geo_notes(&[]).len(), 1);
+    assert_eq!(primary.partition.geo_notes(&[], NEXT_GROUP_ID).len(), 1);
     let before = primary.last_op();
     primary
         .propose(NOTE_GEO_POSITIONS, encode_notes(&stale))

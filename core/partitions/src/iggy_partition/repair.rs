@@ -19,12 +19,14 @@ use super::{
     CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, checked_batch_last_offset,
     nth_oldest_sealed_end, prepare_body_length,
 };
-use crate::PartitionsConfig;
 use crate::persistence::PartitionPersistence;
+use crate::segment_chain::EmptyFrontTrim;
+use crate::state_transfer::{ExpiryReservation, LocalExpiry};
 use crate::types::{RepairConclusion, RepairIngest, RepairSession};
+use crate::{PartitionRecoveryError, PartitionRecoveryRefusal, PartitionsConfig};
 use consensus::{
-    Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
-    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common,
+    Consensus, DvcHeaderKind, RepairEvidence, Sequencer, dvc_header_kind, repair_session_live,
+    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common, verify_prepare_integrity,
 };
 use iggy_binary_protocol::placement;
 use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
@@ -101,12 +103,12 @@ where
     /// frontier and would put the first mint inside it.
     ///
     /// # Errors
-    /// [`IggyError`] when the fresh segment cannot be created, leaving the
-    /// partition without a serviceable chain.
+    /// A structural refusal when the segment chain prevents the move, or an I/O
+    /// error when the checkpoint, trim append, unlink, or plant fails.
     pub async fn reanchor_to_offset_frontier(
         &mut self,
         config: &PartitionsConfig,
-    ) -> Result<(), IggyError> {
+    ) -> Result<(), PartitionRecoveryError> {
         if let Some(persistence) = self.persistence.as_ref().map(Rc::clone) {
             // Retained WAL bodies still belong to the old chain. Materialize
             // and checkpoint them before moving the append point past it.
@@ -114,11 +116,11 @@ where
                 let before = self.consensus.commit_min();
                 self.commit_journal(config).await;
                 if self.consensus.commit_min() == before {
-                    return Err(IggyError::CannotSyncFile);
+                    return Err(IggyError::CannotSyncFile.into());
                 }
             }
             if !self.flush_committed_messages(config).await? {
-                return Err(IggyError::CannotSyncFile);
+                return Err(IggyError::CannotSyncFile.into());
             }
             persistence.request_checkpoint();
             let _: Option<CheckpointTrigger> = self.checkpoint_persistence(config).await;
@@ -127,7 +129,7 @@ where
                 .await
                 .map_err(|_| IggyError::CannotSyncFile)?;
             if self.fatal.is_some() || persistence.checkpoint_op() != persistence.head() {
-                return Err(IggyError::CannotSyncFile);
+                return Err(IggyError::CannotSyncFile.into());
             }
         }
         // Where the next append will land: the counter, or an armed mint floor
@@ -138,6 +140,27 @@ where
             return Ok(());
         }
         let namespace = self.namespace();
+        let persistence = self.persistence.as_ref().map(Rc::clone);
+        let checkpoint = persistence
+            .as_ref()
+            .and_then(|wal| wal.segment_checkpoint());
+        // A legacy cursor can already be at the recovered lease. Only a local
+        // voter that actually resumed that lease can supply the missing marker.
+        let legacy_reservation = checkpoint
+            .is_some_and(|cursor| cursor.length == 0 && cursor.next_offset == frontier)
+            && persistence
+                .as_ref()
+                .is_some_and(|wal| !wal.segment_checkpoint_is_reserved())
+            && !self.consensus.is_learner()
+            && !self.linked
+            && !self.requires_state_transfer()
+            && frontier == self.durable_offset_reserved.get()
+            && frontier > self.offset_frontier()
+            && self.reserved_tail_at(frontier).is_some();
+        if legacy_reservation || checkpoint.is_some_and(|cursor| cursor.next_offset < frontier) {
+            self.persist_committed_frontier_before_reanchor().await?;
+        }
+        self.trim_before_reanchoring_empty_front(frontier).await?;
         let retired = self.unlink_empty_tail_segments(frontier, namespace).await?;
         // Durable before anything is planted beside them: a crash in between
         // would boot the stale name back into the chain. Refused, not logged:
@@ -160,22 +183,172 @@ where
                 "boot re-anchor could not fsync the partition dir after unlinking; \
                  refusing to plant beside a name that may come back"
             );
-            return Err(IggyError::CannotSyncFile);
+            return Err(IggyError::CannotSyncFile.into());
         }
+        self.persist_expiry_reservation(frontier).await?;
         self.plant_at_offset_frontier(config, frontier, namespace)
             .await?;
-        if let Some(persistence) = self.persistence.as_ref().map(Rc::clone)
-            && persistence.segment_checkpoint().is_some_and(|checkpoint| {
-                checkpoint.next_offset < self.log.active_segment().start_offset
-            })
+        if let Some(persistence) = persistence
+            && let Some(cursor) = checkpoint
+            && (legacy_reservation || cursor.next_offset < self.log.active_segment().start_offset)
         {
-            persistence.reanchor_segments(self.log.active_segment().start_offset);
+            if legacy_reservation {
+                persistence.mark_reserved_checkpoint(frontier);
+            } else {
+                persistence.reanchor_segments(self.log.active_segment().start_offset);
+            }
             self.start_persistence();
             persistence
                 .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
                 .await
                 .map_err(|error| {
                     warn!(target: "partitions::iggy_partition", %error, "cannot reanchor the partition WAL at its reserved offset");
+                    IggyError::CannotSyncFile
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn persist_committed_frontier_before_reanchor(&self) -> Result<(), IggyError> {
+        let committed = self.offset_frontier();
+        // The old checkpoint can be the last evidence of committed data
+        // below the trim. An empty cursor at the reservation cannot replace it.
+        if committed > self.durable_offset_frontier.get()
+            && !self
+                .complete_superblock_intent(SuperblockIntent::Advance {
+                    frontier: committed,
+                    reserved: self.durable_offset_reserved.get(),
+                })
+                .await
+        {
+            return Err(IggyError::CannotSyncFile);
+        }
+        Ok(())
+    }
+
+    async fn persist_expiry_reservation(&self, frontier: u64) -> Result<(), IggyError> {
+        if frontier != self.durable_offset_reserved.get()
+            || frontier <= self.offset_frontier()
+            || self.consensus.is_learner()
+            || self.linked
+            || self.requires_state_transfer()
+            || self
+                .log
+                .segments()
+                .iter()
+                .any(|segment| segment.size.as_bytes_u64() != 0)
+        {
+            return Ok(());
+        }
+        let (Some(expected), Some(directory)) = (
+            self.expiry_frontier(self.offset_frontier()),
+            self.partition_dir.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let storage = self.storage();
+        let expiry = LocalExpiry::read_with_storage(&storage, directory)
+            .await
+            .map_err(|error| {
+                warn!(directory, %error, "cannot read local expiry during boot re-anchor");
+                IggyError::CannotReadFile
+            })?;
+        let Some(prefix) = expiry.filter(|proof| proof.same_frontier(expected)) else {
+            return Ok(());
+        };
+
+        // No sealed predecessor survives to anchor this gap. Publish the
+        // exact expired range and resumed lease boundary before opening the tail.
+        ExpiryReservation {
+            prefix,
+            start: frontier,
+        }
+        .replace_with_storage(&storage, directory)
+        .await
+        .map_err(|error| {
+            warn!(directory, %error, "cannot persist local expiry reservation");
+            IggyError::CannotWriteToFile
+        })?;
+        storage
+            .sync_directory(Path::new(directory))
+            .await
+            .map_err(|error| {
+                warn!(directory, %error, "cannot sync local expiry reservation");
+                IggyError::CannotSyncFile
+            })
+    }
+
+    /// A reservation does not make the new front recoverable on its own:
+    /// boot requires it to follow the durable trim. Advance it before the
+    /// unlink, as an empty-front rotation does. A crash after the append
+    /// can leave the old empty file, which recovery can safely sweep.
+    async fn trim_before_reanchoring_empty_front(
+        &mut self,
+        frontier: u64,
+    ) -> Result<(), PartitionRecoveryError> {
+        let [front] = self.log.segments().as_slice() else {
+            return Ok(());
+        };
+        if front.size.as_bytes_u64() != 0 || front.start_offset >= frontier {
+            return Ok(());
+        }
+        let tiered_floor = self.tiered_floor();
+        let storage = self.storage();
+        let namespace = self.namespace();
+        let Some(chain) = self.segment_chain.as_mut() else {
+            return Ok(());
+        };
+        let trim = chain
+            .prepare_empty_front_trim(front.start_offset, frontier, tiered_floor)
+            .map_err(|source| PartitionRecoveryError::Refused {
+                dir: self.partition_dir.as_deref().unwrap_or_default().into(),
+                stream_id: namespace.stream_id(),
+                topic_id: namespace.topic_id(),
+                partition_id: namespace.partition_id(),
+                reason: PartitionRecoveryRefusal::EmptyReanchorConflict {
+                    old_start: front.start_offset,
+                    new_start: frontier,
+                    source,
+                },
+            })?;
+        match trim {
+            EmptyFrontTrim::Untracked => return Ok(()),
+            EmptyFrontTrim::Covered => chain.sync_file(&storage).await.map_err(|error| {
+                error!(
+                    namespace_raw = namespace.inner(),
+                    offset_frontier = frontier,
+                    %error,
+                    "cannot sync the boot re-anchor's existing trim"
+                );
+                IggyError::CannotSyncFile
+            })?,
+            EmptyFrontTrim::Append(append) => {
+                append.execute(&storage).await.map_err(|error| {
+                    error!(
+                        namespace_raw = namespace.inner(),
+                        path = append.path,
+                        offset_frontier = frontier,
+                        %error,
+                        "cannot persist the boot re-anchor's trim before replacing the empty front"
+                    );
+                    IggyError::CannotWriteToFile
+                })?;
+                let _: Vec<u64> = chain.note_appended(&append.record);
+            }
+        }
+        // A valid chain can also be visible after a rename that did not sync
+        // its directory. Make the name durable before relying on the trim.
+        if let Some(directory) = &self.partition_dir {
+            storage
+                .sync_directory(Path::new(directory))
+                .await
+                .map_err(|error| {
+                    error!(
+                        namespace_raw = namespace.inner(),
+                        partition_dir = directory,
+                        %error,
+                        "cannot sync the boot re-anchor's chain directory"
+                    );
                     IggyError::CannotSyncFile
                 })?;
         }
@@ -434,19 +607,38 @@ where
         }
     }
 
-    /// Bytes that repair journaled above `commit_min` while the view log was
-    /// unproven.
-    const fn proof_walk_bytes(&self) -> u64 {
-        let (commit_min, bytes) = self.proof_walk;
-        if commit_min == self.consensus().commit_min() {
+    /// Floor keying the active proof-walk memory charge: `fence_floor()` while
+    /// view-fenced so commits climbing to `recovered_commit` do not reset the
+    /// charge, and `commit_min()` otherwise.
+    fn proof_walk_floor(&self) -> u64 {
+        if self.view_fenced() {
+            self.fence_floor()
+        } else {
+            self.consensus().commit_min()
+        }
+    }
+
+    /// Bytes that repair journaled above [`Self::proof_walk_floor`] while the
+    /// view log was unproven or any view fence (post-view-change or
+    /// cut-anchored) held the window.
+    fn proof_walk_bytes(&self) -> u64 {
+        let (floor, bytes) = self.proof_walk;
+        if floor == self.proof_walk_floor() {
             bytes
         } else {
             0
         }
     }
 
+    /// Whether repair frames must stay bounded against the WAL and shared node
+    /// memory budgets: covers both unproven view logs and any active view fence
+    /// (post-view-change or cut-anchored).
+    fn proof_walk_active(&self) -> bool {
+        self.consensus.view_log_unproven() || self.view_fenced()
+    }
+
     pub(super) fn refresh_proof_walk_memory(&mut self) {
-        if !self.consensus.view_log_unproven() || self.proof_walk.0 != self.consensus.commit_min() {
+        if !self.proof_walk_active() || self.proof_walk.0 != self.proof_walk_floor() {
             self.reset_proof_walk_memory();
         }
     }
@@ -455,22 +647,24 @@ where
         if let Some(memory) = &mut self.proof_walk_memory {
             memory.clear();
         }
-        self.proof_walk = (self.consensus.commit_min(), 0);
+        self.proof_walk = (self.proof_walk_floor(), 0);
     }
 
-    /// Whether an unproven repair exceeded its WAL budget or exhausted the
-    /// shared allocation budget before accepting another frame.
+    /// Whether an unproven or view-fenced repair (post-view-change or
+    /// cut-anchored) exceeded its WAL budget or exhausted the shared allocation
+    /// budget before accepting another frame.
     ///
-    /// The walk fetches ops from the adopted head down, and nothing above
-    /// `commit_min` commits before it reaches `commit_min`, so every body it
-    /// fetches stays in memory until then. The WAL budget already caps the
-    /// prepares that a partition holds above its WAL checkpoint, so the walk
-    /// can hold as much, plus the one body that crosses it. Past that, state
-    /// transfer takes the window. Bodies that a later truncation drops still
-    /// count, so the bound errs toward transfer. The node's allocation budget
-    /// also applies without a WAL and never admits the body that exceeds it.
+    /// Nothing above `fence_floor()` commits while a view fence holds, and
+    /// nothing above `commit_min()` commits while the view log is unproven, so
+    /// every body repair fetches stays in memory until the proof lifts. The WAL
+    /// budget already caps the prepares that a partition holds above its WAL
+    /// checkpoint, so the walk can hold as much, plus the one body that crosses
+    /// it. Past that, state transfer takes the window. Bodies that a later
+    /// truncation drops still count, so the bound errs toward transfer. The
+    /// node's allocation budget also applies without a WAL and never admits the
+    /// body that exceeds it.
     fn proof_walk_over_budget(&self) -> bool {
-        self.consensus().view_log_unproven()
+        self.proof_walk_active()
             && (self
                 .proof_walk_memory
                 .as_ref()
@@ -517,9 +711,16 @@ where
         // Bodies name no sender or request, so only this replica's view log can vouch.
         let journal = &self.log.journal().inner;
         let held_at = |op| {
-            journal
-                .header_by_op(op)
-                .map(|held| (held, consensus.view_log_entry_proven(op)))
+            journal.header_by_op(op).map(|held| {
+                let proven = (consensus.view_log_entry_proven(op) && !self.view_fence_covers(op))
+                    || self.view_fence_anchors(&held);
+                (held, proven)
+            })
+        };
+        let evidence_view = if self.view_fence_anchors(&header) {
+            header.view
+        } else {
+            consensus.view()
         };
         let (named, evidence) = consensus
             .with_pending_view_log(|pending| {
@@ -528,23 +729,31 @@ where
                         expected.op == header.op
                             && dvc_header_kind(expected) != DvcHeaderKind::Blank
                     }),
-                    repaired_prepare_evidence(&header, consensus.view(), Some(pending), held_at),
+                    repaired_prepare_evidence(&header, evidence_view, Some(pending), held_at),
                 )
             })
             .unwrap_or_else(|| {
                 (
                     false,
-                    repaired_prepare_evidence(&header, consensus.view(), None, held_at),
+                    repaired_prepare_evidence(&header, evidence_view, None, held_at),
                 )
             });
+        let evidence = if self.view_fence_contradicts(&header) {
+            RepairEvidence::Contradicted
+        } else {
+            evidence
+        };
         if header.op > session.commit_to_op && !named {
             return RepairIngest::Handled;
         }
-        // An unproven frame may wait for `view_log_proof` only where the walk
-        // still covers its op: nothing journaled there is committed, served or
-        // reported before the walk proves it against the view's hash chain.
+        // An unproven frame may wait for `view_log_proof` or an active view
+        // fence only where that walk covers its op: nothing journaled there is
+        // committed, served or reported before the walk proves it against the
+        // view's hash chain.
         if evidence == RepairEvidence::Contradicted
-            || (evidence == RepairEvidence::Unproven && !consensus.view_log_proof_covers(header.op))
+            || (evidence == RepairEvidence::Unproven
+                && !consensus.view_log_proof_covers(header.op)
+                && !self.view_fence_covers(header.op))
         {
             return RepairIngest::Unvouched;
         }
@@ -572,8 +781,66 @@ where
             self.consensus.note_repaired_view_header(header, evidence);
             return RepairIngest::Handled;
         }
+        if let Some(outcome) = self.check_learner_repair_append(&message, &session, evidence) {
+            if matches!(outcome, RepairIngest::NeedsSnapshot { .. }) {
+                // A slot or the store may not be available yet. The old
+                // repair session must stop even when transfer is deferred.
+                self.set_repair(None);
+            }
+            return outcome;
+        }
         self.journal_repaired_prepare(message, header, evidence)
             .await
+    }
+
+    fn check_learner_repair_append(
+        &self,
+        message: &Message<PrepareHeader>,
+        session: &RepairSession,
+        evidence: RepairEvidence,
+    ) -> Option<RepairIngest> {
+        let header = message.header();
+        let consensus = self.consensus();
+        if header.operation != Operation::SendMessages
+            || !consensus.is_learner()
+            || consensus.replica_count() != 1
+        {
+            return None;
+        }
+        // The append path validates the batch. Only verify it here as well
+        // when its offset could trigger a snapshot instead of an append.
+        let batch = decode_prepare_batch_trusted(message.as_slice()).ok()?;
+        if batch.linked.is_some()
+            || batch.header.message_count == 0
+            || batch.header.base_offset <= self.mint_frontier()
+            || self.decode_received_batch(message).is_err()
+        {
+            return None;
+        }
+        // An out-of-order body may still need a preceding data op. Only the
+        // immediate proven successor establishes a gap in the learner's log.
+        let peer = consensus.primary_index(header.view);
+        if self.transfer_rearm.is_some()
+            || self.history_is_busy()
+            || !consensus.is_normal_backup()
+            || header.cluster != consensus.cluster()
+            || header.configuration_epoch != consensus.configuration_epoch()
+            || header.view != consensus.view()
+            || header.replica != peer
+            || session.peer != peer
+            || header.op > session.commit_to_op
+            || consensus.sequencer().current_sequence().checked_add(1) != Some(header.op)
+        {
+            return Some(RepairIngest::Handled);
+        }
+        if evidence != RepairEvidence::Proven
+            || !header.anchors_chain()
+            || header.parent != consensus.last_prepare_checksum()
+            || verify_prepare_integrity(header, message.as_slice()).is_err()
+        {
+            return Some(RepairIngest::Unvouched);
+        }
+        Some(RepairIngest::NeedsSnapshot { peer })
     }
 
     /// Journal a repaired prepare that its evidence vouches for, unless repair
@@ -608,7 +875,7 @@ where
         if self.proof_walk_over_budget() {
             return RepairIngest::Handled;
         }
-        let charge = if self.consensus.view_log_unproven() {
+        let charge = if self.proof_walk_active() {
             message.retained_allocation_size().unwrap_or(usize::MAX)
         } else {
             0
@@ -617,6 +884,13 @@ where
             && !memory.try_add(charge)
         {
             return RepairIngest::Handled;
+        }
+        if self.consensus.with_pipeline(|pipeline| {
+            pipeline
+                .message_by_op(header.op)
+                .is_some_and(|entry| entry.header.checksum != header.checksum)
+        }) {
+            self.truncate_pipeline_from(header.op).await;
         }
         let applied = if header.operation == Operation::SendMessages {
             self.append_repaired_send_messages(message).await
@@ -641,9 +915,9 @@ where
         // its peer serves it again every round, and a refund per serve would
         // pin the session to that peer.
         self.restart_repair_budget();
-        if self.consensus().view_log_unproven() {
+        if self.proof_walk_active() {
             self.proof_walk = (
-                self.consensus().commit_min(),
+                self.proof_walk_floor(),
                 self.proof_walk_bytes() + u64::from(header.size),
             );
         }
@@ -826,7 +1100,7 @@ where
         // combinations.
         let stand_in = durable_end
             .map(|durable| durable.saturating_add(1))
-            .max(self.installed_frontier);
+            .max(self.installed_frontier.map(u64::from));
         let committed_shape = self
             .log
             .journal()

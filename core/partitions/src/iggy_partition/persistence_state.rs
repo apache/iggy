@@ -18,7 +18,7 @@
 use super::{
     CommitPhase, ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
     PendingCheckpoint, PendingPartitionTransition, PendingWireActions, QuarantinePhase,
-    SuperblockIntent, checkpoint_policy::CheckpointTrigger,
+    SuperblockIntent, checkpoint_policy::CheckpointTrigger, peek_operation,
 };
 use crate::PartitionsConfig;
 use crate::journal::BodyPosition;
@@ -400,7 +400,10 @@ where
                 })?;
         }
         self.enable_segment_persistence(&persistence).await?;
-        self.restore_certified_log_view(&persistence).await?;
+        let epoch = self.consensus.configuration_epoch();
+        let epoch_view = top_view_in_epoch(prepares.iter().map(Message::header).copied(), epoch);
+        self.restore_certified_log_view(&persistence, epoch_view)
+            .await?;
         if !self.materialization_missing && persistence.recovered_frontier() {
             self.consensus.set_recovery_election_allowed(true);
         }
@@ -408,6 +411,7 @@ where
         let checkpoint = persistence.checkpoint_op();
         let head = persistence.head();
         if self.materialization_missing {
+            persistence.track_unreplayed_messages(&prepares)?;
             self.unreplayed_commit = persistence.prepare_commit(&prepares);
             self.log
                 .journal_mut()
@@ -461,7 +465,19 @@ where
             segment.max_size.as_bytes_u64(),
             self.effective_segment_max_age(),
         );
-        persistence.enable_segment_storage_of(initial, max_size, max_age, self.segment_bodies());
+        // Before WAL replay, only the restored reservation can move the append
+        // point past the committed frontier. A newly enabled WAL must remember it.
+        let initial_reserved = length == 0
+            && initial.start_offset == self.mint_frontier()
+            && initial.start_offset == self.durable_offset_reserved.get()
+            && initial.start_offset > self.offset_frontier();
+        persistence.enable_segment_storage_at(
+            initial,
+            max_size,
+            max_age,
+            self.segment_bodies(),
+            initial_reserved,
+        );
         if persistence.start() {
             self.consensus
                 .message_bus()
@@ -560,6 +576,7 @@ where
     async fn restore_certified_log_view(
         &mut self,
         persistence: &Rc<PartitionPersistence>,
+        epoch_view: Option<u32>,
     ) -> Result<(), IggyError> {
         // New empty WALs carry view zero; positive certificates belong to recovered history.
         if !self.materialization_missing
@@ -578,17 +595,25 @@ where
                 .await
                 .map_err(|_| IggyError::CannotSyncFile)?;
         }
-        self.restore_recovered_log_view(persistence, !self.materialization_missing);
+        self.restore_recovered_log_view(persistence, !self.materialization_missing, epoch_view);
         Ok(())
     }
 
+    /// Restores the log view that the WAL certifies, within
+    /// [`WalViewBound`]. `epoch_view` is the highest view among the prepares
+    /// of the configuration epoch of consensus that the WAL holds.
     pub(super) fn restore_recovered_log_view(
         &mut self,
         persistence: &PartitionPersistence,
         restore_certificate: bool,
+        epoch_view: Option<u32>,
     ) {
         if restore_certificate {
-            match persistence.certified_log_view() {
+            let certified = persistence.certified_log_view().map(|view| {
+                self.wal_view_bound
+                    .restores(view, persistence.head(), epoch_view)
+            });
+            match certified {
                 Some(view) if view >= self.consensus.log_view() => {
                     if view > self.consensus.view() {
                         self.consensus.set_view(view);
@@ -698,14 +723,58 @@ where
         let persistence = self.persistence.as_ref()?;
         let through_op = self.consensus.commit_min();
         (self.fatal.is_none()
+            // A local expiry can have unlinked a dirty front that is still live in memory.
+            && !self.local_expiry_pending()
             && (self.maintenance.shutdown.is_none() || self.holds_shutdown_for_checkpoint())
             && self.maintenance.checkpoint.is_none()
             && !self.checkpoint_waits_for_commit()
+            && (!self.has_rewindable_segment_wal()
+                || !self.materialization_overtook_checkpoint(through_op))
             && !self.checkpoint_waits_for_advances()
             && persistence.needs_checkpoint()
             && through_op > persistence.checkpoint_op()
             && through_op <= persistence.head())
         .then_some(through_op)
+    }
+
+    fn has_rewindable_segment_wal(&self) -> bool {
+        self.consensus.replica_count() > 1
+            && self
+                .persistence
+                .as_ref()
+                .is_some_and(|persistence| persistence.segment_checkpoint().is_some())
+    }
+
+    fn materialization_overtook_checkpoint(&self, through: u64) -> bool {
+        // A seal may already be on disk while its rotation I/O is in flight.
+        // A finished flush can also lead commit_min; the journal records its
+        // evicted prefix, or the pending commit still holds the eviction.
+        self.log.journal().inner.evicted_through() > through
+            || self
+                .materialization
+                .as_ref()
+                .is_some_and(|running| running.through_op > through)
+            || self
+                .pending_commit
+                .as_ref()
+                .is_some_and(|pending| pending.materialize || pending.evictable != 0)
+    }
+
+    /// A later flush must not seal a boundary an unqueued checkpoint can still
+    /// land on. Once enqueued, rotations order their pin behind the WAL rewrite.
+    pub(super) fn checkpoint_staging_precedes(&self, through: u64) -> bool {
+        let staged = match self.maintenance.checkpoint.as_ref() {
+            Some(
+                PendingCheckpoint::Receipts(op, _)
+                | PendingCheckpoint::ReceiptsWriting(op)
+                | PendingCheckpoint::Flush(op)
+                | PendingCheckpoint::Index(op)
+                | PendingCheckpoint::Syncing(op)
+                | PendingCheckpoint::Enqueue(op, _),
+            ) => *op,
+            _ => return false,
+        };
+        through > staged && self.has_rewindable_segment_wal()
     }
 
     /// Starts a checkpoint if one is due. Returns why it started.
@@ -952,8 +1021,8 @@ where
 
     pub(crate) fn cancel_history_maintenance(&mut self) {
         self.maintenance.checkpoint = None;
-        self.maintenance.retention = None;
-        self.maintenance.eviction = None;
+        self.maintenance.clear_retention();
+        self.stop_eviction();
         self.maintenance.flush_after_checkpoint = None;
     }
 
@@ -1391,6 +1460,9 @@ where
                 return false;
             }
         }
+        // A retransmitted prepare the WAL already holds leaves the head where it
+        // is, and noting it again would not track anything new.
+        let fresh = op > persistence.head();
         if let Err(error) = persistence.append(prepare, self.requires_persistence(operation)) {
             warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition WAL refused prepare");
             if error.kind() != std::io::ErrorKind::WouldBlock {
@@ -1398,8 +1470,28 @@ where
             }
             return false;
         }
+        if fresh {
+            self.note_submitted(persistence, op, operation);
+        }
         self.start_persistence();
         true
+    }
+
+    /// Have the WAL remember `op`, which it just took as a new op, until it
+    /// makes it durable when its prepare needs persistence.
+    fn note_submitted(&self, persistence: &PartitionPersistence, op: u64, operation: Operation) {
+        if self.requires_persistence(operation) {
+            persistence.note_required(op);
+        }
+    }
+
+    /// The highest op through which the WAL holds every op that needs
+    /// persistence durable, `None` when it holds all of them.
+    pub(super) fn synced_required_through(&self) -> Option<u64> {
+        self.persistence
+            .as_ref()?
+            .first_unsynced_required()
+            .map(|op| op - 1)
     }
 
     pub(super) fn persist_repaired_prefix(&self) {
@@ -1434,6 +1526,7 @@ where
             if !persistence.has_capacity(prepare.len()) {
                 break;
             }
+            let operation = peek_operation(&prepare);
             // A completed repair may immediately vote in a new view.
             if let Err(error) = persistence.append(prepare, true) {
                 warn!(target: "partitions::iggy_partition", %error, op, "cannot persist repaired partition history");
@@ -1442,6 +1535,7 @@ where
                 }
                 break;
             }
+            self.note_submitted(persistence, op, operation);
         }
         self.start_persistence();
     }
@@ -1475,13 +1569,38 @@ where
     /// fence lower it, which is the whole defect the field exists to prevent.
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
+    ///
+    /// Views count within one configuration epoch, and a crash while
+    /// entering the target of a move leaves the record of the source, and
+    /// possibly a WAL certificate of a source view, both of which can lie
+    /// above the first view of the target. So the adopted view comes back
+    /// only from a record of the epoch that consensus runs, and
+    /// `WalViewBound` keeps a source view of the WAL out of the target. A
+    /// source view kept in the target would reach its first record, which
+    /// then does not decode, or rank the source log above the target's in a
+    /// view change.
     pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>)
     where
         SB: 'static,
     {
         self.recovered_log_view = recovered.map(|state| state.log_view);
+        let installed_epoch = self.consensus.configuration_epoch();
+        let installed =
+            recovered.filter(|state| u64::from(state.configuration_epoch()) == installed_epoch);
         self.consensus
-            .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
+            .restore_adopted_view(installed.and_then(|state| state.adopted_view.as_ref()));
+        self.wal_view_bound = match installed {
+            Some(state) if installed_epoch != 0 => WalViewBound::Recorded {
+                log_view: state.log_view,
+            },
+            None if recovered.is_some() || installed_epoch != 0 => WalViewBound::FirstView {
+                view: self.consensus.view(),
+                adopted_head: recovered
+                    .and_then(|state| state.adopted_view.as_ref())
+                    .map(|adopted| adopted.op_head),
+            },
+            _ => WalViewBound::Unbounded,
+        };
         self.superblock = Some(Box::new(super::PartitionSuperblock {
             store: superblock,
             start_install: super::offset_frontier::start_install_superblock,
@@ -1636,4 +1755,123 @@ where
 /// store may commit with its append still queued behind the checkpoint.
 pub(super) fn passes_checkpoint(header: &PrepareHeader) -> bool {
     header.operation == Operation::StoreConsumerOffset
+}
+
+/// How far the view that the WAL certifies restores consensus at boot. Views
+/// count within one configuration epoch, and the WAL of a moved copy can
+/// still certify a view of an earlier epoch: its superblock moves to the
+/// target only after the WAL, and a superblock written while the log of its
+/// view was unproven does not move the WAL at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WalViewBound {
+    /// A copy of a static group: the certificate restores its view.
+    Unbounded,
+    /// A copy of a moved group without a record of its epoch. Consensus
+    /// starts at `view`, the first view of the group, and the certificate
+    /// restores no view above it. While the WAL ends below `adopted_head`,
+    /// the head of the log that the record of an earlier epoch adopted, the
+    /// WAL holds only a prefix of that log, possibly short of the cut, and
+    /// the copy claims no log view, so a view change ranks every complete log
+    /// above it.
+    FirstView {
+        view: u32,
+        adopted_head: Option<u64>,
+    },
+    /// A copy with a record of its moved group: the certificate restores no
+    /// view above `log_view` of the record and the views of the prepares of
+    /// this epoch in the WAL.
+    Recorded { log_view: u32 },
+}
+
+impl WalViewBound {
+    /// The log view that a WAL certifying `certified`, whose last op is
+    /// `wal_head`, restores. `epoch_view` is the highest view among the
+    /// prepares of the epoch of consensus in that WAL.
+    pub(super) fn restores(self, certified: u32, wal_head: u64, epoch_view: Option<u32>) -> u32 {
+        match self {
+            Self::Unbounded => certified,
+            Self::FirstView {
+                adopted_head: Some(head),
+                ..
+            } if wal_head < head => 0,
+            Self::FirstView { view, .. } => certified.min(view),
+            Self::Recorded { log_view } => {
+                certified.min(epoch_view.map_or(log_view, |view| view.max(log_view)))
+            }
+        }
+    }
+}
+
+/// The highest view among `headers` of configuration `epoch`.
+pub(super) fn top_view_in_epoch(
+    headers: impl IntoIterator<Item = PrepareHeader>,
+    epoch: u64,
+) -> Option<u32> {
+    headers
+        .into_iter()
+        .filter(|header| header.configuration_epoch == epoch)
+        .map(|header| header.view)
+        .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WalViewBound, top_view_in_epoch};
+    use iggy_binary_protocol::PrepareHeader;
+
+    const FIRST_VIEW: u32 = 2;
+    const SOURCE_VIEW: u32 = 4;
+
+    #[test]
+    fn given_a_static_group_when_restoring_the_wal_view_should_keep_the_certificate() {
+        assert_eq!(
+            WalViewBound::Unbounded.restores(SOURCE_VIEW, 0, None),
+            SOURCE_VIEW
+        );
+    }
+
+    #[test]
+    fn given_no_record_of_the_epoch_when_restoring_the_wal_view_should_stop_at_the_first_view() {
+        for adopted_head in [None, Some(3)] {
+            let bound = WalViewBound::FirstView {
+                view: FIRST_VIEW,
+                adopted_head,
+            };
+            assert_eq!(bound.restores(SOURCE_VIEW, 3, None), FIRST_VIEW);
+            assert_eq!(bound.restores(1, 3, None), 1);
+        }
+    }
+
+    #[test]
+    fn given_a_wal_below_the_log_an_earlier_epoch_adopted_when_restoring_the_wal_view_should_claim_none()
+     {
+        let bound = WalViewBound::FirstView {
+            view: FIRST_VIEW,
+            adopted_head: Some(3),
+        };
+        assert_eq!(bound.restores(SOURCE_VIEW, 2, None), 0);
+    }
+
+    #[test]
+    fn given_a_record_of_the_epoch_when_restoring_the_wal_view_should_stop_at_its_prepares() {
+        let bound = WalViewBound::Recorded {
+            log_view: FIRST_VIEW,
+        };
+        assert_eq!(bound.restores(SOURCE_VIEW, 0, None), FIRST_VIEW);
+        assert_eq!(bound.restores(SOURCE_VIEW, 0, Some(3)), 3);
+        assert_eq!(bound.restores(3, 0, Some(SOURCE_VIEW)), 3);
+        assert_eq!(bound.restores(1, 0, None), 1);
+    }
+
+    #[test]
+    fn given_prepares_of_two_epochs_when_finding_the_top_view_should_read_only_the_epoch() {
+        let header = |view, configuration_epoch| PrepareHeader {
+            view,
+            configuration_epoch,
+            ..PrepareHeader::default()
+        };
+        let headers = [header(SOURCE_VIEW, 0), header(FIRST_VIEW, 1), header(3, 1)];
+        assert_eq!(top_view_in_epoch(headers, 1), Some(3));
+        assert_eq!(top_view_in_epoch(headers, 2), None);
+    }
 }

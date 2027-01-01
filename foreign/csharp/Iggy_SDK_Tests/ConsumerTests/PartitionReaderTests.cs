@@ -2252,14 +2252,15 @@ public sealed class PartitionReaderTests
         try
         {
             var batch = await reader.NextAsync(Token);
+            // A pause past the deadline makes the client give up at the first refusal. A real deadline can end an
+            // attempt in flight, and that unknown outcome ends the reads for the owner.
+            client.RefusalPauseHook = _ => TimeSpan.FromHours(1);
             cluster.NextStoreNotOwned = true;
             cluster.ProbeRefusal = VsrError.DEFERRED_POLL_CAPACITY_EXCEEDED;
 
             var probes = cluster.Probes;
             var commit = reader.CommitAsync(batch.Checkpoint!, Token);
-            await UntilAsync(() => cluster.Probes > probes);
-            // The client retries one read until its request timeout, which a read without a wait spends on the margin.
-            await Task.Delay(new PollOptions().RequestTimeout + SettleWindow, Token);
+            await UntilAsync(() => cluster.Probes > probes + 1);
             cluster.ProbeRefusal = null;
             await commit.WaitAsync(PromptLimit, Token);
 

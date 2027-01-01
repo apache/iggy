@@ -406,6 +406,7 @@ impl Worker {
             self.shared.progress.unblock_abandoned().await;
             self.report_pending_blocks();
             self.answer_holds();
+            self.cancel_idle_reads();
             let enabled = self.shared.can_poll.load(ORDERING)
                 || !self.config.client.read().await.can_recover().await;
             self.flush_errors();
@@ -718,6 +719,20 @@ impl Worker {
         }
     }
 
+    fn cancel_idle_reads(&self) {
+        if !self.config.on_read()
+            || !self.shared.cancel_idle.swap(false, ORDERING)
+            || self.shared.demand.load(ORDERING)
+        {
+            return;
+        }
+        for active in self.active.values() {
+            if active.may_commit() {
+                active.cancel();
+            }
+        }
+    }
+
     fn read_assignment(
         &self,
     ) -> impl Future<Output = Result<Refreshed, IggyError>> + Send + 'static {
@@ -751,7 +766,12 @@ impl Worker {
                     .client
                     .read()
                     .await
-                    .readiness_groups(&config.stream, &config.topic, &partitions)
+                    .readiness_groups_of(
+                        &config.stream,
+                        &config.topic,
+                        &partitions,
+                        config.is_group() || config.on_read(),
+                    )
                     .await
                 {
                     Ok(groups) => Some(groups),

@@ -135,7 +135,11 @@ pub fn regression_text(headlines: &[Headline]) -> Option<String> {
 
 /// The change from `base` to `head` in percent of `base`. `None` when `base` is 0.
 pub fn percent_change(base: f64, head: f64) -> Option<f64> {
-    (base > 0.0).then(|| (head - base) / base * PERCENT)
+    if base > 0.0 {
+        Some((head - base) / base * PERCENT)
+    } else {
+        None
+    }
 }
 
 pub fn percent_text(percent: f64) -> String {

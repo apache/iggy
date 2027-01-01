@@ -1359,8 +1359,7 @@ impl Simulator {
                 }
                 let link = envelope
                     .to_replica
-                    .and_then(|target| self.replicas.get(usize::from(target)))
-                    .and_then(|replica| replica.shards[0].bus.authenticated_metadata_link(i as u8));
+                    .and_then(|target| self.outbound_replica_link(i as u8, target));
                 self.network.submit_link(from, to, message, link);
             }
         }
@@ -1369,6 +1368,18 @@ impl Simulator {
         self.network.tick();
 
         client_replies
+    }
+
+    fn outbound_replica_link(&self, sender: u8, target: u8) -> Option<message_bus::ReplicaLinkId> {
+        let bus = &self.replicas.get(usize::from(target))?.shards[0].bus;
+        bus.authenticated_metadata_link(sender).or_else(|| {
+            bus.replica_link_epoch(sender)
+                .map(|epoch| message_bus::ReplicaLinkId {
+                    replica: sender,
+                    link: 1,
+                    epoch,
+                })
+        })
     }
 
     /// Stamp a metadata snapshot watermark on one replica, standing in for a
@@ -2807,6 +2818,9 @@ mod slow_replica_tests;
 mod slow_node_handoff_tests;
 
 #[cfg(test)]
+mod handoff_answer_freshness_tests;
+
+#[cfg(test)]
 mod stale_prepare_commit_tests;
 
 #[cfg(test)]
@@ -2822,6 +2836,9 @@ mod placed_batches_tests;
 
 #[cfg(test)]
 mod linked_append_tests;
+
+#[cfg(test)]
+mod link_hold_truncate_tests;
 
 #[cfg(test)]
 mod geo_position_tests;

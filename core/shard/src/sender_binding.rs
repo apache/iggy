@@ -54,8 +54,15 @@ pub enum Delivery {
     RefusedProbe { members: ReplicaSet, view: u32 },
     /// To the pulls a learner may make, answered at its link's node.
     LearnerPull,
-    /// A learner confirms staging without contributing a voter acknowledgement.
-    LearnerProgress { through: u64 },
+    /// A learner confirms staging (`Some(op)`) or reports it is unready (`None`)
+    /// without contributing a voter acknowledgement.
+    LearnerProgress {
+        through: Option<u64>,
+        nonce: u64,
+        operation_id: u64,
+    },
+    /// A singleton primary and its learner compare their durable append positions.
+    LearnerAppend,
 }
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -149,17 +156,47 @@ where
         let Some(message) = self.without_stale_commit_entries(message, origin.queued_at) else {
             return;
         };
+        self.deliver_bound_frame(message, origin, group, delivery)
+            .await;
+    }
+
+    async fn deliver_bound_frame(
+        &self,
+        message: MessageBag,
+        origin: FrameOrigin,
+        group: u64,
+        delivery: Delivery,
+    ) {
         match delivery {
             Delivery::LearnerPull => {
                 self.on_learner_pull(message, origin.link_node).await;
             }
-            Delivery::LearnerProgress { through } => {
-                if let Some(partition) = self
-                    .plane
-                    .partitions()
-                    .get_by_ns(&IggyNamespace::from_raw(group))
+            Delivery::LearnerProgress {
+                through,
+                nonce,
+                operation_id,
+            } => {
+                let Some(link) = origin.link else {
+                    return;
+                };
+                if link.replica != origin.link_node
+                    || self.bus.replica_link_epoch(origin.link_node) != Some(link.epoch)
                 {
-                    partition.note_staged(origin.link_node, through);
+                    return;
+                }
+                self.on_learner_progress(
+                    group,
+                    origin.link_node,
+                    link.epoch,
+                    through,
+                    nonce,
+                    operation_id,
+                );
+            }
+            Delivery::LearnerAppend => {
+                if let MessageBag::PrepareProgress(progress) = message {
+                    self.on_learner_append(progress.header(), origin.link_node)
+                        .await;
                 }
             }
             Delivery::Group => {
@@ -230,19 +267,18 @@ where
         // A group this shard does not hold yet is judged when it materialises,
         // by the gates its handlers run.
         let Some(consensus) = self.group_consensus(group) else {
-            if let MessageBag::PrepareProgress(probe) = message
-                && probe.header().kind == PrepareProgressHeader::RECOVERY_PROBE
-            {
-                let (members, view) = self.refused_copy_members(probe.header())?;
-                let bound = members.member(link_node) == Some(probe.header().replica);
-                return self
-                    .bound_or_dropped(bound, message, link_node)
-                    .then_some(Delivery::RefusedProbe { members, view });
-            }
-            return Some(Delivery::Group);
+            return self.bind_unmounted_frame(message, link_node);
         };
         if self.installed_after(Some(consensus), group, origin.queued_at, link_node) {
             return None;
+        }
+        if let MessageBag::PrepareProgress(progress) = message
+            && progress.header().is_learner_append()
+        {
+            let bound = Self::learner_append_is_bound(consensus, progress.header(), link_node);
+            return self
+                .bound_or_dropped(bound, message, link_node)
+                .then_some(Delivery::LearnerAppend);
         }
         if let Some(epoch) = message.sender_epoch() {
             let local = consensus.configuration_epoch();
@@ -325,19 +361,79 @@ where
             return is_learner_pull(message).then_some(Delivery::LearnerPull);
         };
         let header = reply.header();
-        (header.group != METADATA_GROUP
-            && consensus.is_normal()
-            && consensus.is_primary()
-            && header.kind == PrepareProgressHeader::REPLY
-            && header.replica == u8::MAX
-            && header.cluster == consensus.cluster()
-            && header.partition_incarnation == consensus.partition_incarnation()
-            && header.view == consensus.view()
-            && header.ready == 1
-            && header.received_op <= consensus.commit_min())
-        .then_some(Delivery::LearnerProgress {
-            through: header.received_op,
-        })
+        if header.group == METADATA_GROUP
+            || !consensus.is_normal()
+            || !consensus.is_primary()
+            || header.kind != PrepareProgressHeader::REPLY
+            || header.replica != u8::MAX
+            || header.cluster != consensus.cluster()
+            || header.partition_incarnation != consensus.partition_incarnation()
+            || header.view != consensus.view()
+        {
+            return None;
+        }
+        if header.ready == 1 && header.received_op <= consensus.commit_min() {
+            Some(Delivery::LearnerProgress {
+                through: Some(header.received_op),
+                nonce: header.nonce,
+                operation_id: header.observed_op,
+            })
+        } else if header.ready == 0 && header.received_op == 0 && header.held_op == 0 {
+            Some(Delivery::LearnerProgress {
+                through: None,
+                nonce: header.nonce,
+                operation_id: header.observed_op,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn bind_unmounted_frame(&self, message: &MessageBag, link_node: u8) -> Option<Delivery>
+    where
+        M: StreamsFrontend,
+    {
+        if let MessageBag::PrepareProgress(probe) = message {
+            if probe.header().is_learner_append() {
+                return None;
+            }
+            if probe.header().kind == PrepareProgressHeader::RECOVERY_PROBE {
+                let (members, view) = self.refused_copy_members(probe.header())?;
+                let bound = members.member(link_node) == Some(probe.header().replica);
+                return self
+                    .bound_or_dropped(bound, message, link_node)
+                    .then_some(Delivery::RefusedProbe { members, view });
+            }
+        }
+        Some(Delivery::Group)
+    }
+
+    fn learner_append_is_bound(
+        consensus: &VsrConsensus<B>,
+        header: &PrepareProgressHeader,
+        node: u8,
+    ) -> bool {
+        if header.group == METADATA_GROUP
+            || header.cluster != consensus.cluster()
+            || header.partition_incarnation != consensus.partition_incarnation()
+            || header.configuration_epoch != consensus.configuration_epoch()
+            || header.view != consensus.view()
+            || consensus.replica_count() != 1
+            || !consensus.is_normal()
+        {
+            return false;
+        }
+        match (header.kind, consensus.role_of(node)) {
+            (PrepareProgressHeader::LEARNER_APPEND_PROBE, Some(GroupRole::Voter { member })) => {
+                consensus.is_learner()
+                    && header.replica == member
+                    && member == consensus.primary_index(header.view)
+            }
+            (PrepareProgressHeader::LEARNER_APPEND_REPLY, Some(GroupRole::Learner { .. })) => {
+                consensus.is_primary() && header.replica == u8::MAX && header.ready == 1
+            }
+            _ => false,
+        }
     }
 
     #[expect(

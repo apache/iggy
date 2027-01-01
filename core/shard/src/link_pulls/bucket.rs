@@ -23,6 +23,7 @@
 //! adopted from.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use iggy_object_store::{
     KeyLayout, LongTermKey, ObjectPrefix, ObjectStoreError, PartitionManifest, SegmentKey,
@@ -55,7 +56,10 @@ pub struct SegmentChunk {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BucketReadError {
-    #[error("this node does not read the peer's root as the cluster the shadow came from")]
+    #[error(
+        "this node does not read the peer's root as the cluster the shadow came from, or a \
+         successor of that cluster asked it about the shadow"
+    )]
     OtherCluster,
     #[error(transparent)]
     Store(#[from] ObjectStoreError),
@@ -73,11 +77,53 @@ pub enum BucketReadError {
     CutBatch,
 }
 
-impl PeerBucket {
-    /// Whether the node reads the peer's root as `cluster_uid` now.
-    pub(super) fn reads(&self, cluster_uid: u128) -> bool {
+/// The bucket catch-up gate checked before proposing each batch of a bucket
+/// handover on the shard pump.
+#[derive(Clone)]
+pub struct BucketFence {
+    status: SharedPeerStatus,
+    cluster_uid: u128,
+}
+
+impl BucketFence {
+    /// A fence for batches read from `status`'s bucket as `cluster_uid`.
+    #[must_use]
+    pub const fn new(status: SharedPeerStatus, cluster_uid: u128) -> Self {
+        Self {
+            status,
+            cluster_uid,
+        }
+    }
+
+    /// Whether the node still reads the peer's root as the shadow's cluster
+    /// and no successor of that cluster asked it lately about its shadows.
+    #[must_use]
+    pub fn allows(&self) -> bool {
         let status = self.status.get();
-        status.serves_jobs() && status.identity.readable() == Some(cluster_uid)
+        status.serves_jobs()
+            && status.identity.readable() == Some(self.cluster_uid)
+            && !self
+                .status
+                .recovery_probed(self.cluster_uid, Instant::now())
+    }
+}
+
+impl PeerBucket {
+    /// The gate that allows batches of `cluster_uid` from this bucket.
+    #[must_use]
+    pub fn fence(&self, cluster_uid: u128) -> BucketFence {
+        BucketFence {
+            status: self.status.clone(),
+            cluster_uid,
+        }
+    }
+
+    /// Whether the node reads the peer's root as `cluster_uid` now, and no
+    /// successor of `cluster_uid` asked it lately where it holds the log of
+    /// `cluster_uid`: that successor restarts each partition past what the
+    /// shadow held when it asked.
+    pub(super) fn reads(&self, cluster_uid: u128) -> bool {
+        self.fence(cluster_uid).allows()
     }
 
     fn check(&self, cluster_uid: u128) -> Result<(), BucketReadError> {

@@ -15,13 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, DurableOffsetState, ExplicitOffsetStores,
 };
 use crate::journal::{PartitionJournal, PartitionJournalMemStorage, RetainedBatchMeta};
 use crate::log::JournalInfo;
 use crate::log::SegmentedLog;
-use crate::object_delete::{RetiredSegment, RetiredSegments};
+use crate::migration_import::IMPORTED_OFFSET_GENERATION;
+use crate::object_delete::{KeptSegments, RetiredSegment, RetiredSegments};
 use crate::persistence::PartitionPersistence;
 
 use crate::producer_state::ProducerTable;
@@ -34,7 +36,7 @@ use crate::state_transfer::{
     TransferPlanSlot,
 };
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairSession};
-use crate::view_fence::ViewFence;
+use crate::view_fence::{CutAnchor, ViewFence};
 use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingConsumer};
 
 use consensus::{ClientTable, LocalRequestOrder, VsrConsensus, field_size};
@@ -68,6 +70,7 @@ use server_common::{
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map};
 use std::fmt;
+use std::num::NonZeroU64;
 
 use std::ops::{Deref, DerefMut};
 
@@ -183,6 +186,8 @@ where
     pub(crate) segment_chain: Option<Box<crate::segment_chain::SegmentChain>>,
     /// Where polls read segments whose `.log` left the disk.
     remote_segments: Option<Rc<crate::RemoteSegments>>,
+    /// Cancellable store work owned by this partition, outside the file lane.
+    eviction_check: Option<Box<uploads::EvictionCheck>>,
     /// How the polls of this incarnation read the store through the shard's
     /// cache, shared with each plan so that it reads the latest.
     read_policy: crate::remote_segments::ReadPolicy,
@@ -200,8 +205,9 @@ where
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
     pub(crate) retired_peer_indexes: Vec<String>,
-    /// The floor advances this replica applied that its chain does not record
-    /// yet, oldest first. Recorded ones leave from the front.
+    /// The floor advances this replica applied, or that its floor repair
+    /// found in the store, that its chain does not record yet, oldest first.
+    /// Recorded ones leave from the front.
     pub(crate) pending_advances: VecDeque<crate::tiered_floor::AdvanceTieredFloor>,
     /// How much of the partition stays on local disk, as the segment cleaner
     /// last resolved it from the topic. `None` until it has.
@@ -222,7 +228,7 @@ where
     /// The offset after the last segment this primary stored, when uploads
     /// have run oldest first up to it. Only where the search for the next
     /// upload starts: see [`Self::slot_after_uploaded`].
-    upload_cursor: Option<u64>,
+    upload_cursor: Option<NonZeroU64>,
     /// Set when a sealed segment became uploadable, for the shard to turn into
     /// an upload pass: the partition cannot send itself a frame.
     upload_wanted: Cell<bool>,
@@ -234,6 +240,9 @@ where
     /// metadata for this partition, `None` before any. The watermark only
     /// rises, so the one metadata holds now is never below it.
     committed_truncation: Option<u64>,
+    /// The trim point of a front that retention left before the chain
+    /// existed, on a copy with peers, see [`Self::withhold_trim_point`].
+    untrimmed_trim_point: Option<u64>,
     /// What this replica deletes from the object store while it is the
     /// primary.
     object_deletes: ObjectDeletes,
@@ -277,9 +286,9 @@ where
     /// What this replica's verify passes found of the store's copy of the
     /// stored segments, while it is the primary. `None` until its first pass.
     pub(crate) segment_verifies: Option<Box<crate::segment_verify::SegmentVerifies>>,
-    /// Number of the last verify job this partition started. It outlives the
-    /// view, so the late result of an earlier view's job is never taken for
-    /// the one in flight.
+    /// Number of the last verify or floor repair job this partition started.
+    /// It outlives the view, so the late result of an earlier view's job is
+    /// never taken for the one in flight.
     pub(crate) segment_verify_jobs: u64,
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,
@@ -317,6 +326,9 @@ where
     pending_retry_checkpoint: Option<u64>,
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
+    /// How far the WAL certificate restores the views of consensus, set from
+    /// the superblock record that boot attached.
+    wal_view_bound: persistence_state::WalViewBound,
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,
@@ -382,7 +394,7 @@ where
     /// Deliberately separate from [`Self::recovered_durable_offset`], which
     /// also gates repaired-batch persistence -- overstating THAT field would
     /// silently drop the `(commit_op, commit_max]` replay window.
-    pub installed_frontier: Option<u64>,
+    pub installed_frontier: Option<NonZeroU64>,
     /// Set once a local commit fails for an op the cluster already committed.
     /// Fences the partition: every path that would advance or serve it turns
     /// into a no-op, so the shard's tick can observe the fault and shut the
@@ -409,17 +421,21 @@ where
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
     )]
-    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, u64>>>>,
+    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, crate::handover::StagedLearner>>>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].
     view_fence: Option<Box<ViewFence>>,
+    /// Cut op and checksum metadata reported for this source configuration, kept
+    /// across view changes until `fence_floor()` reaches it so a superseded
+    /// `StartView` cannot drop or replace the cut fence.
+    cut_fence: Option<Box<CutAnchor>>,
     /// Set at boot when the WAL replayed history: the first view adoption after a
     /// restart fences it even though `log_view` came back unchanged.
     recovered_unproven: bool,
     /// Commit point the recovered WAL names. Entries at or below it are
     /// committed history, so a fence neither holds them back nor proves them.
-    recovered_commit: u64,
+    pub(crate) recovered_commit: u64,
     /// Commit point the WAL names on a replica that booted awaiting a state
     /// transfer. Boot skipped the replay, so the journal is empty and
     /// `commit_min` reads 0 while the WAL still holds those ops. Above 0 it
@@ -428,9 +444,10 @@ where
     pub(crate) unreplayed_commit: u64,
     /// First op of a broken fenced window the I/O lane is truncating. The fence's
     /// follow-up runs when that truncation lands.
-    unproven_drop_from: Option<u64>,
-    /// `(commit_min, bytes)`: the bytes that repair journaled above that
-    /// `commit_min` while the view log was unproven. See
+    unproven_drop_from: Option<NonZeroU64>,
+    /// `(floor, bytes)`: the bytes that repair journaled above that floor
+    /// (`fence_floor()` while view-fenced, else `commit_min()`) while the view
+    /// log was unproven or any view fence held the window. See
     /// [`Self::proof_walk_over_budget`].
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
@@ -585,6 +602,8 @@ where
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.
     transfer_waits_for_store: bool,
+    /// The current learner needs a snapshot even when it holds every known op.
+    append_restage: bool,
     /// A scheduled transfer re-arm. Owned by the shard tick sweep. While one is
     /// pending, the repair-refusal trigger must not arm concurrently.
     pub transfer_rearm: Option<PendingTransferRearm>,
@@ -620,7 +639,8 @@ where
     pub(crate) transfer_plan: RefCell<Option<TransferPlanSlot>>,
     /// What the store answered for the offer build in progress. Released
     /// when the build ends and with the offer cache.
-    pub(crate) stored_front_check: RefCell<Option<crate::state_transfer::StoredFrontCheck>>,
+    /// Boxed so partitions without an active offer pay only for the pointer.
+    pub(crate) stored_front_check: RefCell<Option<Box<crate::state_transfer::StoredFrontCheck>>>,
 }
 
 // Cold state stays behind one pointer per field. Inline, one of these fields
@@ -634,6 +654,7 @@ const _: () = {
         field_size(|partition: &IggyPartition| &partition.materialization) == BOXED_FIELD_BYTES
     );
     assert!(field_size(|partition: &IggyPartition| &partition.view_fence) == BOXED_FIELD_BYTES);
+    assert!(field_size(|partition: &IggyPartition| &partition.cut_fence) == BOXED_FIELD_BYTES);
     assert!(field_size(|partition: &IggyPartition| &partition.maintenance) == BOXED_FIELD_BYTES);
 };
 
@@ -721,6 +742,7 @@ enum Disposition {
         kind: ConsumerKind,
         consumer_id: u32,
         offset: Option<u64>,
+        link_revision: Option<u64>,
     },
 }
 
@@ -736,6 +758,9 @@ pub struct PendingConsumerOffsetCommit {
     /// client stores leave this `false` (a store may legitimately rewind).
     auto_commit: bool,
     owner_generation: u64,
+    /// The revision that a link's store of an external group's offset names
+    /// after its body, see [`LinkGeneration::of_store`].
+    link_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -819,9 +844,28 @@ struct ConsumerOffsetPlan {
 
 #[derive(Clone, Copy)]
 enum ConsumerOffsetAction {
-    Ready(ConsumerOffsetEffect),
-    Write { offset: u64, fold_max: bool },
+    /// No file changes, and the offset is left in this state. The plan's
+    /// `pending` completes the effect, so the commit phase that holds a plan
+    /// inline in the partition does not carry it twice.
+    Ready(Option<DurableOffsetState>),
+    Write {
+        offset: u64,
+        fold_max: bool,
+    },
     Delete,
+}
+
+impl ConsumerOffsetPlan {
+    /// The effect of a plan that changes no file.
+    const fn ready_effect(&self) -> Option<ConsumerOffsetEffect> {
+        match self.action {
+            ConsumerOffsetAction::Ready(state) => Some(ConsumerOffsetEffect {
+                pending: self.pending,
+                state,
+            }),
+            ConsumerOffsetAction::Write { .. } | ConsumerOffsetAction::Delete => None,
+        }
+    }
 }
 
 /// Selected headers and replies remain in their original owners until all
@@ -930,22 +974,53 @@ struct PendingMaterializationSave {
     written: u64,
 }
 
+enum RemovingSegment {
+    Retired(Segment),
+    /// This front remains live until its log unlink and directory sync are accepted.
+    LocalExpiry(crate::io::ExpiringSegment),
+}
+
+impl RemovingSegment {
+    const fn start_offset(&self) -> u64 {
+        match self {
+            Self::Retired(segment) => segment.start_offset,
+            Self::LocalExpiry(expiry) => expiry.range.start,
+        }
+    }
+}
+
+/// Local policy stops at a mode change. Truncation watermarks already committed
+/// by metadata remain binding after the chain opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RetentionCutoffs {
+    local: Option<u64>,
+    committed: Option<u64>,
+}
+
+impl RetentionCutoffs {
+    fn through(self) -> Option<u64> {
+        self.local.max(self.committed)
+    }
+}
+
 struct PendingPartitionMaintenance {
     flush_through: Option<u64>,
     /// The last op of the commit that found a flush due while a checkpoint
     /// synced the files that the flush writes.
     flush_after_checkpoint: Option<u64>,
+    flush_needs_drain: bool,
     flush_drain: Option<crate::PersistenceDrain>,
     transfer_flush: bool,
     shutdown: Option<PartitionShutdownPhase>,
     shutdown_drain: Option<crate::PersistenceDrain>,
     checkpoint: Option<PendingCheckpoint>,
-    retention: Option<u64>,
+    retention: RetentionCutoffs,
+    /// What the peers of a `geo_link` topic hold of the queued removal.
+    retention_hold: Option<QueuedHold>,
     removing: Option<PendingSegmentRemoval>,
     /// Outstanding sidecar cleanup, in retry order.
     removing_sidecars: VecDeque<PendingSidecarCleanup>,
-    sidecars_next: bool,
-    sidecars_yielding: bool,
+    sidecar_schedule: SidecarSchedule,
     install_removals: VecDeque<Arc<str>>,
     /// Protected local history discarded by an install that has not succeeded.
     /// Keep it beyond the install transition, but off the idle partition.
@@ -956,13 +1031,30 @@ struct PendingPartitionMaintenance {
     tiering: Option<PendingTiering>,
 }
 
+/// The hold of a queued removal, with the end that the topic's limits
+/// widened by the cap give, judged once when the removal was queued, since
+/// judging it sums the sizes of every segment. A removal from the front
+/// leaves that end where it is and an append only moves it later, so the
+/// removal never passes it. The positions are read again before each
+/// segment leaves.
+struct QueuedHold {
+    hold: LinkHold,
+    capped_end: Option<u64>,
+}
+
 struct PendingSegmentRemoval {
-    segment: Segment,
+    segment: RemovingSegment,
     paths: Arc<[Option<String>; 3]>,
     /// The trim point until its durable completion is accepted.
     trim: Option<u64>,
     /// Zero until the first accepted cleanup leaves the local log pending.
     retry_at: u64,
+}
+
+/// Alternates log and sidecar cleanup, yielding the lane after sidecar work.
+struct SidecarSchedule {
+    next: bool,
+    yielding: bool,
 }
 
 struct PendingSidecarCleanup {
@@ -982,16 +1074,23 @@ impl PendingPartitionMaintenance {
     const IDLE: Self = Self {
         flush_through: None,
         flush_after_checkpoint: None,
+        flush_needs_drain: false,
         flush_drain: None,
         transfer_flush: false,
         shutdown: None,
         shutdown_drain: None,
         checkpoint: None,
-        retention: None,
+        retention: RetentionCutoffs {
+            local: None,
+            committed: None,
+        },
+        retention_hold: None,
         removing: None,
         removing_sidecars: VecDeque::new(),
-        sidecars_next: false,
-        sidecars_yielding: false,
+        sidecar_schedule: SidecarSchedule {
+            next: false,
+            yielding: false,
+        },
         install_removals: VecDeque::new(),
         discarded_install_op_floor: 0,
         install_offset_origin: None,
@@ -1000,46 +1099,49 @@ impl PendingPartitionMaintenance {
     };
 
     fn is_idle(&self) -> bool {
-        self.retention.is_none()
+        self.retention.through().is_none()
+            && self.retention_hold.is_none()
             && self.eviction.is_none()
             && self.removing.is_none()
             && self.removing_sidecars.is_empty()
             && self.install_removals.is_empty()
             && self.discarded_install_op_floor == 0
-            && self.is_idle_except_retention_and_eviction()
+            && self.tiering.is_none()
+            && self.is_idle_except_segment_maintenance()
     }
 
     /// Destructured, so a new field fails to compile here instead of being
     /// freed while it still holds work.
-    const fn is_idle_except_retention_and_eviction(&self) -> bool {
+    const fn is_idle_except_segment_maintenance(&self) -> bool {
         let Self {
             flush_through,
             flush_after_checkpoint,
+            flush_needs_drain,
             flush_drain,
             transfer_flush,
             shutdown,
             shutdown_drain,
             checkpoint,
             retention: _,
+            retention_hold: _,
             removing: _,
             removing_sidecars: _,
-            sidecars_next: _,
-            sidecars_yielding: _,
+            sidecar_schedule: _,
             install_removals: _,
             discarded_install_op_floor: _,
             install_offset_origin,
             eviction: _,
-            tiering,
+            tiering: _,
         } = self;
         flush_through.is_none()
             && flush_after_checkpoint.is_none()
+            && !*flush_needs_drain
             && flush_drain.is_none()
             && !*transfer_flush
             && shutdown.is_none()
             && shutdown_drain.is_none()
             && checkpoint.is_none()
             && install_offset_origin.is_none()
-            && tiering.is_none()
     }
 }
 
@@ -1050,6 +1152,14 @@ impl PendingPartitionMaintenance {
 struct LazyMaintenance(Option<Box<PendingPartitionMaintenance>>);
 
 impl LazyMaintenance {
+    /// Drop the queued removal and its hold. An idle state stays unboxed.
+    fn clear_retention(&mut self) {
+        if let Some(maintenance) = self.0.as_deref_mut() {
+            maintenance.retention = RetentionCutoffs::default();
+            maintenance.retention_hold = None;
+        }
+    }
+
     fn release_if_idle(&mut self) {
         if self
             .0
@@ -1175,6 +1285,8 @@ pub enum SuperblockIntent {
     Advance { frontier: u64, reserved: u64 },
     /// Drop a local reservation to the installed group's committed frontier.
     Install(u64),
+    /// Install a committed frontier and the separate append position of its empty tail.
+    InstallReserved { frontier: u64, reserved: u64 },
     /// Bypass retry backoff before moving the frontier's corroborating files.
     Quarantine(u64),
     /// After a successful shutdown flush, retain only the consumed reservation.
@@ -1220,6 +1332,7 @@ struct MaterializationChunk {
     /// Whether the chunk's batches are placed. A chunk holds one shape, as
     /// the segment it extends does.
     placed: bool,
+    first_after_gap: bool,
 }
 
 enum MaterializationStep {
@@ -1238,6 +1351,7 @@ impl PendingConsumerOffsetCommit {
             auto_commit: false,
             geo_effects: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1250,6 +1364,7 @@ impl PendingConsumerOffsetCommit {
             auto_commit: true,
             geo_effects: false,
             owner_generation: 0,
+            link_revision: None,
         }
     }
 
@@ -1261,6 +1376,22 @@ impl PendingConsumerOffsetCommit {
             auto_commit: false,
             geo_effects: false,
             owner_generation: 0,
+            link_revision: None,
+        }
+    }
+
+    /// The offset a store bounds the consumer barrier by once it applies,
+    /// `None` for a delete and for a group managed outside the server.
+    pub(crate) const fn barrier_offset(&self) -> Option<u64> {
+        match self.mutation {
+            PendingConsumerOffsetMutation::Upsert(offset)
+                if !matches!(self.kind, ConsumerKind::ExternalGroup) =>
+            {
+                Some(offset)
+            }
+            PendingConsumerOffsetMutation::Upsert(_) | PendingConsumerOffsetMutation::Delete => {
+                None
+            }
         }
     }
 
@@ -1271,6 +1402,11 @@ impl PendingConsumerOffsetCommit {
             Some(offset) => Self::upsert(kind, consumer_id, offset),
             None => Self::delete(kind, consumer_id),
         }
+    }
+
+    /// The link generation that this mutation names.
+    const fn link_generation(self) -> LinkGeneration {
+        LinkGeneration::of_store(self.owner_generation, self.link_revision)
     }
 
     fn try_from_polling_consumer(
@@ -1324,9 +1460,10 @@ where
     }
 
     fn offsets(&self) -> PartitionOffsets {
+        let committed = self.reported_commit_offset();
         PartitionOffsets::new(
-            self.offset.load(Ordering::Acquire),
-            self.dirty_offset.load(Ordering::Relaxed),
+            committed,
+            self.dirty_offset.load(Ordering::Relaxed).max(committed),
         )
     }
 }
@@ -1555,6 +1692,7 @@ fn consumer_offset_effect(
     tracked: Option<DurableOffsetState>,
     persisted_high_water: u64,
 ) -> ConsumerOffsetEffect {
+    let generation = stored_link_generation(pending, tracked);
     let state = match pending.mutation {
         PendingConsumerOffsetMutation::Upsert(offset) if pending.auto_commit => {
             Some(DurableOffsetState {
@@ -1564,15 +1702,48 @@ fn consumer_offset_effect(
                 persisted_high_water: tracked.map_or(persisted_high_water, |state| {
                     state.persisted_high_water.max(persisted_high_water)
                 }),
+                generation,
             })
         }
         PendingConsumerOffsetMutation::Upsert(offset) => Some(DurableOffsetState {
             committed_offset: offset,
             persisted_high_water,
+            generation,
         }),
         PendingConsumerOffsetMutation::Delete => None,
     };
     ConsumerOffsetEffect { pending, state }
+}
+
+/// The link generation an external group's offset keeps after `pending`.
+/// Only a client's store names one: an auto-commit or an import keeps the
+/// generation that the offset had.
+fn stored_link_generation(
+    pending: PendingConsumerOffsetCommit,
+    tracked: Option<DurableOffsetState>,
+) -> LinkGeneration {
+    if pending.kind != ConsumerKind::ExternalGroup {
+        LinkGeneration::NONE
+    } else if pending.auto_commit || pending.owner_generation == IMPORTED_OFFSET_GENERATION {
+        tracked.map_or(LinkGeneration::NONE, |state| state.generation)
+    } else {
+        pending.link_generation()
+    }
+}
+
+/// Whether `pending` stores an external group's offset for a link generation
+/// older than the one that stored the offset it would replace. A shadow
+/// primary that a view change deposed can still have such a store on its way,
+/// and applied it would move the position of the link back.
+fn is_stale_link_store(
+    pending: PendingConsumerOffsetCommit,
+    tracked: Option<DurableOffsetState>,
+) -> bool {
+    matches!(pending.mutation, PendingConsumerOffsetMutation::Upsert(_))
+        && pending.kind == ConsumerKind::ExternalGroup
+        && !pending.auto_commit
+        && pending.owner_generation != IMPORTED_OFFSET_GENERATION
+        && tracked.is_some_and(|state| pending.link_generation() < state.generation)
 }
 
 /// Match a retransmit against immutable, validated journal bytes. Only the view
@@ -1781,26 +1952,71 @@ pub struct RetirementSlice {
     pub pending: Vec<(u128, u64)>,
 }
 
+/// The configuration epoch and the view of a replica's tenure as the
+/// primary, and whether the objects of the incarnation were listed in it. A
+/// new configuration can start at the view number of the last.
+#[derive(Debug, Clone, Copy)]
+struct DeleteTenure {
+    configuration_epoch: u64,
+    view: u32,
+    swept: bool,
+}
+
 /// What a replica deletes from the object store while it is the primary of
 /// a tiered partition. Nothing here is persisted.
 #[derive(Default)]
 struct ObjectDeletes {
-    /// The view this state belongs to, `None` until the replica acts as the
-    /// primary.
-    view: Option<u32>,
-    /// Whether the objects of the incarnation were listed in this view.
-    swept: bool,
+    /// The tenure this state belongs to, `None` until the replica acts as
+    /// the primary.
+    tenure: Option<DeleteTenure>,
     /// The segments whose objects wait for their delete.
     retired: RetiredSegments,
+    /// The segments the listing proved gone that wait for the bound to pass
+    /// them.
+    kept: KeptSegments,
+    /// Whether the last delete failed on a segment. The next job then reads
+    /// on with a sweep, when one has work, before the delete tries that
+    /// segment again, so a delete that keeps failing does not hold back the
+    /// objects the sweep did not read yet.
+    sweep_before_retry: bool,
+    /// The delete jobs that finished since the last sweep started. Once
+    /// [`crate::object_delete::DELETES_PER_SWEEP_TURN`] did, a sweep with
+    /// work goes next as after a failure.
+    deletes_since_sweep: u32,
     /// The job in flight: its number, what it does, and the scope whose end
-    /// stops it.
-    running: Option<(u64, RunningObjectDelete, iggy_object_store::TierScope)>,
+    /// stops it. Boxed, since a partition holds one only while it runs and an
+    /// idle partition fits one allocation size class.
+    running: Option<Box<(u64, RunningObjectDelete, iggy_object_store::TierScope)>>,
+}
+
+impl ObjectDeletes {
+    /// Whether the objects of the incarnation were listed in this tenure.
+    fn swept(&self) -> bool {
+        self.tenure.is_some_and(|tenure| tenure.swept)
+    }
+
+    /// Whether a job can have work: the tenure has not listed the objects
+    /// yet, or segments are kept or queued.
+    fn may_have_work(&self) -> bool {
+        !self.swept() || !self.kept.is_empty() || !self.retired.is_empty()
+    }
+
+    /// Whether a sweep with work goes before the deletes that are due.
+    const fn sweep_goes_first(&self) -> bool {
+        self.sweep_before_retry
+            || self.deletes_since_sweep >= crate::object_delete::DELETES_PER_SWEEP_TURN
+    }
 }
 
 /// What the object-delete job in flight was started with.
 enum RunningObjectDelete {
-    /// A sweep, with the truncation watermark its pass came with.
-    Sweep { committed_up_to: Option<u64> },
+    /// A sweep, with the truncation watermark its pass came with, and the
+    /// lowest segment the full queue had left out, which the sweep reads
+    /// again and hands back when it does not finish.
+    Sweep {
+        committed_up_to: Option<u64>,
+        left_out: Option<u64>,
+    },
     /// A delete of these segments, as they were queued when it started.
     Delete {
         sent: Box<[(u64, RetiredSegment)]>,
@@ -2049,6 +2265,7 @@ mod checkpoint_policy;
 mod link_hold;
 mod primary_tenure;
 mod quiet;
+mod size_budget;
 #[cfg(test)]
 pub mod tests;
 
@@ -2058,5 +2275,6 @@ pub use uploads::UploadDemand;
 
 use checkpoint_policy::CheckpointPolicy;
 pub use checkpoint_policy::{CheckpointDelays, CheckpointTrigger};
-pub use link_hold::{HeldRetention, HoldEffect, LinkHoldCap};
+pub use link_hold::{HeldRetention, HoldEffect, LINK_NOTHING_PULLED, LinkHold, LinkHoldCap};
 pub use replication::{ReplicatedOperation, checked_batch_last_offset};
+pub use size_budget::{PartitionSizeBudget, partition_size_budget};

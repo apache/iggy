@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use crate::stm::consumer_group::CreateConsumerGroupRequest as ReplicatedCreateConsumerGroupRequest;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Cell;
 
@@ -243,7 +244,7 @@ async fn logout_in_mid_commit_window_commits_instead_of_rejecting() {
     // every production NotCaughtUp line was emitted from.
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    let mut driver = Box::pin(md.on_ack(ack));
+    let mut driver = std::pin::pin!(md.on_ack(ack));
     assert!(
         driver.as_mut().poll(&mut cx).is_pending(),
         "driver must park at the journal read inside the commit"
@@ -1383,10 +1384,13 @@ async fn metadata_with_group_member(
         timestamp,
     );
     let _ = StateHandler::apply(
-        &CreateConsumerGroupRequest {
-            stream_id: WireIdentifier::numeric(0),
-            topic_id: WireIdentifier::numeric(0),
-            name: WireName::new("group").unwrap(),
+        &ReplicatedCreateConsumerGroupRequest {
+            request: CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("group").unwrap(),
+            },
+            created_revision: None,
         },
         &mut inner,
         timestamp,

@@ -18,7 +18,9 @@
 use super::scaling::{joining, stage};
 use super::*;
 use crate::membership_growth_tests::{drive_membership, manage};
+use iggy_binary_protocol::ConsensusHeader;
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
+use message_bus::{MessageBus, ReplicaLinkId};
 use metadata::placement_plan::placement_status;
 use metadata::stm::placement_operation::PlacementPhase;
 use partitions::handover::ABANDON_MOVE;
@@ -737,4 +739,366 @@ fn observe_abandon(packet: &Packet) -> bool {
 
 fn is_moved_abandon(packet: &Packet) -> bool {
     is_moved_body(packet) && is_abandon_body(packet)
+}
+
+fn is_metadata_prepare(packet: &Packet) -> bool {
+    matches!(
+        packet.message.header().command,
+        Command::Prepare | Command::RepairPrepare
+    ) && MessageBag::try_from(packet.message.clone())
+        .is_ok_and(|message| message.routing().1 == server_common::sharding::METADATA_GROUP)
+}
+
+fn is_metadata_repair_prepare(packet: &Packet) -> bool {
+    packet.message.header().command == Command::RepairPrepare
+        && MessageBag::try_from(packet.message.clone())
+            .is_ok_and(|message| message.routing().1 == server_common::sharding::METADATA_GROUP)
+}
+
+fn is_metadata_request(packet: &Packet) -> bool {
+    !matches!(
+        packet.message.header().command,
+        Command::Ping | Command::Pong | Command::Commit | Command::CommitReply
+    ) && MessageBag::try_from(packet.message.clone())
+        .is_ok_and(|message| message.routing().1 == server_common::sharding::METADATA_GROUP)
+}
+
+fn set_metadata_link_paused(sim: &mut Simulator, node: u8, pause_in: bool, pause_out: bool) {
+    let in_filter: Option<fn(&Packet) -> bool> = pause_in.then_some(is_metadata_prepare);
+    let out_filter: Option<fn(&Packet) -> bool> = pause_out.then_some(is_metadata_request);
+    for peer in 0..sim.replica_count {
+        if peer != node {
+            set_link_drops(sim, peer, node, in_filter);
+            set_link_drops(sim, node, peer, out_filter);
+        }
+    }
+}
+
+fn placed_off_metadata_primary(
+    seed: u64,
+    nodes: u8,
+    choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
+) -> Moving {
+    MemoryPool::init_pool(&MemoryPoolSettings {
+        enabled: false,
+        size: IggyByteSize::default(),
+        bucket_capacity: 1,
+    });
+    let client = SimClient::new(1);
+    let mut sim = Simulator::new(
+        usize::from(nodes),
+        [client.client_id()].into_iter(),
+        PacketSimulatorOptions {
+            node_count: nodes,
+            client_count: 1,
+            seed,
+            ordered: true,
+            ..PacketSimulatorOptions::default()
+        },
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    for request in [
+        client.create_stream(STREAM),
+        client.create_topic_with_factor(STREAM, TOPIC, 2, Some(COPIES)),
+    ] {
+        commit_write(&mut sim, client.client_id(), 0, request);
+    }
+    let meta_primary = sim.metadata_primary_index().unwrap_or(0);
+    let mut chosen = None;
+    for partition_id in 0..2u32 {
+        let namespace = sim.replicas[0].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .namespace_from_partition(
+                &WireIdentifier::named(STREAM).expect("stream name"),
+                &WireIdentifier::named(TOPIC).expect("topic name"),
+                partition_id,
+            )
+            .expect("partition exists");
+        let created = |sim: &Simulator| {
+            sim.replicas.iter().all(|replica| {
+                replica.shards[0]
+                    .plane
+                    .metadata()
+                    .mux_stm
+                    .streams()
+                    .created_revision_for_namespace(namespace)
+                    .is_some()
+            })
+        };
+        for _ in 0..SETUP_STEPS {
+            if created(&sim) {
+                break;
+            }
+            sim.step();
+        }
+        assert!(created(&sim), "every replica applies topic create");
+        let source: Vec<u8> = sim.replicas[0].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .members_for_namespace(namespace)
+            .flatten()
+            .expect("partition members")
+            .nodes()
+            .to_vec();
+        if source[0] != meta_primary {
+            chosen = Some((namespace, source));
+            break;
+        }
+    }
+    let (namespace, source) = chosen.expect("partition led off metadata primary");
+    let idle_non_meta: Vec<u8> = (0..nodes)
+        .filter(|node| !source.contains(node) && *node != meta_primary)
+        .collect();
+    let target = choose(&source, &idle_non_meta);
+    let primary_node = *target
+        .iter()
+        .find(|node| !source.contains(node))
+        .or_else(|| target.first())
+        .expect("target has a node");
+    MOVED_GROUP.set(namespace.inner());
+    DONATED_CUT.set(false);
+    sim.init_partition(namespace);
+    Moving {
+        sim,
+        client,
+        namespace,
+        source,
+        target,
+        primary_node,
+        acks: Vec::new(),
+        sends: 0,
+        drain_deadline: None,
+    }
+}
+
+fn stage_and_abandon_with_paused_primary(moving: &mut Moving) -> (Vec<u8>, u8) {
+    moving.send_stored_prefix();
+    let incoming = moving.incoming();
+    let cancelled_move = moving.admit();
+
+    let mut primary = None;
+    let staged = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        let record = moving.record(cancelled_move);
+        assert_eq!(record.phase, MovePhase::Staging);
+        if let Some(source_primary) = moving.source_primary(&record) {
+            primary = Some(source_primary);
+            if incoming.iter().all(|&node| {
+                moving.with_copy(source_primary, |copy| {
+                    copy.learner_staged(node, 0, partitions::handover::TARGET_READY_LAG_MAX)
+                }) == Some(true)
+            }) {
+                return true;
+            }
+        }
+        false
+    });
+    assert!(staged, "first move learners never staged");
+    let primary = primary.expect("source primary");
+
+    let _: u64 = manage(
+        &mut moving.sim,
+        &moving.client,
+        CANCEL_REQUEST + 10,
+        WireClusterAction::CancelAdmission {
+            operation_id: cancelled_move,
+        },
+    );
+    let abandoned_locally = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.with_copy(primary, |copy| {
+            copy.handover()
+                .and_then(|handover| handover.abandoned_move(cancelled_move))
+                .is_some()
+        }) == Some(true)
+    });
+    assert!(abandoned_locally, "source primary never applied abandon");
+
+    set_metadata_link_paused(&mut moving.sim, primary, true, false);
+    let mut abandoned = false;
+    let dropped = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        if !abandoned && moving.record(cancelled_move).phase == MovePhase::Abandoned {
+            abandoned = true;
+            set_metadata_link_paused(&mut moving.sim, primary, true, true);
+        }
+        abandoned
+            && incoming.iter().all(|&node| {
+                moving.with_copy(node, |_| ()).is_none()
+                    && !moving.sim.replicas[usize::from(node)]
+                        .partition_superblocks
+                        .borrow()
+                        .contains_key(&moving.namespace)
+            })
+    });
+    assert!(dropped, "abandoned learner copies never dropped");
+    (incoming, primary)
+}
+
+#[test]
+fn given_a_replacement_move_right_after_cancellation_when_source_applies_both_together_should_not_cut_for_empty_learners()
+ {
+    let mut moving = placed_off_metadata_primary(CANCEL_SEED + 4, 9, &|_, idle| {
+        idle.iter().copied().take(3).collect()
+    });
+    let (incoming, primary) = stage_and_abandon_with_paused_primary(&mut moving);
+
+    for &learner in &incoming {
+        set_metadata_link_paused(&mut moving.sim, learner, true, true);
+    }
+    for peer in 0..moving.sim.replica_count {
+        if peer != primary {
+            set_link_drops(
+                &mut moving.sim,
+                peer,
+                primary,
+                Some(is_metadata_repair_prepare),
+            );
+        }
+    }
+    let replacement_move = moving.admit();
+    let heard = (0..SETUP_STEPS).any(|_| {
+        moving.sim.step();
+        moving
+            .sim
+            .metadata_consensus(usize::from(primary))
+            .is_some_and(|consensus| consensus.commit_max() >= replacement_move)
+    });
+    assert!(heard, "source primary never heard second move commit");
+    for _ in 0..10 {
+        moving.sim.step();
+    }
+    set_metadata_link_paused(&mut moving.sim, primary, false, false);
+
+    for _ in 0..400 {
+        moving.sim.step();
+        let record = moving.record(replacement_move);
+        assert_eq!(
+            record.phase,
+            MovePhase::Staging,
+            "second move must stay in Staging while learners have not installed it: {record:?}"
+        );
+    }
+    assert!(
+        moving.try_send(),
+        "source must stay open for writes until replacement learners stage"
+    );
+
+    for &learner in &incoming {
+        set_metadata_link_paused(&mut moving.sim, learner, false, false);
+    }
+    let completed = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(replacement_move).phase == MovePhase::Completed
+    });
+    assert!(
+        completed,
+        "replacement move must complete once learners catch up: {:?}",
+        moving.record(replacement_move)
+    );
+}
+
+#[test]
+fn given_delayed_progress_from_a_cancelled_move_when_replacement_registers_same_learners_should_not_cut_for_empty_copies()
+ {
+    let mut moving = placed_off_metadata_primary(CANCEL_SEED + 5, 9, &|_, idle| {
+        idle.iter().copied().take(3).collect()
+    });
+    let (incoming, primary) = stage_and_abandon_with_paused_primary(&mut moving);
+
+    let delayed_reports: Vec<(u8, Message<PrepareProgressHeader>)> = incoming
+        .iter()
+        .map(|&learner| {
+            let reply = moving
+                .with_copy(primary, |copy| {
+                    let consensus = copy.consensus();
+                    Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+                        |_, header: &mut PrepareProgressHeader| {
+                            header.command = Command::PrepareProgress;
+                            header.size = u32::try_from(HEADER_SIZE).unwrap();
+                            header.cluster = consensus.cluster();
+                            header.group = moving.namespace.inner();
+                            header.view = consensus.view();
+                            header.replica = u8::MAX;
+                            header.partition_incarnation = consensus.partition_incarnation();
+                            header.configuration_epoch = consensus.configuration_epoch();
+                            header.kind = PrepareProgressHeader::REPLY;
+                            header.ready = 1;
+                            header.nonce = 0;
+                            header.held_op = consensus.commit_min();
+                            header.received_op = consensus.commit_min();
+                            header.seal();
+                        },
+                    )
+                })
+                .expect("source primary copy");
+            (learner, reply)
+        })
+        .collect();
+
+    for &learner in &incoming {
+        set_metadata_link_paused(&mut moving.sim, learner, true, true);
+    }
+    set_metadata_link_paused(&mut moving.sim, primary, false, false);
+    let replacement_move = moving.admit();
+    let registered = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.with_copy(primary, |copy| {
+            incoming
+                .iter()
+                .all(|&node| copy.consensus().learners().learner(node).is_some())
+        }) == Some(true)
+    });
+    assert!(
+        registered,
+        "source primary never registered replacement learners"
+    );
+
+    for (learner, report) in delayed_reports {
+        let shard = moving.sim.replicas[usize::from(primary)].partition_shard(moving.namespace);
+        let epoch = shard
+            .bus
+            .replica_link_epoch(learner)
+            .expect("connected learner link epoch");
+        shard.dispatch_from_replica_link(
+            ReplicaLinkId {
+                replica: learner,
+                link: 1,
+                epoch,
+            },
+            report.into_generic(),
+        );
+    }
+    for _ in 0..400 {
+        moving.sim.step();
+        let record = moving.record(replacement_move);
+        assert_eq!(
+            record.phase,
+            MovePhase::Staging,
+            "delayed progress from a cancelled move must not authorize the replacement move: {record:?}"
+        );
+    }
+    assert!(
+        moving.try_send(),
+        "source must keep serving writes while replacement learners are empty"
+    );
+
+    for &learner in &incoming {
+        set_metadata_link_paused(&mut moving.sim, learner, false, false);
+    }
+    let completed = (0..MOVE_STEPS).any(|_| {
+        moving.sim.step();
+        moving.record(replacement_move).phase == MovePhase::Completed
+    });
+    assert!(
+        completed,
+        "replacement move must complete once learners rebuild and answer the new probe: {:?}",
+        moving.record(replacement_move)
+    );
 }

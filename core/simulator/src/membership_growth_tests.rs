@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::client::SimClient;
-use crate::metadata_read_frontier_tests::commit_write;
+use crate::metadata_read_frontier_tests::{commit_write, partition_fresh, ticks_in};
 use crate::packet::PacketSimulatorOptions;
 use crate::replica::read_bootstrap;
 use crate::workload::ops::manage_cluster::{self, admission};
@@ -34,6 +34,7 @@ use iggy_binary_protocol::{Operation, WireEncode, result_code};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::cluster::{MetadataTransitionRecord, NodeBinding};
+use metadata::stm::placement_operation::PlacementPhase;
 use metadata::stm::result::ManageClusterResult;
 use metadata::stm::stream::Streams;
 use rand_xoshiro::{Xoshiro256PlusPlus, rand_core::SeedableRng};
@@ -546,6 +547,105 @@ fn given_an_unstaged_promotion_when_cancellation_commits_should_keep_the_source_
     }
 }
 
+/// Each node enters a new metadata group when its own driver finds it, so the
+/// nodes that stay enter one after another. One that enters after the primary
+/// probed it in the new group must not wait out the probe timeout before it
+/// admits partition requests again.
+#[test]
+fn given_four_voters_when_one_is_removed_should_keep_each_voter_that_stays_closed_no_longer_than_a_probe_interval()
+ {
+    let closed = remove_a_voter(24606);
+    for (node, closed) in (0..).zip(closed) {
+        assert!(
+            closed <= ticks_in(shard::PARTITION_REPORT_INTERVAL),
+            "node {node} refused partition requests for {} ms",
+            closed * shard::CONSENSUS_TICK_INTERVAL.as_millis()
+        );
+    }
+}
+
+/// Remove node 3 of four static voters, each driving its membership 30 ms
+/// after the one before, and return the longest time, in ticks, that each
+/// voter that stays refused partition requests until it entered the new
+/// group and held admission for a while.
+fn remove_a_voter(seed: u64) -> [u128; 3] {
+    let client = SimClient::new(4321);
+    let mut sim = Simulator::new(
+        4,
+        [client.client_id()].into_iter(),
+        PacketSimulatorOptions {
+            node_count: 4,
+            client_count: 1,
+            seed,
+            ..PacketSimulatorOptions::default()
+        },
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| streams(sim, 0).static_binding(node).is_some())
+    });
+    for node in 0..4 {
+        drive_membership(&sim, node);
+        for _ in 0..ticks_in(Duration::from_millis(30)) {
+            sim.step();
+        }
+    }
+    wait(&mut sim, |sim| {
+        (0..4).all(|node| partition_fresh(sim, node))
+    });
+    let _removal = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 3,
+            primary_node: 0,
+        },
+    );
+    let entered = |sim: &Simulator| {
+        (0..3).all(|node| {
+            sim.metadata_consensus(node).is_some_and(|group| {
+                group.configuration_epoch() == 1 && group.members().nodes() == [0, 1, 2]
+            })
+        })
+    };
+    assert!(
+        (0..3).all(|node| {
+            sim.metadata_consensus(node)
+                .is_some_and(|group| group.configuration_epoch() == 0)
+        }),
+        "the measure starts before any node enters"
+    );
+    let mut closed = [0_u128; 3];
+    let mut longest = [0_u128; 3];
+    let mut settle = ticks_in(Duration::from_secs(6));
+    for _ in 0..ticks_in(Duration::from_secs(60)) {
+        sim.step();
+        for (node, (closed, longest)) in (0..).zip(closed.iter_mut().zip(&mut longest)) {
+            *closed = if partition_fresh(&sim, node) {
+                0
+            } else {
+                *closed + 1
+            };
+            *longest = (*longest).max(*closed);
+        }
+        if entered(&sim) {
+            settle -= 1;
+            if settle == 0 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        settle, 0,
+        "the voters that stay never entered the new group"
+    );
+    for node in 0..3 {
+        assert!(partition_fresh(&sim, node), "node {node} ends closed");
+    }
+    longest
+}
 #[test]
 fn given_an_unavailable_member_of_a_two_voter_target_when_cutting_should_keep_the_source_committing()
  {
@@ -604,6 +704,168 @@ fn given_an_unavailable_member_of_a_two_voter_target_when_cutting_should_keep_th
             [0, 1, 2]
         );
     }
+}
+
+/// A voter that stops soon after the cut, in maintenance or while it shuts
+/// down, holds the removal of another voter until it is back. Cut without
+/// it, a target of two voters could neither commit nor elect.
+#[test]
+fn given_a_stopping_voter_when_another_voter_is_removed_should_hold_the_cut_until_it_is_back() {
+    for (seed, maintained) in [(24605, true), (24606, false)] {
+        let (mut sim, client) = initial_voters(seed);
+        let window = maintained.then(|| {
+            manage(
+                &mut sim,
+                &client,
+                100,
+                WireClusterAction::MaintainNode { node: 2 },
+            )
+        });
+        let removal = manage(
+            &mut sim,
+            &client,
+            101,
+            WireClusterAction::RemoveMetadataVoter {
+                node: 1,
+                primary_node: 0,
+            },
+        );
+        if !maintained {
+            for shard in &sim.replicas[2].shards {
+                shard.begin_primary_handoff();
+            }
+        }
+        for _ in 0..1000 {
+            sim.step();
+        }
+        let phase =
+            |sim: &Simulator| streams(sim, 0).cluster_state().metadata_transitions[&removal].phase;
+        assert_eq!(
+            phase(&sim),
+            consensus::BootstrapPhase::Authorized,
+            "seed {seed}"
+        );
+
+        sim.replica_crash(2);
+        let created = commit_write(
+            &mut sim,
+            client.client_id(),
+            0,
+            client.create_stream("while-stopped"),
+        );
+        sim.replica_restart(2);
+        drive_membership(&sim, 2);
+        if let Some(operation_id) = window {
+            wait(&mut sim, |sim| {
+                sim.metadata_consensus(2)
+                    .is_some_and(|group| group.commit_min() >= created)
+            });
+            for _ in 0..2000 {
+                sim.step();
+            }
+            assert_eq!(
+                phase(&sim),
+                consensus::BootstrapPhase::Authorized,
+                "a voter back in its window still holds the cut, seed {seed}"
+            );
+            let _closed = manage(
+                &mut sim,
+                &client,
+                102,
+                WireClusterAction::CancelOperation { operation_id },
+            );
+        }
+        wait(&mut sim, |sim| {
+            [0, 2].into_iter().all(|node| {
+                sim.metadata_consensus(node)
+                    .is_some_and(|group| group.members().nodes() == [0, 2])
+            })
+        });
+    }
+}
+
+/// Cancelling an evacuation whose voter change is authorized cancels that
+/// change in the same step, so the node keeps its vote.
+#[test]
+fn given_an_evacuation_waiting_for_its_voter_change_when_cancelled_should_keep_the_node_a_voter() {
+    let (mut sim, client) = undriven_voters(24607);
+    let evacuation = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::EvacuateNode { node: 2 },
+    );
+    wait(&mut sim, |sim| {
+        streams(sim, 0)
+            .cluster_state()
+            .metadata_transition()
+            .is_some_and(|record| record.request_id == 100)
+    });
+    let change = streams(&sim, 0)
+        .cluster_state()
+        .metadata_transition()
+        .map(|record| record.operation_id)
+        .expect("the voter change of the evacuation");
+
+    let _cancelled = manage(
+        &mut sim,
+        &client,
+        101,
+        WireClusterAction::CancelOperation {
+            operation_id: evacuation,
+        },
+    );
+    drive_voters(&sim);
+    for _ in 0..3000 {
+        sim.step();
+    }
+
+    let cluster = streams(&sim, 0).cluster_state();
+    assert!(cluster.metadata_transitions[&change].is_cancelled());
+    assert_eq!(
+        cluster.placement(evacuation).map(|record| record.phase),
+        Some(PlacementPhase::Cancelled)
+    );
+    for node in 0..3 {
+        assert_eq!(
+            sim.metadata_consensus(node).unwrap().members().nodes(),
+            [0, 1, 2]
+        );
+    }
+}
+
+/// A metadata primary that leaves hands its lead past a voter whose removal
+/// is under way, which would have to hand it on again.
+#[test]
+fn given_a_voter_being_removed_when_a_leaving_primary_hands_off_should_pass_it_over() {
+    let (mut sim, client) = undriven_voters(24608);
+    assert_eq!(sim.metadata_primary_index(), Some(0));
+    let removal = manage(
+        &mut sim,
+        &client,
+        100,
+        WireClusterAction::RemoveMetadataVoter {
+            node: 1,
+            primary_node: 2,
+        },
+    );
+    let _evacuation = manage(
+        &mut sim,
+        &client,
+        101,
+        WireClusterAction::EvacuateNode { node: 0 },
+    );
+
+    wait(&mut sim, |sim| {
+        sim.metadata_primary_index()
+            .is_some_and(|primary| primary != 0)
+    });
+
+    assert_eq!(sim.metadata_primary_index(), Some(2));
+    assert!(
+        streams(&sim, 2).cluster_state().metadata_transitions[&removal].is_open(),
+        "the removal waits for its cut"
+    );
 }
 
 fn sampled_request(
