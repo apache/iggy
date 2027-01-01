@@ -474,7 +474,7 @@ async fn changed_groups_restart_only_the_fetches_that_commit_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn committing_shutdown_cancels_its_unsent_fetch_and_its_checks() {
+async fn given_an_unsent_committing_fetch_when_shutting_down_should_cancel_it_and_its_checks() {
     let (mut worker, receiver) = worker_of(committing(builder_for(group())));
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.positions.insert(1, PollingStrategy::last());

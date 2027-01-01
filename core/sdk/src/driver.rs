@@ -400,9 +400,10 @@ impl OperationDriver {
         partitions: &[u32],
         on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
+        // Read before the yield, so a lookup never runs under a sign-in that came after it started.
         let lineage = self.session.operation_lineage().lineage();
-        // A lookup without a ready replica fails without waiting, and it is not a request that
-        // spends budget in `drive_with_retries`.
+        // Without a ready replica the lookup fails without waiting, before any request spends
+        // budget in `drive_with_retries`, so a caller that retries at once would never yield.
         tokio::task::coop::consume_budget().await;
         let rack = self.client_rack.as_deref().filter(|_| !on_primary);
         // A reader in a rack groups by primary only to size and place
@@ -772,7 +773,8 @@ impl OperationDriver {
     /// [`Self::resolve`], which also tells what ended a replay that proved
     /// no outcome.
     pub(crate) async fn replay(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
-        // `resume` can refuse a replay without waiting, before `drive_with_retries` spends budget.
+        // `resume` can refuse a replay without waiting, before `drive_with_retries` spends budget,
+        // so a caller that retries at once would never yield.
         tokio::task::coop::consume_budget().await;
         let (ticket, retained) = match self.session.resume(op, deadline).await {
             Err(IggyError::OperationNotRetained(_)) => {

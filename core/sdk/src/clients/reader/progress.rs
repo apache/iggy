@@ -2825,6 +2825,8 @@ async fn run_http_with_deadline<T>(
         .chain(drain)
         .any(|end| end <= Instant::now())
     {
+        // The refusal waits for nothing, so a caller that retries at once would never yield.
+        tokio::task::coop::consume_budget().await;
         return Err(IggyError::TransientNotAccepted);
     }
     tokio::select! {

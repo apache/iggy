@@ -1385,6 +1385,36 @@ async fn given_a_stalled_http_offset_write_under_caller_deadline_should_fail_tra
     );
 }
 
+#[tokio::test]
+async fn given_a_passed_caller_deadline_when_storing_over_http_in_a_tight_loop_should_let_another_task_run()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let server = ScriptedServer::start(Vec::new()).await;
+    let fed = FedReader::new(
+        builder_with(ClientWrapper::Http(server.client()), consumer(), None)
+            .partitions([PARTITION]),
+    );
+    let progress = &fed.reader.shared.progress;
+    let other = tokio::spawn(async {});
+
+    let attempts = iggy_common::with_binary_deadline(Instant::now(), async {
+        let mut attempts = 0;
+        while !other.is_finished() {
+            assert_eq!(
+                progress.store_offset(PARTITION, DELIVERED_OFFSET).await,
+                Err(IggyError::TransientNotAccepted)
+            );
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+        attempts
+    })
+    .await;
+
+    assert!(attempts > 0, "the store must be refused at least once");
+    assert!(server.requests().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_lifecycle_busy_http_offset_writes_under_caller_deadline_should_stop_at_caller_deadline()
  {

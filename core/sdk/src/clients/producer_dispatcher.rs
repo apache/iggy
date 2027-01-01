@@ -566,7 +566,8 @@ impl ProducerDispatcher {
 
     /// The refusal of a batch that is too large, or that finds the buffer full.
     ///
-    /// It waits for nothing, so without the budget a caller that retries at once would never yield.
+    /// It waits for nothing, so it spends Tokio's task budget. Otherwise a caller that retries at
+    /// once would never yield.
     /// On a single runtime thread that starves every other task, also the worker that frees the
     /// buffer. On any runtime a `timeout` around the loop would never fire.
     async fn overflow() -> IggyError {

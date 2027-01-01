@@ -664,8 +664,8 @@ impl IggyClient {
     ///
     /// Prefer [`connect()`](Client::connect) and [`disconnect()`](Client::disconnect)
     /// of the `IggyClient` itself, which also manage its heartbeat. The methods of
-    /// the handle do not, and without a heartbeat a link that used up its retries
-    /// stays down until the next `connect()` or explicit login.
+    /// the handle do not manage that heartbeat, and without one a link that used up
+    /// its retries stays down until the next `connect()` or explicit login.
     ///
     /// The handle also skips the [`EncryptorKind`] of this `IggyClient`, but not the
     /// one of an `IggyClient` that it wraps ([`ClientWrapper::Iggy`]), which still
@@ -2243,6 +2243,27 @@ mod tests {
         client.login_user("other", "other").await.unwrap();
 
         assert_eq!(lookup.await, Err(IggyError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn given_a_signed_in_client_when_another_login_is_dropped_before_it_starts_should_keep_the_session()
+     {
+        let (cluster, client) = signed_in_client().await;
+        let logins = cluster.count(LOGIN_REGISTER_CODE);
+        let mut login = client.login_user("other", "other");
+
+        // Force the next budget check to suspend the login before it starts.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures::poll!(&mut login).is_pending());
+        drop(login);
+
+        let options = StreamCreateOptions::default();
+        let created = client.create_stream("stream", &options).await;
+        assert_ne!(created.map(drop), Err(IggyError::Unauthenticated));
+        assert_eq!(cluster.count(CREATE_STREAM_CODE), 1);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), logins);
     }
 
     #[tokio::test]

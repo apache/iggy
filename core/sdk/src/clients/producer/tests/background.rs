@@ -18,7 +18,7 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
-use crate::clients::producer_sharding::ShardMessage;
+use crate::clients::producer_sharding::{QUEUE_CAPACITY, ShardMessage};
 use crate::http::scripted_server::{Reply, ScriptedServer};
 use futures::future::join_all;
 use iggy_common::{SendMessagesResponse, calculate_32};
@@ -411,6 +411,27 @@ async fn given_a_signed_out_client_without_a_link_when_retrying_another_name_in_
     assert!(refusals > 0, "the lookup must be refused at first");
     assert_eq!(own.key.topic, named);
     written.await.unwrap();
+}
+
+/// On one thread the worker empties its queue only after the sender yields, so a sender that yields
+/// before the queue is full does not yield because of the queue.
+#[tokio::test]
+async fn given_room_in_the_queue_when_sending_in_a_tight_loop_should_let_another_task_run() {
+    let (_cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let other = tokio::spawn(async {});
+
+    let mut sends = 0;
+    while !other.is_finished() {
+        producer.send(vec![message(b"new")]).await.unwrap();
+        sends += 1;
+        assert!(
+            sends < QUEUE_CAPACITY,
+            "only a full queue let the other task run"
+        );
+    }
+
+    assert!(sends > 0, "the other task ran before the first send");
 }
 
 /// The clock stands still until everything waits, so it goes straight to the deadline.

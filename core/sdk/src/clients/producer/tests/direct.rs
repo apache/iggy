@@ -378,6 +378,35 @@ async fn given_a_direct_http_send_when_created_has_unreadable_confirmations_shou
 }
 
 #[tokio::test]
+async fn given_a_passed_caller_deadline_when_sending_over_http_in_a_tight_loop_should_let_another_task_run()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let server = ScriptedServer::start(Vec::new()).await;
+    let producer = producer_on(Arc::new(ClientWrapper::Http(server.client())));
+    let other = tokio::spawn(async {});
+
+    let attempts = iggy_common::with_binary_deadline(Instant::now(), async {
+        let mut attempts = 0;
+        while !other.is_finished() {
+            let result = producer.send(vec![message(b"late")]).await;
+            assert!(
+                matches!(result, Err(IggyError::ProducerSendFailed {
+                ref cause, uncertain: 0, ..
+            }) if **cause == IggyError::TransientNotAccepted),
+                "{result:?}"
+            );
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+        attempts
+    })
+    .await;
+
+    assert!(attempts > 0, "the send must be refused at least once");
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncertain_send() {
     for reply in [
         Reply::text(200, "<html>proxy</html>"),

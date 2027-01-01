@@ -617,6 +617,7 @@ impl IggyConsumer {
 
     /// Whether a read error ends consumption. Any other error is logged and reading goes on.
     /// See `consume_messages` for the full rules.
+    #[must_use]
     pub fn read_error_ends_consumption(&self, error: &ReadError) -> bool {
         error.skip.is_some()
             || matches!(

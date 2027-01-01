@@ -85,6 +85,8 @@ pub(crate) async fn track_http_write(
     deadline: impl Future<Output = ()>,
 ) -> Result<SendMessagesResponse, IggyError> {
     if iggy_common::binary_deadline_in_force().is_some_and(|limit| Instant::now() >= limit) {
+        // The refusal waits for nothing, so a caller that retries at once would never yield.
+        tokio::task::coop::consume_budget().await;
         return Err(IggyError::TransientNotAccepted);
     }
     let state = Arc::<Mutex<WriteState>>::default();
