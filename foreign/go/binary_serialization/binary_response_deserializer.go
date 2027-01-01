@@ -741,7 +741,7 @@ func DeserializeConsumerGroup(payload []byte) (*iggcon.ConsumerGroupDetails, err
 	members := make([]iggcon.ConsumerGroupMember, 0,
 		boundedCapacity(consumerGroup.MembersCount, len(payload)-offset, consumerGroupMemberFixedSize))
 
-	for i := 0; i < int(consumerGroup.MembersCount); i++ {
+	for i := range consumerGroup.MembersCount {
 		m, readBytes, err := DeserializeToConsumerGroupMember(payload, offset)
 		if err != nil {
 			return nil, fmt.Errorf("consumer group response: failed to deserialize consumer group %d member of %d: %w", i, consumerGroup.MembersCount, err)
@@ -1070,12 +1070,12 @@ func DeserializeClient(payload []byte) (*iggcon.ClientInfoDetails, error) {
 	if err != nil {
 		return nil, err
 	}
-	consumerGroups := make([]iggcon.ConsumerGroupInfo, 0, boundedCapacity(clientInfo.ConsumerGroupsCount, len(payload)-position, consumerGroupFixedSize))
+	if uint64(clientInfo.ConsumerGroupsCount)*consumerGroupFixedSize != uint64(len(payload)-position) {
+		return nil, fmt.Errorf("%w: consumer groups: expected %d bytes after header, got %d", ierror.ErrInvalidFormat, uint64(clientInfo.ConsumerGroupsCount)*consumerGroupFixedSize, len(payload)-position)
+	}
+	consumerGroups := make([]iggcon.ConsumerGroupInfo, 0, clientInfo.ConsumerGroupsCount)
 
 	for i := uint32(0); i < clientInfo.ConsumerGroupsCount; i++ {
-		if len(payload) < position+consumerGroupFixedSize {
-			return nil, fmt.Errorf("%w: consumer group: expected at least %d bytes, got %d", ierror.ErrInvalidFormat, position+consumerGroupFixedSize, len(payload))
-		}
 		streamId := binary.LittleEndian.Uint32(payload[position : position+4])
 		topicId := binary.LittleEndian.Uint32(payload[position+4 : position+8])
 		groupId := binary.LittleEndian.Uint32(payload[position+8 : position+12])
@@ -1087,10 +1087,6 @@ func DeserializeClient(payload []byte) (*iggcon.ClientInfoDetails, error) {
 		}
 		consumerGroups = append(consumerGroups, consumerGroup)
 		position += consumerGroupFixedSize
-	}
-
-	if len(payload) > position {
-		return nil, fmt.Errorf("%w: client: got %d trailing bytes after payload", ierror.ErrInvalidFormat, len(payload)-position)
 	}
 
 	return &iggcon.ClientInfoDetails{

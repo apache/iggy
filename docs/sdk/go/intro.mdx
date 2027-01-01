@@ -135,6 +135,8 @@ if stream == nil {
 log.Printf("Stream %q has %d topics", stream.Name, len(stream.Topics))
 ```
 
+> Unreleased: `DeserializeLogInResponse`, `MapClientInfo`, `DeserializeClient`, `DeserializeOffset`, and `DeserializeToConsumerGroupMember` now also return an error, wrapping `ierror.ErrInvalidFormat`, for a truncated or malformed payload. They previously panicked. The error can be checked using `errors.Is(err, ierror.ErrInvalidFormat)`. A complete reply with trailing bytes is rejected. `GetClient` and `GetMe` now return the error instead of panicking.
+
 ### Consumer
 
 ```go

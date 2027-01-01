@@ -638,6 +638,12 @@ func TestDeserializeClient(t *testing.T) {
 			wantErr: ierror.ErrInvalidFormat,
 		},
 		{
+			name:    "group count that wraps in uint32",
+			payload: client(1, 0x40000000, 9),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
+		},
+		{
 			name: "trailing bytes",
 			payload: func() []byte {
 				buf := client(1, 0, 9)
@@ -1255,26 +1261,8 @@ func TestDeserializeConsumerGroup_Deserialization(t *testing.T) {
 
 	tests := []testCase{
 		{
-			name: "valid group, members in order",
-			payload: func() []byte {
-				// consumer group
-				buf := binary.LittleEndian.AppendUint32(nil, 1)
-				buf = binary.LittleEndian.AppendUint32(buf, 3)
-				buf = binary.LittleEndian.AppendUint32(buf, 2)
-				buf = appendName(buf, "ValidGroup")
-
-				// members
-				buf = binary.LittleEndian.AppendUint32(buf, 1)
-				buf = binary.LittleEndian.AppendUint32(buf, 2)
-				buf = binary.LittleEndian.AppendUint32(buf, 101)
-				buf = binary.LittleEndian.AppendUint32(buf, 102)
-
-				buf = binary.LittleEndian.AppendUint32(buf, 2)
-				buf = binary.LittleEndian.AppendUint32(buf, 1)
-				buf = binary.LittleEndian.AppendUint32(buf, 201)
-
-				return buf
-			}(),
+			name:    "valid group, members in order",
+			payload: valid,
 			want: &iggcon.ConsumerGroupDetails{
 				ConsumerGroup: iggcon.ConsumerGroup{
 					Id:              1,
@@ -1394,6 +1382,19 @@ func TestDeserializeConsumerGroup_Deserialization(t *testing.T) {
 				Members: []iggcon.ConsumerGroupMember{},
 			},
 			wantErr: nil,
+		},
+		{
+			name: "consumer group length max 32 bit int",
+			payload: func() []byte {
+				buf := binary.LittleEndian.AppendUint32(nil, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 1)
+				buf = binary.LittleEndian.AppendUint32(buf, 1<<31)
+				buf = appendName(buf, "ValidGroup")
+
+				return buf
+			}(),
+			want:    nil,
+			wantErr: ierror.ErrInvalidFormat,
 		},
 		{
 			name: "fewer members than declared",
