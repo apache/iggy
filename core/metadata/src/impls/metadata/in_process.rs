@@ -1132,17 +1132,21 @@ where
     /// confirmation, is sealed all the same.
     pub(super) fn metadata_cut_seal(&self, consensus: &VsrConsensus<B>) -> Option<MetadataCutSeal> {
         let configuration_epoch = consensus.configuration_epoch();
+        // One pass over the history, which a current replica with no open
+        // transition walks on every admission.
         let (open, confirmed_above) = self.mux_stm.streams().read(|inner| {
-            let cluster = &inner.cluster;
-            (
-                cluster
-                    .metadata_transition()
-                    .map(|record| (record.operation_id, record.target.epoch, record.phase)),
-                cluster.metadata_transitions.values().any(|record| {
-                    matches!(record.phase, BootstrapPhase::Confirmed { .. })
-                        && record.target.epoch > configuration_epoch
-                }),
-            )
+            let mut open = None;
+            for record in inner.cluster.metadata_transitions.values() {
+                if matches!(record.phase, BootstrapPhase::Confirmed { .. })
+                    && record.target.epoch > configuration_epoch
+                {
+                    return (None, true);
+                }
+                if open.is_none() && record.is_open() {
+                    open = Some((record.operation_id, record.target.epoch, record.phase));
+                }
+            }
+            (open, false)
         });
         if confirmed_above {
             return Some(MetadataCutSeal::Source);
