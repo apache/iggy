@@ -1056,10 +1056,23 @@ where
             }
             #[cfg(test)]
             checkpoint_boundary(CheckpointBoundary::TransferPaired)?;
-            let removed = journal
-                .remove_ops(&doomed)
-                .await
-                .map_err(SnapshotError::Io)?;
+            let removed = match journal.remove_ops(&doomed).await {
+                Ok(removed) => removed,
+                // A damaged entry above the snapshot op refuses each rewrite
+                // that keeps it, and only the commit walk after this install
+                // repairs it. Entries that the checkpoint only replaces can
+                // wait for the next drain, which takes every op below it.
+                Err(error) if unvouched.is_empty() && journal.poison_reason().is_none() => {
+                    tracing::warn!(
+                        target: "metadata::impls::metadata",
+                        snapshot_seq,
+                        %error,
+                        "state transfer kept the journal entries below the checkpoint"
+                    );
+                    0
+                }
+                Err(error) => return Err(SnapshotError::Io(error)),
+            };
             if removed > 0 {
                 // The DVC snapshot's head and commit point do not move when
                 // entries are removed under them; left stale it would advertise

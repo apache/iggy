@@ -17,6 +17,7 @@
 
 use super::*;
 use iggy_binary_protocol::ConsensusHeader;
+use std::io::{Seek, SeekFrom, Write};
 
 const CLIENT: u128 = 1;
 /// Its request is the one that [`DONOR_VIEW`] committed at [`DIVERGED_OP`].
@@ -392,6 +393,62 @@ async fn given_a_wal_below_the_checkpoint_when_the_pairing_is_durable_should_dro
         (1..=TRANSFER_RECEIVER_HEAD)
             .all(|op| journal.header(usize::try_from(op).unwrap()).is_none())
     );
+}
+
+/// A damaged entry above the checkpoint refuses the rewrite that drops the
+/// replaced entries below it, and only the commit walk after the install can
+/// repair it. The install keeps the replaced entries for the next drain.
+#[compio::test]
+async fn given_a_damaged_entry_above_the_checkpoint_when_dropping_the_replaced_entries_should_install()
+ {
+    const DAMAGED: u64 = TRANSFER_RECEIVER_HEAD;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    // A proven log keeps its entries above the checkpoint.
+    consensus.set_log_view(CERTIFIED_VIEW);
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let offset: u64 = (1..DAMAGED)
+        .map(|op| u64::from(journal.header(usize::try_from(op).unwrap()).unwrap().size))
+        .sum();
+    let size = u64::from(
+        journal
+            .header(usize::try_from(DAMAGED).unwrap())
+            .unwrap()
+            .size,
+    );
+    let mut wal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(
+            directory
+                .path()
+                .join(crate::impls::METADATA_DIR)
+                .join("journal.wal"),
+        )
+        .unwrap();
+    wal.seek(SeekFrom::Start(offset + size - 1)).unwrap();
+    wal.write_all(&[0xAA]).unwrap();
+    wal.sync_all().unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            CERTIFIED_VIEW,
+        )
+        .await
+        .unwrap();
+
+    assert!(installed.pairing_durable);
+    assert_eq!(consensus.commit_min(), TRANSFER_FLOOR);
+    assert!(journal.header(usize::try_from(DAMAGED).unwrap()).is_some());
+    assert_eq!(journal.poison_reason(), None);
 }
 
 /// A past-cut install forgets the view, but its superblock write fails. The
