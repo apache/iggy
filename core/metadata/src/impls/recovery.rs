@@ -747,15 +747,7 @@ where
         restore = check_recovered_identity(Some(&entered), &identity, &dir)?;
         recovered_state = Some(entered);
     }
-    forget_adoption_past_cut(&mut recovered_state, snapshot.as_ref());
-    let dead_from = dead_source_entries(&identity, recovered_state.as_ref(), snapshot_op, &journal)
-        .into_iter()
-        .chain(dead_entries_past_cut(
-            recovered_state.as_ref(),
-            snapshot.as_ref(),
-            &journal,
-        ))
-        .min();
+    let dead_from = dead_entries(&identity, &mut recovered_state, snapshot.as_ref(), &journal);
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
@@ -1278,6 +1270,28 @@ fn dead_source_entries(
         return None;
     }
     bootstrap.dead_source_entries(checkpoint_op, &journal.iter_headers_from(checkpoint_op))
+}
+
+/// Where boot truncates the WAL under the record that [`inspect_recovery`]
+/// read, after it forgets an adoption that a checkpoint past the cut
+/// disproves, as [`recover`] does: from the first entry past the cut of a
+/// bootstrap source or of the recorded epoch.
+fn dead_entries(
+    identity: &MetadataRecoveryIdentity,
+    recovered_state: &mut Option<VsrState>,
+    snapshot: Option<&IggySnapshot>,
+    journal: &PrepareJournal,
+) -> Option<u64> {
+    forget_adoption_past_cut(recovered_state, snapshot);
+    let snapshot_op = snapshot.map_or(0, IggySnapshot::sequence_number);
+    dead_source_entries(identity, recovered_state.as_ref(), snapshot_op, journal)
+        .into_iter()
+        .chain(dead_entries_past_cut(
+            recovered_state.as_ref(),
+            snapshot,
+            journal,
+        ))
+        .min()
 }
 
 /// Forget the adoption and truncate the WAL entries that a restored
