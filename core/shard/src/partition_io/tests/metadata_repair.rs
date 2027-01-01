@@ -276,10 +276,11 @@ async fn given_a_superseded_view_with_ops_above_the_cut_history_when_it_lands_sh
         journal.append(prepare.clone()).await.unwrap();
     }
     let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    // Five voters: the cut-off primary and this backup hold no quorum.
     let group = VsrConsensus::new(
         1,
         0,
-        3,
+        5,
         METADATA_GROUP,
         Rc::clone(&owner.bus),
         LocalPipeline::new(),
@@ -406,10 +407,11 @@ async fn given_a_superseded_view_with_repaired_ops_below_the_cut_history_when_it
         journal.append(prepare.clone()).await.unwrap();
     }
     let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    // Five voters: the cut-off primary and this backup hold no quorum.
     let group = VsrConsensus::new(
         1,
         0,
-        3,
+        5,
         METADATA_GROUP,
         Rc::clone(&owner.bus),
         LocalPipeline::new(),
