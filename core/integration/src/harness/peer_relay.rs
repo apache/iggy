@@ -542,8 +542,11 @@ impl DelayLine<'_> {
     /// back as a direct connection does. With one it waits while this
     /// direction holds [`DELAYED_BYTES_MAX`]. A piece larger than that takes
     /// the whole budget.
-    async fn pass(&self, bytes: Vec<u8>) -> io::Result<()> {
-        let permits = u32::try_from(bytes.len().min(DELAYED_BYTES_MAX)).unwrap_or(u32::MAX);
+    async fn pass(&self, mut bytes: Vec<u8>) -> io::Result<()> {
+        // A frame buffer keeps the allocation of a larger frame that the
+        // filter dropped before it, and the queue holds all of it.
+        bytes.shrink_to_fit();
+        let permits = u32::try_from(bytes.capacity().min(DELAYED_BYTES_MAX)).unwrap_or(u32::MAX);
         let held = Arc::clone(&self.budget)
             .acquire_many_owned(permits)
             .await
@@ -648,13 +651,19 @@ where
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Semaphore, mpsc};
     use tokio::time::{Instant, timeout};
 
-    use super::{DELAYED_BYTES_MAX, FrameCounter, PREAMBLE_LEN, PeerRelays, TrafficCounter};
+    use super::{
+        DELAYED_BYTES_MAX, DelayLine, FrameCounter, PREAMBLE_LEN, PeerFrameFilter, PeerRelays,
+        TrafficCounter, read_counted,
+    };
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 
     const PROMPTLY: Duration = Duration::from_secs(5);
@@ -725,15 +734,16 @@ mod tests {
         );
     }
 
+    fn frame(command: Command, size: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; size];
+        let at = std::mem::offset_of!(GenericHeader, size);
+        frame[at..at + 4].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+        frame[std::mem::offset_of!(GenericHeader, command)] = command as u8;
+        frame
+    }
+
     #[test]
     fn given_frames_split_across_reads_when_counted_should_count_each_frame() {
-        let frame = |command: Command, size: usize| {
-            let mut frame = vec![0u8; size];
-            let at = std::mem::offset_of!(GenericHeader, size);
-            frame[at..at + 4].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
-            frame[std::mem::offset_of!(GenericHeader, command)] = command as u8;
-            frame
-        };
         let mut stream = vec![0xAB; PREAMBLE_LEN];
         stream.extend(frame(Command::Commit, HEADER_SIZE + 80));
         stream.extend(frame(Command::CommitReply, HEADER_SIZE + 32));
@@ -904,5 +914,43 @@ mod tests {
         relays.heal_node(2).expect("heal node 2");
         let mut restored = connect(&relays, 1, 2).await;
         echo_round_trip(&mut restored, b"all healed").await;
+    }
+
+    #[tokio::test]
+    async fn given_a_large_dropped_frame_when_a_small_frame_follows_should_queue_only_the_small_one()
+     {
+        const DROPPED_LEN: usize = 1024 * 1024;
+        const KEPT_LEN: usize = HEADER_SIZE + 16;
+        let mut stream = frame(Command::Prepare, DROPPED_LEN);
+        stream.extend(frame(Command::Commit, KEPT_LEN));
+        let filter: PeerFrameFilter = Arc::new(|frame| frame.len() < DROPPED_LEN);
+        let delay_micros = AtomicU64::new(1_000_000);
+        let budget = Arc::new(Semaphore::new(DELAYED_BYTES_MAX));
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let line = DelayLine {
+            sender,
+            delay_micros: &delay_micros,
+            budget: Arc::clone(&budget),
+        };
+
+        read_counted(
+            &mut stream.as_slice(),
+            line,
+            &TrafficCounter::default(),
+            0,
+            Some(&filter),
+        )
+        .await
+        .expect("read the stream");
+
+        let (_, kept, _, _held) = receiver.recv().await.expect("the small frame is queued");
+        assert!(receiver.recv().await.is_none());
+        assert_eq!(kept.len(), KEPT_LEN);
+        assert!(
+            kept.capacity() < DROPPED_LEN,
+            "the queued frame holds {} bytes",
+            kept.capacity()
+        );
+        assert!(DELAYED_BYTES_MAX - budget.available_permits() >= kept.capacity());
     }
 }
