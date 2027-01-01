@@ -1522,7 +1522,10 @@ PHP;
             );
             assert_same(0, $client->getConsumerGroup($streamName, $topicName, $groupProcessed)?->members_count);
 
-            $failedConsumer = $client->consumerGroup(
+            // Xdebug in develop mode keeps the local variables of each frame that an exception leaves. The consumer is
+            // in a property of $failed, so unset() still drops its last reference.
+            $failed = new stdClass();
+            $failed->consumer = $client->consumerGroup(
                 $groupFailed,
                 $streamName,
                 $topicName,
@@ -1533,7 +1536,7 @@ PHP;
                 ),
             );
             try {
-                $failedConsumer->consumeMessages(
+                $failed->consumer->consumeMessages(
                     static function (ReceiveMessage $message): void {
                         if ($message->offset() === 2) {
                             throw new RuntimeException('stop on offset 2');
@@ -1546,8 +1549,8 @@ PHP;
             } catch (RuntimeException $error) {
                 assert_same('stop on offset 2', $error->getMessage());
             }
-            $reference = WeakReference::create($failedConsumer);
-            unset($failedConsumer);
+            $reference = WeakReference::create($failed->consumer);
+            unset($failed->consumer);
             assert_null($reference->get(), 'The failed consumer must be destroyed before checking its offset');
 
             assert_same(
