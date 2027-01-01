@@ -3953,7 +3953,9 @@ fn repair_op_in_scope(
 }
 
 /// A fenced replica serves what it has proven: ops up to `fence_floor`, and above
-/// it only entries the adopted view's log names, which `build_dvc_suffix` advertises.
+/// it only the ops that `vouched` admits. Those are the entries the adopted view's
+/// log names, which `build_dvc_suffix` advertises, and for the candidate of a view
+/// change the ops that this replica's vote offered it.
 fn fenced_serve_admits(fence_floor: Option<u64>, op: u64, vouched: impl FnOnce() -> bool) -> bool {
     fence_floor.is_none_or(|floor| op <= floor || vouched())
 }
