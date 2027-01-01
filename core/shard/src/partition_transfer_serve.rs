@@ -173,24 +173,30 @@ where
     }
 
     /// Forget the offer of `group` that `requester` holds, when it asks again
-    /// under another `nonce` before it pulled a chunk of it. Such an offer
-    /// holds no payload. A requester that cannot stage its copy, for lack of
-    /// disk space, asks again every retry interval, and counted as a holder
-    /// its offer would keep the slot from every group queued for one.
+    /// under another `nonce` before it pulled a chunk of it, and return the
+    /// nonce of that offer. Such an offer holds no payload. A requester that
+    /// cannot stage its copy, for lack of disk space, asks again every retry
+    /// interval, and counted as a holder its offer would keep the slot from
+    /// every group queued for one.
     pub(super) fn drop_unpulled_partition_offer(
         &self,
         group: u64,
         requester: TransferPeer,
         nonce: u128,
-    ) {
+    ) -> Option<u128> {
         let mut offers = self.state_transfer_offers.borrow_mut();
-        if offers.get(&(group, requester)).is_some_and(|served| {
-            served.nonce != nonce
-                && !served.pulled
-                && matches!(served.offer, ServedOffer::Partition(_))
-        }) {
+        let discarded = offers
+            .get(&(group, requester))
+            .filter(|served| {
+                served.nonce != nonce
+                    && !served.pulled
+                    && matches!(served.offer, ServedOffer::Partition(_))
+            })
+            .map(|served| served.nonce);
+        if discarded.is_some() {
             let _: Option<ServedStateTransfer> = offers.remove(&(group, requester));
         }
+        discarded
     }
 
     /// Serve one partition `RequestStateTransfer`: build (or re-serve) this
@@ -300,7 +306,6 @@ where
         });
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
-        self.drop_unpulled_partition_offer(header.group, requester, header.nonce);
         // First-wins per (requester, nonce), exactly as the metadata arm: a
         // stall retry reuses the nonce, and rebuilding under it could hand
         // the receiver chunks from a different offer than the manifest it
@@ -318,11 +323,8 @@ where
                 served.idle_ticks = 0;
                 Some(Rc::clone(offer))
             });
-        let serves_transfer = partition.serves_state_transfer();
-        let admitted =
-            cached.is_some() || !serves_transfer || self.admit_partition_transfer(header.group);
-        let tail_available = !serves_transfer
-            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
+        let (admitted, tail_available) =
+            self.admit_partition_transfer_request(partition, &header, requester, cached.is_some());
 
         // One resolve, one send: the three outcomes differ only in the
         // descriptor they produce, and duplicating the send made it possible for
@@ -375,6 +377,33 @@ where
             partition, &header, requester, cluster, self_id, &offer,
         )
         .await;
+    }
+
+    /// Admit the request of `requester` and lease the repair tail for its
+    /// offer, and return whether it was admitted and the tail leased. The
+    /// unpulled offer of another nonce goes first, so it holds no slot. A
+    /// refused request takes no lease that would replace the one of that
+    /// offer, which pins a tail that no pull follows now, so that lease goes
+    /// too.
+    fn admit_partition_transfer_request(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateTransferHeader,
+        requester: TransferPeer,
+        cached: bool,
+    ) -> (bool, bool)
+    where
+        B: MessageBus,
+    {
+        let discarded = self.drop_unpulled_partition_offer(header.group, requester, header.nonce);
+        let serves_transfer = partition.serves_state_transfer();
+        let admitted = cached || !serves_transfer || self.admit_partition_transfer(header.group);
+        let leased = !serves_transfer
+            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
+        if !leased && let Some(discarded) = discarded {
+            partition.release_transfer_tail(requester, discarded);
+        }
+        (admitted, leased)
     }
 
     /// Build a fresh offer of the partition and cache it for the chunk pulls

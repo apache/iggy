@@ -2427,7 +2427,7 @@ async fn given_an_unpulled_offer_when_its_requester_asks_again_should_leave_its_
     let requester = TransferPeer::Member(REPAIR_BACKUP);
     let next_nonce = 1;
     serve_partition_offer(&owner, renewed, false);
-    owner.drop_unpulled_partition_offer(renewed, requester, next_nonce);
+    let _: Option<u128> = owner.drop_unpulled_partition_offer(renewed, requester, next_nonce);
     assert!(!owner.admit_partition_transfer(waiting));
 
     owner
@@ -2436,7 +2436,7 @@ async fn given_an_unpulled_offer_when_its_requester_asks_again_should_leave_its_
         .get_mut(&(renewed, requester))
         .unwrap()
         .pulled = false;
-    owner.drop_unpulled_partition_offer(renewed, requester, next_nonce);
+    let _: Option<u128> = owner.drop_unpulled_partition_offer(renewed, requester, next_nonce);
 
     assert_eq!(
         (
