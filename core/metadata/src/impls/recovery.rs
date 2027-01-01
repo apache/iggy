@@ -959,6 +959,16 @@ where
         &mut recovered_state,
     )
     .await?;
+    drop_dead_source_entries(
+        &journal,
+        dead_entries_past_cut(
+            recovered_state.as_ref(),
+            snapshot.as_ref(),
+            snapshot_op,
+            &journal,
+        ),
+    )
+    .await?;
     let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
@@ -1271,8 +1281,37 @@ fn dead_source_entries(
     bootstrap.dead_source_entries(checkpoint_op, &journal.iter_headers_from(checkpoint_op))
 }
 
-/// Truncate the WAL from `from`, after the record of the entry that marks the
-/// storage as recovering for the entries it drops.
+/// Where the boot truncates the WAL entries of the recorded epoch, or an
+/// older one, above a checkpoint whose state passed the cut out of that
+/// epoch, for [`recover`]. No view of that epoch commits above its cut. An
+/// install past the cut that stopped between its superblock write and its
+/// WAL rewrite leaves them under a certified view, which boot otherwise keeps
+/// whole, and the head above the commit point keeps the node out of the
+/// newer epoch.
+fn dead_entries_past_cut(
+    recovered_state: Option<&VsrState>,
+    snapshot: Option<&IggySnapshot>,
+    checkpoint_op: u64,
+    journal: &PrepareJournal,
+) -> Option<u64> {
+    let epoch = recovered_state?
+        .configuration
+        .as_deref()
+        .map_or(0, |recorded| u64::from(recorded.configuration.epoch()));
+    let cluster = &snapshot?.snapshot().streams.as_ref()?.cluster;
+    if !cluster.passed_metadata_cut(epoch) {
+        return None;
+    }
+    journal
+        .iter_headers_from(checkpoint_op.saturating_add(1))
+        .into_iter()
+        .find(|header| header.configuration_epoch <= epoch)
+        .map(|header| header.op)
+}
+
+/// Truncate the WAL from `from`. For [`dead_source_entries`], this runs after
+/// the record of the entry that marks the storage as recovering for the
+/// entries it drops.
 async fn drop_dead_source_entries(
     journal: &PrepareJournal,
     from: Option<u64>,

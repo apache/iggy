@@ -2529,7 +2529,7 @@ const fn transfer_restart(coordinated: bool) -> (HistoryRecovery, Option<u64>) {
 /// Runs `install` with its WAL cut failing once its pairing is durable. The
 /// cut fails before it rewrites the WAL, which leaves the journal usable for
 /// a retry.
-async fn with_failed_wal_cut<F: Future>(wal_path: &Path, install: F) -> F::Output {
+pub(super) async fn with_failed_wal_cut<F: Future>(wal_path: &Path, install: F) -> F::Output {
     let intact = std::fs::read(wal_path).unwrap();
     STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::TransferPaired));
     let output = install.await;

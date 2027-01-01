@@ -218,6 +218,23 @@ impl StreamsInner {
 }
 
 impl ClusterState {
+    /// Whether the metadata group committed the cut out of configuration
+    /// `epoch`: voters of a later epoch, or a cut or confirmed change out of it
+    /// or out of a later one. The cut is the last op of its epoch, so state
+    /// that holds it holds every op of that epoch.
+    #[must_use]
+    pub(crate) fn passed_metadata_cut(&self, epoch: u64) -> bool {
+        self.metadata_configuration()
+            .is_some_and(|configuration| configuration.epoch > epoch)
+            || self.metadata_transitions.values().any(|record| {
+                record.source.epoch >= epoch
+                    && matches!(
+                        record.phase,
+                        BootstrapPhase::Cut { .. } | BootstrapPhase::Confirmed { .. }
+                    )
+            })
+    }
+
     /// Whether the next metadata voter change waits until a closed one is dropped.
     #[must_use]
     pub fn metadata_history_full(&self) -> bool {

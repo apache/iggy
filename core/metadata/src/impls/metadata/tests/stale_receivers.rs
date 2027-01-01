@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::transfers::with_failed_wal_cut;
 use super::*;
 use iggy_binary_protocol::ConsensusHeader;
 use std::io::{Seek, SeekFrom, Write};
@@ -392,6 +393,80 @@ async fn given_a_wal_below_the_checkpoint_when_the_pairing_is_durable_should_dro
     assert!(
         (1..=TRANSFER_RECEIVER_HEAD)
             .all(|op| journal.header(usize::try_from(op).unwrap()).is_none())
+    );
+}
+
+/// An install past the cut stops after its superblock write and before its
+/// WAL rewrite. The recorded view proved its log, so boot keeps that log
+/// whole, but the restored checkpoint passed the cut, and no view of the cut
+/// epoch commits above it, so boot drops those entries.
+#[compio::test]
+async fn given_an_install_past_the_cut_that_stopped_before_its_rewrite_when_booting_should_drop_the_dead_entries()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let head = *journal
+        .header(usize::try_from(TRANSFER_RECEIVER_HEAD).unwrap())
+        .unwrap();
+    consensus.certify_view_log(head.op, head.checksum);
+    assert!(metadata.persist_superblock_if_needed(consensus).await);
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+    snapshot
+        .snapshot_mut()
+        .streams
+        .as_mut()
+        .unwrap()
+        .cluster
+        .metadata_configuration = Some(crate::stm::cluster::StoredConfiguration {
+        epoch: consensus.configuration_epoch() + 1,
+        members: vec![0, 1, 2],
+        incarnations: [0x10_u128, 0x11, 0x12]
+            .into_iter()
+            .map(iggy_common::StorageIncarnation::from)
+            .collect(),
+    });
+    let wal_path = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join("journal.wal");
+
+    let failed = with_failed_wal_cut(
+        &wal_path,
+        metadata.install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        ),
+    )
+    .await;
+    assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
+    let image = crash_image(directory.path());
+    let recovered = recover::<TestMux>(
+        image.path(),
+        TRANSFER_RECEIVER,
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
+    assert!(
+        recovered
+            .journal
+            .last_op()
+            .is_none_or(|op| op <= TRANSFER_FLOOR),
+        "{:?}",
+        recovered.journal.last_op()
     );
 }
 
