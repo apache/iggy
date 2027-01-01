@@ -63,6 +63,264 @@ async fn given_a_primary_with_a_deferred_view_change_when_reading_should_refuse_
 }
 
 #[compio::test]
+async fn given_a_primary_with_a_batch_it_did_not_commit_when_asked_should_report_it_until_the_commit()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let (op, _reply) = prepare_messages(&mut partition, namespace, &["pending"], (2, 0)).await;
+    let created_revision = partition.created_revision();
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+    let ask = |namespace| {
+        let owner = &owner;
+        async move {
+            let (reply, replies) = channel(1);
+            owner
+                .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+                .await;
+            replies.try_recv().expect("the owner answers at once")
+        }
+    };
+
+    let pending = ask(namespace).await;
+    assert!(
+        matches!(
+            pending,
+            PartitionReadReply::Uncommitted { pending: true, created_revision: revision }
+                if revision == created_revision
+        ),
+        "the batch waits in the pipeline, got {pending:?}"
+    );
+    let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    partition.consensus().advance_commit_max(op);
+    partition.commit_journal(&config).await;
+    let settled = ask(namespace).await;
+    assert!(
+        matches!(
+            settled,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the batch committed, got {settled:?}"
+    );
+    let absent = ask(IggyNamespace::new(0, 0, 1)).await;
+    assert!(
+        matches!(absent, PartitionReadReply::NotFound),
+        "no copy of the partition here, got {absent:?}"
+    );
+}
+
+#[compio::test]
+async fn given_a_primary_with_commits_it_did_not_apply_outside_its_pipeline_when_asked_should_report_them_until_applied()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let (op, _reply) = prepare_messages(&mut partition, namespace, &["recovered"], (2, 0)).await;
+    // A primary that took over rebuilds its pipeline past the commit of its
+    // group, and the batch that committed below waits in its journal alone.
+    partition
+        .consensus()
+        .with_pipeline_mut(LocalPipeline::pop_message);
+    partition.consensus().advance_commit_max(op);
+    let created_revision = partition.created_revision();
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+    let ask = || {
+        let owner = &owner;
+        async move {
+            let (reply, replies) = channel(1);
+            owner
+                .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+                .await;
+            replies.try_recv().expect("the owner answers at once")
+        }
+    };
+
+    let pending = ask().await;
+    assert!(
+        matches!(
+            pending,
+            PartitionReadReply::Uncommitted { pending: true, created_revision: revision }
+                if revision == created_revision
+        ),
+        "the committed batch is not applied yet, got {pending:?}"
+    );
+    let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    partition.commit_journal(&config).await;
+    assert_eq!(partition.consensus().commit_min(), op);
+    let applied = ask().await;
+    assert!(
+        matches!(
+            applied,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the committed batch is applied, got {applied:?}"
+    );
+}
+
+#[compio::test]
+async fn given_a_primary_with_a_prepare_that_appends_no_message_when_asked_should_report_no_uncommitted_batch()
+ {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut partition, config) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let created_revision = partition.created_revision();
+    let installation = InstallConsumerGroupOwnerRequest {
+        incarnation: created_revision,
+        group_id: 3,
+        owner: ConsumerGroupOwner {
+            client_id: 1,
+            session: 1,
+            generation: 1,
+        },
+        metadata_op: 1,
+    };
+    prepare_group_owner(&mut partition, installation).await;
+    assert!(!partition.consensus().pipeline_is_empty());
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    owner.plane.partitions().insert(namespace, partition);
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+
+    let answer = replies.try_recv().expect("the owner answers at once");
+    assert!(
+        matches!(
+            answer,
+            PartitionReadReply::Uncommitted { pending: false, .. }
+        ),
+        "the prepare installs a group owner and appends no message, got {answer:?}"
+    );
+}
+
+#[compio::test]
+async fn given_a_backup_or_view_changing_replica_when_asked_for_uncommitted_should_report_pending()
+{
+    const CREATED_REVISION: u64 = 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let config = partitions_config();
+    let consensus = VsrConsensus::new(
+        1,
+        1,
+        3,
+        namespace.inner(),
+        bus.clone(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut backup = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        config.segment_size,
+    );
+    backup.set_created_revision(CREATED_REVISION);
+    let metadata = PollTestMetadata::new((Users::default(), (StreamsInner::default().into(), ())));
+    let (owner, _inbox) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
+    owner.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), CREATED_REVISION),
+    );
+    owner.plane.partitions().insert(namespace, backup);
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+    assert!(
+        matches!(
+            replies.try_recv().unwrap(),
+            PartitionReadReply::Uncommitted {
+                pending: true,
+                created_revision: CREATED_REVISION
+            }
+        ),
+        "a backup must answer pending so a view change before fetch cannot mistake it for settled"
+    );
+
+    // An acting primary with a deferred view transition must also report pending.
+    let (mut primary, _) = partition_with_messages(&bus, namespace, &["committed"]).await;
+    let revision = primary.created_revision();
+    let message = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.view = 1;
+            header.replica = 1;
+        });
+    primary.defer_view_transition(server_common::MessageBag::StartViewChange(message));
+    owner.plane.partitions().remove(&namespace);
+    owner.plane.partitions().insert(namespace, primary);
+    owner
+        .shards_table
+        .insert(namespace, PartitionLocation::new(ShardId::new(0), revision));
+
+    let (reply, replies) = channel(1);
+    owner
+        .on_partition_read(namespace, PartitionRead::Uncommitted, reply, None)
+        .await;
+    assert!(
+        matches!(
+            replies.try_recv().unwrap(),
+            PartitionReadReply::Uncommitted {
+                pending: true,
+                created_revision
+            } if created_revision == revision
+        ),
+        "a primary with a deferred view transition must report pending"
+    );
+}
+
+#[compio::test]
+async fn given_a_primary_when_asked_where_its_log_ends_should_name_the_offset_after_its_last_commit()
+ {
+    let (mut fixture, _) = Box::pin(BoundPoll::activated()).await;
+    let _: PartitionReadReply = fixture.poll().await;
+    let (owner, ..) = fixture.served.as_ref().unwrap();
+    let metadata = owner
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .consumer_offset_metadata(fixture.namespace, None, 0)
+        .unwrap();
+    let (reply, replies) = channel(1);
+
+    owner
+        .on_partition_read(
+            fixture.namespace,
+            PartitionRead::EndOnPrimary { metadata },
+            reply,
+            None,
+        )
+        .await;
+
+    let reply = replies.try_recv().unwrap();
+    assert!(
+        matches!(reply, PartitionReadReply::End { end: 1 }),
+        "the partition committed offset 0, got {reply:?}"
+    );
+}
+
+#[compio::test]
 async fn given_deleted_history_when_retirement_read_names_old_incarnation_should_refuse_replacement()
  {
     const ORIGINAL_REVISION: u64 = 7;

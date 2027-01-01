@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
+use crate::clients::client::HeartbeatOwner;
 use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
 use crate::prelude::IggyProducer;
 use iggy_common::locking::IggyRwLock;
@@ -57,6 +58,7 @@ pub struct IggyProducerBuilder {
     partitioning: Option<Partitioning>,
     mode: SendMode,
     idempotent: bool,
+    heartbeat: Option<Arc<HeartbeatOwner>>,
 }
 
 impl IggyProducerBuilder {
@@ -86,6 +88,14 @@ impl IggyProducerBuilder {
             topic_durability: Durability::default(),
             mode: SendMode::default(),
             idempotent: false,
+            heartbeat: None,
+        }
+    }
+
+    pub(crate) fn with_heartbeat(self, heartbeat: Arc<HeartbeatOwner>) -> Self {
+        Self {
+            heartbeat: Some(heartbeat),
+            ..self
         }
     }
 
@@ -277,6 +287,7 @@ impl IggyProducerBuilder {
             self.topic_durability,
             self.mode,
             self.idempotent,
+            self.heartbeat,
         )
     }
 }

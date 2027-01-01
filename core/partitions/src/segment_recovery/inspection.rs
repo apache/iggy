@@ -16,6 +16,7 @@
 // under the License.
 
 use super::file_scanner::FileScanner;
+use super::front::planned_front;
 use super::wal::{WalRecoveryEvidence, plan_active_tail};
 use super::{
     INDEX_EXTENSION, LOG_EXTENSION, PartitionIdentity, PartitionRecoveryError,
@@ -49,8 +50,15 @@ pub struct SegmentInspection {
     pub verified_prefixes: Vec<(PathBuf, u64, u64)>,
     /// Local front and surviving anchors when a tiered chain needs reconstruction.
     pub missing_chain: bool,
+    /// The chain file of a tiered partition is there and records no trim
+    /// point. Boot refuses such a copy with peers that holds no segment
+    /// above an untrimmed front, see [`crate::untrimmed_front`].
+    pub untrimmed_chain: bool,
     /// First offset of the recovered log.
     pub first_start: Option<u64>,
+    /// Where the log starts once boot serves it, see
+    /// [`crate::RecoveredLog::front`].
+    pub front: Option<u64>,
     /// Lower bound recorded by the first batch after a gap.
     pub first_gap_start: Option<u64>,
     /// Index or anchor offsets with no local log.
@@ -463,7 +471,13 @@ async fn inspect_plan(
     let mut inspection = SegmentInspection {
         remote_segments: tiered,
         missing_chain: files == SegmentFiles::TieredLogs && evidence.chain.is_none(),
+        untrimmed_chain: files == SegmentFiles::TieredLogs
+            && evidence
+                .chain
+                .as_ref()
+                .is_some_and(|chain| chain.trim_point().is_none()),
         first_start,
+        front: planned_front(&planned, load.checkpoint),
         first_gap_start: planned.first().and_then(|plan| plan.gap_start),
         stems_without_log,
         repairs: swept

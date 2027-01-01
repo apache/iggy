@@ -22,6 +22,7 @@ use super::{
     ServedRepairTail, StoredFront, StoredFrontCheck, TransferPlan, TransferPlanSlot,
     hash_segment_range, validate_consumer_offset_transfer_count,
 };
+use crate::chain_rebuild::ConsumerBarrier;
 use crate::journal::RepairTailLease;
 use crate::migration_import::ImportFence;
 use crate::read_runtime::yield_between_chunks;
@@ -30,7 +31,7 @@ use crate::segment_anchor::SegmentAnchor;
 use crate::segment_chain::{ChainRecord, ObjectPrefix, SegmentRecord};
 use crate::state_transfer::{LocalExpiry, TransferPeer};
 use crate::types::PartitionsConfig;
-use crate::{IggyPartition, RemoteSegments, WalStorage};
+use crate::{IggyPartition, LinkGeneration, RemoteSegments, WalStorage};
 use consensus::state_manifest::artifact_kind;
 use consensus::{Sequencer, StateArtifactHasher};
 use iggy_common::{ConsumerGroupId, ConsumerKind};
@@ -201,7 +202,17 @@ where
             .as_ref()
             .and_then(ImportFence::from_snapshot)
             .and_then(ImportFence::next_offset);
-        let committed_end = offsets_wire.next_offset.max(fence.unwrap_or(0));
+        // A rewind of a shadow partition's peer log lowers its frontier and
+        // keeps the offsets its consumers committed above it, on every
+        // replica that applies it, so the transfer keeps them too.
+        let peer_end = offsets_wire
+            .machines
+            .as_ref()
+            .and_then(crate::peer_manifests::PeerManifests::offset_space_end_of);
+        let committed_end = offsets_wire
+            .next_offset
+            .max(fence.unwrap_or(0))
+            .max(peer_end.unwrap_or(0));
         let offset_space_end = offsets_wire.append_start().max(committed_end);
         let imports_open = self.migration_import && fence.is_none();
         let sections = offsets_wire.offset_sections();
@@ -221,11 +232,17 @@ where
                 } else {
                     offset
                 };
+                let generation = if kind == ConsumerKind::ExternalGroup {
+                    offsets_wire.link_generation(id)
+                } else {
+                    LinkGeneration::NONE
+                };
                 Some(PlannedOffsetWrite {
                     kind,
                     id,
                     path: format!("{dir}/{id}"),
                     value,
+                    generation,
                 })
             }));
         }
@@ -536,6 +553,7 @@ where
         if self.repair().is_some() {
             return Err(PartitionTransferUnavailable::RepairInProgress);
         }
+        self.check_consumer_offsets_loaded()?;
         // A primary by index over an empty log passes every gate above yet can
         // know nothing: a group whose directory is absent boots through
         // `consensus.init()`, comes up Normal, and an empty group is trivially
@@ -757,6 +775,7 @@ where
                 ),
             });
         }
+        self.check_consumer_offsets_loaded()?;
         offsets.reserved_append_offset = if let Some(offset) = self.checkpoint_append_reservation()
         {
             if self.consensus().replica_count() != 1 {
@@ -807,6 +826,23 @@ where
             chain,
             offsets,
         })
+    }
+
+    /// Refuse to offer a tiered partition while the offset file of a
+    /// consumer or a consumer group did not load. The offsets of an offer
+    /// replace those of the receiver, so it would lose that offset, which
+    /// may be valid on every other replica, and as the primary it would
+    /// delete objects that a peer still reads for it.
+    fn check_consumer_offsets_loaded(&self) -> Result<(), PartitionTransferUnavailable> {
+        if self.is_tiered()
+            && matches!(
+                self.committed_offset_barrier(),
+                ConsumerBarrier::Unknown { .. }
+            )
+        {
+            return Err(PartitionTransferUnavailable::ConsumerOffsetUnloaded);
+        }
+        Ok(())
     }
 
     fn transfer_segment_gaps(&self) -> Result<Vec<SegmentAnchor>, PartitionTransferUnavailable> {
@@ -1221,6 +1257,7 @@ where
             consumers,
             groups,
             external_groups,
+            link_generations: self.durable_consumer_offsets.link_generations(),
             dedup,
             owners: self.consumer_group_owners.values().copied().collect(),
             history_transition: self.history_transition,

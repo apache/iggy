@@ -32,7 +32,7 @@ use iggy_binary_protocol::{
     Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusError,
     GenericHeader, Operation, PrepareHeader,
 };
-use iggy_common::{IggyExpiry, IggyTimestamp};
+use iggy_common::IggyTimestamp;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::fd_transfer::DupedFd;
@@ -42,7 +42,6 @@ use message_bus::{
     ReplicaLinkId, SharedTlsServerConfig,
 };
 use metadata::impls::metadata::PartitionPlacementView;
-use metadata::stm::migration::MigrationGate;
 use partitions::{FatalCommit, LocalEnvelope, PartitionIncarnation, PersistenceCompletion};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
@@ -645,7 +644,7 @@ where
             self.feed_fresh_sends_awaiting_room().await;
             // Before the sends a switch held, which wait behind these: a
             // switch of mode or a lost view ends the hold at once.
-            self.end_stale_whole_tail_holds();
+            self.end_stale_holds();
             // And here, as the sends a switch of mode held wait for those.
             self.release_held_sends().await;
         }
@@ -728,6 +727,7 @@ where
         self.metrics.record_pump_tick_lateness(lateness);
         self.record_pump_tick(lateness);
         self.tick_metadata().await;
+        self.refresh_primary_declines();
         self.tick_primary_shedding();
         self.drive_handovers().await;
         if let Some(fault) = self.tick_partitions(namespace_scratch).await {
@@ -1422,18 +1422,24 @@ where
             }
             LifecycleFrame::CleanPartition {
                 namespace,
+                created_revision,
                 now,
                 message_expiry,
                 max_bytes,
-            } => {
+            } if self.mounts_incarnation(namespace, created_revision) => {
                 self.on_clean_partition(namespace, now, message_expiry, max_bytes)
                     .await;
             }
             LifecycleFrame::EvictPartition {
                 namespace,
+                created_revision,
                 now,
                 envelope,
-            } => self.on_evict_partition(namespace, now, envelope),
+            } if self.mounts_incarnation(namespace, created_revision) => {
+                self.on_evict_partition(namespace, now, envelope);
+            }
+            // Staged for an incarnation that is no longer mounted.
+            LifecycleFrame::CleanPartition { .. } | LifecycleFrame::EvictPartition { .. } => {}
             LifecycleFrame::RetainPartition {
                 namespace,
                 created_revision,
@@ -1588,11 +1594,12 @@ where
                 self.on_report_geo_positions(request.round, request.scope, request.followed_epoch)
                     .await;
             }
-            LifecycleFrame::ReportGeoPositionsFolded(request) => {
+            LifecycleFrame::ReportGeoPositionsFolded { request, folded } => {
                 self.on_report_geo_positions_folded(
                     request.round,
                     request.scope.as_deref(),
                     request.followed_epoch,
+                    &folded,
                 );
             }
             LifecycleFrame::GeoPositionsReported(report) => {
@@ -1603,6 +1610,12 @@ where
             }
             LifecycleFrame::GeoPositionsStored(finished) => {
                 self.on_positions_stored(*finished);
+            }
+            LifecycleFrame::OwnGeoPositionsListed(objects) => {
+                self.on_own_geo_positions_listed(&objects);
+            }
+            LifecycleFrame::GeoCrowdedPartitions(crowded) => {
+                self.on_geo_crowded_partitions(crowded);
             }
             LifecycleFrame::PeerPositionsListed(positions) => {
                 self.on_peer_positions_listed(*positions).await;
@@ -1889,66 +1902,6 @@ where
         }
     }
 
-    async fn on_clean_partition(
-        &self,
-        namespace: IggyNamespace,
-        now: IggyTimestamp,
-        message_expiry: IggyExpiry,
-        max_bytes: Option<u64>,
-    ) where
-        B: MessageBus + 'static,
-        MJ: JournalHandle,
-        <MJ as JournalHandle>::Target:
-            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: RestorableMetadataStm,
-    {
-        // A fenced partition still belongs to the closed import until this
-        // replica applies the opening for the whole catalog.
-        if self
-            .plane
-            .metadata()
-            .mux_stm
-            .streams()
-            .read(|state| state.cluster.migration.gate() == MigrationGate::ImportClosed)
-        {
-            return;
-        }
-        // Pump-side: the single writer of partition state. The timer
-        // task already resolved the retention decision off-pump, so
-        // this only mutates, serialized with reads on the same loop.
-        if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) {
-            let removal = partition
-                .clean_expired_segments(now, message_expiry, max_bytes)
-                .await;
-            if removal.invalidates_transfer {
-                self.drop_partition_transfer_state(namespace, partition);
-            }
-            if removal.segments > 0 {
-                tracing::debug!(
-                    shard = self.id,
-                    namespace_raw = namespace.inner(),
-                    segments = removal.segments,
-                    messages = removal.messages,
-                    "segment cleaner removed sealed segments"
-                );
-            }
-            if removal.budget_spent {
-                // The pass stopped on its per-frame budget with more to
-                // remove. Leaving the rest to the next interval tick
-                // caps reclaim at one budget per interval, which a
-                // producer outruns forever on small segments. Re-stage
-                // as a frame rather than looping, so the pump keeps
-                // interleaving consensus ticks between passes. This
-                // terminates: a pass re-arms only when MORE than a full
-                // budget was removable and it retires exactly the
-                // budget, so the backlog strictly shrinks; a pass held
-                // by the consumer barrier stops at or below the budget
-                // and does not re-arm at all.
-                self.request_clean_partition(namespace, now, message_expiry, max_bytes);
-            }
-        }
-    }
-
     fn on_evict_partition(
         &self,
         namespace: IggyNamespace,
@@ -1988,13 +1941,34 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        // Pump-side enforcement of a committed delete watermark. The
-        // committed offset is identical on every replica, so the local
-        // deletion converges; idempotent if already trimmed past it.
+        // Pump-side enforcement of a committed delete watermark, idempotent
+        // if already trimmed past it. Each replica clamps it by its own
+        // consumer barrier, which partition commits move at no order against
+        // this one, so replicas can keep different segments. The primary's
+        // object deletes stop at its committed barrier for that reason. A
+        // `geo_link` partition that peers may hold goes no further than the
+        // trim its own log committed, which the primary sends on every pass
+        // until it reaches the watermark.
+        let mut link_hold = None;
         if let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace)
             && partition.created_revision() == created_revision
         {
-            let removal = partition.remove_sealed_segments_up_to(up_to_offset).await;
+            // A later pass enforces the watermark once the metadata here
+            // names every group whose position the partition applied.
+            if self.link_holders_pending(namespace, partition) {
+                partition.cancel_queued_retention();
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = namespace.inner(),
+                    up_to_offset,
+                    "truncate-partition waits for the metadata of a group that stored a position"
+                );
+                return;
+            }
+            link_hold = self.link_hold(namespace, partition);
+            let removal = partition
+                .remove_truncated_segments(up_to_offset, link_hold.as_ref())
+                .await;
             if removal.invalidates_transfer {
                 self.drop_partition_transfer_state(namespace, partition);
             }
@@ -2008,6 +1982,9 @@ where
                     "truncate-partition removed sealed segments"
                 );
             }
+        }
+        if let Some(hold) = link_hold {
+            self.propose_link_trim(namespace, up_to_offset, &hold).await;
         }
     }
 

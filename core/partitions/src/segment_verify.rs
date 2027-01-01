@@ -113,21 +113,29 @@ pub type SegmentVerifyOutcome = Result<SegmentVerifyReport, TierJobCancelled>;
 /// How an object in the store differs from what the partition recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Divergence {
+    /// The size of the object.
     Size {
+        /// The bytes the store holds.
         stored: u64,
+        /// The bytes the chain records.
         recorded: u64,
     },
     /// The CRC32C the store computed of the object.
     Crc32c {
+        /// The CRC32C the store computed.
         stored: u32,
+        /// The CRC32C the chain records.
         recorded: u32,
     },
     /// The metadata of the object does not decode, or describes another
     /// segment than the record: rebuilding a lost chain from the store reads
     /// it, whatever the CRC32C says.
     Metadata,
+    /// The bytes of the object hash to another digest than the chain records.
+    Hash,
     /// The `.index` is not a whole number of entries, or it is empty.
     IndexEntries {
+        /// The bytes the store holds.
         stored: u64,
     },
 }
@@ -145,6 +153,9 @@ impl fmt::Display for Divergence {
             ),
             Self::Metadata => {
                 f.write_str("the object's metadata does not describe the segment the chain records")
+            }
+            Self::Hash => {
+                f.write_str("the object's bytes hash to another digest than the chain records")
             }
             Self::IndexEntries { stored } => write!(
                 f,
@@ -185,6 +196,9 @@ impl Finding {
 /// when it is the object the record describes: of the recorded size, with the
 /// recorded CRC32C when the store keeps one, and with metadata that describes
 /// the recorded segment, hash included.
+///
+/// The largest timestamp is left out, since boot does not always recover it
+/// exactly: two replicas can record other ones for the same bytes.
 #[must_use]
 pub fn log_divergence(held: &ObjectMeta, record: &SegmentRecord) -> Option<Divergence> {
     if held.size != record.size {
@@ -201,9 +215,21 @@ pub fn log_divergence(held: &ObjectMeta, record: &SegmentRecord) -> Option<Diver
             recorded: record.crc32c,
         });
     }
-    let described = SegmentMetadata::try_from(&held.metadata)
-        .is_ok_and(|metadata| metadata == SegmentMetadata::from(record));
+    let described = SegmentMetadata::try_from(&held.metadata).is_ok_and(|metadata| {
+        SegmentMetadata {
+            max_timestamp: record.max_timestamp,
+            ..metadata
+        } == SegmentMetadata::from(record)
+    });
     (!described).then_some(Divergence::Metadata)
+}
+
+/// Whether the metadata of `held`, the object under a segment's `.log` key,
+/// decodes and differs from what `record` would give it.
+#[must_use]
+pub fn log_metadata_differs(held: &ObjectMeta, record: &SegmentRecord) -> bool {
+    SegmentMetadata::try_from(&held.metadata)
+        .is_ok_and(|metadata| metadata != SegmentMetadata::from(record))
 }
 
 impl From<&SegmentRecord> for SegmentMetadata {

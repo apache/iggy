@@ -137,6 +137,18 @@ pub enum WireClusterAction {
         /// Cluster UID of the destination.
         target_cluster: u128,
     },
+    /// Freeze a catalog that retention cannot trim and begin exporting it.
+    /// The metadata primary commits a new `BeginMigration` as this action.
+    BeginUntrimmedMigration {
+        /// Public key of the verifier for this transfer.
+        verifier: Option<[u8; 32]>,
+        /// Nonzero identity of the migration, never reused.
+        migration_id: u128,
+        /// Attempt of the migration, above every finished attempt of this cluster.
+        generation: u64,
+        /// Cluster UID of the destination.
+        target_cluster: u128,
+    },
     /// Close application admission and seal every frozen partition.
     SealMigration {
         /// Id of the export operation.
@@ -286,6 +298,7 @@ impl WireClusterAction {
             Self::RemoveMetadataVoter { .. } => WireClusterActionKind::RemoveMetadataVoter,
             Self::ActivateRelease { .. } => WireClusterActionKind::ActivateRelease,
             Self::BeginMigration { .. } => WireClusterActionKind::BeginMigration,
+            Self::BeginUntrimmedMigration { .. } => WireClusterActionKind::BeginUntrimmedMigration,
             Self::SealMigration { .. } => WireClusterActionKind::SealMigration,
             Self::DecideMigration { .. } => WireClusterActionKind::DecideMigration,
             Self::DecideSignedMigration { .. } => WireClusterActionKind::DecideSignedMigration,
@@ -510,7 +523,8 @@ impl WireEncode for ManageClusterRequest {
                 WireClusterAction::ReplaceNode { .. }
                 | WireClusterAction::RemoveMetadataVoter { .. } => 2,
                 WireClusterAction::PromoteMetadataVoters(promotion) => promotion.encoded_size(),
-                WireClusterAction::BeginMigration { verifier, .. } => {
+                WireClusterAction::BeginMigration { verifier, .. }
+                | WireClusterAction::BeginUntrimmedMigration { verifier, .. } => {
                     40 + usize::from(verifier.is_some()) * 32
                 }
                 WireClusterAction::DecideMigration {
@@ -526,6 +540,10 @@ impl WireEncode for ManageClusterRequest {
             }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The wire discriminants are enumerated together to preserve the existing encodings"
+    )]
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u128_le(self.request_id);
         buf.put_u64_le(self.expected_revision);
@@ -565,6 +583,12 @@ impl WireEncode for ManageClusterRequest {
                 buf.put_u32_le(*target_level);
             }
             WireClusterAction::BeginMigration {
+                migration_id,
+                generation,
+                target_cluster,
+                verifier,
+            }
+            | WireClusterAction::BeginUntrimmedMigration {
                 migration_id,
                 generation,
                 target_cluster,
@@ -715,19 +739,34 @@ impl WireDecode for ManageClusterRequest {
                 },
                 8,
             ),
-            WireClusterActionKind::BeginMigration => (
-                WireClusterAction::BeginMigration {
-                    migration_id: read_u128_le(buf, HEAD_SIZE)?,
-                    generation: read_u64_le(buf, HEAD_SIZE + 16)?,
-                    target_cluster: read_u128_le(buf, HEAD_SIZE + 24)?,
-                    verifier: if buf.len() == HEAD_SIZE + 40 {
-                        None
-                    } else {
-                        Some(read_digest(buf, HEAD_SIZE + 40)?)
-                    },
-                },
-                if buf.len() == HEAD_SIZE + 40 { 40 } else { 72 },
-            ),
+            WireClusterActionKind::BeginMigration
+            | WireClusterActionKind::BeginUntrimmedMigration => {
+                let migration_id = read_u128_le(buf, HEAD_SIZE)?;
+                let generation = read_u64_le(buf, HEAD_SIZE + 16)?;
+                let target_cluster = read_u128_le(buf, HEAD_SIZE + 24)?;
+                let verifier = if buf.len() == HEAD_SIZE + 40 {
+                    None
+                } else {
+                    Some(read_digest(buf, HEAD_SIZE + 40)?)
+                };
+                let encoded = if verifier.is_some() { 72 } else { 40 };
+                let action = if kind == WireClusterActionKind::BeginUntrimmedMigration {
+                    WireClusterAction::BeginUntrimmedMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                } else {
+                    WireClusterAction::BeginMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                };
+                (action, encoded)
+            }
             WireClusterActionKind::SealMigration => {
                 let deadline_us = if buf.len() == HEAD_SIZE + 8 {
                     None
@@ -874,7 +913,7 @@ mod tests {
         }
     }
 
-    fn migrations() -> [WireClusterAction; 8] {
+    fn migrations() -> [WireClusterAction; 9] {
         [
             WireClusterAction::BeginMigration {
                 verifier: None,
@@ -924,6 +963,12 @@ mod tests {
                     final_manifest: [2; MIGRATION_DIGEST_SIZE],
                     target_root: [3; MIGRATION_DIGEST_SIZE],
                 },
+            },
+            WireClusterAction::BeginUntrimmedMigration {
+                verifier: None,
+                migration_id: 0x11,
+                generation: 2,
+                target_cluster: 0x33,
             },
         ]
     }
@@ -976,6 +1021,7 @@ mod tests {
             (23, 40),
             (24, 104),
             (27, 8 + 1 + 96),
+            (28, 40),
         ]) {
             let request = placement(action);
             let bytes = request.to_bytes();
