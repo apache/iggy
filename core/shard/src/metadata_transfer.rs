@@ -815,30 +815,6 @@ where
         }
     }
 
-    /// Drop a metadata transfer that has not started to install, on a
-    /// primary-elect about to start its view, which must not install one.
-    pub(super) fn abandon_metadata_fetch(&self, consensus: &VsrConsensus<B>) {
-        let stage = consensus.state_transfer_stage();
-        let fetching = matches!(
-            stage,
-            consensus::StateTransferStage::AwaitingTarget | consensus::StateTransferStage::Fetching
-        );
-        if !fetching && self.metadata_transfer.borrow().is_none() {
-            return;
-        }
-        tracing::info!(
-            target: "shard",
-            shard = self.id,
-            ?stage,
-            view = consensus.view(),
-            "dropping the metadata state transfer of a replica about to lead"
-        );
-        *self.metadata_transfer.borrow_mut() = None;
-        if fetching {
-            consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
-        }
-    }
-
     /// Arm a fresh metadata transfer session against `node` and request its
     /// descriptor.
     ///
