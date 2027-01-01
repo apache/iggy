@@ -277,7 +277,8 @@ where
         self.append_restage && self.consensus.is_learner()
     }
 
-    /// Count a transient peer refusal or a local rejection of a stale offer.
+    /// Count a transient peer refusal, a local rejection of a stale offer or a
+    /// pull restarted because the donor swapped the offer it accepted.
     ///
     /// Separate from [`Self::record_transfer_failure`] on purpose: a transient
     /// refusal keeps a flat retry interval, even as the donor turn grows.

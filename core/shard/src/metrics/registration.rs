@@ -188,7 +188,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partition_transfer_refusals",
-            "transient peer refusals and local rejections of stale partition transfer offers",
+            "transient peer refusals, local rejections of stale partition transfer offers and pulls restarted on an offer the donor swapped",
             self.partition_transfer_refusals_total.clone(),
         );
         registry.register(

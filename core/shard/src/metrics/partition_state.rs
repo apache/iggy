@@ -88,7 +88,8 @@ impl ShardMetrics {
         self.partitions_reconcile_repairs_total.get()
     }
 
-    /// Counts transient peer refusals and stale offers rejected locally.
+    /// Counts transient peer refusals, stale offers rejected locally and pulls
+    /// restarted because the donor swapped the offer that they accepted.
     ///
     /// Transient refusals re-arm on a flat interval and charge no failure
     /// count -- deliberately, since the alternative routes through a 1024x
