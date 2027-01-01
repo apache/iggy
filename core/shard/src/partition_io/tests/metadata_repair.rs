@@ -258,6 +258,66 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
     assert_eq!(group.commit_min(), 3);
 }
 
+/// Repair drops the entry that an interrupted install left at the snapshot
+/// op while the history certificate binds an entry above it. The binding
+/// stays there, or the next boot after a view change would cut the entries
+/// above the floor that this replica acknowledged.
+#[compio::test]
+async fn given_a_certificate_above_a_replaced_floor_entry_when_the_entry_goes_should_keep_the_binding()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let committed = metadata_prepares(4, 1);
+    let replaced = restamped(&committed[1], 0, committed[0].header().checksum);
+    for prepare in [&committed[0], &replaced, &committed[3]] {
+        journal.append(prepare.clone()).await.unwrap();
+    }
+    journal.set_snapshot_op(2);
+    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    let group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.set_commit_floor(2);
+    group.sequencer().set_sequence(4);
+    group.set_last_prepare_checksum(committed[3].header().checksum);
+    group.certify_view_log(4, committed[3].header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+
+    assert!(
+        metadata
+            .drop_replaced_floor_entry(group, committed[2].header())
+            .await
+    );
+    assert!(metadata.journal.as_ref().unwrap().header(2).is_none());
+    let certificate = group.history_certificate().unwrap();
+    assert_eq!(certificate.op, 4);
+    assert!(certificate.binds(committed[3].header().checksum));
+}
+
+/// `prepare` as the primary of `view` stamps it on top of `parent`.
+fn restamped(prepare: &Message<PrepareHeader>, view: u32, parent: u128) -> Message<PrepareHeader> {
+    prepare
+        .clone()
+        .transmute_header(|mut original, header: &mut PrepareHeader| {
+            original.view = view;
+            original.replica = u8::try_from(view % 3).unwrap();
+            original.parent = parent;
+            original.checksum = original.identity_checksum();
+            *header = original;
+        })
+}
 #[compio::test]
 async fn given_delayed_old_repair_when_a_probe_announces_an_appending_head_should_not_commit_it() {
     const REPLICAS: u8 = 5;

@@ -1268,8 +1268,16 @@ where
         if !replaced() {
             return false;
         }
-        let (bound_op, bound_checksum) = metadata_wal_head(journal, op);
-        consensus.lower_history_certificate(op, bound_op, bound_checksum);
+        // Only a binding to this entry moves. The rewrite removes no other
+        // entry, and a binding lowered below the entries above it would let
+        // the next boot after a view change drop ops this replica acknowledged.
+        if consensus
+            .history_certificate()
+            .is_some_and(|certificate| certificate.op == op)
+        {
+            let (bound_op, bound_checksum) = metadata_wal_head(journal, op);
+            consensus.lower_history_certificate(op, bound_op, bound_checksum);
+        }
         if !self.persist_superblock_if_needed(consensus).await {
             return false;
         }
