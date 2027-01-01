@@ -2328,3 +2328,78 @@ async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_is_refused_sho
         "the discarded nonce still leases the repair tail"
     );
 }
+
+#[compio::test]
+async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_waits_out_a_view_change_should_release_its_lease()
+ {
+    const FIRST_NONCE: u128 = 1;
+    const NEXT_NONCE: u128 = 2;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let _targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let served = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    serve_to_requester(&owner, &bus, served);
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    commit_acked_write(&owner, served, 1).await;
+    owner
+        .on_message(request_state_transfer(
+            served,
+            FIRST_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    partition.defer_view_transition(view_control_message(
+        served,
+        Command::StartViewChange,
+        1,
+        TRANSFER_REQUESTER,
+    ));
+    assert!(!partition.serves_state_transfer());
+    let leased = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&served)
+            .unwrap()
+            .touch_transfer_tail(
+                TransferPeer::Member(TRANSFER_REQUESTER),
+                FIRST_NONCE,
+                owner.ticks(),
+            )
+    };
+    assert!(leased(), "the first request leases the repair tail");
+
+    owner
+        .on_message(request_state_transfer(
+            served,
+            NEXT_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+
+    assert!(
+        owner
+            .state_transfer_offers
+            .borrow()
+            .get(&(served.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+            .is_none(),
+        "the request under the new nonce discards the unpulled offer"
+    );
+    assert!(
+        !leased(),
+        "the discarded nonce still leases the repair tail"
+    );
+}

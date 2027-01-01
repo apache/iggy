@@ -381,10 +381,10 @@ where
 
     /// Admit the request of `requester` and lease the repair tail for its
     /// offer, and return whether it was admitted and the tail leased. The
-    /// unpulled offer of another nonce goes first, so it holds no slot. A
-    /// refused request takes no lease that would replace the one of that
-    /// offer, which pins a tail that no pull follows now, so that lease goes
-    /// too.
+    /// unpulled offer of another nonce goes first, so it holds no slot. Its
+    /// lease pins a tail that no pull follows now, so that lease goes too. A
+    /// request that is refused, or waits out a view change, takes no lease
+    /// that would replace it.
     fn admit_partition_transfer_request(
         &self,
         partition: &IggyPartition<B, SB>,
@@ -400,7 +400,9 @@ where
         let admitted = cached || !serves_transfer || self.admit_partition_transfer(header.group);
         let leased = !serves_transfer
             || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
-        if !leased && let Some(discarded) = discarded {
+        // A lease under the new nonce already replaced the discarded one, and
+        // the release then matches no nonce.
+        if let Some(discarded) = discarded {
             partition.release_transfer_tail(requester, discarded);
         }
         (admitted, leased)
