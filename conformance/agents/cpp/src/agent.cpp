@@ -107,7 +107,8 @@ void TaskStop::Cancel() {
     const std::lock_guard<std::mutex> lock(mutex_);
     cancelled_.store(true);
     if (poll_ != nullptr) {
-        // It returns after the request was dropped, so the poll cannot store an offset after the cancel.
+        // Signals cancellation; for committing binary polls it sends a server cancel frame and
+        // waits up to 2 s for the server's definitive reply (preserving any already-committed batch).
         poll_->cancel();
     }
 }
@@ -122,7 +123,7 @@ std::unique_lock<std::mutex> Cancellation::Lock() const {
     return task_ ? std::unique_lock<std::mutex>(task_->mutex_) : std::unique_lock<std::mutex>();
 }
 
-ffi::PolledMessages Cancellation::Poll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const {
+rust::Box<ffi::PolledBatch> Cancellation::Poll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const {
     const auto poll = StartPoll(start);
     struct Forget {
         const Cancellation &cancellation;
@@ -132,18 +133,18 @@ ffi::PolledMessages Cancellation::Poll(const std::function<rust::Box<ffi::Pendin
         try {
             return Sdk([&](ffi::ErrorInfo &info) { return poll->wait(kWaitSliceMicros, info); });
         } catch (const SdkFailure &) {
-            // A cancel of the task drops the poll, so the wait fails.
+            // A confirmed cancel or aborted poll fails wait(); recheck Requested() to report cancellation.
             ThrowIfRequested();
             throw;
         }
     };
     for (;;) {
-        auto outcome = wait();
-        if (outcome.ready) {
-            return std::move(outcome.batch);
+        auto batch = wait();
+        if (batch->is_present()) {
+            return batch;
         }
         if (Requested()) {
-            // Dropping the request cancels a parked deferred poll on the server.
+            // Signals cancellation (sending a server cancel frame for a parked binary committing poll).
             poll->cancel();
             throw AgentFailure("the call was cancelled");
         }
@@ -180,17 +181,17 @@ Json Reads::Next(const std::function<Json()> &read, const Cancellation &cancelle
     }
 }
 
-void LastPoll::Keep(ffi::PolledMessages polled) {
+void LastPoll::Keep(rust::Box<ffi::PolledBatch> polled) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    polled_ = std::move(polled);
+    polled_.emplace(std::move(polled));
 }
 
 std::optional<rust::Box<ffi::Checkpoint>> LastPoll::CheckpointAt(std::uint32_t message) const {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (!polled_ || message >= polled_->messages.size()) {
+    if (!polled_ || message >= (*polled_)->len()) {
         return std::nullopt;
     }
-    return polled_->checkpoint_at(message);
+    return (*polled_)->checkpoint_at(message);
 }
 
 void Threads::Spawn(std::function<void()> work) {
@@ -404,7 +405,9 @@ void Agent::KeepReader(const std::string &entity,
     Keep(readers_, entity, std::make_shared<ReaderEntity>(std::move(reader)), cancelled);
 }
 
-void Agent::KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled) {
+void Agent::KeepConsumer(const std::string &entity,
+                         rust::Box<ffi::IggyConsumer> consumer,
+                         const Cancellation &cancelled) {
     Keep(consumers_, entity, std::make_shared<ConsumerEntity>(std::move(consumer)), cancelled);
 }
 

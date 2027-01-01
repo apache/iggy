@@ -86,25 +86,34 @@ PollOptions &PollOptions::SetAutoCommit(const AutoCommit &auto_commit) {
     return *this;
 }
 
-PolledMessages::PolledMessages(ffi::PolledMessages batch)
-    : partition_id_(batch.partition_id), current_offset_(batch.current_offset), batch_(std::move(batch)) {
-    messages_.reserve(batch_.messages.size());
-    for (auto &message : batch_.messages) {
-        messages_.push_back(IggyMessagePolled::FromFfi(std::move(message)));
+PolledMessages::PolledMessages(rust::Box<ffi::PolledBatch> batch)
+    : partition_id_(batch->partition_id()),
+      current_offset_(batch->current_offset()),
+      batch_(std::make_shared<rust::Box<ffi::PolledBatch>>(std::move(batch))) {
+    const auto &handle = **batch_;
+    const auto count   = handle.len();
+    messages_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto header = handle.message_header(i);
+        rust::Vec<ffi::HeaderEntry> user_headers;
+        if (header.user_headers_length > 0) {
+            user_headers = handle.message_user_headers(i);
+        }
+        messages_.push_back(
+            IggyMessagePolled::FromHeaderSlice(header, batch_, handle.message_payload(i), std::move(user_headers)));
     }
-    batch_.messages.clear();
 }
 
 ::iggy::Checkpoint PolledMessages::Checkpoint() const {
-    return ::iggy::Checkpoint(RethrowAsIggyException([this] { return batch_.checkpoint(); }));
+    return ::iggy::Checkpoint(RethrowAsIggyException([this] { return (*batch_)->checkpoint(); }));
 }
 
 ::iggy::Checkpoint PolledMessages::CheckpointAt(std::size_t index) const {
-    return ::iggy::Checkpoint(RethrowAsIggyException([this, index] { return batch_.checkpoint_at(index); }));
+    return ::iggy::Checkpoint(RethrowAsIggyException([this, index] { return (*batch_)->checkpoint_at(index); }));
 }
 
 ::iggy::Continuation PolledMessages::Continuation() const {
-    return ::iggy::Continuation(batch_.continuation());
+    return ::iggy::Continuation((*batch_)->continuation());
 }
 
 ReadException::ReadException(const std::string &message, ffi::ReadErrorInfo &error)
@@ -152,7 +161,7 @@ std::optional<PolledMessages> PartitionReader::Next(std::chrono::microseconds ti
             throw ReadException(failure.what(), error);
         }
     }();
-    if (batch.messages.empty()) {
+    if (!batch->is_present() || batch->len() == 0) {
         return std::nullopt;
     }
     return PolledMessages(std::move(batch));
@@ -191,23 +200,34 @@ void PartitionReader::Close() {
 
 std::optional<PolledMessages> PendingPoll::Wait(std::chrono::microseconds timeout) {
     const auto timeout_micros = timeout.count() > 0 ? static_cast<std::uint64_t>(timeout.count()) : 0;
-    auto outcome              = RethrowAsIggyException(
+    auto batch                = RethrowAsIggyException(
         [this, timeout_micros](ffi::ErrorInfo &error_info) { return poll_->wait(timeout_micros, error_info); });
-    if (!outcome.ready) {
+    if (!batch->is_present()) {
         return std::nullopt;
     }
-    return PolledMessages(std::move(outcome.batch));
+    return PolledMessages(std::move(batch));
 }
 
 void PendingPoll::Cancel() {
     poll_->cancel();
 }
 
-ReceivedMessage::ReceivedMessage(ffi::ReceivedMessage &received)
-    : partition_id_(received.partition_id),
-      current_offset_(received.current_offset),
-      message_(IggyMessagePolled::FromFfi(std::move(received.message))),
-      checkpoint_(received.checkpoint->copy()) {}
+ReceivedMessage::ReceivedMessage(const ffi::ReceivedMessageInfo &info, rust::Box<ffi::ReceivedMessageHandle> received)
+    : partition_id_(info.partition_id),
+      current_offset_(info.current_offset),
+      message_([&info, &received] {
+          auto owner      = std::make_shared<rust::Box<ffi::ReceivedMessageHandle>>(std::move(received));
+          const auto &ref = **owner;
+          rust::Vec<ffi::HeaderEntry> user_headers;
+          if (info.header.user_headers_length > 0) {
+              user_headers = ref.user_headers();
+          }
+          return IggyMessagePolled::FromHeaderSlice(info.header, owner, ref.payload(), std::move(user_headers));
+      }()),
+      checkpoint_(RethrowAsIggyException([this] {
+          const auto *owner = static_cast<const rust::Box<ffi::ReceivedMessageHandle> *>(message_.owner_.get());
+          return (*owner)->checkpoint();
+      })) {}
 
 ffi::ConsumerOptions ConsumerOptions::ToFfi() const {
     ffi::ConsumerOptions options{};
@@ -232,18 +252,19 @@ ffi::ConsumerOptions ConsumerOptions::ToFfi() const {
 
 std::optional<ReceivedMessage> IggyConsumer::Next(std::chrono::microseconds timeout) {
     const auto timeout_micros = timeout.count() > 0 ? static_cast<std::uint64_t>(timeout.count()) : 0;
+    ffi::ReceivedMessageInfo info{};
     ffi::ReadErrorInfo error{};
-    auto received = [this, timeout_micros, &error] {
+    auto received = [this, timeout_micros, &info, &error] {
         try {
-            return consumer_->next(timeout_micros, error);
+            return consumer_->next(timeout_micros, info, error);
         } catch (const std::exception &failure) {
             throw ReadException(failure.what(), error);
         }
     }();
-    if (received.empty()) {
+    if (!info.present) {
         return std::nullopt;
     }
-    return ReceivedMessage(received[0]);
+    return ReceivedMessage(info, std::move(received));
 }
 
 void IggyConsumer::Commit(const Checkpoint &checkpoint) {
@@ -280,8 +301,26 @@ GeoReadException::GeoReadException(const std::string &message, ffi::GeoReadError
     }
 }
 
-GeoReceivedMessage::GeoReceivedMessage(ffi::GeoReceivedMessage &received)
-    : received_(received.received), origin_(received.origin->copy()) {}
+GeoReceivedMessage::GeoReceivedMessage(rust::Box<ffi::GeoReceivedMessageHandle> received)
+    : received_([&received] {
+          auto owner              = std::make_shared<rust::Box<ffi::GeoReceivedMessageHandle>>(std::move(received));
+          const auto &ref         = **owner;
+          const auto partition_id = ref.partition_id();
+          const auto cur_offset   = ref.current_offset();
+          const auto header       = ref.header();
+          rust::Vec<ffi::HeaderEntry> user_headers;
+          if (header.user_headers_length > 0) {
+              user_headers = ref.user_headers();
+          }
+          auto msg        = IggyMessagePolled::FromHeaderSlice(header, owner, ref.payload(), std::move(user_headers));
+          auto checkpoint = ::iggy::Checkpoint(RethrowAsIggyException([&ref] { return ref.checkpoint(); }));
+          return ReceivedMessage(partition_id, cur_offset, std::move(msg), std::move(checkpoint));
+      }()),
+      origin_(RethrowAsIggyException([this] {
+          const auto *owner =
+              static_cast<const rust::Box<ffi::GeoReceivedMessageHandle> *>(received_.Message().owner_.get());
+          return (*owner)->origin();
+      })) {}
 
 ffi::GeoConsumerOptions GeoConsumerOptions::ToFfi() const {
     ffi::GeoConsumerOptions options{};
@@ -314,10 +353,10 @@ std::optional<GeoReceivedMessage> IggyGeoConsumer::Next(std::chrono::microsecond
             throw GeoReadException(failure.what(), error);
         }
     }();
-    if (received.empty()) {
+    if (!received->is_present()) {
         return std::nullopt;
     }
-    return GeoReceivedMessage(received[0]);
+    return GeoReceivedMessage(std::move(received));
 }
 
 void IggyGeoConsumer::Commit(const Checkpoint &checkpoint) {
@@ -353,8 +392,7 @@ PolledMessages IggyBlockingClient::PollMessages(const Consumer &consumer,
                                                 const PollingStrategy &strategy,
                                                 const PollOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
-        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id,
-                                                      std::string(consumer.KindName()), consumer.Id().ToFfi(),
+        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id, consumer.ToFfi(),
                                                       ToFfiStrategy(strategy), options.options_, error_info));
     });
 }
@@ -366,8 +404,7 @@ PolledMessages IggyBlockingClient::PollMessages(const Consumer &consumer,
                                                 const Continuation &continuation,
                                                 const PollOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
-        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id,
-                                                      std::string(consumer.KindName()), consumer.Id().ToFfi(),
+        return PolledMessages(Handle()->poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id, consumer.ToFfi(),
                                                       *continuation.inner_, options.options_, error_info));
     });
 }
@@ -377,8 +414,8 @@ PartitionReader IggyBlockingClient::Reader(const Consumer &consumer,
                                            const Identifier &topic,
                                            const ReaderOptions &options) {
     return RethrowAsIggyException([&](ffi::ErrorInfo &error_info) {
-        return PartitionReader(Handle()->reader(stream.ToFfi(), topic.ToFfi(), std::string(consumer.KindName()),
-                                                consumer.Id().ToFfi(), options.ToFfi(), error_info));
+        return PartitionReader(
+            Handle()->reader(stream.ToFfi(), topic.ToFfi(), consumer.ToFfi(), options.ToFfi(), error_info));
     });
 }
 
@@ -389,8 +426,7 @@ PendingPoll IggyBlockingClient::StartPollMessages(const Consumer &consumer,
                                                   const PollingStrategy &strategy,
                                                   const PollOptions &options) {
     return RethrowAsIggyException([&] {
-        return PendingPoll(Handle()->start_poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id,
-                                                         std::string(consumer.KindName()), consumer.Id().ToFfi(),
+        return PendingPoll(Handle()->start_poll_messages(stream.ToFfi(), topic.ToFfi(), partition_id, consumer.ToFfi(),
                                                          ToFfiStrategy(strategy), options.options_));
     });
 }

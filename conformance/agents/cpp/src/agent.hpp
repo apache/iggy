@@ -151,7 +151,7 @@ class Cancellation {
 
     // Starts a poll with `start` and waits for its batch. A cancel of the task comes before the start, or drops the
     // poll and waits until the request is gone.
-    ffi::PolledMessages Poll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const;
+    rust::Box<ffi::PolledBatch> Poll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const;
 
   private:
     [[nodiscard]] std::unique_lock<std::mutex> Lock() const;
@@ -211,13 +211,13 @@ class Threads {
 // methods name a message of this batch.
 class LastPoll {
   public:
-    void Keep(ffi::PolledMessages polled);
+    void Keep(rust::Box<ffi::PolledBatch> polled);
     // The checkpoint of message `message` of the batch, counted from 0, or none without such a message.
     [[nodiscard]] std::optional<rust::Box<ffi::Checkpoint>> CheckpointAt(std::uint32_t message) const;
 
   private:
     mutable std::mutex mutex_;
-    std::optional<ffi::PolledMessages> polled_;
+    std::optional<rust::Box<ffi::PolledBatch>> polled_;
 };
 
 // A client owns its bridge handle. Each call keeps the client alive, because the bridge forbids
@@ -256,9 +256,9 @@ struct ReaderEntity {
 };
 
 struct ConsumerEntity {
-    explicit ConsumerEntity(rust::Box<ffi::Consumer> consumer) : handle(std::move(consumer)) {}
+    explicit ConsumerEntity(rust::Box<ffi::IggyConsumer> consumer) : handle(std::move(consumer)) {}
 
-    rust::Box<ffi::Consumer> handle;
+    rust::Box<ffi::IggyConsumer> handle;
     Reads reads;
 };
 
@@ -276,7 +276,7 @@ class Agent {
     void Reset();
 
     void KeepReader(const std::string &entity, rust::Box<ffi::PartitionReader> reader, const Cancellation &cancelled);
-    void KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled);
+    void KeepConsumer(const std::string &entity, rust::Box<ffi::IggyConsumer> consumer, const Cancellation &cancelled);
 
   private:
     struct Task {

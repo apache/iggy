@@ -543,6 +543,25 @@ async fn given_a_consumer_of_two_logs_when_shutting_down_should_shut_down_each_a
 }
 
 #[tokio::test]
+async fn given_deferred_discovery_when_shutting_down_before_reading_should_leave_shadows_alone() {
+    for sources in [GeoSources::Both, GeoSources::ShadowsOnly] {
+        let catalog = FakeCatalog::default();
+        let shadow = catalog.add_shadow(DC_B);
+        let mut consumer = catalog.consumer(sources);
+        consumer.init_with_deferred_discovery().await.unwrap();
+        consumer.shutdown().await.unwrap();
+        assert_eq!(catalog.attempts_of(&shadow), 0);
+        let mut reader = catalog.consumer(sources);
+        reader.init_with_deferred_discovery().await.unwrap();
+        assert!(reader.next().now_or_never().is_none());
+        assert_eq!(catalog.opens_of(&shadow), 1);
+        catalog.log(&shadow).send(0, 0..1);
+        assert!(next_message(&mut reader).await.origin.is_shadow());
+        reader.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn given_a_shut_down_consumer_when_init_runs_again_should_refuse_it() {
     let catalog = FakeCatalog::default();
     let mut consumer = catalog.initialized(GeoSources::Both).await;
@@ -1500,7 +1519,11 @@ impl FakeCatalog {
             handle.send(partition, offsets);
         }
         world.opened.push((stream.to_owned(), Arc::clone(&handle)));
-        Ok(Box::new(FakeLog { handle, receiver }))
+        Ok(Box::new(FakeLog {
+            handle,
+            receiver,
+            buffered: None,
+        }))
     }
 
     fn listing(&self) -> Result<Arc<[ShadowStream]>, IggyError> {
@@ -1689,6 +1712,7 @@ impl LogHandle {
 }
 
 struct FakeLog {
+    buffered: Option<ReceivedMessage>,
     handle: Arc<LogHandle>,
     receiver: UnboundedReceiver<Result<ReceivedMessage, ReadError>>,
 }
@@ -1697,6 +1721,9 @@ impl Stream for FakeLog {
     type Item = Result<ReceivedMessage, ReadError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(message) = self.buffered.take() {
+            return Poll::Ready(Some(Ok(message)));
+        }
         self.handle.polls.fetch_add(1, Ordering::SeqCst);
         let polled = self.receiver.poll_next_unpin(cx);
         self.handle
@@ -1707,6 +1734,11 @@ impl Stream for FakeLog {
 }
 
 impl LogConsumer for FakeLog {
+    fn poll_available(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(), ReadError>>> {
+        self.poll_next_unpin(cx)
+            .map_ok(|message| self.buffered = Some(message))
+    }
+
     fn reader_id(&self) -> u64 {
         self.handle.reader
     }
@@ -1735,6 +1767,11 @@ impl LogConsumer for FakeLog {
 
     fn count_uncounted(&mut self) {
         self.handle.counted.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn pause_demand(&self) -> bool {
+        self.handle.on_read.load(Ordering::SeqCst)
+            && self.handle.waiting.swap(false, Ordering::SeqCst)
     }
 
     fn end_wait(&self) -> bool {

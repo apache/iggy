@@ -19,8 +19,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 #include "iggy.hpp"
+#ifdef IGGY_CPP_TEST_UTIL
+#    include "send_staging_test.hpp"
+#endif
 
 namespace iggy {
 
@@ -79,12 +83,7 @@ rust::Vec<rust::String> ToFfiRawResetKeys(const std::set<std::string> &keys) {
 }
 
 rust::Vec<std::uint8_t> ToFfiBytes(const std::vector<std::uint8_t> &bytes) {
-    rust::Vec<std::uint8_t> ffi_bytes;
-    ffi_bytes.reserve(bytes.size());
-    for (const auto byte : bytes) {
-        ffi_bytes.push_back(byte);
-    }
-    return ffi_bytes;
+    return ffi::copy_bytes(rust::Slice<const std::uint8_t>(bytes.data(), bytes.size()), false);
 }
 
 void SetGeoTopicDuration(bool &has_value, std::uint64_t &micros, std::optional<std::chrono::microseconds> duration) {
@@ -721,8 +720,8 @@ void IggyBlockingClient::StoreConsumerOffset(const Consumer &consumer,
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        Handle()->store_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                        std::string(consumer.KindName()), consumer.Id().ToFfi(), offset, error_info);
+        Handle()->store_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id, consumer.ToFfi(), offset,
+                                        error_info);
     });
 }
 
@@ -731,8 +730,8 @@ void IggyBlockingClient::StoreConsumerPosition(const Consumer &consumer,
                                                const Identifier &topic,
                                                const Checkpoint &checkpoint) {
     RethrowAsIggyException([this, &consumer, &stream, &topic, &checkpoint](ffi::ErrorInfo &error_info) {
-        Handle()->store_consumer_position(stream.ToFfi(), topic.ToFfi(), std::string(consumer.KindName()),
-                                          consumer.Id().ToFfi(), *checkpoint.inner_, error_info);
+        Handle()->store_consumer_position(stream.ToFfi(), topic.ToFfi(), consumer.ToFfi(), *checkpoint.inner_,
+                                          error_info);
     });
 }
 
@@ -741,8 +740,8 @@ void IggyBlockingClient::DeleteConsumerPosition(const Consumer &consumer,
                                                 const Identifier &topic,
                                                 const Checkpoint &checkpoint) {
     RethrowAsIggyException([this, &consumer, &stream, &topic, &checkpoint](ffi::ErrorInfo &error_info) {
-        Handle()->delete_consumer_position(stream.ToFfi(), topic.ToFfi(), std::string(consumer.KindName()),
-                                           consumer.Id().ToFfi(), *checkpoint.inner_, error_info);
+        Handle()->delete_consumer_position(stream.ToFfi(), topic.ToFfi(), consumer.ToFfi(), *checkpoint.inner_,
+                                           error_info);
     });
 }
 
@@ -757,10 +756,9 @@ std::optional<ConsumerOffsetInfo> IggyBlockingClient::GetConsumerOffset(
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        return FoundOrNone(
-            Handle()->get_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                          std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info),
-            &ConsumerOffsetInfo::FromFfi);
+        return FoundOrNone(Handle()->get_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
+                                                         consumer.ToFfi(), error_info),
+                           &ConsumerOffsetInfo::FromFfi);
     });
 }
 
@@ -774,8 +772,7 @@ void IggyBlockingClient::DeleteConsumerOffset(const Consumer &consumer,
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        Handle()->delete_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
-                                         std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info);
+        Handle()->delete_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id, consumer.ToFfi(), error_info);
     });
 }
 
@@ -829,6 +826,195 @@ Stats IggyBlockingClient::GetStats() {
 void IggyBlockingClient::RetireGeoOrigin(const std::string &origin) {
     RethrowAsIggyException(
         [this, &origin](ffi::ErrorInfo &error_info) { Handle()->retire_geo_origin(origin, error_info); });
+}
+
+namespace detail {
+struct SendStaging {
+    std::vector<ffi::FlatMessageMeta> metas;
+    std::vector<ffi::FlatHeaderMeta> headers;
+    std::vector<std::uint8_t> header_bytes;
+};
+
+constexpr std::size_t kMaxRetainedSendStagingBytes = 4 * 1024 * 1024;
+thread_local SendStaging tls_send_staging;
+
+template <typename T>
+void TrimStagingVector(std::vector<T> &vec) {
+    vec.clear();
+    if (vec.capacity() * sizeof(T) > kMaxRetainedSendStagingBytes) {
+        std::vector<T>().swap(vec);
+    }
+}
+
+struct SendStagingGuard {
+    SendStaging &staging;
+    ~SendStagingGuard() {
+        TrimStagingVector(staging.metas);
+        TrimStagingVector(staging.headers);
+        TrimStagingVector(staging.header_bytes);
+    }
+};
+
+#ifdef IGGY_CPP_TEST_UTIL
+SendStagingCapacities ThreadSendStagingCapacities() noexcept {
+    return SendStagingCapacities{
+        tls_send_staging.metas.capacity() * sizeof(ffi::FlatMessageMeta),
+        tls_send_staging.headers.capacity() * sizeof(ffi::FlatHeaderMeta),
+        tls_send_staging.header_bytes.capacity(),
+    };
+}
+#endif
+}  // namespace detail
+
+SendMessagesResponse IggyBlockingClient::SendMessages(const Identifier &stream,
+                                                      const Identifier &topic,
+                                                      const Partitioning &partitioning,
+                                                      const std::vector<IggyMessageToSend> &messages) {
+    static const std::size_t kMaxPayloadSize = ffi::max_payload_size();
+
+    return RethrowAsIggyException([this, &stream, &topic, &partitioning, &messages](ffi::ErrorInfo &error_info) {
+        auto &staging = detail::tls_send_staging;
+        const detail::SendStagingGuard trim_guard{staging};
+        staging.metas.clear();
+        staging.headers.clear();
+        staging.header_bytes.clear();
+
+        std::size_t total_payload_bytes = 0;
+        std::size_t total_headers       = 0;
+        std::size_t total_header_bytes  = 0;
+        for (const auto &message : messages) {
+            const auto payload_len = message.Payload().size();
+            if (payload_len > kMaxPayloadSize) {
+                ffi::validate_payload_size(payload_len);
+            }
+            if (payload_len > std::numeric_limits<std::size_t>::max() - total_payload_bytes) {
+                ffi::validate_payload_size(std::numeric_limits<std::size_t>::max());
+            }
+            total_payload_bytes += payload_len;
+            const auto &hdrs = message.UserHeaders();
+            total_headers += hdrs.size();
+            for (const auto &entry : hdrs) {
+                total_header_bytes += entry.Key().Value().size() + entry.Value().Value().size();
+            }
+        }
+
+        staging.metas.reserve(messages.size());
+        if (total_headers > 0) {
+            staging.headers.reserve(total_headers);
+            staging.header_bytes.resize(total_header_bytes);
+        }
+
+        auto payload_buf  = ffi::new_send_payload_buffer(total_payload_bytes);
+        auto payload_dest = payload_buf->as_mut_slice();
+
+        std::size_t payload_offset = 0;
+        std::size_t header_offset  = 0;
+        for (const auto &message : messages) {
+            const auto &payload          = message.Payload();
+            const auto &hdrs             = message.UserHeaders();
+            const std::size_t hdrs_start = staging.headers.size();
+            if (!payload.empty()) {
+                std::memcpy(payload_dest.data() + payload_offset, payload.data(), payload.size());
+            }
+            for (const auto &entry : hdrs) {
+                const auto &key       = entry.Key();
+                const auto &value     = entry.Value();
+                const auto &key_bytes = key.Value();
+                const auto &val_bytes = value.Value();
+                const auto key_off    = header_offset;
+                if (!key_bytes.empty()) {
+                    std::memcpy(staging.header_bytes.data() + header_offset, key_bytes.data(), key_bytes.size());
+                    header_offset += key_bytes.size();
+                }
+                const auto val_off = header_offset;
+                if (!val_bytes.empty()) {
+                    std::memcpy(staging.header_bytes.data() + header_offset, val_bytes.data(), val_bytes.size());
+                    header_offset += val_bytes.size();
+                }
+                staging.headers.push_back(ffi::FlatHeaderMeta{
+                    static_cast<std::uint8_t>(key.Kind()),
+                    key_off,
+                    key_bytes.size(),
+                    static_cast<std::uint8_t>(value.Kind()),
+                    val_off,
+                    val_bytes.size(),
+                });
+            }
+            staging.metas.push_back(ffi::FlatMessageMeta{
+                absl::Uint128Low64(message.Id()),
+                absl::Uint128High64(message.Id()),
+                payload_offset,
+                payload.size(),
+                hdrs_start,
+                hdrs.size(),
+            });
+            payload_offset += payload.size();
+        }
+
+        const auto part_kind  = partitioning.Kind();
+        const auto &part_val  = partitioning.Value();
+        const auto kind_str   = rust::Str(part_kind.data(), part_kind.size());
+        const auto part_slice = rust::Slice<const std::uint8_t>(part_val.data(), part_val.size());
+
+        return SendMessagesResponse::FromFfi(Handle()->send_batch_flat(
+            stream.ToFfi(), topic.ToFfi(), kind_str, part_slice,
+            rust::Slice<const ffi::FlatMessageMeta>(staging.metas.data(), staging.metas.size()), std::move(payload_buf),
+            rust::Slice<const ffi::FlatHeaderMeta>(staging.headers.data(), staging.headers.size()),
+            rust::Slice<const std::uint8_t>(staging.header_bytes.data(), staging.header_bytes.size()), error_info));
+    });
+}
+
+void IggyBlockingClient::Ping() {
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->ping(error_info); });
+}
+
+std::chrono::microseconds IggyBlockingClient::HeartbeatInterval() {
+    return RethrowAsIggyException([this] { return std::chrono::microseconds(Handle()->heartbeat_interval()); });
+}
+
+std::vector<std::uint8_t> IggyBlockingClient::Snapshot(const SnapshotCompression &compression,
+                                                       const std::vector<SystemSnapshotType> &types) {
+    return RethrowAsIggyException([this, &compression, &types](ffi::ErrorInfo &error_info) {
+        rust::Vec<rust::String> ffi_types;
+        ffi_types.reserve(types.size());
+        for (const auto &snapshot_type : types) {
+            ffi_types.push_back(rust::String(std::string(snapshot_type.SnapshotTypeValue())));
+        }
+        auto ffi_snapshot = Handle()->snapshot(std::string(compression.Value()), std::move(ffi_types), error_info);
+        return std::vector<std::uint8_t>(ffi_snapshot.begin(), ffi_snapshot.end());
+    });
+}
+
+std::vector<std::uint8_t> IggyBlockingClient::SendBinaryRequest(std::uint32_t code,
+                                                                const std::vector<std::uint8_t> &payload) {
+    return RethrowAsIggyException([this, code, &payload](ffi::ErrorInfo &error_info) {
+        auto ffi_response = Handle()->send_binary_request(code, ToFfiBytes(payload), error_info);
+        return std::vector<std::uint8_t>(ffi_response.begin(), ffi_response.end());
+    });
+}
+
+std::vector<std::uint8_t> IggyBlockingClient::SendBinaryRequestToReplica(std::uint32_t code,
+                                                                         const std::vector<std::uint8_t> &payload,
+                                                                         std::uint8_t replica_id) {
+    return RethrowAsIggyException([this, code, &payload, replica_id](ffi::ErrorInfo &error_info) {
+        auto ffi_response = Handle()->send_binary_request_to_replica(code, ToFfiBytes(payload), replica_id, error_info);
+        return std::vector<std::uint8_t>(ffi_response.begin(), ffi_response.end());
+    });
+}
+
+void IggyBlockingClient::UpdatePermissions(const Identifier &user, const std::optional<Permissions> &permissions) {
+    RethrowAsIggyException([this, &user, &permissions](ffi::ErrorInfo &error_info) {
+        auto ffi_permissions = permissions ? permissions->ToFfi() : ffi::Permissions{};
+        Handle()->update_permissions(user.ToFfi(), permissions.has_value(), std::move(ffi_permissions), error_info);
+    });
+}
+
+void IggyBlockingClient::ChangePassword(const Identifier &user,
+                                        std::string current_password,
+                                        std::string new_password) {
+    RethrowAsIggyException([this, &user, &current_password, &new_password](ffi::ErrorInfo &error_info) {
+        Handle()->change_password(user.ToFfi(), current_password, new_password, error_info);
+    });
 }
 
 IggyBlockingClient::IggyBlockingClient(ffi::Client *client) : client_(client) {

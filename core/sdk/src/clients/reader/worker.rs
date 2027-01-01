@@ -406,6 +406,7 @@ impl Worker {
             self.shared.progress.unblock_abandoned().await;
             self.report_pending_blocks();
             self.answer_holds();
+            self.cancel_idle_reads();
             let enabled = self.shared.can_poll.load(ORDERING)
                 || !self.config.client.read().await.can_recover().await;
             self.flush_errors();
@@ -714,6 +715,20 @@ impl Worker {
                     .shared
                     .progress
                     .set_quiet(*partition, !self.names_offset(*partition)),
+            }
+        }
+    }
+
+    fn cancel_idle_reads(&self) {
+        if !self.config.on_read()
+            || !self.shared.cancel_idle.swap(false, ORDERING)
+            || self.shared.demand.load(ORDERING)
+        {
+            return;
+        }
+        for active in self.active.values() {
+            if active.may_commit() {
+                active.cancel();
             }
         }
     }

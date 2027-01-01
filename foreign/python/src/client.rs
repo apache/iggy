@@ -20,18 +20,18 @@ use iggy::prelude::{
     Client, ClientWrapper, ClusterClient, ClusterMutation, Consumer as RustConsumer,
     ConsumerGroupClient, ConsumerOffsetClient, GeoMode as RustGeoMode,
     GeoReadError as RustGeoReadError, HttpClient, Identifier, IggyClient as RustIggyClient,
-    IggyConsumerBuilder, IggyError, IggyExpiry as RustIggyExpiry, IggyMessage as RustMessage,
-    MaxTopicSize as RustMaxTopicSize, MessageClient, OptionKey as RustOptionKey, PartitionClient,
-    Partitioning as RustPartitioning, PersonalAccessTokenClient, PollOptions as RustPollOptions,
+    IggyConsumerBuilder, IggyError, IggyExpiry as RustIggyExpiry, MaxTopicSize as RustMaxTopicSize,
+    MessageClient, OptionKey as RustOptionKey, PartitionClient, Partitioning as RustPartitioning,
+    PersonalAccessTokenClient, PollOptions as RustPollOptions,
     PollingStrategy as RustPollingStrategy, QuicClient, ReadError as RustReadError, SegmentClient,
     SnapshotCompression, StreamClient, StreamUpdateOptions, SystemClient, SystemSnapshotType,
     TcpClient, TcpClientConfig, TcpClientConfigBuilder, TopicClient, TopicUpdateOptions,
     UserClient, UserStatus, UserUpdateOptions, WebSocketClient,
 };
+use pyo3::PyErrArguments;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDelta, PyList, PyType};
-use pyo3::{PyErrArguments, PyRef};
 use pyo3_stub_gen::define_stub_info_gatherer;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use serde::Deserialize;
@@ -54,10 +54,10 @@ use crate::cluster::{
 use crate::config::PyClientConfig;
 use crate::consumer::{
     Consumer as PyConsumer, ConsumerGroup as PyConsumerGroup,
-    ConsumerGroupDetails as PyConsumerGroupDetails, ConsumerOffsetInfo, IggyConsumer,
+    ConsumerGroupDetails as PyConsumerGroupDetails, ConsumerOffsetInfo, opened_consumer,
 };
 use crate::duration::{py_delta_to_iggy_duration, reject_zero};
-use crate::event_loop::{attach_unless_exiting, future_into_py, on_event_loop};
+use crate::event_loop::{attach_unless_exiting, future_into_py, on_event_loop, send_into_py};
 use crate::geo_consumer::{GeoOrigin, GeoSources, opened_geo_consumer};
 use crate::identifier::PyIdentifier;
 use crate::metadata_changes::{
@@ -72,13 +72,14 @@ use crate::partitioning::PyPartitioning;
 use crate::permissions::Permissions as PyPermissions;
 use crate::poll_options::PollOptions;
 use crate::producer::{IggyProducer, ProducerMode, u32_param as producer_u32_param};
-use crate::reader::PartitionReader;
+use crate::reader::opened_reader;
 use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 use crate::resource_options::{
     GeoMode, OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations,
     topic_read_cache,
 };
-use crate::send_message::{SendMessage, SendMessagesResponse as PySendMessagesResponse};
+use crate::send_message::{SendMessagesResponse as PySendMessagesResponse, extract_messages};
+use crate::shutdown::{GroupOpen, GroupOpens};
 use crate::snapshot::{
     SnapshotCompression as PySnapshotCompression, SystemSnapshotType as PySystemSnapshotType,
 };
@@ -89,7 +90,6 @@ use crate::user::{
     IdentityInfo as PyIdentityInfo, PersonalAccessTokenInfo as PyPersonalAccessTokenInfo,
     UserInfo as PyUserInfo, UserInfoDetails as PyUserInfoDetails, UserStatus as PyUserStatus,
 };
-use tokio::sync::{Mutex, watch};
 
 const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -99,6 +99,7 @@ const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 #[pyclass]
 pub struct IggyClient {
     inner: Arc<RustIggyClient>,
+    groups: GroupOpens,
 }
 
 /// The transport and server address reported by the client at the time of the call.
@@ -485,6 +486,7 @@ impl IggyClient {
         };
         Ok(Self {
             inner: Arc::new(RustIggyClient::new(wrapper)),
+            groups: GroupOpens::default(),
         })
     }
 
@@ -499,6 +501,7 @@ impl IggyClient {
             RustIggyClient::from_connection_string(connection_string).map_err(to_runtime_error)?;
         Ok(Self {
             inner: Arc::new(client),
+            groups: GroupOpens::default(),
         })
     }
 
@@ -686,9 +689,7 @@ impl IggyClient {
                 .snapshot(compression, parsed_types)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(Python::attach(|gil| {
-                PyBytes::new(gil, &snapshot.0).unbind()
-            }))
+            attach_unless_exiting(|gil| Ok(PyBytes::new(gil, &snapshot.0).unbind()))
         })
     }
 
@@ -1884,13 +1885,14 @@ impl IggyClient {
         })
     }
 
-    /// Closes the connection. Shut down background producers with
+    /// Closes the connection and stops the heartbeat task on every transport,
+    /// including HTTP. Shut down background producers with
     /// `IggyProducer.shutdown()` and stop iterating consumers before this call,
     /// because they share the connection. Otherwise background producers drop
     /// queued messages and consumer iterators hang. Later requests fail with
-    /// `RuntimeError`. Repeated calls are safe. Over HTTP there is no
-    /// connection to close, but the heartbeat that `connect` started keeps
-    /// sending pings until the client is dropped.
+    /// `RuntimeError`. Repeated calls are safe. In contrast, `disconnect()`
+    /// leaves the HTTP heartbeat active until `shutdown()` or until the client
+    /// and every handle built from it are dropped.
     ///
     /// Raises:
     ///     `RuntimeError`: If the client cannot be shut down.
@@ -2863,6 +2865,8 @@ impl IggyClient {
     ///
     /// This method only registers the current client as a group member. To consume messages
     /// as a group, use `consumer_group()`, which enables auto-join by default.
+    /// This call waits for an open of the same group on this client to finish, including
+    /// initialization retries and cleanup after cancellation.
     ///
     /// Args:
     ///     `stream_id`: Stream identifier as `str | int`.
@@ -2886,18 +2890,19 @@ impl IggyClient {
         let stream_id = Identifier::try_from(stream_id)?;
         let topic_id = Identifier::try_from(topic_id)?;
         let group_id = Identifier::try_from(group_id)?;
-        let inner = self.inner.clone();
-
-        future_into_py(py, async move {
-            inner
-                .join_consumer_group(&stream_id, &topic_id, &group_id)
-                .await
-                .map_err(to_runtime_error)?;
-            Ok(())
-        })
+        let group = self
+            .groups
+            .group(&self.inner, stream_id, topic_id, group_id);
+        future_into_py(
+            py,
+            async move { group.join().await.map_err(to_runtime_error) },
+        )
     }
 
     /// Leave a consumer group for a stream and topic.
+    ///
+    /// This call waits for an open of the same group on this client to finish, including
+    /// initialization retries and cleanup after cancellation.
     ///
     /// Args:
     ///     `stream_id`: Stream identifier as `str | int`.
@@ -2926,15 +2931,13 @@ impl IggyClient {
         let stream_id = Identifier::try_from(stream_id)?;
         let topic_id = Identifier::try_from(topic_id)?;
         let group_id = Identifier::try_from(group_id)?;
-        let inner = self.inner.clone();
-
-        future_into_py(py, async move {
-            inner
-                .leave_consumer_group(&stream_id, &topic_id, &group_id)
-                .await
-                .map_err(to_runtime_error)?;
-            Ok(())
-        })
+        let group = self
+            .groups
+            .group(&self.inner, stream_id, topic_id, group_id);
+        future_into_py(
+            py,
+            async move { group.leave().await.map_err(to_runtime_error) },
+        )
     }
 
     /// Sends a batch of messages to a topic using the selected partitioning strategy.
@@ -2969,30 +2972,23 @@ impl IggyClient {
         partitioning: PyPartitioning,
         #[gen_stub(override_type(type_repr = "list[SendMessage]"))] messages: &Bound<'_, PyList>,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let messages: Vec<SendMessage> = messages
-            .iter()
-            .map(|item| {
-                let msg: PyRef<'_, SendMessage> = item.extract()?;
-                Ok::<_, PyErr>(msg.clone())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut messages: Vec<RustMessage> = messages
-            .into_iter()
-            .map(|message| message.inner)
-            .collect::<Vec<_>>();
-
+        let mut messages = extract_messages(messages)?;
         let stream = Identifier::try_from(stream)?;
         let topic = Identifier::try_from(topic)?;
         let partitioning = RustPartitioning::from(partitioning);
         let inner = self.inner.clone();
 
-        future_into_py(py, async move {
-            let response = inner
-                .send_messages(&stream, &topic, &partitioning, messages.as_mut())
-                .await
-                .map_err(to_runtime_error)?;
-            Ok(PySendMessagesResponse::from(response))
-        })
+        send_into_py(
+            py,
+            async move {
+                let response = inner
+                    .send_messages(&stream, &topic, &partitioning, messages.as_mut())
+                    .await
+                    .map_err(to_runtime_error)?;
+                Ok(PySendMessagesResponse::from(response))
+            },
+            false,
+        )
     }
 
     /// Creates and initializes a high-level producer bound to a stream and topic.
@@ -3067,6 +3063,7 @@ impl IggyClient {
             .map_err(to_value_error)?
             .topic_durability(crate::durability::Durability::try_from(topic_durability)?.0);
 
+        let background = matches!(mode, ProducerMode::Background(_));
         builder = match mode {
             ProducerMode::Direct(config) => builder.direct((&config).into()),
             ProducerMode::Background(config) => builder.background((&config).try_into()?),
@@ -3095,7 +3092,7 @@ impl IggyClient {
             // while this future is executing on the Rust runtime.
             let producer = builder.build();
             producer.init().await.map_err(to_runtime_error)?;
-            Ok(IggyProducer::new(producer))
+            Ok(IggyProducer::new(producer, background))
         })
     }
 
@@ -3315,6 +3312,10 @@ impl IggyClient {
     /// error of the group join. A join with an unknown outcome raises `PendingOperationError`
     /// after `reader()` abandoned it on the client, so the next `reader()` joins again. A join
     /// that landed keeps its member in the group until the session ends.
+    ///
+    /// The coroutine starts when awaited. After cancellation the open finishes in the
+    /// background. If it succeeds, the SDK attempts to leave a newly joined group and
+    /// preserves an existing membership.
     #[expect(
         clippy::too_many_arguments,
         reason = "the Python method exposes these arguments separately"
@@ -3330,7 +3331,7 @@ impl IggyClient {
         prefetch_bytes=None,
         prefetch_messages=None,
     ))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[PartitionReader]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Coroutine[typing.Any, typing.Any, PartitionReader]", imports=("collections.abc", "typing")))]
     fn reader<'a>(
         &self,
         py: Python<'a>,
@@ -3352,6 +3353,20 @@ impl IggyClient {
         let consumer = RustConsumer::try_from(consumer)?;
         let stream = Identifier::try_from(stream)?;
         let topic = Identifier::try_from(topic)?;
+        if consumer.kind == iggy::prelude::ConsumerKind::ConsumerGroup {
+            if partitions.is_some() {
+                return Err(to_runtime_error(IggyError::InvalidCommand));
+            }
+            if let Some(options) = &options {
+                options.inner.validate().map_err(to_runtime_error)?;
+            }
+            if start
+                .as_ref()
+                .is_some_and(|start| start.inner.partition_id().is_some())
+            {
+                return Err(to_runtime_error(IggyError::InvalidCommand));
+            }
+        }
         let mut builder = self.inner.reader(&stream, &topic, &consumer);
         if let Some(partitions) = partitions {
             builder = builder.partitions(partitions);
@@ -3369,11 +3384,15 @@ impl IggyClient {
             builder = builder.prefetch_messages(prefetch_messages);
         }
 
-        future_into_py(py, async move {
-            // The reader starts Tokio tasks, so it must be built on the Rust runtime.
-            let reader = builder.build().await.map_err(to_runtime_error)?;
-            Ok(PartitionReader::new(reader))
-        })
+        let group = match consumer.kind {
+            iggy::prelude::ConsumerKind::ConsumerGroup => {
+                Some(self.groups.group(&self.inner, stream, topic, consumer.id))
+            }
+            iggy::prelude::ConsumerKind::Consumer | iggy::prelude::ConsumerKind::ExternalGroup => {
+                None
+            }
+        };
+        opened_reader(py, builder, group)
     }
 
     /// Creates a new consumer group consumer, which joins the group before it returns.
@@ -3402,6 +3421,10 @@ impl IggyClient {
     ///
     /// Consumer groups are not available over HTTP: this call raises `FeatureUnavailable`.
     /// Use `Consumer.Single(...)` with `poll_messages(...)` or `reader(...)` there.
+    ///
+    /// The coroutine starts when awaited. After cancellation the open finishes in the
+    /// background. If it succeeds, the SDK attempts to leave a newly joined group and
+    /// preserves an existing membership. A lost join reply can leave a member until session end.
     #[expect(
         clippy::too_many_arguments,
         reason = "the Python method exposes these arguments separately"
@@ -3422,7 +3445,7 @@ impl IggyClient {
         offset_drain_timeout=None,
         allow_replay=false,
     ))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[IggyConsumer]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]", imports=("collections.abc", "typing")))]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "the Python method extracts these arguments through PyO3"
@@ -3453,7 +3476,7 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let builder = self.group_builder(
+        let (builder, group) = self.group_builder(
             name,
             &stream,
             &topic,
@@ -3470,7 +3493,7 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
-        initialized_consumer(py, settings.apply(builder)?)
+        opened_consumer(py, settings.apply(builder)?, Some(group))
     }
 
     /// Creates one consumer over a geo topic and its shadow topics, the topics in this cluster
@@ -3480,8 +3503,9 @@ impl IggyClient {
     /// `sources` says which of these topics it reads, `GeoSources.Both` by default, and
     /// `discovery_interval` how often it looks for shadow topics that appeared or went away,
     /// five seconds by default. The other arguments are those of `consumer_group()` and apply to
-    /// the consumer of each topic. The call waits for the group of the topic in this cluster and
-    /// not for those of the shadow topics: each is read from the moment its consumer joins. It
+    /// the consumer of each topic. The call waits for the group of the topic in this cluster
+    /// if selected. The first read starts shadow discovery. The consumer reads each shadow
+    /// topic as soon as it joins its group. It
     /// always creates a missing group on a shadow topic. `create_consumer_group_if_not_exists`
     /// decides about the one on the topic in this cluster.
     /// Call `shutdown()` before dropping the consumer.
@@ -3546,7 +3570,7 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let builder = self.group_builder(
+        let (builder, group) = self.group_builder(
             name,
             &stream,
             &topic,
@@ -3563,17 +3587,22 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
+        let sources = sources.unwrap_or(GeoSources::Both);
         let mut builder = settings
             .apply(builder)?
             .with_shadows()
-            .sources(sources.unwrap_or(GeoSources::Both).into());
+            .sources(sources.into());
         if let Some(discovery_interval) = discovery_interval {
             builder = builder.discovery_interval(reject_zero(
                 py_delta_to_iggy_duration(&discovery_interval)?,
                 "discovery_interval",
             )?);
         }
-        opened_geo_consumer(py, builder)
+        opened_geo_consumer(
+            py,
+            builder,
+            (sources != GeoSources::ShadowsOnly).then_some(group),
+        )
     }
 
     /// Creates a standalone consumer of `partitions` of `topic`, identified by `name`: it
@@ -3581,8 +3610,10 @@ impl IggyClient {
     /// stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
     ///
     /// The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
-    /// Call `shutdown()` before dropping the consumer. Raises `IggyError` with
-    /// `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
+    /// Call `shutdown()` before dropping the consumer. Returns a coroutine that starts when
+    /// awaited, and cleans up in the background if cancelled before completion. Raises
+    /// `IggyError` with `InvalidCommand` (3) without partitions, and the errors of
+    /// `poll_options`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the Python method exposes these arguments separately"
@@ -3602,7 +3633,7 @@ impl IggyClient {
         init_retry_interval=None,
         allow_replay=false,
     ))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[IggyConsumer]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Coroutine[typing.Any, typing.Any, IggyConsumer]", imports=("collections.abc", "typing")))]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "the Python method extracts these arguments through PyO3"
@@ -3651,7 +3682,7 @@ impl IggyClient {
             init_retry_interval,
             allow_replay,
         };
-        initialized_consumer(py, settings.apply(builder)?)
+        opened_consumer(py, settings.apply(builder)?, None)
     }
 
     /// Send a command code with a payload and return the raw response bytes.
@@ -3735,7 +3766,7 @@ impl IggyClient {
         topic: &PyIdentifier,
         create_consumer_group_if_not_exists: bool,
         offset_drain_timeout: Option<&Py<PyDelta>>,
-    ) -> PyResult<IggyConsumerBuilder> {
+    ) -> PyResult<(IggyConsumerBuilder, GroupOpen)> {
         let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
         let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
         // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
@@ -3744,8 +3775,8 @@ impl IggyClient {
             .inner
             .consumer_group(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
-            .stream(stream)
-            .topic(topic)
+            .stream(stream.clone())
+            .topic(topic.clone())
             .without_encryptor();
         builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -3756,7 +3787,13 @@ impl IggyClient {
             builder =
                 builder.offset_drain_timeout(py_delta_to_iggy_duration(offset_drain_timeout)?);
         }
-        Ok(builder)
+        let group = self.groups.group(
+            &self.inner,
+            stream,
+            topic,
+            Identifier::named(name).map_err(to_runtime_error)?,
+        );
+        Ok((builder, group))
     }
 }
 
@@ -3819,30 +3856,6 @@ impl ConsumerSettings {
         }
         Ok(builder)
     }
-}
-
-/// Builds the consumer and initializes it on the Rust runtime, which joins a group member.
-fn initialized_consumer(
-    py: Python<'_>,
-    builder: IggyConsumerBuilder,
-) -> PyResult<Bound<'_, PyAny>> {
-    let mut consumer = builder.build();
-    future_into_py(py, async move {
-        consumer.init().await.map_err(to_runtime_error)?;
-        let state = consumer.state();
-        let name = consumer.name().to_string();
-        let stream = PyIdentifier::try_from(consumer.stream())?;
-        let topic = PyIdentifier::try_from(consumer.topic())?;
-        Ok(IggyConsumer {
-            inner: Arc::new(Mutex::new(consumer)),
-            state,
-            name,
-            stream,
-            topic,
-            consuming: Arc::default(),
-            stopping: Arc::new(watch::Sender::new(false)),
-        })
-    })
 }
 
 #[cfg(test)]

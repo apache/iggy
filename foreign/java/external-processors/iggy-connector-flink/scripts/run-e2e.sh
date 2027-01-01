@@ -29,7 +29,7 @@
 
 set -euo pipefail
 
-FLINK_VERSION="2.3.0"
+FLINK_VERSION="2.4.0"
 FLINK_ARCHIVE="flink-${FLINK_VERSION}-bin-scala_2.12.tgz"
 # The checksum always comes from the Apache archive, whichever mirror served the tarball.
 CHECKSUM_URL="https://archive.apache.org/dist/flink/flink-${FLINK_VERSION}/${FLINK_ARCHIVE}.sha512"

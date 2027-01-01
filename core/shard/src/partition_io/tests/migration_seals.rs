@@ -16,7 +16,11 @@
 // under the License.
 
 use super::*;
+use crate::MetadataSubmit;
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_common::{IggyError, StorageIncarnation};
+use message_bus::replica::auth::{HeartbeatTimings, IDENTITY_LEN, ReplicaAuth};
+use message_bus::replica::handshake::ReplicaHandshakeCtx;
 use metadata::stm::activation::{ActivationBinding, ActivationGroupKey, ActivationRole};
 use metadata::stm::migration::{
     ExportPhase, ExportRecord, FrozenGroup, FrozenMetadata, MigrationOperation, MigrationRequest,
@@ -135,6 +139,93 @@ async fn given_an_evicted_abort_when_repairing_should_commit_the_seal_and_unseal
             );
         }
     }
+}
+
+#[compio::test]
+async fn given_a_disk_replaced_after_an_aborted_export_when_ticking_should_report_the_unseal_ack() {
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut origin, _) = journaling_primary(&bus, namespace, 0, 1).await;
+    origin
+        .register_builtin_state_machines()
+        .expect("primary machines");
+    let seal = migration_prepare(&mut origin, MIGRATION_SEAL, EXPORT, 1).await;
+    let unseal = migration_prepare(&mut origin, MIGRATION_UNSEAL, EXPORT, 2).await;
+    let header = seal.header();
+    let group = ActivationGroupKey {
+        namespace: header.group,
+        incarnation: header.partition_incarnation,
+        configuration_epoch: header.configuration_epoch,
+    };
+    let (owner, _sender) = test_owner_of_metadata(&bus, None, (None, None), |inner| {
+        let mut operation = sealing_export(group);
+        let MigrationRole::Export(export) = &mut operation.role else {
+            panic!("export")
+        };
+        export.phase = ExportPhase::Aborted;
+        inner.cluster.migration.seed_active(operation);
+    });
+    let mut backup = repairing_backup(&bus, namespace, 0, 2);
+    backup
+        .register_builtin_state_machines()
+        .expect("backup machines");
+    let _index = owner.plane.partitions().insert(namespace, backup);
+    for prepare in [seal, unseal] {
+        owner.on_repair_prepare(as_repair_prepare(prepare)).await;
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).expect("backup");
+        partition.commit_journal(partitions.config()).await;
+    }
+    let unsealed = owner
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .expect("backup")
+        .migration_unsealed()
+        .expect("unsealed");
+    assert_eq!(unsealed.operation_id, EXPORT);
+
+    // Release activation reads the disk only over authenticated replica links.
+    bus.set_replica_handshake_ctx(ReplicaHandshakeCtx {
+        binary_identity: [0; IDENTITY_LEN],
+        compatible_releases: Rc::default(),
+        cluster_id: 1,
+        self_id: owner.partition_consensus.self_replica_id,
+        replica_count: 3,
+        heartbeat: HeartbeatTimings::default(),
+        auth: Some(Rc::new(ReplicaAuth::new(b"cluster secret"))),
+        tls: None,
+    });
+    // No participant froze this disk: the node replaced the one its slot froze.
+    bus.set_release_activation_disk(StorageIncarnation::from(0xD15C));
+    while owner.inbox.try_recv().is_ok() {}
+
+    owner.tick_migration_seal_partitions().await;
+
+    let reports: Vec<ReportClusterTransitionRequest> =
+        std::iter::from_fn(|| owner.inbox.try_recv().ok())
+            .filter_map(|frame| {
+                if let ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                    MetadataSubmit::ReportClusterTransition(report),
+                )) = frame
+                {
+                    Some(report)
+                } else {
+                    None
+                }
+            })
+            .collect();
+    assert_eq!(
+        reports,
+        vec![ReportClusterTransitionRequest::MigrationUnsealed {
+            operation_id: EXPORT,
+            namespace: group.namespace,
+            incarnation: group.incarnation,
+            configuration_epoch: group.configuration_epoch,
+            node: owner.partition_consensus.self_replica_id,
+            unseal_op: unsealed.op,
+        }]
+    );
 }
 
 #[compio::test]

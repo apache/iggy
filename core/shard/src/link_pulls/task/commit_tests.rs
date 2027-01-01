@@ -18,6 +18,7 @@
 //! What a pull counts once the partition answers a batch it proposed.
 
 use metadata::stm::stream::LinkedShadowSource;
+use partitions::LinkGeneration;
 
 use super::super::follow::SkipReason;
 use super::*;
@@ -52,6 +53,10 @@ impl LinkedLogs for Logs {
         LinkedLogView::Leading {
             next: 84,
             committed_next: 50,
+            generation: LinkGeneration {
+                revision: 5,
+                view: 0,
+            },
         }
     }
 
@@ -60,6 +65,7 @@ impl LinkedLogs for Logs {
         _: IggyNamespace,
         _: u64,
         handovers: Vec<Handover>,
+        _: Option<crate::link_pulls::BucketFence>,
     ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>> {
         Err(handovers)
     }
@@ -113,8 +119,9 @@ fn given_a_batch_after_a_skip_when_the_partition_answers_should_count_the_skip_o
         ("a reply that was lost", None, 0),
     ] {
         let mut pull = pull_with_a_proposed_batch();
+        let entry = pull.partitions[&0].entry;
 
-        pull.on_committed(0, Source::Link, 100, 5_000, &skips, status);
+        pull.on_committed((0, entry), Source::Link, 100, 5_000, &skips, status);
 
         let pulled = &pull.partitions[&0];
         assert_eq!(pulled.commits, 0, "{case}");
