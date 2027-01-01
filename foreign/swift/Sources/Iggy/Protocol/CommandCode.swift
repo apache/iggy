@@ -33,6 +33,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case getClient = 21
     case getClients = 22
     case getIpcKey = 23
+    case getNodeRacks = 24
     case getUser = 31
     case getUsers = 32
     case createUser = 33
@@ -58,6 +59,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case cancelDeferredRequest = 108
     case fetchMessages = 109
     case getPartitionEpochRoute = 110
+    case fetchMessagesFromReplica = 111
     case getConsumerOffset = 120
     case storeConsumerOffset = 121
     case deleteConsumerOffset = 122
@@ -77,6 +79,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case deletePartitions = 403
     case getPartitions = 404
     case getShadowPartition = 405
+    case getPartitionEnd = 406
     case deleteSegments = 503
     case getConsumerGroup = 600
     case getConsumerGroups = 601
@@ -108,6 +111,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .getClient: "client.get"
         case .getClients: "client.list"
         case .getIpcKey: "ipc.key"
+        case .getNodeRacks: "cluster.node_racks"
         case .getUser: "user.get"
         case .getUsers: "user.list"
         case .createUser: "user.create"
@@ -129,6 +133,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .pollMessagesDeferred: "message.poll_deferred"
         case .cancelDeferredRequest: "message.cancel_deferred"
         case .fetchMessages: "message.fetch"
+        case .fetchMessagesFromReplica: "message.fetch_from_replica"
         case .getConsumerOffset: "consumer_offset.get"
         case .storeConsumerOffset: "consumer_offset.store"
         case .deleteConsumerOffset: "consumer_offset.delete"
@@ -145,6 +150,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .deletePartitions: "partition.delete"
         case .getPartitions: "partition.list"
         case .getShadowPartition: "partition.shadow"
+        case .getPartitionEnd: "partition.end"
         case .deleteSegments: "segment.delete"
         case .getConsumerGroup: "consumer_group.get"
         case .getConsumerGroups: "consumer_group.list"
@@ -178,6 +184,7 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     /// deadline is their own request timeout, and command 108 cancels them.
     static func isDeferred(_ code: UInt32) -> Bool {
         code == CommandCode.pollMessagesDeferred.rawValue || code == CommandCode.fetchMessages.rawValue
+            || code == CommandCode.fetchMessagesFromReplica.rawValue
     }
 
     /// Codes that carry the sign-in handshake.

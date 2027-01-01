@@ -20,6 +20,7 @@ Tests that the interpreter exits cleanly while the SDK is in use.
 """
 
 import asyncio
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -37,6 +38,7 @@ from .utils import get_server_config
 FIXTURES = Path(__file__).parent / "fixtures"
 HANDING_OVER = FIXTURES / "exit_while_handing_over.py"
 EARLIER_HANDLER = FIXTURES / "exit_with_earlier_handler.py"
+FORK_AFTER_CALL = FIXTURES / "fork_after_call.py"
 EXIT_TIMEOUT_SECONDS = 20
 INTERPRETER_EXITING = b"the Python interpreter is exiting"
 PARTITION_ID = 0
@@ -89,6 +91,50 @@ def test_call_after_sdk_exit_handler_raises():
     stdout = run_to_exit(EARLIER_HANDLER, earlier_handler.LATE_CALL)
 
     assert stdout == INTERPRETER_EXITING
+
+
+def test_main_thread_and_daemon_calls_after_sdk_exit_handler_raise():
+    stdout = run_to_exit(EARLIER_HANDLER, earlier_handler.LATE_MAIN_AND_DAEMON)
+
+    lines = stdout.decode().splitlines()
+    assert lines == [
+        f"main:{INTERPRETER_EXITING.decode()}",
+        f"daemon:{INTERPRETER_EXITING.decode()}",
+    ], lines
+
+
+async def test_snapshot_reply_after_exit_gate_closes_does_not_enter_python(
+    iggy_client: IggyClient,
+):
+    del iggy_client
+    stdout = await asyncio.to_thread(
+        run_to_exit,
+        EARLIER_HANDLER,
+        earlier_handler.SNAPSHOT_AFTER_GATE,
+        server_address(),
+    )
+
+    assert stdout.strip() == b"peak=0", stdout
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is unavailable")
+async def test_call_in_forked_child_raises_instead_of_hanging(
+    iggy_client: IggyClient,
+):
+    del iggy_client
+    control = await asyncio.to_thread(
+        run_to_exit, FORK_AFTER_CALL, "control", server_address()
+    )
+    assert control.strip() == b"control-ok"
+
+    stdout = await asyncio.to_thread(
+        run_to_exit, FORK_AFTER_CALL, "after-call", server_address()
+    )
+    lines = stdout.decode().splitlines()
+    labels = ["inherited", "new", "buffered", "run"]
+    for label, line in zip(labels, lines[1:], strict=True):
+        assert line.startswith(f"{label}:RuntimeError:"), lines
+        assert "fork" in line.lower(), lines
 
 
 async def test_exit_ends_consume_messages_run(

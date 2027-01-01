@@ -25,7 +25,8 @@ use ahash::AHashMap;
 use consensus::{ReplicaSet, quorum_replication, quorum_view_change};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
-    ManageClusterResolvedRequest, WireClusterAction, WireImportCatalog, WireImportStep,
+    ManageClusterResolvedRequest, ReportClusterTransitionRequest, WireClusterAction,
+    WireImportCatalog, WireImportStep,
 };
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
@@ -165,6 +166,34 @@ struct ScanInputs {
     eligible: Vec<bool>,
     after: Option<IggyNamespace>,
     draining: u32,
+    receivable: Option<Vec<bool>>,
+}
+
+/// The two node lists a rebalance pick reads. `ready` counts toward the quorum
+/// a move needs and names the nodes that may give a primary away. `receivable`,
+/// when set, narrows which of them may take one; `None` lets every ready node.
+#[derive(Clone, Copy)]
+struct MoveEligibility<'a> {
+    ready: &'a [bool],
+    receivable: Option<&'a [bool]>,
+}
+
+impl MoveEligibility<'_> {
+    /// Whether `node` is a ready voter: it counts toward the quorum and may give
+    /// a primary away.
+    fn is_ready(self, node: u8) -> bool {
+        self.ready.get(usize::from(node)) == Some(&true)
+    }
+
+    /// Whether `node` may take a primary this round. A ready node out of its
+    /// move allowance still counts and still gives primaries away; it only may
+    /// not receive one.
+    fn may_receive(self, node: u8) -> bool {
+        self.receivable.map_or_else(
+            || self.is_ready(node),
+            |receivable| receivable.get(usize::from(node)) == Some(&true),
+        )
+    }
 }
 
 struct VisibleCounts {
@@ -317,6 +346,10 @@ impl PlacementState {
         counts
     }
 
+    /// `eligible` names the nodes that are ready: it counts toward the quorum a
+    /// move needs and tells which nodes may give a primary away. `receivable`,
+    /// when set, narrows which of them may take one, for a node that is ready
+    /// yet out of its move allowance; `None` lets every ready node receive.
     pub(super) fn primary_rebalance_candidate(
         &mut self,
         streams: &Streams,
@@ -324,6 +357,7 @@ impl PlacementState {
         eligible: &[bool],
         after: Option<IggyNamespace>,
         inflight: &MovesInflight,
+        receivable: Option<&[bool]>,
     ) -> Option<PartitionPrimaryTransfer> {
         let required = (usize::from(replicas) / 2 + 1).max(2);
         let ready = eligible.iter().filter(|&&available| available).count();
@@ -343,8 +377,19 @@ impl PlacementState {
             }
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
+            let eligibility = MoveEligibility {
+                ready: eligible,
+                receivable,
+            };
             if !inflight.moves.is_empty() {
-                return self.pick(inner, nodes, eligible, ready >= required, after, inflight);
+                return self.pick(
+                    inner,
+                    nodes,
+                    eligibility,
+                    ready >= required,
+                    after,
+                    inflight,
+                );
             }
             let inputs = ScanInputs {
                 revision: inner.revision,
@@ -354,13 +399,21 @@ impl PlacementState {
                 eligible: eligible.to_vec(),
                 after,
                 draining: inner.cluster.draining_nodes(),
+                receivable: receivable.map(<[bool]>::to_vec),
             };
             if let Some((scanned, plan)) = &self.last_scan
                 && *scanned == inputs
             {
                 return *plan;
             }
-            let plan = self.pick(inner, nodes, eligible, ready >= required, after, inflight);
+            let plan = self.pick(
+                inner,
+                nodes,
+                eligibility,
+                ready >= required,
+                after,
+                inflight,
+            );
             self.last_scan = Some((inputs, plan));
             plan
         })
@@ -553,8 +606,8 @@ impl PlacementState {
 
     #[expect(
         clippy::wildcard_enum_match_arm,
-        reason = "only the `Operation`s named here add partitions, and every other \
-                  operation of the protocol reserves nothing"
+        reason = "only the `Operation`s named here add partitions or take an empty \
+                  reservation, and every other operation or report reserves nothing"
     )]
     pub(super) fn remember(
         &mut self,
@@ -611,6 +664,17 @@ impl PlacementState {
                     | ShadowTopicRequest::LegacyUnchecked(_) => Vec::new(),
                 }
             }
+            // A retention start changes no member of the cluster and adds no
+            // partition, so it takes an empty reservation and a create is
+            // placed while it waits. Every other report reserves nothing, so
+            // creates wait for it to commit. The deletion floor still waits
+            // for every report, since it reads the pipeline itself.
+            Operation::ReportClusterTransition => {
+                match ReportClusterTransitionRequest::decode_from(prepare.body()) {
+                    Ok(ReportClusterTransitionRequest::RetentionStart { .. }) => Vec::new(),
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
         let slots = partitions
@@ -659,7 +723,7 @@ impl PlacementState {
         &mut self,
         inner: &StreamsInner,
         nodes: u8,
-        eligible: &[bool],
+        eligibility: MoveEligibility<'_>,
         ready_quorum: bool,
         after: Option<IggyNamespace>,
         inflight: &MovesInflight,
@@ -678,7 +742,8 @@ impl PlacementState {
             self.classes = Some((nodes, self.observed_classes(nodes)));
         }
         let (_, classes) = self.classes.as_ref()?;
-        let ready = |node: u8| eligible.get(usize::from(node)) == Some(&true);
+        let ready = |node: u8| eligibility.is_ready(node);
+        let may_receive = |node: u8| eligibility.may_receive(node);
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
         let draining = inner.cluster.draining_nodes();
         let drains = |node: u8| draining & node_mask(&[node]) != 0;
@@ -692,7 +757,7 @@ impl PlacementState {
             .filter_map(|(&(source, members), namespaces)| {
                 // Only the source probe can confirm the missing vote.
                 if (!ready_quorum && ready(source))
-                    || !self.can_hand_off(source, &members, eligible)
+                    || !self.can_hand_off(source, &members, eligibility.ready)
                     || members.nodes().iter().any(|&node| at_limit(node))
                 {
                     return None;
@@ -701,7 +766,7 @@ impl PlacementState {
                     .nodes()
                     .iter()
                     .copied()
-                    .filter(|node| *node != source && ready(*node) && !drains(*node))
+                    .filter(|node| *node != source && may_receive(*node) && !drains(*node))
                     .min_by_key(|node| (count(*node), *node))?;
                 let gap = count(source).saturating_sub(count(target));
                 // A draining node hands off every primary, whatever the gap.

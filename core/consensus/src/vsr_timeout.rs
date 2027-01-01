@@ -530,7 +530,8 @@ fn deadline_after(now: u64, ticks: u64) -> u64 {
 /// Boot makes sure that they follow the schedule rules of the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeartbeatSchedule {
-    /// Ticks between grid ticks. Heartbeats leave only on grid ticks.
+    /// Ticks between grid ticks. Heartbeats leave only on grid ticks, except
+    /// one that `VsrConsensus::request_heartbeat` asked for.
     pub grid_ticks: u64,
     /// Ticks between the heartbeats of a busy group.
     pub busy_interval_ticks: u64,

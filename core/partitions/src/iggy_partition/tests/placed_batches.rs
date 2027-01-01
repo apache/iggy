@@ -438,6 +438,14 @@ impl iggy_object_store::ObjectStore for SharedStore {
         self.0.delete(keys).await
     }
 
+    async fn delete_if_match(
+        &self,
+        key: &str,
+        etag: &str,
+    ) -> Result<(), iggy_object_store::ObjectStoreError> {
+        self.0.delete_if_match(key, etag).await
+    }
+
     async fn list(
         &self,
         request: &iggy_object_store::ListRequest<'_>,

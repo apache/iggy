@@ -1199,6 +1199,36 @@ fn given_an_unreadable_partition_checkpoint_when_planning_a_restart_should_refus
 }
 
 #[test]
+fn given_a_source_that_writes_link_generations_when_the_target_cannot_read_them_should_refuse_a_restart()
+ {
+    let source = wire_key(15);
+    let target = wire_key(16);
+    let mut identities = historical_identities().unwrap();
+    let origin = identities
+        .iter_mut()
+        .find(|identity| identity.key == source)
+        .unwrap();
+    origin.checkpoints.linked = 18;
+    let matrix = SupportMatrix::new(
+        vec![step(
+            source.clone(),
+            target.clone(),
+            StepMode::CoordinatedRestart,
+            true,
+        )],
+        identities,
+    )
+    .unwrap();
+    let request = request(target, &[StepMode::CoordinatedRestart]);
+    let search = matrix.routes(&source, &request.target, &request.profile);
+    assert_eq!(search.feasible, Vec::<Route>::new());
+    assert_eq!(
+        search.refused[0].reason,
+        RouteRefusal::PersistedFormatChanged
+    );
+}
+
+#[test]
 fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
     let source = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
     let target = ReleaseKey::parse("0.10.1-edge.12", 18).unwrap();
@@ -1239,22 +1269,42 @@ fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordina
 #[test]
 fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
 {
+    assert_direct_restarts(
+        &ReleaseKey::parse("0.10.1-edge.16", 23).unwrap(),
+        "edge_16_wire_23",
+        &[4, 11, 12, 13, 14, 15],
+        crate::catalog::STOPPED_CHAIN_EVIDENCE,
+    );
+}
+
+#[test]
+fn given_published_builds_when_qualifying_candidate_restarts_should_require_exact_directed_evidence()
+ {
+    assert_direct_restarts(
+        &ReleaseKey::parse("0.10.1-edge.20", 35).unwrap(),
+        "edge_20_wire_35",
+        &[4, 11, 12, 13, 14, 15, 16],
+        crate::catalog::CANDIDATE_CHAIN_EVIDENCE,
+    );
+}
+
+fn assert_direct_restarts(target: &ReleaseKey, target_name: &str, edges: &[u32], chain: &str) {
     let matrix = compiled_matrix().unwrap();
-    let candidate = ReleaseKey::parse("0.10.1-edge.16", 23).unwrap();
-    for edge in [4, 11, 12, 13, 14, 15] {
+    for &edge in edges {
         let wire = match edge {
             4 => 17,
             11 | 12 => 18,
             13 => 19,
             14 => 20,
             15 => 21,
+            16 => 22,
             _ => unreachable!(),
         };
         let source = ReleaseKey::parse(&format!("0.10.1-edge.{edge}"), wire).unwrap();
         let direct = matrix
             .steps()
             .iter()
-            .find(|step| step.from == source && step.to == candidate)
+            .find(|step| step.from == source && step.to == *target)
             .unwrap();
         assert_eq!(direct.mode, StepMode::CoordinatedRestart);
         assert_eq!(direct.conditions.max_source_level, ActivationLevel(1));
@@ -1262,53 +1312,156 @@ fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact
             panic!("missing evidence for {source}");
         };
         let expected = format!(
-            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks"
+            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_{target_name}_should_reopen_all_three_disks"
         );
         assert!(evidence.contains(&expected), "{source}: {evidence:?}");
-        assert_eq!(
-            evidence
-                .iter()
-                .any(|test| test == crate::catalog::STOPPED_CHAIN_EVIDENCE),
-            edge == 4
-        );
-        let mut profile = request(candidate.clone(), &[StepMode::CoordinatedRestart]).profile;
+        assert_eq!(evidence.iter().any(|test| test == chain), edge == 4);
+        let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
         assert!(
             matrix
-                .routes(&source, &candidate, &profile)
+                .routes(&source, target, &profile)
                 .feasible
                 .iter()
                 .any(|route| route.steps.len() == 1)
         );
-        assert_eq!(
-            matrix.routes(&candidate, &source, &profile).feasible.len(),
-            0
-        );
+        assert_eq!(matrix.routes(target, &source, &profile).feasible.len(), 0);
         profile.activation_level = ActivationLevel(2);
-        assert_eq!(
-            matrix.routes(&source, &candidate, &profile).feasible.len(),
-            0
-        );
-        let rolling = request(candidate.clone(), &[StepMode::Rolling]);
+        assert_eq!(matrix.routes(&source, target, &profile).feasible.len(), 0);
+        let rolling = request(target.clone(), &[StepMode::Rolling]);
         assert_eq!(
             matrix
-                .routes(&source, &candidate, &rolling.profile)
+                .routes(&source, target, &rolling.profile)
                 .feasible
                 .len(),
             0
         );
     }
     let earlier = wire_key(14);
-    let stopped = request(candidate.clone(), &[StepMode::CoordinatedRestart]);
-    let routes = matrix.routes(&earlier, &candidate, &stopped.profile);
+    let stopped = request(target.clone(), &[StepMode::CoordinatedRestart]);
+    let routes = matrix.routes(&earlier, target, &stopped.profile);
     assert!(routes.feasible.iter().any(|route| route.steps.len() == 4));
     assert!(routes.feasible.iter().all(|route| route.steps.len() > 1));
 }
 
 #[test]
-fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
+fn given_wire_32_when_assessing_cross_revision_upgrades_should_require_a_manual_restart() {
     let matrix = compiled_matrix().unwrap();
-    let target = ReleaseKey::parse("0.10.1-edge.16", 26).unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.17", 32).unwrap();
     assert!(matrix.identity(&target).is_some());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.9", 17),
+            ("0.10.1-edge.16", 22),
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+        ],
+    );
+    assert!(matrix.steps().iter().all(|step| {
+        step.to != target || step.from == target || step.qualification == Qualification::Unqualified
+    }));
+}
+
+#[test]
+fn given_wire_33_when_assessing_development_sources_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.18", 33).unwrap();
+    assert!(matrix.identity(&target).is_some());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.9", 17),
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+            ("0.10.1-edge.17", 32),
+        ],
+    );
+}
+
+#[test]
+fn given_wire_34_when_assessing_development_sources_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = ReleaseKey::parse("0.10.1-edge.19", 34).unwrap();
+    assert!(matrix.identity(&target).is_some());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.9", 17),
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+            ("0.10.1-edge.17", 32),
+            ("0.10.1-edge.18", 33),
+        ],
+    );
+}
+
+#[test]
+fn given_wire_35_when_assessing_development_sources_should_require_a_manual_restart() {
+    let matrix = compiled_matrix().unwrap();
+    let target = crate::catalog::candidate_identity().unwrap().key;
+    assert_eq!(target, ReleaseKey::parse("0.10.1-edge.20", 35).unwrap());
+    assert_manual_restarts(
+        &matrix,
+        &target,
+        &[
+            ("0.10.1-edge.16", 23),
+            ("0.10.1-edge.16", 24),
+            ("0.10.1-edge.16", 25),
+            ("0.10.1-edge.16", 26),
+            ("0.10.1-edge.16", 27),
+            ("0.10.1-edge.16", 28),
+            ("0.10.1-edge.16", 29),
+            ("0.10.1-edge.17", 27),
+            ("0.10.1-edge.17", 28),
+            ("0.10.1-edge.17", 30),
+            ("0.10.1-edge.17", 31),
+            ("0.10.1-edge.17", 32),
+            ("0.10.1-edge.18", 33),
+            ("0.10.1-edge.19", 34),
+        ],
+    );
+    // Published builds up to edge.16 on wire 22 restart to the candidate on
+    // evidence of the catalog.
+    assert!(matrix.steps().iter().all(|step| {
+        step.to != target
+            || step.from == target
+            || step.qualification == Qualification::Unqualified
+            || step.from.wire <= WireRevision(22)
+    }));
+}
+
+/// Every source in `sources` finds no route to `target` at activation level 1.
+fn assert_manual_restarts(matrix: &SupportMatrix, target: &ReleaseKey, sources: &[(&str, u32)]) {
     let request = request(
         target.clone(),
         &[
@@ -1317,13 +1470,20 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
             StepMode::OnlineTransfer,
         ],
     );
-    for (release, wire) in [("0.10.1-edge.9", 17), ("0.10.1-edge.16", 23)] {
+    for &(release, wire) in sources {
         let source = ReleaseKey::parse(release, wire).unwrap();
+        // The catalog omits edge.16/28: two transfer formats share that key.
+        let is_ambiguous = release == "0.10.1-edge.16" && wire == 28;
+        assert_eq!(
+            matrix.identity(&source).is_some(),
+            !is_ambiguous,
+            "{source}"
+        );
         let snapshot = DeploymentObservation {
             slots: slots(&source),
             ..observation(17)
         };
-        let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+        let assessment = assess(matrix, &request, &snapshot, &exclusive()).unwrap();
         assert!(!assessment.is_executable(), "{}", assessment.explain());
         assert!(
             assessment.routes.feasible.is_empty(),
@@ -1331,9 +1491,6 @@ fn given_wire_26_when_assessing_cross_revision_upgrades_should_require_a_manual_
             assessment.explain()
         );
     }
-    assert!(matrix.steps().iter().all(|step| {
-        step.to != target || step.from == target || step.qualification == Qualification::Unqualified
-    }));
 }
 
 #[test]
@@ -1341,6 +1498,15 @@ fn given_wire_28_when_upgrading_should_only_offer_a_restart_from_published_edge_
     let matrix = compiled_matrix().unwrap();
     let source = ReleaseKey::parse("0.10.1-edge.16", 22).unwrap();
     let target = ReleaseKey::parse("0.10.1-edge.17", 28).unwrap();
+    let edge_16_wire_27 = ReleaseKey::parse("0.10.1-edge.16", 27).unwrap();
+    let edge_17_wire_27 = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
+    assert_eq!(
+        matrix
+            .identity(&edge_16_wire_27)
+            .unwrap()
+            .link(matrix.identity(&edge_17_wire_27).unwrap()),
+        crate::release::LinkVerdict::Incompatible(crate::release::LinkRefusal::EdgeBuild)
+    );
     let mut upgrades = matrix
         .steps()
         .iter()

@@ -495,7 +495,8 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
                 Partitioning resolved;
                 try
                 {
-                    resolved = await ResolvePartitioningAsync(streamId, topicId, destination, selection.Token);
+                    resolved = await ResolvePartitioningAsync(streamId, topicId, destination, deadline,
+                        selection.Token);
                 }
                 catch (Exception) when (!token.IsCancellationRequested
                     && _consensusSession.Ended(generation) is { } endedWhileResolving)
@@ -549,7 +550,7 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
     ///     <c>core/common/src/traits/binary_impls/messages.rs</c> and retaining the client's routing cursor.
     /// </summary>
     private async ValueTask<Partitioning> ResolvePartitioningAsync(Identifier streamId, Identifier topicId,
-        SendSelection destination, CancellationToken token)
+        SendSelection destination, long deadline, CancellationToken token)
     {
         var (partitionCount, metadataOp) = await TopicPartitionCountAsync(streamId, topicId, destination, token);
         if (partitionCount == 0)
@@ -562,7 +563,10 @@ public sealed partial class TcpMessageStream : ISessionGenerationProvider, ICons
         destination.PartitionCountOp = metadataOp;
         var partition = destination.KeyHash is { } hash
             ? hash % partitionCount
-            : _groupState.NextBalancedPartition(new TopicKey(streamId, topicId), partitionCount);
+            : _groupState.NextBalancedPartition(new TopicKey(streamId, topicId), partitionCount,
+                _configuration.ClientRack is { } rack
+                    ? await BalancedPartitionsAsync(rack, streamId, topicId, partitionCount, deadline, token)
+                    : []);
         return Partitioning.PartitionId(partition);
     }
 

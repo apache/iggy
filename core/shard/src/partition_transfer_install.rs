@@ -155,6 +155,7 @@ where
             commit_op: 0,
             artifacts: Vec::new(),
             target_accepted: false,
+            hash_seals: false,
             idle_ticks: 0,
             spill: None,
             scan: None,
@@ -684,6 +685,9 @@ where
             return;
         };
         session.target_accepted = true;
+        session.hash_seals = entries
+            .iter()
+            .any(|entry| entry.kind == consensus::artifact_kind::SEGMENT_CHAIN);
         session.commit_op = header.commit_op;
         session.scan = Some(scan);
         // No reservation here: the manifest's total is bounded only by
@@ -970,7 +974,7 @@ where
         let planes = self.plane.inner();
         let config = planes.1.0.config().clone();
         let target_namespace = IggyNamespace::from_raw(namespace);
-        let Some(partition) = planes.1.0.get_mut_by_ns(&target_namespace) else {
+        let Some(partition) = planes.1.0.get_mut_with_remote(&target_namespace) else {
             return;
         };
         if self.shutting_down.get() || partition.is_shutting_down() {
@@ -1156,6 +1160,9 @@ where
             partition_io_wait_depth = self.partition_io.wait_depth(),
             "partition transfer pulled every artifact"
         );
+        // The installed history can start below the start this voter
+        // reported, so the report goes before the install can.
+        self.retract_retention_start(IggyNamespace::from_raw(namespace), partition);
         let commit_op = session.commit_op;
         let peer = session.peer;
         let Some((offsets_bytes, chain_bytes, staged)) =

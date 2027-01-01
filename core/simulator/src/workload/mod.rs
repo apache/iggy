@@ -249,7 +249,7 @@ impl Workload {
     /// Total in-flight requests across all clients. Read by the
     /// [`Invariants`]; draws no PRNG.
     #[must_use]
-    pub(crate) fn total_in_flight(&self) -> usize {
+    pub(crate) const fn total_in_flight(&self) -> usize {
         self.outstanding.len()
     }
 

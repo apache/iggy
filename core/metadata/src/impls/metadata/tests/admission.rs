@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::stm::cluster::tests::{
-    EXPIRES_US, START_US, admission_request, apply_at, client, learner_fixture, movable,
+    EXPIRES_US, START_US, admission_request, apply_at, client, learner_fixture, movable, partition,
     remove_voter, reply, report, resolved_request,
 };
 use crate::stm::cluster::{BootstrapPhase, ClusterHistoryLimit, NodeBinding};
@@ -1331,6 +1331,266 @@ fn given_a_released_disk_without_a_receipt_when_binding_its_old_slot_should_refu
     }
 }
 
+#[test]
+fn given_a_pending_origin_recovery_when_admitting_a_cluster_change_should_refuse_it() {
+    let refused = [
+        WireClusterAction::RemoveMetadataVoter {
+            node: 3,
+            primary_node: 2,
+        },
+        WireClusterAction::MaintainNode { node: 1 },
+        WireClusterAction::EvacuateNode { node: 3 },
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+        WireClusterAction::ReplaceNode { node: 2, spare: 3 },
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![3],
+            primary_node: 0,
+        }),
+    ];
+    for (index, action) in refused.into_iter().enumerate() {
+        let admitted = admit_during_recovery(movable(), &action, true);
+        assert_eq!(
+            admitted,
+            Err(IggyError::ClusterOriginRecoveryPending),
+            "{action:?}"
+        );
+        if index < 3 {
+            assert_eq!(
+                admit_during_recovery(movable(), &action, false),
+                Ok(Operation::ManageClusterResolved),
+                "{action:?} without a recovery"
+            );
+        }
+    }
+}
+
+#[test]
+fn given_a_pending_origin_recovery_when_admitting_a_cancel_or_a_retry_should_pass_it() {
+    let maintenance = WireClusterAction::MaintainNode { node: 1 };
+    let mut retried = movable();
+    let opening = resolved_request(40, retried.cluster.revision, maintenance.clone());
+    let _opened: ManageClusterResponse = reply(&apply_at(&mut retried, &opening, client(20)));
+    let cancel = WireClusterAction::CancelOperation { operation_id: 20 };
+
+    assert_eq!(
+        admit_during_recovery(retried.clone(), &cancel, true),
+        Ok(Operation::ManageClusterResolved)
+    );
+    assert_eq!(
+        admit_during_recovery(retried, &maintenance, true),
+        Ok(Operation::ManageClusterResolved),
+        "a retry of request 40"
+    );
+}
+
+/// Node 0 leads while the open removal of node 0 makes node 1 the claimer,
+/// which runs the recovery, so node 0 lets through a window of its own and
+/// the removal of node 1 while node 1 owes no claim.
+#[test]
+fn given_a_pending_origin_recovery_when_the_claimer_does_not_lead_should_admit_its_removal() {
+    let removing_zero = || {
+        let mut streams = movable();
+        let mut target = streams.cluster.metadata_configuration.clone().unwrap();
+        target.members.retain(|node| *node != 0);
+        target.incarnations.remove(0);
+        for partition_id in 0..2 {
+            let namespace = IggyNamespace::new(0, 0, partition_id);
+            let incarnation = partition(&streams, partition_id).created_revision;
+            streams.reconfigure_partition(namespace, incarnation, &target, 1, None);
+        }
+        reply(&remove_voter(&mut streams, 20, 0, 1));
+        streams
+    };
+    let refusal = |streams: StreamsInner, action: WireClusterAction| {
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata
+            .applied_frontier()
+            .set_origin_recovery_pending(true);
+        metadata.refuse_during_origin_recovery(&ManageClusterRequest {
+            request_id: 40,
+            expected_revision: 0,
+            action,
+        })
+    };
+
+    for action in [
+        WireClusterAction::RemoveMetadataVoter {
+            node: 1,
+            primary_node: 2,
+        },
+        WireClusterAction::EvacuateNode { node: 1 },
+        WireClusterAction::MaintainNode { node: 0 },
+    ] {
+        assert_eq!(
+            refusal(removing_zero(), action.clone()),
+            Ok(()),
+            "{action:?}"
+        );
+        assert_eq!(
+            refusal(movable(), action.clone()),
+            Err(IggyError::ClusterOriginRecoveryPending),
+            "node 0 claims, so it refuses {action:?}"
+        );
+    }
+    assert_eq!(
+        refusal(removing_zero(), WireClusterAction::MaintainNode { node: 2 }),
+        Err(IggyError::ClusterOriginRecoveryPending)
+    );
+    assert_eq!(
+        admit_during_recovery(
+            removing_zero(),
+            &WireClusterAction::MaintainNode { node: 0 },
+            true
+        ),
+        Ok(Operation::ManageClusterResolved)
+    );
+}
+
+/// Admit `action` as request 40 on the primary node 0 over `streams`, with
+/// an origin recovery `pending` or not.
+fn admit_during_recovery(
+    streams: StreamsInner,
+    action: &WireClusterAction,
+    pending: bool,
+) -> Result<Operation, IggyError> {
+    let change = ManageClusterRequest {
+        request_id: 40,
+        expected_revision: streams.cluster.revision,
+        action: action.clone(),
+    }
+    .to_bytes();
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        streams,
+        0,
+        [FIRST_CLIENT],
+    );
+    metadata.set_static_roster(3);
+    metadata.mux_stm.users().ensure_root_user("root", "hash");
+    metadata
+        .applied_frontier()
+        .set_origin_recovery_pending(pending);
+    metadata
+        .prepare_request(pat_request(
+            FIRST_CLIENT,
+            1,
+            Operation::ManageCluster,
+            &change,
+        ))
+        .map(|prepare| prepare.header().operation)
+}
+
+#[test]
+fn given_a_placement_waiting_for_its_voter_change_when_admitting_its_cancel_should_cancel_the_change()
+ {
+    let mut streams = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        streams.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started: ManageClusterResponse =
+        reply(&apply_at(&mut streams, &redistribution, client(20)));
+    let cancellation = ManageClusterRequest {
+        request_id: 40,
+        expected_revision: streams.cluster.revision,
+        action: WireClusterAction::CancelOperation { operation_id: 20 },
+    }
+    .to_bytes();
+    let mut promoting = streams.clone();
+    promoting
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+    for (streams, pending, expected) in [
+        (streams.clone(), None, Ok(20)),
+        (
+            streams.clone(),
+            Some(Operation::ReportClusterTransition),
+            Err(IggyError::TransientNotAccepted),
+        ),
+        (streams, Some(Operation::CreateStream), Ok(20)),
+        (promoting.clone(), None, Ok(21)),
+        (
+            promoting,
+            Some(Operation::ReportClusterTransition),
+            Err(IggyError::TransientNotAccepted),
+        ),
+    ] {
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+        let consensus = metadata.consensus.as_ref().unwrap();
+        consensus.sequencer().set_sequence(1);
+        consensus.restore_commit_state(1, 1);
+        if let Some(operation) = pending {
+            leave_pending(consensus, operation);
+        }
+
+        let cancelled = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &cancellation,
+            ))
+            .map(|prepare| {
+                let resolved = ManageClusterResolvedRequest::decode_from(prepare.body())
+                    .expect("a resolved request");
+                let WireClusterAction::CancelOperation { operation_id } = resolved.request.action
+                else {
+                    panic!("not a cancel: {:?}", resolved.request.action);
+                };
+                operation_id
+            });
+
+        assert_eq!(cancelled, expected, "pending: {pending:?}");
+    }
+}
+
+#[test]
+fn given_an_uncommitted_cluster_change_when_asking_for_one_should_report_it_until_it_leaves_the_pipeline()
+ {
+    let metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        movable(),
+        0,
+        [FIRST_CLIENT],
+    );
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    assert!(!metadata.has_pending_cluster_change());
+
+    leave_pending(consensus, Operation::CreateStream);
+    assert!(!metadata.has_pending_cluster_change());
+    leave_pending(consensus, Operation::ManageClusterResolved);
+    assert!(metadata.has_pending_cluster_change());
+
+    drop_uncommitted_suffix(consensus);
+    assert!(!metadata.has_pending_cluster_change());
+}
+
 /// Prepare `operation` after the last op and leave it uncommitted.
 fn leave_pending(consensus: &VsrConsensus<NoopBus>, operation: Operation) {
     let pending = build_prepare_message(consensus, &RoutedRequestHeader::default(), operation, &[]);
@@ -1577,4 +1837,107 @@ fn given_retained_source_primary_when_transition_cuts_or_confirms_should_reject_
     consensus.mark_history_certificate_durable(state.history_certificate());
     assert!(metadata.is_applied_settled_primary());
     assert!(metadata.applied_frontier().applied_settled_primary_hint());
+}
+
+#[compio::test]
+async fn given_pending_membership_changes_when_checking_maintain_voter_step_and_recovery_should_defer()
+ {
+    // `has_pending_cluster_change` must see `ReportClusterTransition` too.
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    assert!(!metadata.has_pending_cluster_change());
+    leave_pending(consensus, Operation::ReportClusterTransition);
+    assert!(metadata.has_pending_cluster_change());
+
+    // `MaintainNode` defers on pending membership ops, not unrelated stream DDL.
+    let maintain = ManageClusterRequest {
+        request_id: 41,
+        expected_revision: 0,
+        action: WireClusterAction::MaintainNode { node: 0 },
+    }
+    .to_bytes();
+    for (pending, expected) in [
+        (
+            Operation::ReportClusterTransition,
+            Err(IggyError::TransientNotAccepted),
+        ),
+        (
+            Operation::ManageClusterResolved,
+            Err(IggyError::TransientNotAccepted),
+        ),
+        (
+            Operation::CreateStream,
+            Ok(Operation::ManageClusterResolved),
+        ),
+    ] {
+        let metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            StreamsInner::new(),
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.set_static_roster(3);
+        metadata.mux_stm.users().ensure_root_user("root", "hash");
+        let consensus = metadata.consensus.as_ref().expect("consensus");
+        consensus.sequencer().set_sequence(1);
+        consensus.restore_commit_state(1, 1);
+        leave_pending(consensus, pending);
+        let result = metadata
+            .prepare_request(pat_request(
+                FIRST_CLIENT,
+                1,
+                Operation::ManageCluster,
+                &maintain,
+            ))
+            .map(|prepare| prepare.header().operation);
+        assert_eq!(result, expected, "pending={pending:?}");
+    }
+
+    // `AdvancePlacement(MetadataVoters)` defers on pending membership ops too.
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    consensus.sequencer().set_sequence(1);
+    consensus.restore_commit_state(1, 1);
+    leave_pending(consensus, Operation::ManageClusterResolved);
+    let voter_step = ReportClusterTransitionRequest::AdvancePlacement {
+        operation_id: 20,
+        expected_revision: 20,
+        step: WirePlacementStep::MetadataVoters { primary: 0 },
+    };
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&voter_step)
+            .await,
+        Err(MetadataSubmitError::InProgress)
+    );
+}
+
+#[test]
+fn given_a_pending_origin_recovery_when_checking_refusal_silently_should_log_no_warning() {
+    let metadata = placement_metadata();
+    metadata.set_static_roster(3);
+    metadata
+        .applied_frontier()
+        .set_origin_recovery_pending(true);
+    let request = ManageClusterRequest {
+        request_id: 55,
+        expected_revision: 0,
+        action: WireClusterAction::MaintainNode { node: 0 },
+    };
+
+    let silent_events = server_common::tracing_capture::logged_events(|| {
+        assert!(metadata.is_refused_during_origin_recovery(&request));
+    });
+    assert_eq!(silent_events.len(), 0);
+
+    let refusal_events = server_common::tracing_capture::logged_events(|| {
+        assert_eq!(
+            metadata.refuse_during_origin_recovery(&request),
+            Err(IggyError::ClusterOriginRecoveryPending)
+        );
+    });
+    assert_eq!(refusal_events.len(), 1);
 }

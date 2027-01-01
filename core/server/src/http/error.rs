@@ -115,6 +115,7 @@ fn render_iggy_error(error: &IggyError) -> Response {
         | IggyError::ClusterImportNotEmpty
         | IggyError::ClusterMigrationReceiptMismatch
         | IggyError::ClusterImportSignatureInvalid
+        | IggyError::ClusterOriginRecoveryPending
         | IggyError::ClusterNodeConflict
         | IggyError::ClusterHistoryFull
         | IggyError::ClusterAdmissionRefused
@@ -1129,6 +1130,10 @@ mod tests {
             (IggyError::ClusterRevisionChanged, StatusCode::CONFLICT),
             (IggyError::ClusterRequestMismatch, StatusCode::CONFLICT),
             (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
+            (
+                IggyError::ClusterOriginRecoveryPending,
+                StatusCode::CONFLICT,
+            ),
             (IggyError::ClusterMigrated, StatusCode::CONFLICT),
             (IggyError::ClusterImportClosed, StatusCode::CONFLICT),
             (

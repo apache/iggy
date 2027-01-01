@@ -34,7 +34,7 @@ use consensus::{
 use iggy_binary_protocol::placement::Placement;
 use iggy_binary_protocol::requests::consumer_offsets::{
     DeleteConsumerOffsetRequest, PREPARED_OFFSET_TAG, StoreConsumerOffsetRequest,
-    split_prepared_offset,
+    StoreLinkOffsetRequest, split_prepared_offset,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{
@@ -239,7 +239,7 @@ where
             return Ok(CommitStep::Progress);
         }
         let first_plan = self.plan_committed_offset(&next_header, commit)?;
-        if let ConsumerOffsetAction::Ready(effect) = first_plan.action {
+        if let Some(effect) = first_plan.ready_effect() {
             self.accept_committed_offset_effect(&first_plan, effect)?;
         } else {
             let mut batch = Vec::new();
@@ -626,9 +626,17 @@ where
             headers.truncate(index);
         }
         let applied_floor = self.consensus.commit_min();
+        let apply_unblocks_flush = self
+            .maintenance
+            .flush_through
+            .is_some_and(|through| through > applied_floor);
         if self.transition.is_some()
             || self.commit_waits_for_checkpoint()
-            || matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted))
+            // An offer cannot drive a parked flush, and shutdown no longer
+            // drives offers. In either case the apply walk can go first.
+            || (!self.is_shutting_down()
+                && !apply_unblocks_flush
+                && matches!(*self.transfer_plan.borrow(), Some(TransferPlanSlot::Wanted)))
             || self.consensus.is_transferring()
             || self.io_active.is_retiring()
             || headers
@@ -646,10 +654,14 @@ where
         let has_sends = headers
             .iter()
             .any(|header| header.operation == Operation::SendMessages);
-        if headers
-            .last()
-            .is_some_and(|last| self.running_flush_blocks_commit(last.op, has_sends, config))
-        {
+        let flush_due = self.commit_flush_due(has_sends, config);
+        let materialize = flush_due && self.commit_materializes();
+        if headers.last().is_some_and(|last| {
+            self.running_flush_blocks_commit(last.op, has_sends, config)
+                || (materialize
+                    && self.checkpoint_staging_precedes(last.op)
+                    && self.materialization_may_rotate(self.materializable_prefix_len(last.op)))
+        }) {
             return false;
         }
         let from_pipeline = self.consensus.pipeline_head_header().as_ref() == headers.first();
@@ -662,8 +674,6 @@ where
         let Some(retirements) = self.validate_committed_entries(&headers, &batch_stats) else {
             return false;
         };
-        let flush_due = self.commit_flush_due(has_sends, config);
-        let materialize = flush_due && self.commit_materializes();
         if !has_sends && during_checkpoint && self.control_ops_due(config) {
             // The flush would write the files that the checkpoint syncs.
             self.maintenance.flush_after_checkpoint = headers.last().map(|last| last.op);
@@ -1559,6 +1569,7 @@ impl PendingConsumerOffsetCommit {
             _ => return Err(IggyError::InvalidCommand),
         };
         pending.owner_generation = owner_generation;
+        pending.link_revision = link_store_revision(header.operation, kind, payload);
         pending.geo_effects = body.first() == Some(&PREPARED_OFFSET_TAG);
         Ok(pending)
     }
@@ -1600,4 +1611,17 @@ impl PendingConsumerOffsetCommit {
         };
         Ok((kind, consumer_id, offset, ack))
     }
+}
+
+/// The revision that the body `body` of an `operation` of a `kind` consumer
+/// names after the request, which only a link's store of an external group's
+/// offset carries, see [`StoreLinkOffsetRequest`].
+pub(super) fn link_store_revision(
+    operation: Operation,
+    kind: ConsumerKind,
+    body: &[u8],
+) -> Option<u64> {
+    (operation == Operation::StoreConsumerOffset && kind == ConsumerKind::ExternalGroup)
+        .then(|| StoreLinkOffsetRequest::revision_of(body))
+        .flatten()
 }

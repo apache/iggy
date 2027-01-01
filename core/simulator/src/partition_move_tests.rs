@@ -30,8 +30,8 @@ use consensus::{MetadataHandle, PartitionsHandle, Sequencer, Status, VsrState};
 use futures::FutureExt;
 use iggy_binary_protocol::responses::messages::SendMessagesResponse;
 use iggy_binary_protocol::{
-    AckLevel, Command, HEADER_SIZE, KIND_CONSUMER, PrepareHeader, PrepareOkHeader, ReplyHeader,
-    WireDecode, WireIdentifier, result_code,
+    AckLevel, Command, HEADER_SIZE, KIND_CONSUMER, PrepareHeader, PrepareOkHeader,
+    PrepareProgressHeader, ReplyHeader, WireDecode, WireIdentifier, result_code,
 };
 use iggy_common::{ClusterNodeId, ClusterRequestId, IggyByteSize, IggyError, MoveClusterPartition};
 use metadata::impls::metadata::StreamsFrontend;
@@ -1038,12 +1038,7 @@ impl Moving {
             .borrow();
         let bytes = stores.get(&self.namespace)?.1.read_latest_sync()?;
         let state = VsrState::try_from(bytes.as_slice()).ok()?;
-        Some(
-            state
-                .configuration
-                .as_deref()
-                .map_or(0, |recorded| u64::from(recorded.configuration.epoch())),
-        )
+        Some(u64::from(state.configuration_epoch()))
     }
 
     fn incoming(&self) -> Vec<u8> {
@@ -1368,7 +1363,11 @@ fn learner_progress(packet: &Packet) -> Option<u64> {
         return None;
     };
     let header = report.header();
-    (header.group == MOVED_GROUP.get() && header.replica == u8::MAX).then_some(header.held_op)
+    (header.group == MOVED_GROUP.get()
+        && header.replica == u8::MAX
+        && header.kind == PrepareProgressHeader::REPLY
+        && header.ready == 1)
+        .then_some(header.received_op)
 }
 
 fn is_moved_chunk(packet: &Packet) -> bool {

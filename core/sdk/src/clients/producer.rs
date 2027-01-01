@@ -18,6 +18,7 @@
 use super::ORDERING;
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::MAX_BATCH_LENGTH;
+use crate::clients::client::HeartbeatOwner;
 use crate::clients::producer_builder::SendMode;
 use crate::clients::producer_config::DirectConfig;
 use crate::clients::producer_dispatcher::ProducerDispatcher;
@@ -123,6 +124,23 @@ pub trait ProducerCoreBackend: Send + Sync + 'static {
         self.target_partition(stream, topic, msgs, partitioning)
     }
 
+    /// The partitions of a topic of `partitions_count` that the batches of [`SendTarget::Picked`]
+    /// prefer, in id order, or none to take any. The worker writes such a batch to one of them,
+    /// and one that finds them all busy waits for one of them, unless none of them takes a write
+    /// any more. The default prefers none.
+    #[expect(
+        unused_variables,
+        reason = "the default prefers no partition, whatever the topic"
+    )]
+    fn preferred_partitions(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions_count: u32,
+    ) -> impl Future<Output = Arc<[u32]>> + Send {
+        async { Arc::from([]) }
+    }
+
     /// Sends `batch` to `partition_id`, which [`target_partition`](Self::target_partition) named
     /// for it. The default sends its messages with [`Partitioning::partition_id`].
     ///
@@ -210,7 +228,8 @@ pub enum SendTarget {
     },
     /// The backend picked this partition out of `partitions_count` for one batch of a destination
     /// without an order, such as [`Partitioning::balanced()`]. The worker writes the batch to the
-    /// first partition from this one on that has no write in flight.
+    /// first partition from this one on that has no write in flight, among those that
+    /// [`ProducerCoreBackend::preferred_partitions`] names.
     Picked {
         /// The partition that the backend picked.
         partition_id: u32,
@@ -890,6 +909,16 @@ impl ProducerCoreBackend for ProducerCore {
         partitioning: Option<Arc<Partitioning>>,
     ) -> Result<SendTarget, IggyError> {
         self.retarget(stream, topic, msgs, partitioning).await
+    }
+
+    async fn preferred_partitions(
+        &self,
+        stream: &Identifier,
+        topic: &Identifier,
+        partitions_count: u32,
+    ) -> Arc<[u32]> {
+        self.preferred_send_partitions(stream, topic, partitions_count)
+            .await
     }
 
     async fn send_to_partition(
@@ -1672,6 +1701,7 @@ fn log_reserve_resend(
 pub struct IggyProducer {
     core: Arc<ProducerCore>,
     dispatcher: Option<ProducerDispatcher>,
+    _heartbeat: Option<Arc<HeartbeatOwner>>,
 }
 
 // Callers move a producer into spawned tasks, so a new field must not take Send or Sync away.
@@ -1709,6 +1739,7 @@ impl IggyProducer {
         topic_durability: Durability,
         mode: SendMode,
         idempotent: bool,
+        heartbeat: Option<Arc<HeartbeatOwner>>,
     ) -> Self {
         let core = Arc::new(ProducerCore {
             initialized: AtomicBool::new(false),
@@ -1745,7 +1776,11 @@ impl IggyProducer {
             SendMode::Direct(_) => None,
         };
 
-        Self { core, dispatcher }
+        Self {
+            core,
+            dispatcher,
+            _heartbeat: heartbeat,
+        }
     }
 
     /// Returns the identifier of the stream this producer appends to.

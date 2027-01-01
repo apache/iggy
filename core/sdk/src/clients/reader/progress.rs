@@ -34,7 +34,7 @@ use iggy_common::{
     PollingStrategy, ReaderStamp, binary_deadline_in_force,
 };
 use tokio::sync::{Notify, oneshot, watch};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tracing::{error, warn};
 
 use uncertain_stores::{PendingUncertainStore, UncertainStores};
@@ -975,9 +975,12 @@ impl Progress {
     ///
     /// # Errors
     ///
-    /// [`IggyError::InvalidConfiguration`] once the close started, also while it waits.
+    /// [`IggyError::InvalidConfiguration`] once the close started, also while it waits, or
+    /// [`IggyError::TransientNotAccepted`] if a caller-imposed binary deadline expires before the
+    /// turn is free.
     pub(crate) async fn take_turn(self: &Arc<Self>, partition: u32) -> Result<SeekHold, IggyError> {
         let assignment = self.assignment(partition, None);
+        let deadline = binary_deadline_in_force();
         loop {
             let released = self.quiet.notified();
             {
@@ -988,7 +991,7 @@ impl Progress {
                     break;
                 }
             }
-            released.await;
+            wait_until_deadline(released, deadline).await?;
         }
         Ok(SeekHold {
             progress: Arc::clone(self),
@@ -1136,8 +1139,11 @@ impl Progress {
     ///
     /// # Errors
     ///
-    /// [`IggyError::InvalidConfiguration`] once the close started.
+    /// [`IggyError::InvalidConfiguration`] once the close started, or
+    /// [`IggyError::TransientNotAccepted`] if a caller-imposed binary deadline expires before the
+    /// fetch loop answers.
     async fn quiet(&self, partition: u32) -> Result<(), IggyError> {
+        let deadline = binary_deadline_in_force();
         loop {
             let answered = self.quiet.notified();
             {
@@ -1147,7 +1153,7 @@ impl Progress {
                     return Ok(());
                 }
             }
-            answered.await;
+            wait_until_deadline(answered, deadline).await?;
         }
     }
 
@@ -1364,6 +1370,7 @@ impl Progress {
         let _guard = tokio::select! {
             biased;
             () = OperationDriver::store_deadline_reached() => return Err(IggyError::TransientNotAccepted),
+            () = caller_deadline_reached() => return Err(IggyError::TransientNotAccepted),
             guard = lane.lock() => guard,
         };
         if (check_generation && !self.is_current(&checkpoint)) || self.commit_covers(&checkpoint) {
@@ -1376,7 +1383,8 @@ impl Progress {
 
     /// A write of the reader with an unknown outcome stays open on the client, which keeps every
     /// later write of its partition out. The reader or the application writes the partition
-    /// again, so the reader abandons it, as the fetch loop does for a lost read. The error stays.
+    /// again, so the reader abandons it, as the fetch loop does for a lost read, and reports
+    /// [`IggyError::TransientNotCommitted`] rather than a dead operation id.
     async fn abandon_unknown(&self, result: Result<(), IggyError>) -> Result<(), IggyError> {
         if let Err(IggyError::OperationUncertain(operation)) = result {
             // An operation that the client no longer retains is already free.
@@ -1387,6 +1395,7 @@ impl Progress {
                 .abandon_operation(operation)
                 .await
                 .ok();
+            return Err(IggyError::TransientNotCommitted);
         }
         result
     }
@@ -2523,52 +2532,48 @@ impl Progress {
             )),
             OffsetMutation::Delete { partition_id: None } => None,
         };
+        let bound_http = STORE_DEADLINE.try_with(|_| ()).is_ok() && client.is_http().await;
+        let run = |op| bound_http_store(bound_http, op);
         let result = match mutation {
             OffsetMutation::Store {
                 partition_id,
                 offset,
             } => {
-                client
-                    .store_consumer_offset(
-                        &self.consumer,
-                        &self.stream,
-                        &self.topic,
-                        Some(partition_id),
-                        offset,
-                    )
-                    .await
+                run(client.store_consumer_offset(
+                    &self.consumer,
+                    &self.stream,
+                    &self.topic,
+                    Some(partition_id),
+                    offset,
+                ))
+                .await
             }
             OffsetMutation::Delete { partition_id } => {
-                client
-                    .delete_consumer_offset(&self.consumer, &self.stream, &self.topic, partition_id)
-                    .await
+                run(client.delete_consumer_offset(
+                    &self.consumer,
+                    &self.stream,
+                    &self.topic,
+                    partition_id,
+                ))
+                .await
             }
             OffsetMutation::StorePosition(checkpoint) => {
-                let store = client.store_consumer_position(
+                run(client.store_consumer_position(
                     &self.consumer,
                     &self.stream,
                     &self.topic,
                     &checkpoint,
-                );
-                if STORE_DEADLINE.try_with(|_| ()).is_ok() && client.is_http().await {
-                    tokio::select! {
-                        biased;
-                        () = OperationDriver::store_deadline_reached() => Err(IggyError::TransientNotCommitted),
-                        result = store => result,
-                    }
-                } else {
-                    store.await
-                }
+                ))
+                .await
             }
             OffsetMutation::DeletePosition(checkpoint) => {
-                client
-                    .delete_consumer_position(
-                        &self.consumer,
-                        &self.stream,
-                        &self.topic,
-                        &checkpoint,
-                    )
-                    .await
+                run(client.delete_consumer_position(
+                    &self.consumer,
+                    &self.stream,
+                    &self.topic,
+                    &checkpoint,
+                ))
+                .await
             }
         };
         if let Err(error) = &result
@@ -2781,7 +2786,7 @@ impl SeekHold {
         let (sender, receiver) = oneshot::channel();
         drop(tokio::spawn(async move {
             let partition = self.partition;
-            let result = match deadline {
+            let mut result = match deadline {
                 Some(deadline) => with_deadline(deadline, write).await,
                 None => write.await,
             };
@@ -2797,6 +2802,9 @@ impl SeekHold {
                         self.before,
                     )
                     .await;
+                if matches!(result, Err(IggyError::OperationUncertain(_))) {
+                    result = Err(IggyError::TransientNotCommitted);
+                }
             }
             drop(self);
             if let Err(Err(error)) = sender.send(result) {
@@ -2810,6 +2818,20 @@ impl SeekHold {
 impl Drop for SeekHold {
     fn drop(&mut self) {
         self.progress.release(self.partition);
+    }
+}
+
+async fn wait_until_deadline(
+    notified: tokio::sync::futures::Notified<'_>,
+    deadline: Option<Instant>,
+) -> Result<(), IggyError> {
+    if let Some(deadline) = deadline {
+        timeout_at(deadline, notified)
+            .await
+            .map_err(|_| IggyError::TransientNotAccepted)
+    } else {
+        notified.await;
+        Ok(())
     }
 }
 
@@ -2864,6 +2886,29 @@ const fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
         IggyError::OperationUncertain(operation) => Some(Some(*operation)),
         IggyError::TransientNotCommitted => Some(None),
         _ => None,
+    }
+}
+
+/// Resolves when the caller's deadline in force expires, or stays pending when none is set.
+async fn caller_deadline_reached() {
+    match binary_deadline_in_force() {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn bound_http_store(
+    bound_http: bool,
+    op: impl Future<Output = Result<(), IggyError>>,
+) -> Result<(), IggyError> {
+    if bound_http {
+        tokio::select! {
+            biased;
+            () = OperationDriver::store_deadline_reached() => Err(IggyError::TransientNotCommitted),
+            result = op => result,
+        }
+    } else {
+        op.await
     }
 }
 
