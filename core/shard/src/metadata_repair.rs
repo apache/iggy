@@ -558,6 +558,11 @@ where
         });
 
         let Some(missing_op) = missing else {
+            // The journal covers the merged log, so a fetch armed before the
+            // election is no longer needed. An install under the started view
+            // would raise `commit_min` past the pipeline rebuilt below, and
+            // nothing pops a head at or below it.
+            self.abandon_metadata_fetch(consensus);
             let actions = consensus.start_pending_view(PlaneKind::Metadata);
             let (local_actions, wire_actions) = split_local_actions(actions);
             tracing::info!(
