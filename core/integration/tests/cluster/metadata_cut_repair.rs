@@ -29,15 +29,17 @@ use super::placement_operations::holders_of;
 use bytes::Bytes;
 use iggy::prelude::*;
 use iggy_binary_protocol::namespace::METADATA_GROUP;
-use iggy_binary_protocol::{Command, GenericHeader, PrepareHeader};
+use iggy_binary_protocol::{
+    Command, GenericHeader, HEADER_SIZE, Operation, PrepareHeader, WireDecode, WireIdentifier,
+};
 use integration::harness::{TestHarness, TestServerConfig, resolve_config_paths};
 use integration::iggy_harness;
 use serial_test::parallel;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::mem::offset_of;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -207,6 +209,10 @@ async fn given_a_superseded_prepare_below_the_donor_floor_when_a_lagging_voter_a
         },
     )
     .await;
+    withheld
+        .watched
+        .set((stream_id, topic_id))
+        .expect("one watched partition");
     let stream = Identifier::numeric(stream_id).expect("stream id");
     let topic = Identifier::numeric(topic_id).expect("topic id");
     for index in 0..MESSAGES {
@@ -245,6 +251,11 @@ async fn given_a_superseded_prepare_below_the_donor_floor_when_a_lagging_voter_a
     assert!(
         !matches!(truncation, Ok(Ok(()))),
         "a primary that reached no voter committed a truncation"
+    );
+    // A refusal before the prepare leaves nothing below the floor to serve.
+    assert!(
+        withheld.dropped_truncations.load(Ordering::Acquire) > 0,
+        "the old primary never prepared the truncation: {truncation:?}"
     );
     drop(admin);
     harness
@@ -305,13 +316,53 @@ async fn given_a_superseded_prepare_below_the_donor_floor_when_a_lagging_voter_a
 struct Withheld {
     /// Every metadata prepare.
     prepares: AtomicBool,
+    /// The stream and topic ids of the partition, partition 0, whose dropped
+    /// `TruncatePartition` prepares the relay counts.
+    watched: OnceLock<(u32, u32)>,
+    /// The `TruncatePartition` prepares of the watched partition that the
+    /// relay dropped.
+    dropped_truncations: AtomicUsize,
 }
 
 impl Withheld {
     fn passes(&self, frame: &[u8]) -> bool {
-        !(self.prepares.load(Ordering::Acquire)
+        let dropped = self.prepares.load(Ordering::Acquire)
             && frame[offset_of!(GenericHeader, command)] == Command::Prepare as u8
-            && group_of(frame, offset_of!(PrepareHeader, group)) == Some(METADATA_GROUP))
+            && group_of(frame, offset_of!(PrepareHeader, group)) == Some(METADATA_GROUP);
+        if dropped && self.truncates_watched(frame) {
+            self.dropped_truncations.fetch_add(1, Ordering::AcqRel);
+        }
+        !dropped
+    }
+
+    /// Whether `frame` is a `TruncatePartition` prepare of the watched
+    /// partition.
+    fn truncates_watched(&self, frame: &[u8]) -> bool {
+        let Some(&(stream_id, topic_id)) = self.watched.get() else {
+            return false;
+        };
+        if frame.get(offset_of!(PrepareHeader, operation)).copied()
+            != Some(Operation::TruncatePartition as u8)
+        {
+            return false;
+        }
+        let Some(body) = frame.get(HEADER_SIZE..) else {
+            return false;
+        };
+        let Ok((stream, stream_len)) = WireIdentifier::decode(body) else {
+            return false;
+        };
+        let Ok((topic, topic_len)) = WireIdentifier::decode(&body[stream_len..]) else {
+            return false;
+        };
+        let partition_at = stream_len + topic_len;
+        let partition = body
+            .get(partition_at..partition_at + size_of::<u32>())
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_le_bytes);
+        stream == WireIdentifier::numeric(stream_id)
+            && topic == WireIdentifier::numeric(topic_id)
+            && partition == Some(0)
     }
 }
 
