@@ -620,7 +620,11 @@ where
         view = consensus.view(),
         "elected while a partition state transfer was open; repairing the view's log instead"
     );
-    consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    // The probe-exhausted election fallback clears the stage in consensus,
+    // which cannot reach the session, so the stage may already be idle.
+    if stage != StateTransferStage::Idle {
+        consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    }
     partition.set_transfer(None);
 }
 

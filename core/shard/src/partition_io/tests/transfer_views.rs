@@ -262,6 +262,65 @@ fn renewal_answer(
     })
 }
 
+/// A view probe that no primary answered abandons the transfer stage in
+/// consensus and leaves the session open. The vote that then makes the
+/// replica primary-elect closes that session without a second stage change.
+#[compio::test]
+async fn given_a_transfer_abandoned_by_probe_exhaustion_when_the_replica_is_elected_should_close_the_session()
+ {
+    /// Led by [`REPAIR_BACKUP`], the candidate.
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 1;
+    const OFFERED_OP: u64 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, OFFERED_OP).await;
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut candidate = repairing_backup(&bus, namespace, 0, 0);
+    candidate.set_repair(None);
+    candidate.consensus().begin_state_transfer_await();
+    candidate.set_transfer(Some(PartitionTransferSession {
+        nonce: 1,
+        peer: REPAIR_PRIMARY,
+        commit_op: 0,
+        offer_view: 0,
+        artifacts: Vec::new(),
+        target_accepted: false,
+        hash_seals: false,
+        idle_ticks: 0,
+        spill: None,
+        scan: None,
+        seed: None,
+        pulled_len: 0,
+        slot: partitions.transfer_slot(),
+    }));
+    candidate
+        .consensus()
+        .set_state_transfer_stage(StateTransferStage::Idle);
+    partitions.insert(namespace, candidate);
+    let offer = DvcSuffix::new(vec![*prepares[0].header()], 0, 1);
+
+    owner
+        .on_message(MessageBag::DoViewChange(do_view_change_suffix(
+            namespace,
+            REPAIR_PRIMARY,
+            VOTE_VIEW,
+            REPAIR_VIEW,
+            OFFERED_OP,
+            &offer,
+        )))
+        .await;
+
+    let candidate = partitions.get_by_ns(&namespace).unwrap();
+    assert!(candidate.consensus().is_primary_elect());
+    assert!(candidate.transfer().is_none());
+    assert_eq!(
+        candidate.consensus().state_transfer_stage(),
+        StateTransferStage::Idle
+    );
+}
+
 /// A primary-elect repairs its merged log from the replicas that offered the
 /// missing op. One that compacted the window refuses, and the elect asks the
 /// next one at once, also while the sessions of other groups fill the shard's
