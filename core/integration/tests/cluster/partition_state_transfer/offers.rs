@@ -102,21 +102,24 @@ async fn given_retention_during_a_pull_when_the_donor_removes_segments_should_in
     }
     writer.stop().await;
     // A pass can remove a segment that a pull still needs, and a chunk read of
-    // it restarts that pull. A restart without such a read means that a pass
-    // dropped the served offer itself.
-    let mut evictions = 0usize;
+    // it evicts the offer and restarts that pull. Each request still in flight
+    // under the evicted offer draws a restart as well, until node 2 asks for
+    // the next offer. A restart with no such read since the last offer means
+    // that a pass dropped the served offer itself.
+    let mut evicted = false;
     for line in harness.node(0).stdout_plain().lines() {
         if line.contains(EVICTION_MARKER) {
-            evictions += 1;
+            evicted = true;
+        } else if line.contains(SERVING_MARKER) {
+            evicted = false;
         } else if line.contains(RESTART_MARKER) {
             assert!(
-                evictions > 0,
+                evicted,
                 "node 0 restarted the pull of node 2 without a failed chunk read: it built {} \
                  offer(s) for it, and node 2 scheduled {} re-arm(s)",
                 harness.node(0).stdout_occurrences(SERVING_MARKER),
                 harness.node(LAGGING_NODE).stdout_occurrences(REARM_MARKER),
             );
-            evictions -= 1;
         }
     }
 }
