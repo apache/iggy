@@ -557,19 +557,70 @@ where
             return true;
         }
         let capacity = self.retry_capacity(table);
-        let pipeline = self.pipeline.borrow();
-        // Queue lengths bound distinct reservations without scanning either queue.
-        if pipeline.len() + pipeline.request_queue_len() < capacity.saturating_sub(table.count()) {
+        {
+            let pipeline = self.pipeline.borrow();
+            // Queue lengths bound distinct reservations without scanning either queue.
+            if pipeline.len() + pipeline.request_queue_len()
+                < capacity.saturating_sub(table.count())
+            {
+                return true;
+            }
+        }
+        self.retry_slots(table).admit(table, client)
+    }
+
+    /// The slots of retry protection that the requests in either queue
+    /// reserve, beside those of `table`, for a caller that predicts which of
+    /// the requests that reach the queues later get one.
+    #[must_use]
+    pub fn retry_slots(&self, table: &crate::ClientTable) -> RetrySlots {
+        let capacity = self.retry_capacity(table);
+        let reserved = self
+            .pipeline
+            .borrow()
+            .pending_client_ids()
+            .filter(|candidate| RetrySlots::reserves(table, *candidate))
+            .collect();
+        RetrySlots { capacity, reserved }
+    }
+}
+
+/// The slots of retry protection of a client table and the clients that hold
+/// a reservation of one, see [`VsrConsensus::retry_slots`].
+#[derive(Debug, Clone)]
+pub struct RetrySlots {
+    capacity: usize,
+    reserved: HashSet<u128>,
+}
+
+impl RetrySlots {
+    /// Whether a new request of `client` gets retry protection from
+    /// `table`, as [`VsrConsensus::has_retry_capacity`] decides it once the
+    /// requests that took a slot here are queued. One that gets it keeps its
+    /// reservation here, so the next client finds that slot taken.
+    pub fn admit(&mut self, table: &crate::ClientTable, client: u128) -> bool {
+        if table.contains(client)
+            || message_bus::is_auto_commit_client(client)
+            || self.reserved.contains(&client)
+        {
             return true;
         }
-        let pending: HashSet<_> = pipeline
-            .pending_client_ids()
-            .filter(|candidate| match ClientKind::of(*candidate) {
-                ClientKind::Reserved | ClientKind::Shared => false,
-                ClientKind::External | ClientKind::Completion => !table.contains(*candidate),
-            })
-            .collect();
-        pending.contains(&client) || table.count() + pending.len() < capacity
+        if table.count() + self.reserved.len() >= self.capacity {
+            return false;
+        }
+        if Self::reserves(table, client) {
+            let _: bool = self.reserved.insert(client);
+        }
+        true
+    }
+
+    /// Whether a queued request of `client` holds a slot that `table` does
+    /// not hold already.
+    fn reserves(table: &crate::ClientTable, client: u128) -> bool {
+        match ClientKind::of(client) {
+            ClientKind::Reserved | ClientKind::Shared => false,
+            ClientKind::External | ClientKind::Completion => !table.contains(client),
+        }
     }
 }
 
@@ -914,6 +965,22 @@ impl LocalPipeline {
         self.prepare_queue.back()
     }
 
+    /// Drop every prepare at or above `from_op` from the tail of the prepare
+    /// queue, preserving the consecutive-op invariant, and return how many
+    /// entries were removed.
+    pub fn truncate_prepares_from(&mut self, from_op: u64) -> usize {
+        let mut removed = 0;
+        while self
+            .prepare_queue
+            .back()
+            .is_some_and(|entry| entry.header.op >= from_op)
+        {
+            let _: Option<PipelineEntry> = self.prepare_queue.pop_back();
+            removed += 1;
+        }
+        removed
+    }
+
     /// Drop the newest prepare when it is `op`, returning it.
     ///
     /// `None` (and no mutation) when the tail is a different op. The queue holds
@@ -1014,6 +1081,18 @@ impl LocalPipeline {
                 .request_queue
                 .iter()
                 .any(|r| r.message.header().client == client)
+    }
+
+    /// True if either queue holds an entry of `operation`.
+    #[must_use]
+    pub fn holds_operation(&self, operation: Operation) -> bool {
+        self.prepare_queue
+            .iter()
+            .any(|entry| entry.header.operation == operation)
+            || self
+                .request_queue
+                .iter()
+                .any(|entry| entry.message.header().operation == operation)
     }
 
     /// Verify pipeline invariants.
@@ -1132,6 +1211,10 @@ impl Pipeline for LocalPipeline {
 
     fn remove_tail(&mut self, op: u64, checksum: u128) -> Option<Self::Entry> {
         Self::remove_prepare_tail(self, op, checksum)
+    }
+
+    fn truncate_prepares_from(&mut self, from_op: u64) -> usize {
+        Self::truncate_prepares_from(self, from_op)
     }
 
     fn clear(&mut self) {
@@ -2037,6 +2120,9 @@ where
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.
     heartbeat_due: Cell<bool>,
+    /// A caller asked for a heartbeat off the grid; see
+    /// [`Self::request_heartbeat`].
+    heartbeat_requested: Cell<bool>,
     /// The commit point of this partition group did not move for the busy
     /// timeout. The metadata group is never idle.
     group_idle: Cell<bool>,

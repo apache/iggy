@@ -59,7 +59,8 @@ pub enum TransferCancel {
     NotCurrent,
     /// The link to the target went down.
     TargetDown,
-    /// The partition drains for a replica move, or the cut of one is open.
+    /// The partition drains for a replica move, holds an open cut, or awaits
+    /// confirmation of its target epoch without an open cut.
     MoveDrain,
     /// The I/O work of the partition failed.
     IoFailure,
@@ -386,7 +387,7 @@ where
 
     /// Why the partition refuses the transfer of `request` now, `None` while
     /// it can start.
-    fn primary_transfer_refusal(
+    pub(crate) fn primary_transfer_refusal(
         &self,
         request: &crate::PreparedPrimaryTransfer,
     ) -> Option<TransferCancel> {
@@ -398,11 +399,9 @@ where
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
             && self.consensus.is_primary()
-            && self
-                .consensus
-                .members()
-                .member(request.target)
-                .is_some_and(|target| target != self.consensus.primary_index(self.consensus.view()))
+            // The target must be a member that does not lead now, and the
+            // view it would lead must not overflow the view counter.
+            && self.consensus.primary_transfer_view(request.target).is_some()
             && self.consensus.is_normal()
             && !self.consensus.has_ceded_primaryship()
             && !self.consensus.is_transferring()
@@ -420,21 +419,6 @@ where
         if !current {
             return Some(TransferCancel::NotCurrent);
         }
-        // The view the transfer would enter must not overflow the view counter.
-        let view = self.consensus.view();
-        let primary = self.consensus.primary_index(view);
-        let view_overflows =
-            self.consensus
-                .members()
-                .member(request.target)
-                .is_some_and(|target| {
-                    let replicas = u32::from(self.consensus.replica_count());
-                    let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
-                    view.checked_add(distance).is_none()
-                });
-        if view_overflows {
-            return Some(TransferCancel::NotCurrent);
-        }
         // A view change aimed at a node that went away holds the group until
         // its status timeout, so the drain ends at once instead.
         if !self.consensus.message_bus().replica_is_up(request.target) {
@@ -446,6 +430,7 @@ where
             || self
                 .handover()
                 .is_some_and(|handover| handover.open_cut().is_some())
+            || self.awaiting_epoch_confirmation()
         {
             return Some(TransferCancel::MoveDrain);
         }
@@ -976,7 +961,7 @@ where
             // marker stays for the proof that finds them again.
             let unproven_drop = self
                 .unproven_drop_from
-                .is_some_and(|marked| from_op <= marked);
+                .is_some_and(|marked| from_op <= marked.get());
             if unproven_drop {
                 self.unproven_drop_from = None;
             }
@@ -1372,6 +1357,7 @@ where
         }))
     }
 
+    /// Accepts a superblock write and follows the peer log that waited for it.
     fn finish_superblock_io(
         &mut self,
         intent: SuperblockIntent,
@@ -1380,23 +1366,38 @@ where
     ) {
         let succeeded = self.accept_superblock(result, backoff);
         self.superblock_completed.set(Some((intent, succeeded)));
-        if succeeded
-            && !self.io_active.is_retiring()
+        // An advance and the collapse of a committed rewind both leave the peer
+        // log on another floor than the committed manifest until they are
+        // written. A restart can queue the collapse of a rewind that a replayed
+        // manifest overtakes before it lands, which leaves the log above the
+        // record until the follow advances it again.
+        let peer_log_waits = !self.io_active.is_retiring()
             && self.peer_log().is_some_and(|peer| {
-                peer.applied().and_then(|applied| applied.floor)
-                    < self
+                let applied = peer.applied().and_then(|applied| applied.floor);
+                applied
+                    != self
                         .committed_peer_manifest()
                         .and_then(|manifest| manifest.floor)
-            })
-        {
+                    || applied.map_or(0, |floor| floor.saturating_add(1))
+                        > self.durable_offset_frontier.get()
+            });
+        if succeeded && peer_log_waits {
             self.follow_committed_peer_manifest();
         }
-        if !succeeded
-            && matches!(intent, SuperblockIntent::Advance { .. })
-            && !self.io_active.is_retiring()
-            && self.superblock_intent.get().is_none()
-        {
-            self.superblock_intent.set(Some(intent));
+        if !succeeded && !self.io_active.is_retiring() && self.superblock_intent.get().is_none() {
+            match intent {
+                SuperblockIntent::Advance { .. } => {
+                    self.superblock_intent.set(Some(intent));
+                }
+                // The follow queues the collapse of a waiting rewind again.
+                SuperblockIntent::Collapse { .. } if peer_log_waits => {
+                    self.follow_committed_peer_manifest();
+                }
+                SuperblockIntent::Collapse { .. }
+                | SuperblockIntent::Install(_)
+                | SuperblockIntent::InstallReserved { .. }
+                | SuperblockIntent::Quarantine(_) => {}
+            }
         }
     }
 
@@ -1427,7 +1428,7 @@ where
             }
             crate::PartitionIoContinuation::Retention
             | crate::PartitionIoContinuation::RetentionCleanup => {
-                self.maintenance.retention = super::RetentionCutoffs::default();
+                self.maintenance.clear_retention();
             }
             crate::PartitionIoContinuation::RetentionSidecars => {}
             crate::PartitionIoContinuation::Eviction => self.stop_eviction(),

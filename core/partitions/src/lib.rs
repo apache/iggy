@@ -30,10 +30,10 @@
 
 mod chain_rebuild;
 pub use chain_rebuild::{
-    ChainLoss, ChainLost, ChainLostReason, ExecutorStoreViewReader, LocalFront,
+    ChainLoss, ChainLost, ChainLostReason, ConsumerBarrier, ExecutorStoreViewReader, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, RebuildFailure, RebuildInput, RebuiltFront,
-    StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog, chain_loss,
-    read_store_view, rebuild_front,
+    SkippedOffsets, StoreView, StoreViewOutcome, StoreViewReader, StoreViewRequest, StoredLog,
+    UntrimmedFront, chain_loss, read_store_view, rebuild_front, untrimmed_front,
 };
 mod consumer_offset_capacity;
 mod free_space;
@@ -49,6 +49,9 @@ pub mod inspection;
 pub mod install_backup;
 mod io;
 mod journal;
+mod link_generation;
+pub use link_generation::LinkGeneration;
+pub mod link_trim;
 mod linked_append;
 pub use linked_append::{
     LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
@@ -156,12 +159,13 @@ mod topic_object;
 pub use segment_chain::object_prefix;
 pub use segment_upload::{
     ExecutorUploader, MEMORY_PIECE_LEN, SegmentUpload, SegmentUploadAttempt, SegmentUploader,
-    StartedSegmentUpload, UploadError, UploadOutcome, UploadPace, memory_body, upload_segment,
+    StartedSegmentUpload, StoredSegment, UploadError, UploadOutcome, UploadPace, memory_body,
+    upload_segment,
 };
 mod segment_verify;
 pub use segment_verify::{
-    ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome, SegmentVerifyReport,
-    Unanswered, VerifyBegin, VerifyTally,
+    Divergence, ObjectHead, SegmentHeads, SegmentVerifyJob, SegmentVerifyOutcome,
+    SegmentVerifyReport, Unanswered, VerifyBegin, VerifyTally,
 };
 mod segment_verify_job;
 pub use segment_verify_job::{ExecutorSegmentVerifier, SegmentVerifier, head_segments};
@@ -218,9 +222,10 @@ pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::SegmentEviction;
 pub use iggy_partition::{
     BatchRetirement, CATCH_UP_TRAFFIC_GAP_MAX, CATCH_UP_TRAIL_MAX, CatchUp, CheckpointDelays,
-    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LinkHoldCap, LocalEnvelope,
-    PrimaryTenure, RetirementDebtStatus, RetirementSlice, SegmentRemoval, TenureReading,
-    UploadDemand, copy_has_prior_life,
+    CheckpointTrigger, HeldRetention, HoldEffect, IggyPartition, LINK_NOTHING_PULLED, LinkHold,
+    LinkHoldCap, LocalEnvelope, PartitionSizeBudget, PrimaryTenure, RetirementDebtStatus,
+    RetirementSlice, SegmentRemoval, TenureReading, UploadDemand, copy_has_prior_life,
+    partition_size_budget,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper, WakeAt};
 pub(crate) use io::PartitionIoVerdict;

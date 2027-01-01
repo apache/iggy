@@ -40,6 +40,7 @@ const FRESH_REPLICA_DIGITS: usize = 2;
 const FRESH_SHARD_DIGITS: usize = 4;
 const TOPICS: &str = "topics";
 const POSITIONS: &str = "positions";
+const PULLERS: &str = "pullers";
 const RECOVERY: &str = "recovery";
 const RECOVERED: &str = "recovered";
 const RECOVERY_RECORD: &str = "record";
@@ -428,6 +429,19 @@ impl KeyLayout {
         format!("{}/{META}/{PROBES}/{replica:02x}", self.root)
     }
 
+    /// The probe key that a recovery by `successor_cluster_uid` uses, see
+    /// [`crate::check_conditional_writes_for_recovery`]. Every successor of a
+    /// lost cluster probes as its own replica 0, so the key names the
+    /// successor as well, and two successors never race on one key. The
+    /// 32-digit cluster uid keeps it apart from the two-digit replica keys.
+    #[must_use]
+    pub fn recovery_probe_key(&self, successor_cluster_uid: u128, replica: u8) -> String {
+        format!(
+            "{}/{META}/{PROBES}/{successor_cluster_uid:032x}-{replica:02x}",
+            self.root
+        )
+    }
+
     /// The key of the fresh object `object_id`: an object that holds the
     /// messages of batches whose partitions commit where they sit in it.
     ///
@@ -661,6 +675,20 @@ impl KeyLayout {
         )
     }
 
+    /// The key of the summary that the recovery by `successor_cluster_uid`
+    /// stores before its record, under its own prefix, so a cluster that
+    /// loses the record race never replaces the winner's copy, and a retry of
+    /// the winner can publish its copy again under
+    /// [`Self::recovery_report_key`]. No plan key is `report.json`, since
+    /// plan keys join four hex ids with `-`.
+    #[must_use]
+    pub fn recovery_staged_report_key(&self, successor_cluster_uid: u128) -> String {
+        format!(
+            "{}{RECOVERY_REPORT}",
+            self.recovered_prefix(successor_cluster_uid)
+        )
+    }
+
     /// The key of the summary that the recovery of `retired_cluster_uid`
     /// wrote for operators.
     #[must_use]
@@ -762,6 +790,63 @@ impl KeyLayout {
             replica: u8::try_from(parse_id(ids.next()?)?).ok()?,
         };
         (ids.next().is_none() && self.positions_key(&parsed) == key).then_some(parsed)
+    }
+
+    /// The listing prefix of the peers that pulled any `geo_link` topic over
+    /// a link, with a trailing `/`. No id of a stream is `pullers`, so no
+    /// manifest key is under it.
+    #[must_use]
+    pub fn pullers_prefix(&self) -> String {
+        format!("{}/{META}/{PULLERS}/", self.root)
+    }
+
+    /// The listing prefix of the peers that pulled the `geo_link` topic
+    /// incarnation `key` over a link, with a trailing `/`, under
+    /// [`Self::pullers_prefix`].
+    #[must_use]
+    pub fn topic_pullers_prefix(&self, key: &TopicKey) -> String {
+        format!(
+            "{}{}-{}-{}/",
+            self.pullers_prefix(),
+            key.stream_id,
+            key.topic_id,
+            key.created_revision
+        )
+    }
+
+    /// The key of the record that the peer `origin` pulled the `geo_link`
+    /// topic incarnation `key` over a link, see
+    /// [`crate::record_puller`].
+    #[must_use]
+    pub fn puller_key(&self, key: &TopicKey, origin: &str) -> String {
+        format!("{}{origin}", self.topic_pullers_prefix(key))
+    }
+
+    /// The topic incarnation and the peer that a listed key names, or `None`
+    /// when this layout did not build the key for a record of a puller.
+    /// Parsing is strict, so only a key that [`Self::puller_key`] builds
+    /// again byte for byte parses.
+    #[must_use]
+    pub fn parse_puller_key(&self, key: &str) -> Option<(TopicKey, String)> {
+        let (ids, origin) = key
+            .strip_prefix(self.root.as_str())?
+            .strip_prefix('/')?
+            .strip_prefix(META)?
+            .strip_prefix('/')?
+            .strip_prefix(PULLERS)?
+            .strip_prefix('/')?
+            .split_once('/')?;
+        let mut ids = ids.split('-');
+        let topic = TopicKey {
+            stream_id: parse_id(ids.next()?)?,
+            topic_id: parse_id(ids.next()?)?,
+            created_revision: parse_id(ids.next()?)?,
+        };
+        (ids.next().is_none()
+            && !origin.is_empty()
+            && !origin.contains('/')
+            && self.puller_key(&topic, origin) == key)
+            .then(|| (topic, origin.to_owned()))
     }
 
     /// The segment object that a listed key names, or `None` when this layout
@@ -1062,6 +1147,51 @@ mod tests {
     }
 
     #[test]
+    fn given_built_puller_keys_when_parsing_should_round_trip_and_refuse_others() {
+        let layout = layout();
+        let longest_root = KeyLayout::new(root_of_len(MAX_ROOT_LEN)).unwrap();
+        for (origin, id) in [("dc-c", 0), ("a".repeat(32).as_str(), u64::MAX)] {
+            let topic = TopicKey {
+                stream_id: id,
+                topic_id: 22,
+                created_revision: id,
+            };
+            let built = layout.puller_key(&topic, origin);
+
+            assert!(validate_key(&built).is_ok(), "{built}");
+            assert!(validate_key(&longest_root.puller_key(&topic, origin)).is_ok());
+            assert!(built.starts_with(&layout.topic_pullers_prefix(&topic)));
+            assert!(built.starts_with(&layout.pullers_prefix()));
+            assert_eq!(
+                layout.parse_puller_key(&built),
+                Some((topic, origin.to_owned())),
+                "{built}"
+            );
+            assert_eq!(layout.parse_manifest_key(&built), None);
+            assert_eq!(layout.parse_topic_key(&built), None);
+            assert_eq!(layout.parse_positions_key(&built), None);
+        }
+        assert_eq!(
+            layout.topic_pullers_prefix(&TopicKey {
+                stream_id: 1,
+                topic_id: 2,
+                created_revision: 3,
+            }),
+            "tenant/iggy/meta/pullers/1-2-3/"
+        );
+        for key in [
+            "tenant/iggy/meta/pullers/1-2-3/",
+            "tenant/iggy/meta/pullers/1-2-3/dc-c/x",
+            "tenant/iggy/meta/pullers/1-2-03/dc-c",
+            "tenant/iggy/meta/pullers/1-2/dc-c",
+            "tenant/iggy/meta/pullers/1-2-3-4/dc-c",
+            "tenant/iggy2/meta/pullers/1-2-3/dc-c",
+        ] {
+            assert_eq!(layout.parse_puller_key(key), None, "{key}");
+        }
+    }
+
+    #[test]
     fn given_built_topic_keys_when_parsing_should_round_trip() {
         let layout = layout();
         for created_revision in [0, 1, 4096, u64::MAX] {
@@ -1261,6 +1391,20 @@ mod tests {
     }
 
     #[test]
+    fn given_recovery_probe_keys_when_built_should_be_meta_keys_distinct_per_successor() {
+        let layout = layout();
+        let one = layout.recovery_probe_key(0x0b0b, 0);
+        let two = layout.recovery_probe_key(0x0c0c, 0);
+
+        assert!(validate_key(&one).is_ok(), "{one}");
+        assert!(layout.is_meta_key(&one));
+        assert_eq!(layout.parse_manifest_key(&one), None);
+        // Each successor and the replica-only probe key stand apart.
+        assert_ne!(one, two);
+        assert_ne!(one, layout.probe_key(0));
+    }
+
+    #[test]
     fn given_built_keys_when_parsing_should_round_trip() {
         for start_offset in [0, 1, 1_000, u64::MAX] {
             for object in SegmentObject::ALL {
@@ -1432,7 +1576,7 @@ mod tests {
         root
     }
 
-    fn widest_keys(layout: &KeyLayout) -> [String; 6] {
+    fn widest_keys(layout: &KeyLayout) -> [String; 7] {
         let index = layout.long_term_key(&LongTermKey {
             prefix: WIDEST,
             start_offset: u64::MAX,
@@ -1451,6 +1595,7 @@ mod tests {
             layout.recovery_plan_key(u128::MAX, &WIDEST),
             layout.recovery_tail_key(u128::MAX, u128::MAX, u32::MAX as usize),
             layout.recovery_report_key(u128::MAX),
+            layout.recovery_staged_report_key(u128::MAX),
         ]
     }
 

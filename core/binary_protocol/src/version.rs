@@ -134,9 +134,24 @@ const PATCH_MASK: u32 = COMPONENT_MAX;
 /// Released servers using protocol 0.11.0 accept every 0.11.x patch, so an
 /// incompatible release needs a new minor version for those servers to reject it.
 /// Version 0.12.7 carries signed preparation, expiry and producer history.
-pub const IGGY_PROTOCOL_VERSION: u32 = SUPERVISED_MIGRATION_PROTOCOL;
+/// Version 0.12.8 carries the link generation in `owner_generation` of a
+/// `StoreConsumerOffset` of an external group, with the full revision of the
+/// shadow partition after the body, and adds `GetPartitionEnd` (406), which
+/// only a peer cluster's link sends. A `CreateConsumerGroup`
+/// (602) of a link group may end with the revision of its topic. An earlier
+/// server would commit it unchecked, so a link sends it only to a node
+/// bound at 0.12.8 or later.
+pub const IGGY_PROTOCOL_VERSION: u32 = LINK_GENERATION_PROTOCOL;
 /// First client protocol with signed preparation and per-replica range checks.
 pub const SUPERVISED_MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 7);
+
+/// First client protocol that reads the link generation of a store.
+///
+/// A `StoreConsumerOffset` of an external group may name a link generation in
+/// `owner_generation` and end with the revision of the shadow partition. An
+/// earlier server refuses such a store unless the field is zero, and ignores
+/// what follows the body.
+pub const LINK_GENERATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 8);
 
 /// First client protocol that can represent placement operation status.
 pub const PLACEMENT_STATUS_PROTOCOL: u32 = pack_protocol_version(0, 12, 4);
@@ -332,7 +347,70 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 ///
 /// Revision 32 combines the edge.17 revision 28 geo position changes with
 /// revision 31's sealed prepares, truncation and expiry transfer formats.
-pub const REPLICA_WIRE_REVISION: u32 = 32;
+///
+/// Revision 33 branches from revision 32. It adds partition command kind 17 for
+/// machine 9, which commits how far a `geo_link` partition that a peer holds
+/// may remove segments. The machine's trim point is part of the partition's
+/// state machine snapshot, so checkpoints and state transfers carry it. Revision 33 also keeps the
+/// link generation that a `StoreConsumerOffset` of an external group names
+/// in `owner_generation`, with the full revision after the body. A partition
+/// refuses a store that names a lower generation than the one that stored
+/// the offset, ordered by the revision and then the view, and an apply
+/// leaves such a store without effect. The offset file of such a group holds
+/// the revision and the view after the offset record, and partition offsets
+/// artifact version 18 carries both in a checkpoint or a state transfer, with
+/// the append reservation of versions 13 and 14 when an offer has one.
+/// Versions 15, 16 and 17 may wrap version 18. Earlier revisions cannot apply kind 17,
+/// refuse a snapshot that holds machine 9, refuse a store that names a
+/// generation, apply one without the check and read no version 18. An
+/// offset of `u64::MAX` that a peer's link group stores holds every offset
+/// of the partition, which earlier revisions take for a hold of nothing.
+/// A `CreateConsumerGroup` that names a topic revision commits
+/// `HistoryUnavailable` on a topic of another incarnation, where a server
+/// before client protocol 0.12.8 creates the group. Revisions 32 and 33
+/// refuse replica links in both directions.
+///
+/// Revision 34 branches from revision 33. It lets a `FOLLOW_PEER_MANIFEST`
+/// command (kind 7) of a shadow partition name the cluster that wrote the
+/// peer manifest it leads to, in flag bit 3 and 16 bytes after its header,
+/// and drop segments from the end of the committed manifest, in flag bit 4,
+/// once an origin recovery retired that writer. The committed peer manifest
+/// in the partition snapshot then names that writer, in the `IGGYMAN2`
+/// layout it already had. After such a drop, and until a later manifest
+/// reaches the end that the committed manifest had before it, the peer
+/// manifest machine's state in partition checkpoints and state transfers
+/// leads the manifest with `IGGYPMR1` and that end as a little-endian u64.
+/// An earlier build refuses both flags and that state, so its copy of a
+/// shadow partition would stop at the first such command while the others
+/// go on. Revisions 33 and 34 refuse replica links in both directions.
+///
+/// Revision 35 branches from revision 34. It adds transition kind 39,
+/// `RetentionStart`, by which a voter tells the metadata primary the first
+/// offset it still retains after local retention trimmed its prefix. The
+/// metadata primary raises the partition's deletion floor to the offset below
+/// the lowest start every voter reports, so a source that retention trimmed
+/// equally on all voters covers its promised range. A start at or below the
+/// first offset that the committed floor keeps retracts the voter's report,
+/// which a voter sends when its first retained offset fell back, as after a
+/// state transfer installed earlier segments. An earlier build cannot decode
+/// the report. It carries no snapshot state, so metadata and partition
+/// transfer formats are unchanged. Revisions 34 and 35 refuse replica links in
+/// both directions. Revision 35 also adds `ManageCluster` action kind 28,
+/// `BeginUntrimmedMigration`, which the metadata primary commits for a new
+/// `BeginMigration`. It refuses to begin an export whose catalog holds a topic
+/// with a finite message expiry or size limit, which an earlier build freezes.
+/// A `BeginMigration` already in the journal replays with its original result.
+///
+/// Revision 36 branches from revision 35. It changes the learner staging
+/// progress exchange during partition moves: a source primary's kind 0
+/// `PrepareProgress` probe carries the active move's `operation_id` in
+/// `observed_op` and a fresh `nonce`, a learner answers only for that active
+/// move and sends `ready = 0` withdrawals when unready, and the source ignores
+/// unsolicited `ready = 1` reports until a probe is answered on the current
+/// link and view or the locally committed cut is confirmed. Metadata and
+/// partition transfer formats are unchanged. Revisions 35 and 36 refuse replica
+/// links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 36;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]
@@ -527,7 +605,8 @@ mod tests {
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 5)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 6)));
         assert!(is_protocol_compatible(pack_protocol_version(0, 12, 7)));
-        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(is_protocol_compatible(pack_protocol_version(0, 12, 8)));
+        assert!(!is_protocol_compatible(pack_protocol_version(0, 12, 9)));
     }
 
     #[test]

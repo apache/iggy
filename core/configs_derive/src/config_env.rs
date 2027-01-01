@@ -78,8 +78,9 @@ struct FieldOpts {
     /// Mark as secret (for builder documentation)
     secret: Option<bool>,
 
-    /// Preserve the original spelling, even if it looks numeric or boolean. On
-    /// a `Vec` field, it applies to each element.
+    /// Preserve the original spelling, even if it looks numeric or boolean.
+    /// On by default for `String` and `Option<String>`. On a `Vec` field, it
+    /// applies to each element.
     raw_string: Option<bool>,
 
     /// Treat this field as a leaf value (not a nested config struct)
@@ -435,6 +436,10 @@ fn is_primitive_type(ty: &Type) -> bool {
     false
 }
 
+fn is_string_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(type_path) if type_path.path.segments.last().is_some_and(|segment| segment.ident == "String"))
+}
+
 /// Extract type info, unwrapping Vec/Arc/Box/Option.
 /// Returns `(inner_type, is_vec)`.
 fn extract_type_info(ty: &Type) -> (Type, bool) {
@@ -501,7 +506,9 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
             let const_name = format_ident!("ENV_VAR_{}", field_env_segment);
             let builder_method_name = format_ident!("{}", field_name);
 
-            let keeps_spelling = field.raw_string.unwrap_or_default();
+            let keeps_spelling = field
+                .raw_string
+                .unwrap_or_else(|| !is_vec && is_string_type(&inner_type));
             mappings.push(EnvMapping {
                 const_name,
                 env_suffix,

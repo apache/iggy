@@ -456,6 +456,28 @@ public class IggyPartitionSplitReader<T> {
     }
 
     private CompletableFuture<Long> startOffset() {
+        // Offset lookups return no partition context. Capture it first so a checkpoint taken
+        // before the first fetch cannot carry an old offset into a recreated partition.
+        return asyncClient
+                .messages()
+                .pollMessages(streamId, topicId, partitionId, pollingConsumer, PollingStrategy.last(), 1L, false)
+                .thenCompose(polled -> {
+                    if (polled.context() == null
+                            || polled.context().incarnation().signum() == 0) {
+                        throw new ConnectorException(
+                                "Missing partition context for split " + split.splitId(),
+                                ConnectorException.ErrorCode.OFFSET_ERROR,
+                                true);
+                    }
+                    context = polled.context();
+                    long tail = polled.messages().isEmpty()
+                            ? 0L
+                            : polled.messages().get(0).header().offset().longValueExact() + 1;
+                    return resolveOffset(tail);
+                });
+    }
+
+    private CompletableFuture<Long> resolveOffset(long tail) {
         return storedOffset(externalGroup).thenCompose(external -> {
             if (external.isPresent()) {
                 return CompletableFuture.completedFuture(external.getAsLong() + 1);
@@ -470,34 +492,19 @@ public class IggyPartitionSplitReader<T> {
                             stored.getAsLong());
                     return CompletableFuture.completedFuture(stored.getAsLong() + 1);
                 }
-                return resetOffset();
+                return resetOffset(tail);
             });
         });
     }
 
-    private CompletableFuture<Long> resetOffset() {
+    private CompletableFuture<Long> resetOffset(long tail) {
         return switch (resetStrategy) {
             case EARLIEST -> {
                 // Offset 0 reads from the first message that retention kept, which is no loss.
                 skipExpected = true;
                 yield CompletableFuture.completedFuture(0L);
             }
-            case LATEST ->
-                asyncClient
-                        .messages()
-                        .pollMessages(
-                                streamId, topicId, partitionId, pollingConsumer, PollingStrategy.last(), 1L, false)
-                        .thenApply(polled -> {
-                            adoptContext(polled.context());
-                            return polled.messages().isEmpty()
-                                    ? 0L
-                                    : polled.messages()
-                                                    .get(polled.messages().size() - 1)
-                                                    .header()
-                                                    .offset()
-                                                    .longValueExact()
-                                            + 1;
-                        });
+            case LATEST -> CompletableFuture.completedFuture(tail);
             case NONE ->
                 CompletableFuture.failedFuture(new ConnectorException(
                         "Split " + split.splitId() + " has no offset of consumer group " + groupConsumer.id()

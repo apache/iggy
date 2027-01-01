@@ -28,6 +28,9 @@ ignored = ["cxx-build"]
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+test-util = []
+
 [dependencies]
 bytes = "1.12.1"
 cxx = "1.0.205"

@@ -26,6 +26,7 @@ use iggy_binary_protocol::{
 use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
 
 use super::*;
+use crate::metadata_read_frontier_tests::partition_fresh;
 use crate::storage::StoragePhase;
 
 const OFFSETS: [(u8, u64); 3] = [
@@ -49,6 +50,24 @@ fn given_a_lost_partition_when_peers_trimmed_the_prefix_should_install_and_serve
 
 fn transfer_lost_partition(suffix: Option<&'static [u8]>) -> (u64, u64, Vec<TransferRecord>) {
     const SEGMENT_BYTES: usize = 320 * 1024;
+    thread_local! {
+        static PARTITION_REPAIRS: Cell<u64> = const { Cell::new(0) };
+    }
+    /// Observer, not a fault: counts the prepares repaired into the partition
+    /// group and passes every packet through. The restarted receiver repairs
+    /// its metadata log too, at a point that depends on the whole schedule.
+    fn count_partition_repairs(packet: &Packet) -> bool {
+        if packet.message.header().command == Command::RepairPrepare {
+            let header: &PrepareHeader = bytemuck::checked::from_bytes(
+                &packet.message.as_slice()[..size_of::<PrepareHeader>()],
+            );
+            if header.group != METADATA_GROUP {
+                PARTITION_REPAIRS.set(PARTITION_REPAIRS.get() + 1);
+            }
+        }
+        false
+    }
+
     let mut config = FileBackedConfig {
         messages_required_to_save: 1,
         segment_size: IggyByteSize::from(SEGMENT_BYTES as u64),
@@ -78,7 +97,10 @@ fn transfer_lost_partition(suffix: Option<&'static [u8]>) -> (u64, u64, Vec<Tran
     }
     let target = restart_and_accept_target(&mut sim, namespace, expected[0].op);
     let mut head = target;
-    let before = sim.network.command_counts()[Command::RepairPrepare as usize];
+    PARTITION_REPAIRS.set(0);
+    for peer in 0..LAGGING {
+        hook_link(&mut sim, peer, LAGGING, count_partition_repairs);
+    }
     if let Some(payload) = suffix {
         expected.push(send_during_fetch(&mut sim, &client, namespace, payload));
         head = group_state(&sim, 0, namespace).2;
@@ -94,7 +116,7 @@ fn transfer_lost_partition(suffix: Option<&'static [u8]>) -> (u64, u64, Vec<Tran
     assert_eq!(installed.accepted_target, Some(target));
     assert!(installed.spills > 0, "{installed:?}");
     assert_eq!(
-        sim.network.command_counts()[Command::RepairPrepare as usize] > before,
+        PARTITION_REPAIRS.get() > 0,
         head > target,
         "only a suffix above the installed target should need journal repair"
     );
@@ -170,6 +192,14 @@ fn reboot_and_lead(
     );
     wait_for_primary(sim, namespace, 0, head);
     assert_receiver_history(sim, namespace, expected);
+    // A node declines new primaries while its quorum credit is out, and the
+    // coordinator grants a move only to a target that its probe found ready.
+    if !partition_fresh(sim, LAGGING) {
+        assert!(
+            step_until_true(sim, SETUP_TOTAL_STEPS, |sim| partition_fresh(sim, LAGGING)),
+            "the restarted receiver never regained its quorum credit"
+        );
+    }
     grant_primary(sim, namespace, LAGGING);
     wait_for_primary(sim, namespace, LAGGING, head);
 
@@ -261,13 +291,15 @@ pub(super) fn wait_for_primary(
     );
 }
 
+/// The source starts the drain only once fresh heartbeat answers confirm the
+/// target and a view change quorum, as for a grant of a coordinator round.
 pub(super) fn grant_primary(sim: &Simulator, namespace: IggyNamespace, target: u8) {
     const GRANT_TIMEOUT: Duration = Duration::from_secs(1);
     let source = sim
         .primary_index(namespace)
         .expect("a primary grants the handoff");
     let shard = sim.replicas[usize::from(source)].partition_shard(namespace);
-    let copy = shard.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+    let copy = shard.plane.partitions().get_by_ns(&namespace).unwrap();
     let grant = PreparedPrimaryTransfer {
         origin: PrimaryTransferOrigin::Coordinator,
         created_revision: copy.created_revision(),
@@ -277,7 +309,7 @@ pub(super) fn grant_primary(sim: &Simulator, namespace: IggyNamespace, target: u
         expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
     };
     assert!(
-        copy.defer_primary_transfer(grant),
+        shard.receive_primary_transfer_grant(namespace, grant),
         "source {source} rejected the handoff to {target}"
     );
 }

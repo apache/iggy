@@ -50,6 +50,12 @@ pub struct WebSocketClientConfig {
     pub tls_ca_file: Option<String>,
     /// Whether to validate the TLS certificate
     pub tls_validate_certificate: bool,
+    /// The rack, or zone, of this client. With a rack, the fetches that store
+    /// no offset and read no stored one go to an in-sync replica in that rack,
+    /// and the sends without a key go to the partitions whose primary is in
+    /// it. `poll_messages` and the reads of a consumer group stay on the
+    /// primary. `None` reads and sends through the primaries.
+    pub client_rack: Option<String>,
 }
 
 /// WebSocket-specific configuration that maps to tungstenite options.
@@ -89,6 +95,7 @@ impl Default for WebSocketClientConfig {
             tls_domain: "localhost".to_string(),
             tls_ca_file: None,
             tls_validate_certificate: false,
+            client_rack: None,
         }
     }
 }
@@ -181,6 +188,7 @@ impl From<ConnectionString<WebSocketConnectionStringOptions>> for WebSocketClien
             tls_domain: options.tls_domain().into(),
             tls_ca_file: options.tls_ca_file().map(std::string::ToString::to_string),
             tls_validate_certificate: options.tls_validate_certificate(),
+            client_rack: options.client_rack().map(str::to_owned),
         }
     }
 }

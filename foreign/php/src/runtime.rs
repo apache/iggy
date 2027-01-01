@@ -17,6 +17,10 @@
 
 use std::sync::OnceLock;
 
+use ext_php_rs::exception::PhpResult;
+
+use crate::error::{IntoPhpException, to_php_exception};
+
 #[expect(
     clippy::expect_used,
     reason = "PHP binding calls require a working process-wide Tokio runtime"
@@ -32,4 +36,17 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("failed to initialize Tokio runtime")
     })
+}
+
+/// Runs `future` on the extension runtime and converts any Rust error into a PHP exception only
+/// after `block_on` has exited the runtime context.
+///
+/// Building a PHP exception object can invoke PHP code and trigger a bailout (`longjmp`). Running
+/// that conversion after `block_on` guarantees Tokio's thread-local runtime enter guard is always
+/// dropped before PHP can longjmp out of the call.
+pub fn block_on_result<T, E>(future: impl Future<Output = Result<T, E>>) -> PhpResult<T>
+where
+    E: IntoPhpException,
+{
+    runtime().block_on(future).map_err(to_php_exception)
 }

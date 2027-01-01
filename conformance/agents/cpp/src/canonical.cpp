@@ -362,30 +362,38 @@ Json PartitionJson(const ffi::Partition &partition) {
     };
 }
 
-Json PolledJson(const ffi::PolledMessages &polled) {
-    auto messages = Json::array();
-    for (const auto &message : polled.messages) {
-        messages.push_back(MessageJson(message));
+Json PolledJson(const ffi::PolledBatch &polled) {
+    auto messages    = Json::array();
+    const auto count = polled.len();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto header = polled.message_header(i);
+        rust::Vec<ffi::HeaderEntry> headers;
+        if (header.user_headers_length > 0) {
+            headers = polled.message_user_headers(i);
+        }
+        messages.push_back(MessageJson(header, polled.message_payload(i), headers));
     }
     return {
-        {"partition_id", polled.partition_id},
-        {"current_offset", polled.current_offset},
-        {"count", polled.count},
+        {"partition_id", polled.partition_id()},
+        {"current_offset", polled.current_offset()},
+        {"count", polled.count()},
         {"messages", std::move(messages)},
     };
 }
 
-Json MessageJson(const ffi::IggyMessagePolled &message) {
+Json MessageJson(const ffi::PolledMessageHeader &header,
+                 rust::Slice<const std::uint8_t> payload,
+                 const rust::Vec<ffi::HeaderEntry> &user_headers) {
     Json view = {
-        {"offset", message.offset},       {"id", Decimal128(message.id_hi, message.id_lo)},
-        {"timestamp", message.timestamp}, {"origin_timestamp", message.origin_timestamp},
-        {"checksum", message.checksum},   {"payload_hex", Hex(message.payload)},
+        {"offset", header.offset},       {"id", Decimal128(header.id_hi, header.id_lo)},
+        {"timestamp", header.timestamp}, {"origin_timestamp", header.origin_timestamp},
+        {"checksum", header.checksum},   {"payload_hex", Hex(payload.data(), payload.size())},
     };
-    if (IsUtf8(message.payload.data(), message.payload.size())) {
-        view["payload"] = std::string(message.payload.begin(), message.payload.end());
+    if (IsUtf8(payload.data(), payload.size())) {
+        view["payload"] = std::string(reinterpret_cast<const char *>(payload.data()), payload.size());
     }
     auto headers = Json::array();
-    for (const auto &entry : message.user_headers) {
+    for (const auto &entry : user_headers) {
         headers.push_back({{"key", HeaderFieldJson(entry.key)}, {"value", HeaderFieldJson(entry.value)}});
     }
     view["headers"] = std::move(headers);

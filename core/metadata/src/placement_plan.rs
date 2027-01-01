@@ -137,6 +137,7 @@ struct StopKey {
     planned: u32,
     revisions: (u64, u64, u64),
     removals: u64,
+    boots: u64,
     ready_nodes: u32,
     available: u32,
     reachable: u32,
@@ -367,7 +368,7 @@ fn groups_blocker(
     context: &PlacementContext,
 ) -> Option<PlacementBlocker> {
     let directory = inner.stats_registry.directory();
-    let (version, removals, ready_nodes) = directory.stop_version();
+    let (version, removals, boots, ready_nodes) = directory.stop_version();
     let key = StopKey {
         static_roster,
         planned,
@@ -378,6 +379,7 @@ fn groups_blocker(
         ),
         ready_nodes,
         removals,
+        boots,
         available: context.available,
         reachable: context.reachable,
         racks: context.racks.clone(),
@@ -459,7 +461,13 @@ impl StopScan {
             }
             self.after = Some(namespace);
         }
-        if (self.checked, self.key.removals, self.key.ready_nodes) != directory.stop_version() {
+        if (
+            self.checked,
+            self.key.removals,
+            self.key.boots,
+            self.key.ready_nodes,
+        ) != directory.stop_version()
+        {
             return StopVerdict::Reading(self.after.unwrap_or_default());
         }
         StopVerdict::Clear
@@ -659,8 +667,10 @@ pub fn placement_status(
         )),
         (_, _, None) => None,
     };
+    let cancellable = record.is_active() && !inner.cluster.placement_cancel_closed(record);
     let choices = if record.is_active() {
-        choices::CANCEL | blocker.map_or(0, |blocker| blocker_choices(blocker.reason))
+        let cancel = if cancellable { choices::CANCEL } else { 0 };
+        cancel | blocker.map_or(0, |blocker| blocker_choices(blocker.reason))
     } else {
         0
     };
@@ -684,7 +694,7 @@ pub fn placement_status(
         blocked_group: blocker.and_then(|blocker| blocker.group),
         blocked_node: blocker.and_then(|blocker| blocker.node).unwrap_or(NO_NODE),
         choices,
-        cancellable: record.is_active(),
+        cancellable,
         stop,
     };
     (

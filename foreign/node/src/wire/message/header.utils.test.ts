@@ -20,12 +20,17 @@ import assert from "node:assert/strict";
 import { uuidv7, uuidv4 } from "uuidv7";
 import {
   serializeHeaders,
+  deserializeHeader,
   deserializeHeaders,
   HeaderValue,
   HeaderKeyFactory,
 } from "./header.utils.js";
 import { HeaderKind } from "./header.type.js";
-import { serializeSendMessages } from "./message.utils.js";
+import { encodeMessagesBatch, serializeSendMessages } from "./message.utils.js";
+import { deserializePollMessages } from "./poll.utils.js";
+import { BATCH_HEADER_SIZE } from "./iggy-header.utils.js";
+import { DeserializeError } from "../error.utils.js";
+import { u128ToBuf } from "../number.utils.js";
 
 describe("Headers", () => {
   const headers = [
@@ -120,5 +125,116 @@ describe("header encoding validation", () => {
     assert.deepEqual(serializeHeaders(), Buffer.alloc(0));
     assert.deepEqual(serializeHeaders([]), Buffer.alloc(0));
     assert.ok(serializeSendMessages(1, 1, [{ id: 1n, payload: "test" }]).length > 0);
+  });
+});
+
+describe("header truncation validation", () => {
+  const truncatedValues = [
+    {
+      name: "truncated string value",
+      entry: { key: HeaderKeyFactory.String("k"), value: HeaderValue.String("ok") },
+    },
+    {
+      name: "truncated raw value",
+      entry: { key: HeaderKeyFactory.String("k"), value: HeaderValue.Raw(Buffer.from([1, 2, 3])) },
+    },
+    {
+      name: "truncated Int128 value",
+      entry: { key: HeaderKeyFactory.String("k"), value: HeaderValue.Int128(Buffer.alloc(16, 1)) },
+    },
+    {
+      name: "truncated Uint128 value",
+      entry: { key: HeaderKeyFactory.String("k"), value: HeaderValue.Uint128(Buffer.alloc(16, 2)) },
+    },
+  ];
+
+  for (const { name, entry } of truncatedValues) {
+    it(`rejects ${name}`, () => {
+      const encoded = serializeHeaders([entry]);
+      assert.throws(
+        () => deserializeHeaders(encoded.subarray(0, -1)),
+        /Invalid header value length/,
+      );
+    });
+  }
+
+  it("rejects truncated string and raw keys", () => {
+    const stringKey = serializeHeaders([
+      { key: HeaderKeyFactory.String("key"), value: HeaderValue.String("v") },
+    ]);
+    assert.throws(
+      () => deserializeHeaders(stringKey.subarray(0, 7)),
+      /Invalid header key length/,
+    );
+
+    const rawKey = serializeHeaders([
+      { key: HeaderKeyFactory.Raw(Buffer.from([1, 2, 3])), value: HeaderValue.String("v") },
+    ]);
+    assert.throws(
+      () => deserializeHeaders(rawKey.subarray(0, 7)),
+      /Invalid header key length/,
+    );
+  });
+
+  it("rejects a truncated second header at a nonzero offset", () => {
+    const first = { key: HeaderKeyFactory.String("first"), value: HeaderValue.Uint32(7) };
+    const second = { key: HeaderKeyFactory.String("second"), value: HeaderValue.String("ok") };
+    const firstBytes = serializeHeaders([first]);
+    const bothBytes = serializeHeaders([first, second]);
+
+    assert.throws(
+      () => deserializeHeaders(bothBytes.subarray(0, -1)),
+      /Invalid header value length/,
+    );
+    assert.throws(
+      () => deserializeHeader(bothBytes.subarray(0, -1), firstBytes.length),
+      /Invalid header value length/,
+    );
+    assert.throws(
+      () => deserializeHeaders(bothBytes.subarray(0, firstBytes.length + 7)),
+      /Invalid header key length/,
+    );
+  });
+
+  it("round-trips valid headers including a second header at a nonzero offset", () => {
+    const first = { key: HeaderKeyFactory.String("first"), value: HeaderValue.String("one") };
+    const second = { key: HeaderKeyFactory.String("second"), value: HeaderValue.Int128(Buffer.alloc(16, 3)) };
+    const firstBytes = serializeHeaders([first]);
+    const bothBytes = serializeHeaders([first, second]);
+
+    assert.deepEqual(deserializeHeaders(bothBytes), [first, second]);
+    const decodedSecond = deserializeHeader(bothBytes, firstBytes.length);
+    assert.equal(decodedSecond.bytesRead, bothBytes.length - firstBytes.length);
+    assert.deepEqual(decodedSecond.data, second);
+  });
+
+  it("wraps truncated user headers in DeserializeError on the poll path", () => {
+    const truncatedHeaders = serializeHeaders([
+      { key: HeaderKeyFactory.String("k"), value: HeaderValue.String("ok") },
+    ]).subarray(0, -1);
+    const batch = encodeMessagesBatch([
+      {
+        id: u128ToBuf(9n),
+        payload: Buffer.from("payload"),
+        userHeaders: truncatedHeaders,
+        originTimestamp: 1000n,
+      },
+    ]);
+    const pollHeader = Buffer.alloc(40);
+    pollHeader.writeUInt32LE(1, 0);
+    pollHeader.writeBigUInt64LE(10n, 4);
+    pollHeader.writeUInt32LE(1, 12);
+    const body = Buffer.concat([pollHeader, batch]);
+
+    assert.throws(
+      () => deserializePollMessages(body),
+      (error: unknown) => {
+        assert.ok(error instanceof DeserializeError, String(error));
+        assert.equal(error.offset, 0n);
+        assert.deepEqual(error.record, batch.subarray(BATCH_HEADER_SIZE));
+        assert.match(String(error.cause), /Invalid header value length/);
+        return true;
+      },
+    );
   });
 });

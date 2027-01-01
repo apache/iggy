@@ -31,7 +31,10 @@
 //! while a fetch or an upload waits. Uploads never wait for another class,
 //! because a held upload keeps segments on a disk that is filling. The
 //! uploads of fresh objects are a class apart from them, because producers
-//! wait for those and a segment upload can take minutes. Deletes
+//! wait for those and a segment upload can take minutes. The puts of the
+//! consumer positions of geo logs have as many slots again, apart from the
+//! fresh uploads: offset stores wait for them, and a round that puts the
+//! objects of many logs at once must not delay the producers. Deletes
 //! have their own quota and never wait either, so deletion keeps pace with
 //! uploads. The copies of geo peers' segments are a class apart as well: a
 //! copy inside the store holds no byte of the node and takes as long as the
@@ -106,7 +109,8 @@ pub struct TierServiceConfig {
     /// The caps of [`TierJobClass::Upload`], the uploads of sealed segments.
     pub upload: ClassLimits,
     /// The caps of [`TierJobClass::FreshUpload`], the uploads of fresh
-    /// objects.
+    /// objects, and apart from them of [`TierJobClass::PositionsUpload`],
+    /// the puts of consumer positions.
     pub fresh_upload: ClassLimits,
     /// The caps of [`TierJobClass::SpeculativeFetch`], readahead and chunk
     /// hydration.
@@ -128,7 +132,7 @@ impl TierServiceConfig {
         match class {
             TierJobClass::DemandFetch => self.demand_fetch,
             TierJobClass::Upload => self.upload,
-            TierJobClass::FreshUpload => self.fresh_upload,
+            TierJobClass::FreshUpload | TierJobClass::PositionsUpload => self.fresh_upload,
             TierJobClass::SpeculativeFetch => self.speculative_fetch,
             // Bound scans like deletes, with separate slots for each.
             TierJobClass::Delete | TierJobClass::SegmentVerification => self.delete,
@@ -490,6 +494,7 @@ fn may_start(classes: &[ClassState; TierJobClass::ALL.len()], class: TierJobClas
         TierJobClass::DemandFetch
         | TierJobClass::Upload
         | TierJobClass::FreshUpload
+        | TierJobClass::PositionsUpload
         | TierJobClass::Delete
         | TierJobClass::SegmentVerification
         | TierJobClass::SegmentVersion
@@ -503,6 +508,7 @@ fn may_start(classes: &[ClassState; TierJobClass::ALL.len()], class: TierJobClas
             !waits(TierJobClass::DemandFetch)
                 && !waits(TierJobClass::Upload)
                 && !waits(TierJobClass::FreshUpload)
+                && !waits(TierJobClass::PositionsUpload)
                 && !waits(TierJobClass::SpeculativeFetch)
         }
     }
@@ -513,15 +519,16 @@ const fn slot(class: TierJobClass) -> usize {
         TierJobClass::DemandFetch => 0,
         TierJobClass::Upload => 1,
         TierJobClass::FreshUpload => 2,
-        TierJobClass::SpeculativeFetch => 3,
-        TierJobClass::Delete => 4,
-        TierJobClass::Housekeeping => 5,
-        TierJobClass::PeerCopy => 6,
-        TierJobClass::PeerCopyControl => 7,
-        TierJobClass::PeerCopyVersion => 8,
-        TierJobClass::PeerCopyListing => 9,
-        TierJobClass::PeerCopyMarker => 10,
-        TierJobClass::SegmentVerification => 11,
-        TierJobClass::SegmentVersion => 12,
+        TierJobClass::PositionsUpload => 3,
+        TierJobClass::SpeculativeFetch => 4,
+        TierJobClass::Delete => 5,
+        TierJobClass::Housekeeping => 6,
+        TierJobClass::PeerCopy => 7,
+        TierJobClass::PeerCopyControl => 8,
+        TierJobClass::PeerCopyVersion => 9,
+        TierJobClass::PeerCopyListing => 10,
+        TierJobClass::PeerCopyMarker => 11,
+        TierJobClass::SegmentVerification => 12,
+        TierJobClass::SegmentVersion => 13,
     }
 }

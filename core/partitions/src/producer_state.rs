@@ -23,7 +23,9 @@
 //! against the committed table and the uncommitted prepares in its journal.
 //! Every replica records a committed batch in op order, so the tables agree.
 
-use iggy_binary_protocol::batch::BatchProducer;
+use consensus::RetrySlots;
+use iggy_binary_protocol::batch::{BatchHeader, BatchProducer};
+use iggy_common::IggyError;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Batches each producer keeps.
@@ -89,6 +91,24 @@ pub enum ProducerAdmission {
     StaleEpoch,
 }
 
+impl ProducerAdmission {
+    /// The error that the primary refuses a send with when its batch gets
+    /// this admission. `None` for a batch it appends, and for one it answers
+    /// as the committed copy it is.
+    #[must_use]
+    pub const fn refusal(self) -> Option<IggyError> {
+        match self {
+            Self::Append | Self::Duplicate { .. } => None,
+            // The first copy can still commit, so the outcome of this send
+            // stays unknown, as for a request that is still pending.
+            Self::DuplicateInFlight => Some(IggyError::TransientNotCommitted),
+            Self::OutOfOrder => Some(IggyError::ProducerSequenceOutOfOrder),
+            Self::Unknown => Some(IggyError::ProducerUnknown),
+            Self::StaleEpoch => Some(IggyError::ProducerEpochFenced),
+        }
+    }
+}
+
 /// A stamped batch of an uncommitted prepare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StampedBatch {
@@ -96,6 +116,20 @@ pub(crate) struct StampedBatch {
     pub message_count: u32,
     pub base_offset: u64,
     pub timestamp: u64,
+}
+
+/// The batches of idempotent producers in the uncommitted prepares of a
+/// partition, by producer, each in op order.
+pub(crate) type UncommittedBatches = BTreeMap<u64, Vec<StampedBatch>>;
+
+/// The committed state of one producer with its uncommitted batches folded
+/// in as the primary reads them, in op order, so the check of a batch needs
+/// no list of them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InFlightProducer {
+    entry: Option<ProducerEntry>,
+    /// How many of the newest retained batches of `entry` are uncommitted.
+    uncommitted: usize,
 }
 
 impl ProducerEntry {
@@ -249,8 +283,19 @@ impl ProducerTable {
         }
     }
 
+    /// The committed state of `producer_id`, to fold its uncommitted batches
+    /// into and check a batch against, see [`InFlightProducer`].
+    #[must_use]
+    pub fn in_flight(&self, producer_id: u64) -> InFlightProducer {
+        InFlightProducer {
+            entry: self.entries.get(&producer_id).copied(),
+            uncommitted: 0,
+        }
+    }
+
     /// Check a batch against the committed state and then `in_flight`, the
     /// uncommitted batches of the same producer in op order.
+    #[cfg(test)]
     #[must_use]
     pub fn admit(
         &self,
@@ -258,16 +303,57 @@ impl ProducerTable {
         message_count: u32,
         in_flight: &[StampedBatch],
     ) -> ProducerAdmission {
-        let mut entry = self.entries.get(&producer.producer_id()).copied();
+        let mut folded = self.in_flight(producer.producer_id());
         for batch in in_flight {
-            match &mut entry {
-                Some(entry) => entry.record(batch),
-                None => entry = Some(ProducerEntry::new(batch)),
-            }
+            folded.record(batch);
         }
+        folded.admit(producer, message_count)
+    }
+
+    #[cfg(test)]
+    fn get(&self, producer_id: u64) -> Option<&ProducerEntry> {
+        self.entries.get(&producer_id)
+    }
+
+    #[cfg(test)]
+    const fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl InFlightProducer {
+    /// Fold in `batch`, the next uncommitted batch of the producer.
+    pub fn record(&mut self, batch: &StampedBatch) {
+        match &mut self.entry {
+            // The entry keeps no batch of an older epoch.
+            Some(entry) if batch.producer.epoch() < entry.epoch => return,
+            Some(entry) => {
+                // A newer epoch drops the batches the entry kept.
+                if batch.producer.epoch() > entry.epoch {
+                    self.uncommitted = 0;
+                }
+                entry.record(batch);
+            }
+            None => self.entry = Some(ProducerEntry::new(batch)),
+        }
+        self.uncommitted = (self.uncommitted + 1).min(PRODUCER_BATCHES_RETAINED);
+    }
+
+    /// The epoch of the producer, `None` before its first batch.
+    const fn epoch(&self) -> Option<u16> {
+        match &self.entry {
+            Some(entry) => Some(entry.epoch),
+            None => None,
+        }
+    }
+
+    /// Check a batch of the producer against what is folded in. A copy of an
+    /// uncommitted batch is in flight.
+    #[must_use]
+    pub fn admit(&self, producer: BatchProducer, message_count: u32) -> ProducerAdmission {
         // A producer starts at sequence 0. A later batch that overtook the
         // first one through another session would otherwise land ahead of it.
-        let Some(entry) = entry else {
+        let Some(entry) = &self.entry else {
             return if producer.base_sequence() == 0 {
                 ProducerAdmission::Append
             } else {
@@ -276,8 +362,11 @@ impl ProducerTable {
         };
         match entry.check(producer, message_count) {
             ProducerAdmission::Duplicate { base_offset }
-                if in_flight
+                if entry
+                    .batches()
                     .iter()
+                    .rev()
+                    .take(self.uncommitted)
                     .any(|batch| batch.base_offset == base_offset) =>
             {
                 ProducerAdmission::DuplicateInFlight
@@ -290,15 +379,140 @@ impl ProducerTable {
             | ProducerAdmission::StaleEpoch) => admission,
         }
     }
+}
 
-    #[cfg(test)]
-    fn get(&self, producer_id: u64) -> Option<&ProducerEntry> {
-        self.entries.get(&producer_id)
+/// The offsets that the sends ahead of a new one leave to it.
+///
+/// It follows the producers of those sends as the partition finds them when
+/// it prepares each. A send that the partition refuses then, or answers as a
+/// copy, takes no offset. Neither does a send of the node's upload path that
+/// the partition refuses for want of a slot of retry protection.
+#[derive(Debug, Clone)]
+pub struct SendForecast {
+    next_offset: u64,
+    /// The producers of the sends folded in so far.
+    producers: BTreeMap<u64, InFlightProducer>,
+    /// The uncommitted batches of the partition, read for the first send of
+    /// an idempotent producer and kept for the others. An error while this
+    /// replica cannot read one of the uncommitted prepares, which refuses
+    /// every such send.
+    uncommitted: Option<Result<UncommittedBatches, IggyError>>,
+    /// Of each producer that a staged send was folded in for, the epoch the
+    /// partition holds for it, `None` for one it holds nothing of.
+    held_epochs: BTreeMap<u64, Option<u16>>,
+    /// The slots of retry protection that the staged sends folded in so far
+    /// take, read for the first of them.
+    retry_slots: Option<RetrySlots>,
+}
+
+impl SendForecast {
+    /// A forecast whose next send takes offsets from `next_offset` on.
+    pub(crate) const fn starting_at(next_offset: u64) -> Self {
+        Self {
+            next_offset,
+            producers: BTreeMap::new(),
+            uncommitted: None,
+            held_epochs: BTreeMap::new(),
+            retry_slots: None,
+        }
     }
 
-    #[cfg(test)]
-    const fn len(&self) -> usize {
-        self.entries.len()
+    /// The offset of the first message of the next send that the partition
+    /// takes.
+    #[must_use]
+    pub const fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+
+    /// The slots of retry protection that the staged sends folded in so far
+    /// take, which `read` gives before the first of them.
+    pub(crate) fn retry_slots(&mut self, read: impl FnOnce() -> RetrySlots) -> &mut RetrySlots {
+        self.retry_slots.get_or_insert_with(read)
+    }
+
+    /// Fold in `batch`, the send that the partition prepares next, and
+    /// return what the producer check of its promotion makes of it. Only a
+    /// batch it appends takes offsets. `committed` holds the committed state
+    /// of the producers, and `uncommitted` reads the batches of the
+    /// uncommitted prepares, which the forecast does at most once.
+    ///
+    /// # Errors
+    /// What reading the uncommitted batches failed with, for a batch of an
+    /// idempotent producer, which the partition then refuses with it.
+    pub(crate) fn take(
+        &mut self,
+        batch: &BatchHeader,
+        committed: &ProducerTable,
+        uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
+    ) -> Result<ProducerAdmission, IggyError> {
+        self.fold(batch, committed, uncommitted, false)
+    }
+
+    /// [`Self::take`] for a send that waits on the node's upload path, which
+    /// the partition holds nothing of yet. The object of such a send can
+    /// still fail, so a newer epoch that only staged sends carry fences no
+    /// producer for good.
+    ///
+    /// # Errors
+    /// As [`Self::take`], and [`IggyError::TransientNotAccepted`] for a batch
+    /// of an epoch older than one that only staged sends carry: the producer
+    /// sends it again, and the partition fences it only once it holds the
+    /// newer epoch.
+    pub(crate) fn take_staged(
+        &mut self,
+        batch: &BatchHeader,
+        committed: &ProducerTable,
+        uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
+    ) -> Result<ProducerAdmission, IggyError> {
+        self.fold(batch, committed, uncommitted, true)
+    }
+
+    fn fold(
+        &mut self,
+        batch: &BatchHeader,
+        committed: &ProducerTable,
+        uncommitted: impl FnOnce() -> Result<UncommittedBatches, IggyError>,
+        staged: bool,
+    ) -> Result<ProducerAdmission, IggyError> {
+        if let Some(producer) = batch.producer {
+            let producer_id = producer.producer_id();
+            let by_producer = match self.uncommitted.get_or_insert_with(uncommitted) {
+                Ok(by_producer) => by_producer,
+                Err(error) => return Err(error.clone()),
+            };
+            let state = self.producers.entry(producer_id).or_insert_with(|| {
+                let mut state = committed.in_flight(producer_id);
+                for stamped in by_producer.get(&producer_id).into_iter().flatten() {
+                    state.record(stamped);
+                }
+                state
+            });
+            let admission = state.admit(producer, batch.message_count);
+            if staged {
+                let held = *self
+                    .held_epochs
+                    .entry(producer_id)
+                    .or_insert_with(|| state.epoch());
+                if admission == ProducerAdmission::StaleEpoch
+                    && held.is_none_or(|held| producer.epoch() >= held)
+                {
+                    return Err(IggyError::TransientNotAccepted);
+                }
+            }
+            if admission != ProducerAdmission::Append {
+                return Ok(admission);
+            }
+            state.record(&StampedBatch {
+                producer,
+                message_count: batch.message_count,
+                base_offset: self.next_offset,
+                timestamp: batch.base_timestamp,
+            });
+        }
+        self.next_offset = self
+            .next_offset
+            .saturating_add(u64::from(batch.message_count));
+        Ok(ProducerAdmission::Append)
     }
 }
 
@@ -448,6 +662,52 @@ mod tests {
     }
 
     #[test]
+    fn given_in_flight_batches_of_other_epochs_when_admitting_should_hold_only_copies_of_the_kept_ones()
+     {
+        let table = table(&[stamped(1, 0, 3, 100), stamped(1, 3, 2, 103)]);
+        let stale_then_newer = [stamped(0, 0, 1, 105), stamped(2, 0, 2, 106)];
+
+        assert_eq!(
+            table.admit(producer(2, 0), 2, &stale_then_newer),
+            ProducerAdmission::DuplicateInFlight
+        );
+        assert_eq!(
+            table.admit(producer(2, 2), 1, &stale_then_newer),
+            ProducerAdmission::Append
+        );
+        assert_eq!(
+            table.admit(producer(1, 3), 2, &stale_then_newer),
+            ProducerAdmission::StaleEpoch
+        );
+        assert_eq!(
+            table.admit(producer(1, 3), 2, &stale_then_newer[..1]),
+            ProducerAdmission::Duplicate { base_offset: 103 }
+        );
+    }
+
+    #[test]
+    fn given_in_flight_batches_past_the_kept_five_when_admitting_should_tell_copies_of_committed_ones_apart()
+     {
+        let table = table(&[stamped(0, 0, 1, 100), stamped(0, 1, 1, 101)]);
+        let in_flight: Vec<StampedBatch> = (2..6u32)
+            .map(|index| stamped(0, index, 1, 100 + u64::from(index)))
+            .collect();
+
+        assert_eq!(
+            table.admit(producer(0, 1), 1, &in_flight),
+            ProducerAdmission::Duplicate { base_offset: 101 }
+        );
+        assert_eq!(
+            table.admit(producer(0, 2), 1, &in_flight),
+            ProducerAdmission::DuplicateInFlight
+        );
+        assert_eq!(
+            table.admit(producer(0, 0), 1, &in_flight),
+            ProducerAdmission::OutOfOrder
+        );
+    }
+
+    #[test]
     fn given_more_than_five_batches_when_recorded_should_keep_the_newest_five() {
         let batches: Vec<StampedBatch> = (0..7u32)
             .map(|index| stamped(0, index, 1, 100 + u64::from(index)))
@@ -542,6 +802,145 @@ mod tests {
         assert_eq!(
             table.admit(producer(0, 1), 1, &[]),
             ProducerAdmission::OutOfOrder
+        );
+    }
+
+    fn forecast_batch(producer: Option<BatchProducer>, message_count: u32) -> BatchHeader {
+        BatchHeader {
+            producer,
+            ..BatchHeader::new(1, 0, 0, message_count)
+        }
+    }
+
+    #[test]
+    fn given_a_newer_epoch_only_a_staged_send_carries_when_a_batch_of_the_held_epoch_follows_should_refuse_it_as_not_accepted()
+     {
+        let table = table(&[stamped(0, 0, 1, 100)]);
+        let none = || Ok(UncommittedBatches::new());
+        let batch = |epoch, base_sequence| forecast_batch(Some(producer(epoch, base_sequence)), 1);
+
+        let mut staged = SendForecast::starting_at(101);
+        assert!(matches!(
+            staged.take_staged(&batch(1, 0), &table, none),
+            Ok(ProducerAdmission::Append)
+        ));
+        assert!(
+            matches!(
+                staged.take_staged(&batch(0, 1), &table, none),
+                Err(IggyError::TransientNotAccepted)
+            ),
+            "the object of the newer epoch can still fail"
+        );
+        assert_eq!(staged.next_offset(), 102);
+
+        let mut held = SendForecast::starting_at(101);
+        assert!(matches!(
+            held.take(&batch(1, 0), &table, none),
+            Ok(ProducerAdmission::Append)
+        ));
+        assert!(
+            matches!(
+                held.take_staged(&batch(0, 1), &table, none),
+                Ok(ProducerAdmission::StaleEpoch)
+            ),
+            "the partition holds the newer epoch"
+        );
+    }
+
+    #[test]
+    fn given_queued_sends_when_one_skips_its_producers_next_batch_should_leave_its_offsets_to_the_next()
+     {
+        let table = table(&[stamped(0, 0, 2, 100)]);
+        let mut forecast = SendForecast::starting_at(102);
+        let mut take = |producer, message_count| {
+            let _: Option<ProducerAdmission> = forecast
+                .take(&forecast_batch(producer, message_count), &table, || {
+                    Ok(UncommittedBatches::new())
+                })
+                .ok();
+            forecast.next_offset()
+        };
+
+        assert_eq!(take(Some(producer(0, 2)), 3), 105, "the next one");
+        assert_eq!(take(Some(producer(0, 9)), 4), 105, "a gap");
+        assert_eq!(take(Some(producer(0, 2)), 3), 105, "a copy");
+        assert_eq!(take(None, 5), 110, "no producer");
+        assert_eq!(take(Some(producer(0, 5)), 1), 111, "the one after");
+    }
+
+    #[test]
+    fn given_an_unreadable_uncommitted_prepare_when_forecasting_should_give_no_producer_batch_offsets()
+     {
+        let table = ProducerTable::default();
+        let mut forecast = SendForecast::starting_at(7);
+        let unread = || Err(IggyError::TransientNotAccepted);
+
+        let producer_batch =
+            forecast.take(&forecast_batch(Some(producer(0, 0)), 1), &table, unread);
+        assert!(matches!(
+            producer_batch,
+            Err(IggyError::TransientNotAccepted)
+        ));
+        assert_eq!(forecast.next_offset(), 7);
+        let plain_batch = forecast.take(&forecast_batch(None, 2), &table, unread);
+        assert!(matches!(plain_batch, Ok(ProducerAdmission::Append)));
+        assert_eq!(forecast.next_offset(), 9, "a batch of no producer");
+    }
+
+    #[test]
+    fn given_sends_of_many_producers_when_forecasting_should_read_the_uncommitted_batches_once() {
+        let other = |base_sequence| BatchProducer::new(PRODUCER_ID + 1, 0, base_sequence).unwrap();
+        let table = ProducerTable::default();
+        let reads = std::cell::Cell::new(0);
+        let uncommitted = || {
+            reads.set(reads.get() + 1);
+            Ok(UncommittedBatches::from([
+                (PRODUCER_ID, vec![stamped(0, 0, 2, 10)]),
+                (
+                    PRODUCER_ID + 1,
+                    vec![StampedBatch {
+                        producer: other(0),
+                        message_count: 1,
+                        base_offset: 12,
+                        timestamp: 12,
+                    }],
+                ),
+            ]))
+        };
+        let mut forecast = SendForecast::starting_at(13);
+
+        let admissions: Vec<_> = [
+            (producer(0, 2), 3),
+            (other(1), 1),
+            (producer(0, 5), 1),
+            (other(0), 1),
+        ]
+        .into_iter()
+        .map(|(producer, message_count)| {
+            forecast
+                .take(
+                    &forecast_batch(Some(producer), message_count),
+                    &table,
+                    uncommitted,
+                )
+                .unwrap()
+        })
+        .collect();
+
+        assert_eq!(reads.get(), 1);
+        assert_eq!(
+            admissions,
+            [
+                ProducerAdmission::Append,
+                ProducerAdmission::Append,
+                ProducerAdmission::Append,
+                ProducerAdmission::DuplicateInFlight,
+            ]
+        );
+        assert_eq!(
+            forecast.next_offset(),
+            18,
+            "each producer folds in its own uncommitted batches, and the copy takes none"
         );
     }
 }

@@ -16,7 +16,9 @@
 // under the License.
 
 use super::*;
-use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
+use iggy_binary_protocol::requests::partitions::{
+    RetireConsumerGroupOwnersRequest, TransitionPartitionHistoryRequest,
+};
 
 /// A kind directory whose presence boot cannot check may hold offsets, so
 /// the load fails instead of starting that kind empty.
@@ -121,6 +123,51 @@ async fn given_lost_offset_directories_when_checkpointing_after_boot_should_succ
     // Power loss can preserve the offsets directory before it publishes any children.
     std::fs::create_dir_all(config.get_offsets_path(1, 1, 0)).unwrap();
     assert_first_checkpoint_after_boot(&config).await;
+}
+
+/// The offset files of groups 4 and 5 are torn, and the catalog of the
+/// restored checkpoint retires group 4. No store or delete of group 4
+/// follows, so its file would hold the only slot across every restart.
+#[compio::test]
+async fn given_a_torn_offset_file_of_a_retired_group_when_recovering_should_remove_it_and_release_its_slot()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let config = offsets_config(&directory);
+    let groups = config.get_consumer_group_offsets_path(1, 1, 0);
+    std::fs::create_dir_all(config.get_consumer_offsets_path(1, 1, 0)).unwrap();
+    std::fs::create_dir_all(&groups).unwrap();
+    for group_id in [4, 5] {
+        std::fs::write(format!("{groups}/{group_id}"), [1, 2, 3]).unwrap();
+    }
+    let (mut partition, _) = recording_partition_at(0, 3);
+    partition.set_partition_dir(config.get_partition_path(1, 1, 0));
+    partition.set_consumer_offsets_max(2);
+    partition.owner_retirement = Some(RetireConsumerGroupOwnersRequest {
+        incarnation: partition.created_revision(),
+        metadata_op: 1,
+        next_group_id: 6,
+        live_group_ids: vec![5],
+    });
+
+    crate::partition_storage::configure_consumer_offsets_with_storage(
+        &DiskStorage::default(),
+        &mut partition,
+        &config,
+        IggyNamespace::new(1, 1, 0),
+    )
+    .await
+    .unwrap();
+
+    assert!(!std::path::Path::new(&format!("{groups}/4")).exists());
+    assert!(std::path::Path::new(&format!("{groups}/5")).exists());
+    assert_eq!(
+        partition.stranded_consumer_offset_count(ConsumerKind::ConsumerGroup),
+        1
+    );
+    assert_eq!(
+        partition.occupied_consumer_offset_count(ConsumerKind::ConsumerGroup),
+        1
+    );
 }
 
 async fn assert_first_checkpoint_after_boot(config: &PartitionsConfig) {

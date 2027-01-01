@@ -25,6 +25,7 @@
 use super::*;
 use crate::geo_positions::GeoPositions;
 use crate::iggy_partition::tests::{repair_config, test_partition_with_replicas};
+use crate::link_trim::{LINK_TRIM_MACHINE, LinkTrim, TRIM_LINKED_SEGMENTS};
 use crate::peer_manifests::PEER_MANIFEST_MACHINE;
 use crate::state_machine::PartitionStateMachine;
 use consensus::client_table::RequestStatus;
@@ -123,35 +124,56 @@ fn partition_transfer_formats_match_replica_wire_revision() {
     StateMachineSnapshot::default().encode_into(&mut snapshot);
     let mut geo_positions = Vec::new();
     GeoPositions::default().snapshot_into(&mut geo_positions);
+    let mut link_trim = LinkTrim::default();
+    let trim = crate::link_trim::TrimLinkedSegments {
+        up_to: 1,
+        holds: Vec::new(),
+    };
+    let _: crate::state_machine::Applied = link_trim.apply(
+        1,
+        crate::state_machine::MachineCommand {
+            kind: TRIM_LINKED_SEGMENTS,
+            payload: &trim.encode(),
+        },
+    );
+    let mut link_trim_snapshot = Vec::new();
+    link_trim.snapshot_into(&mut link_trim_snapshot);
     assert_eq!(
         (
             iggy_binary_protocol::REPLICA_WIRE_REVISION,
             CONSUMER_OFFSETS_MAGIC,
-            CONSUMER_OFFSETS_VERSION_MIN,
-            CONSUMER_OFFSETS_VERSION,
-            CONSUMER_OFFSETS_ACTIVATED_VERSION,
-            CONSUMER_OFFSETS_RESERVATION_VERSION,
-            CONSUMER_OFFSETS_ANCHORED_VERSION,
-            CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
-            CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
-            CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
+            (
+                CONSUMER_OFFSETS_VERSION_MIN,
+                CONSUMER_OFFSETS_VERSION,
+                CONSUMER_OFFSETS_ACTIVATED_VERSION,
+                CONSUMER_OFFSETS_RESERVATION_VERSION,
+                CONSUMER_OFFSETS_ANCHORED_VERSION,
+                CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION,
+                CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
+                CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
+                CONSUMER_OFFSETS_LINKED_VERSION,
+            ),
             &snapshot[..8],
             geo_positions[0],
+            (LINK_TRIM_MACHINE.0, TRIM_LINKED_SEGMENTS.0),
+            link_trim_snapshot.as_slice(),
         ),
         (
-            32,
+            36,
             *b"ICO1",
-            8,
-            9,
-            12,
-            13,
-            14,
-            15,
-            16,
-            17,
+            (8, 9, 12, 13, 14, 15, 16, 17, 18),
             b"IGGYSMS1".as_slice(),
-            2
+            2,
+            (9, 17),
+            1u64.to_le_bytes().as_slice(),
         )
+    );
+    assert_eq!(
+        (
+            iggy_binary_protocol::REPLICA_WIRE_REVISION,
+            crate::peer_manifests::REWOUND_SNAPSHOT_MAGIC,
+        ),
+        (36, *b"IGGYPMR1")
     );
 }
 
@@ -247,6 +269,7 @@ async fn given_persistent_offset_io_failure_when_retried_should_stop_at_attempt_
 
 fn table() -> ConsumerOffsetsWire {
     ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -651,6 +674,7 @@ fn transferred_prepare_checksum_is_covered_by_the_artifact() {
 #[test]
 fn given_empty_table_when_encoded_should_round_trip() {
     let empty = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -1254,7 +1278,8 @@ fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,
-        CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION + 1,
+        CONSUMER_OFFSETS_LINKED_VERSION + 1,
+        19,
     ] {
         let mut wrong = table().encode();
         wrong[CONSUMER_OFFSETS_MAGIC.len()] = version;
@@ -1268,6 +1293,163 @@ fn given_unknown_version_when_decoded_should_reject() {
     }
 }
 
+/// The reservation kinds that version 18 carries: none, that of version 13
+/// and that of version 14.
+const LINKED_RESERVATIONS: [Option<AppendReservation>; 3] = [
+    None,
+    Some(AppendReservation {
+        offset: 100,
+        sealed_start: None,
+    }),
+    Some(AppendReservation {
+        offset: 100,
+        sealed_start: Some(4),
+    }),
+];
+
+/// The offsets of a partition that a peer's link group holds, with `reservation`.
+fn linked_offsets(reservation: Option<AppendReservation>) -> ConsumerOffsetsWire {
+    ConsumerOffsetsWire {
+        next_offset: 10,
+        reserved_append_offset: reservation,
+        external_groups: vec![(3, 9)],
+        link_generations: vec![(
+            3,
+            LinkGeneration {
+                revision: 7,
+                view: 4,
+            },
+        )],
+        ..table()
+    }
+}
+
+/// `bytes` with its trailer recomputed after an edit.
+fn resealed(mut bytes: Vec<u8>) -> Vec<u8> {
+    let content_len = bytes.len() - size_of::<u64>();
+    let trailer = state_artifact_checksum(&bytes[..content_len]);
+    bytes[content_len..].copy_from_slice(&trailer.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn given_each_reservation_kind_when_linked_offsets_round_trip_should_keep_both() {
+    // The kind byte follows the version byte and `next_offset`.
+    const KIND_AT: usize = CONSUMER_OFFSETS_MAGIC.len() + size_of::<u8>() + size_of::<u64>();
+    let unreserved_len = linked_offsets(None).encode().len();
+    for (kind, (reservation, plain_version)) in LINKED_RESERVATIONS
+        .into_iter()
+        .zip([
+            CONSUMER_OFFSETS_VERSION,
+            CONSUMER_OFFSETS_RESERVATION_VERSION,
+            CONSUMER_OFFSETS_ANCHORED_VERSION,
+        ])
+        .enumerate()
+    {
+        let wire = linked_offsets(reservation);
+        let bytes = wire.encode();
+        // Each kind adds one u64: the reserved position, then the sealed start.
+        assert_eq!(
+            (
+                bytes[CONSUMER_OFFSETS_MAGIC.len()],
+                usize::from(bytes[KIND_AT]),
+                bytes.len()
+            ),
+            (
+                CONSUMER_OFFSETS_LINKED_VERSION,
+                kind,
+                unreserved_len + kind * size_of::<u64>()
+            )
+        );
+        assert_eq!(ConsumerOffsetsWire::decode(&bytes), Ok(wire.clone()));
+        // The superblock and WAL cursor carry the reservation of a checkpoint.
+        assert_eq!(wire.encode_for_checkpoint(), linked_offsets(None).encode());
+        let plain = ConsumerOffsetsWire {
+            link_generations: Vec::new(),
+            ..wire
+        };
+        assert_eq!(plain.encode()[CONSUMER_OFFSETS_MAGIC.len()], plain_version);
+    }
+
+    let mut unknown_kind = linked_offsets(None).encode();
+    unknown_kind[KIND_AT] = 3;
+    let below_frontier = linked_offsets(Some(AppendReservation {
+        offset: 10,
+        sealed_start: None,
+    }))
+    .encode();
+    for invalid in [unknown_kind, below_frontier] {
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&resealed(invalid)),
+            Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+        );
+    }
+}
+
+#[test]
+fn given_link_generations_when_wrapped_by_anchors_or_expiry_should_carry_version_18_inside() {
+    let anchors = [gap(0, 0, 5)];
+    let records = anchors.map(|anchor| anchor.to_bytes()).concat();
+    for reservation in LINKED_RESERVATIONS {
+        let wire = linked_offsets(reservation);
+        let plain = wire.encode();
+        let body = &plain[5..plain.len() - size_of::<u64>()];
+        let v15 = wire.encode_with_anchors(&anchors);
+        assert_eq!(
+            v15,
+            v15_offsets(CONSUMER_OFFSETS_LINKED_VERSION, 1, &records, body)
+        );
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&v15),
+            Ok((
+                wire.clone(),
+                TransferProofs {
+                    anchors: anchors.to_vec(),
+                    local_expiry: None
+                }
+            ))
+        );
+        for (start, version) in [
+            (0, CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION),
+            (8, CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION),
+        ] {
+            let expiry = LocalExpiry {
+                group: 42,
+                incarnation: 7,
+                start,
+                through: 9,
+            };
+            let wrapped = wire.encode_with_expiry(expiry);
+            assert_eq!(&wrapped[4..6], &[version, CONSUMER_OFFSETS_LINKED_VERSION]);
+            // An expiry record never wraps the reservation of version 14.
+            let expected = if reservation.is_some_and(|reserved| reserved.sealed_start.is_some()) {
+                Err(ConsumerOffsetsWireError::InvalidAppendReservation)
+            } else {
+                Ok((
+                    wire.clone(),
+                    TransferProofs {
+                        anchors: Vec::new(),
+                        local_expiry: Some(expiry),
+                    },
+                ))
+            };
+            assert_eq!(ConsumerOffsetsWire::decode_with_proofs(&wrapped), expected);
+            let mut unknown = wrapped;
+            unknown[5] = CONSUMER_OFFSETS_LINKED_VERSION + 1;
+            assert_eq!(
+                ConsumerOffsetsWire::decode(&resealed(unknown)),
+                Err(ConsumerOffsetsWireError::UnsupportedVersion { version: 19 })
+            );
+        }
+        let mut unknown = v15;
+        unknown[5] = CONSUMER_OFFSETS_LINKED_VERSION + 1;
+        assert_eq!(
+            ConsumerOffsetsWire::decode(&resealed(unknown)),
+            Err(ConsumerOffsetsWireError::UnsupportedVersion { version: 19 })
+        );
+    }
+}
+
 #[test]
 fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
     // Nothing else fails when a layout changes and its version bump is
@@ -1277,9 +1459,11 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
     // reminder to change its version.
     const WITHOUT_EXTERNAL_LEN: usize = 602;
     const WITH_EXTERNAL_LEN: usize = 614;
+    const WITH_LINK_GENERATION_LEN: usize = 635;
 
     const INCARNATION: u64 = 1;
     let with_external = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         dedup_capacity: consensus::CLIENTS_TABLE_MAX,
         required_metadata_frontier: 3,
         prepare_checksum: Some(1),
@@ -1326,19 +1510,40 @@ fn given_entry_in_every_section_when_encoded_should_match_the_version_pins() {
         ..with_external.clone()
     };
 
-    for (wire, len) in [
-        (&without_external, WITHOUT_EXTERNAL_LEN),
-        (&with_external, WITH_EXTERNAL_LEN),
+    let with_link_generation = ConsumerOffsetsWire {
+        link_generations: vec![(
+            1,
+            LinkGeneration {
+                revision: 1,
+                view: 1,
+            },
+        )],
+        ..with_external.clone()
+    };
+
+    for (wire, version, len) in [
+        (
+            &without_external,
+            CONSUMER_OFFSETS_VERSION,
+            WITHOUT_EXTERNAL_LEN,
+        ),
+        (&with_external, CONSUMER_OFFSETS_VERSION, WITH_EXTERNAL_LEN),
+        (
+            &with_link_generation,
+            CONSUMER_OFFSETS_LINKED_VERSION,
+            WITH_LINK_GENERATION_LEN,
+        ),
     ] {
         let encoded = wire.encode();
         assert_eq!(
             (encoded[CONSUMER_OFFSETS_MAGIC.len()], encoded.len()),
-            (CONSUMER_OFFSETS_VERSION, len),
+            (version, len),
             "a consumer-offsets layout changed; bump its version with it"
         );
     }
     assert_eq!(
-        CONSUMER_OFFSETS_VERSION, 9,
+        (CONSUMER_OFFSETS_VERSION, CONSUMER_OFFSETS_LINKED_VERSION),
+        (9, 18),
         "a consumer-offsets version moved; confirm its layout moved with it"
     );
 }
@@ -1417,6 +1622,7 @@ fn given_foreign_magic_when_decoded_should_reject() {
 #[test]
 fn given_unordered_dedup_clients_when_decoded_should_reject() {
     let unordered = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -1444,6 +1650,7 @@ fn given_unordered_dedup_clients_when_decoded_should_reject() {
 #[test]
 fn given_reserved_client_in_dedup_when_decoded_should_reject() {
     let reserved = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -1585,6 +1792,7 @@ fn given_owner_count_past_ceiling_when_decoded_should_reject_before_allocating()
 #[test]
 fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
     let duplicate = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),
@@ -1611,6 +1819,7 @@ fn given_duplicate_or_unordered_ids_when_decoded_should_reject() {
         })
     );
     let unordered = ConsumerOffsetsWire {
+        link_generations: Vec::new(),
         producers: Vec::new(),
         owner_retirement: None,
         owners: Vec::new(),

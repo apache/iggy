@@ -51,6 +51,11 @@ pub enum TierJobClass {
     /// The upload of a fresh object, which producers wait for. It has slots
     /// of its own, so it never waits behind an [`Self::Upload`].
     FreshUpload,
+    /// The put of the object that holds the consumer positions of a geo log,
+    /// which the offset stores of its consumers wait for. A round puts the
+    /// objects of many logs at once, so it has slots of its own and never
+    /// holds back a [`Self::FreshUpload`].
+    PositionsUpload,
     /// Readahead and chunk hydration that no poll waits for yet.
     SpeculativeFetch,
     /// Object deletes and eviction checks, on their own quota so cleanup
@@ -87,10 +92,11 @@ pub enum TierJobClass {
 
 impl TierJobClass {
     /// Every class, in the order of their declaration.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::DemandFetch,
         Self::Upload,
         Self::FreshUpload,
+        Self::PositionsUpload,
         Self::SpeculativeFetch,
         Self::Delete,
         Self::Housekeeping,

@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
 use iggy_object_store::{GeoPosition, PositionHolder, PositionValue};
 
 use super::*;
@@ -26,6 +27,9 @@ use crate::geo_positions::{
 use crate::state_machine::MachineCommand;
 
 const GROUP: u32 = 3;
+/// The topic's next group id once its metadata applied the creation of
+/// [`GROUP`].
+const NEXT_GROUP_ID: u64 = 4;
 
 fn partition() -> IggyPartition<IggyMessageBus> {
     let mut partition = test_partition();
@@ -119,7 +123,7 @@ fn given_a_group_when_its_commit_changes_should_note_it_once_and_nothing_once_fo
         !partition.geo_folded(ConsumerKind::ConsumerGroup, GROUP),
         "no entry yet"
     );
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     assert_eq!(
         notes,
         [(
@@ -131,12 +135,12 @@ fn given_a_group_when_its_commit_changes_should_note_it_once_and_nothing_once_fo
         )]
     );
     apply_notes(&mut partition, 1, &notes);
-    assert_eq!(partition.geo_notes(&groups), [], "folded");
+    assert_eq!(partition.geo_notes(&groups, NEXT_GROUP_ID), [], "folded");
     assert!(partition.geo_folded(ConsumerKind::ConsumerGroup, GROUP));
 
     commit(&partition, 120);
     assert!(!partition.geo_folded(ConsumerKind::ConsumerGroup, GROUP));
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     apply_notes(&mut partition, 2, &notes);
     assert_eq!(
         partition
@@ -148,8 +152,142 @@ fn given_a_group_when_its_commit_changes_should_note_it_once_and_nothing_once_fo
         offset(0, 120)
     );
 
-    let gone = partition.geo_notes(&[]);
+    let gone = partition.geo_notes(&[], NEXT_GROUP_ID);
     assert_eq!(gone, [(holder(), GeoNote::Gone)]);
+}
+
+#[test]
+fn given_a_bound_group_that_lagging_metadata_lacks_when_folding_should_keep_its_position() {
+    let mut partition = partition();
+    commit(&partition, 100);
+    let groups = [billing(false)];
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
+    apply_notes(&mut partition, 1, &notes);
+
+    // A new primary whose metadata did not apply the group's creation: the
+    // topic's next group id is still the group's own.
+    assert_eq!(
+        partition.geo_notes(&[], u64::from(GROUP)),
+        [],
+        "the metadata cannot prove the group deleted"
+    );
+
+    assert_eq!(
+        partition.geo_notes(&groups, NEXT_GROUP_ID),
+        [],
+        "once it applied the group"
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder())
+            .unwrap()
+            .position,
+        offset(0, 100),
+        "no reset was added"
+    );
+    assert_eq!(group_offset(&partition), Some(100));
+}
+
+#[test]
+fn given_a_recreated_group_when_lagging_metadata_still_holds_the_old_id_should_keep_the_new_position()
+ {
+    let mut partition = partition();
+    let old_group = billing(false);
+    commit(&partition, 100);
+    commit_external(&partition, 40);
+    let notes = partition.geo_notes(std::slice::from_ref(&old_group), NEXT_GROUP_ID);
+    apply_notes(&mut partition, 1, &notes);
+
+    let recreated_id = GROUP + 1;
+    let recreated = LocalGroup {
+        group_id: recreated_id,
+        name: "billing".to_owned(),
+        consuming: false,
+    };
+    partition.durable_consumer_offsets.record_explicit(
+        ConsumerKind::ConsumerGroup,
+        recreated_id,
+        250,
+        250,
+    );
+    // Delete the old group and recreate it under a higher id, leaving the
+    // external entry unbound at its tombstone so both bound and unbound
+    // cross-holder checks are covered.
+    let gone_notes = partition.geo_notes(&[], NEXT_GROUP_ID);
+    apply_notes(&mut partition, 2, &gone_notes);
+    let recreated_notes = partition.geo_notes(&[recreated], u64::from(recreated_id) + 1);
+    apply_notes(&mut partition, 3, &recreated_notes);
+    let external = PositionHolder::ExternalGroup("billing".to_owned());
+    apply_notes(&mut partition, 4, &[(external.clone(), GeoNote::Gone)]);
+
+    // Lagging metadata on a new primary still lists the superseded old id.
+    assert_eq!(
+        partition.geo_notes(&[old_group], NEXT_GROUP_ID),
+        [],
+        "a higher bound id proves the old id was superseded on both group and external holders"
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder())
+            .unwrap()
+            .position,
+        offset(1, 250)
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&external)
+            .unwrap()
+            .position,
+        GeoPosition {
+            reset: 2,
+            value: PositionValue::Deleted,
+        }
+    );
+}
+
+#[test]
+fn given_a_retired_group_when_lagging_metadata_still_holds_it_should_keep_its_tombstone() {
+    let mut partition = partition();
+    let groups = [billing(false)];
+    commit(&partition, 100);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
+    apply_notes(&mut partition, 1, &notes);
+
+    let gone = partition.geo_notes(&[], NEXT_GROUP_ID);
+    apply_notes(&mut partition, 2, &gone);
+    partition
+        .apply_consumer_group_owner_retirement(RetireConsumerGroupOwnersRequest {
+            incarnation: partition.created_revision(),
+            metadata_op: 1,
+            next_group_id: NEXT_GROUP_ID,
+            live_group_ids: Vec::new(),
+        })
+        .unwrap();
+
+    // Lagging metadata on a new primary still lists the retired group.
+    assert_eq!(
+        partition.geo_notes(&groups, NEXT_GROUP_ID),
+        [],
+        "a retired group id must not resurrect its tombstone"
+    );
+    assert_eq!(
+        partition
+            .geo_positions()
+            .unwrap()
+            .get(&holder())
+            .unwrap()
+            .position,
+        GeoPosition {
+            reset: 1,
+            value: PositionValue::Deleted,
+        }
+    );
 }
 
 #[test]
@@ -158,7 +296,7 @@ fn given_a_peer_position_when_the_group_is_idle_should_read_from_it_until_the_gr
     let mut partition = partition();
     commit(&partition, 100);
     let groups = [billing(false)];
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(holder(), offset(0, 250))]);
 
@@ -176,7 +314,7 @@ fn given_a_peer_position_when_the_group_is_idle_should_read_from_it_until_the_gr
     assert_eq!(group_offset(&partition), Some(255), "its own progress");
     commit(&partition, 40);
     assert_eq!(group_offset(&partition), Some(40), "its own move back");
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     apply_notes(&mut partition, 3, &notes);
     assert_eq!(
         partition
@@ -196,7 +334,7 @@ fn given_a_group_consuming_here_when_a_peer_holds_a_higher_offset_should_take_it
     let mut partition = partition();
     commit(&partition, 100);
     let consuming = [billing(true)];
-    let notes = partition.geo_notes(&consuming);
+    let notes = partition.geo_notes(&consuming, NEXT_GROUP_ID);
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(holder(), offset(0, 250))]);
 
@@ -212,7 +350,7 @@ fn given_a_commit_not_folded_yet_when_a_peer_holds_a_higher_offset_should_wait_f
     let mut partition = partition();
     commit(&partition, 100);
     let groups = [billing(false)];
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     apply_notes(&mut partition, 1, &notes);
     commit(&partition, 130);
     let peer = BTreeMap::from([(holder(), offset(0, 250))]);
@@ -228,13 +366,17 @@ fn given_a_stored_offset_without_an_entry_when_a_peer_moved_back_should_fold_it_
     let peer = BTreeMap::from([(holder(), offset(1, 5))]);
 
     assert_eq!(partition.geo_adoptions(&groups, &peer, true).rows, []);
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     apply_notes(&mut partition, 1, &notes);
     let adoptions = partition.geo_adoptions(&groups, &peer, true).rows;
     apply_adoptions(&mut partition, 2, &adoptions);
 
     assert_eq!(group_offset(&partition), Some(5));
-    assert_eq!(partition.geo_notes(&groups), [], "the move stays");
+    assert_eq!(
+        partition.geo_notes(&groups, NEXT_GROUP_ID),
+        [],
+        "the move stays"
+    );
 }
 
 #[test]
@@ -243,7 +385,7 @@ fn given_a_move_back_of_a_peer_when_a_group_with_a_higher_offset_binds_should_ke
     apply_adoptions(&mut partition, 1, &[(holder(), offset(1, 5))]);
     commit(&partition, 80);
 
-    let notes = partition.geo_notes(&[billing(false)]);
+    let notes = partition.geo_notes(&[billing(false)], NEXT_GROUP_ID);
     apply_notes(&mut partition, 2, &notes);
 
     assert_eq!(group_offset(&partition), Some(5));
@@ -259,7 +401,7 @@ fn given_a_tombstone_of_a_peer_when_a_group_with_an_offset_binds_should_take_its
     apply_adoptions(&mut partition, 1, &[(holder(), tombstone)]);
     commit(&partition, 80);
 
-    let notes = partition.geo_notes(&[billing(false)]);
+    let notes = partition.geo_notes(&[billing(false)], NEXT_GROUP_ID);
     apply_notes(&mut partition, 2, &notes);
 
     assert_eq!(
@@ -283,7 +425,7 @@ fn given_a_name_without_a_local_group_when_a_peer_publishes_it_should_keep_it_fo
     apply_adoptions(&mut partition, 1, &adoptions);
     assert_eq!(group_offset(&partition), None, "no group is bound yet");
 
-    let notes = partition.geo_notes(&[billing(false)]);
+    let notes = partition.geo_notes(&[billing(false)], NEXT_GROUP_ID);
     apply_notes(&mut partition, 2, &notes);
     assert_eq!(
         group_offset(&partition),
@@ -296,7 +438,7 @@ fn given_a_name_without_a_local_group_when_a_peer_publishes_it_should_keep_it_fo
 fn given_a_position_ahead_of_the_data_when_reading_should_keep_it() {
     let mut partition = partition();
     let groups = [billing(false)];
-    let notes = partition.geo_notes(&groups);
+    let notes = partition.geo_notes(&groups, NEXT_GROUP_ID);
     apply_notes(&mut partition, 1, &notes);
     let peer = BTreeMap::from([(holder(), offset(0, 1_000_000))]);
 
@@ -339,7 +481,7 @@ fn consumer_offset(partition: &IggyPartition<IggyMessageBus>, consumer_id: u32) 
 fn given_a_group_that_never_stored_external_offsets_when_folding_should_note_only_its_own() {
     let partition = partition();
 
-    let notes = partition.geo_notes(&[billing(false)]);
+    let notes = partition.geo_notes(&[billing(false)], NEXT_GROUP_ID);
 
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].0, holder());
@@ -351,7 +493,7 @@ fn given_external_offsets_of_a_consuming_group_when_a_peer_holds_a_higher_one_sh
     commit_external(&partition, 40);
     let consuming = [billing(true)];
     let external = PositionHolder::ExternalGroup("billing".to_owned());
-    let notes = partition.geo_notes(&consuming);
+    let notes = partition.geo_notes(&consuming, NEXT_GROUP_ID);
     assert!(notes.contains(&(
         external.clone(),
         GeoNote::Local {
@@ -398,7 +540,7 @@ fn given_external_offsets_of_a_group_missing_here_when_a_peer_publishes_them_sho
 fn given_a_plain_consumer_when_a_peer_holds_a_higher_offset_should_resume_there() {
     let mut partition = partition();
     commit_consumer(&partition, 7, 10);
-    let notes = partition.geo_notes(&[]);
+    let notes = partition.geo_notes(&[], NEXT_GROUP_ID);
     assert_eq!(
         notes,
         [(
@@ -419,7 +561,7 @@ fn given_a_plain_consumer_when_a_peer_holds_a_higher_offset_should_resume_there(
     assert_eq!(consumer_offset(&partition, 8), None, "another consumer");
     commit_consumer(&partition, 7, 30);
     assert_eq!(consumer_offset(&partition, 7), Some(30), "its own seek");
-    let notes = partition.geo_notes(&[]);
+    let notes = partition.geo_notes(&[], NEXT_GROUP_ID);
     apply_notes(&mut partition, 3, &notes);
     assert_eq!(
         partition
@@ -442,7 +584,7 @@ fn given_a_plain_consumer_that_never_stored_here_when_a_peer_publishes_it_should
     apply_adoptions(&mut partition, 1, &adoptions);
     assert_eq!(consumer_offset(&partition, 7), None, "not bound yet");
 
-    let notes = partition.geo_notes(&[]);
+    let notes = partition.geo_notes(&[], NEXT_GROUP_ID);
     assert_eq!(
         notes,
         [(
@@ -456,21 +598,21 @@ fn given_a_plain_consumer_that_never_stored_here_when_a_peer_publishes_it_should
     apply_notes(&mut partition, 2, &notes);
 
     assert_eq!(consumer_offset(&partition, 7), Some(55));
-    assert_eq!(partition.geo_notes(&[]), [], "folded");
+    assert_eq!(partition.geo_notes(&[], NEXT_GROUP_ID), [], "folded");
 }
 
 #[test]
 fn given_a_plain_consumer_whose_offset_was_deleted_when_folding_should_count_a_move_back() {
     let mut partition = partition();
     commit_consumer(&partition, 7, 10);
-    let notes = partition.geo_notes(&[]);
+    let notes = partition.geo_notes(&[], NEXT_GROUP_ID);
     apply_notes(&mut partition, 1, &notes);
     partition
         .durable_consumer_offsets
         .remove(ConsumerKind::Consumer, 7);
     partition.consumer_offsets.borrow_mut().remove(&7);
 
-    let notes = partition.geo_notes(&[]);
+    let notes = partition.geo_notes(&[], NEXT_GROUP_ID);
     apply_notes(&mut partition, 2, &notes);
 
     assert_eq!(
@@ -486,4 +628,25 @@ fn given_a_plain_consumer_whose_offset_was_deleted_when_folding_should_count_a_m
         }
     );
     assert_eq!(consumer_offset(&partition, 7), None);
+}
+
+#[test]
+fn given_recovered_unapplied_commits_when_asking_for_primacy_should_deny_it() {
+    let mut partition = partition();
+    assert!(partition.state_machines_current());
+
+    partition.consensus.restore_commit_state(0, 2);
+    partition.recovered_commit = 2;
+    assert!(
+        !partition.local_state_machines_current(),
+        "recovered WAL ops are not applied to state machines yet"
+    );
+    assert!(!partition.state_machines_current());
+
+    partition.consensus.advance_commit_min(1);
+    assert!(!partition.local_state_machines_current());
+
+    partition.consensus.advance_commit_min(2);
+    assert!(partition.local_state_machines_current());
+    assert!(partition.state_machines_current());
 }

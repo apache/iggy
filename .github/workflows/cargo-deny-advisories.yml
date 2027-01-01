@@ -95,23 +95,27 @@ jobs:
               marker,
             ];
             const bot = 'github-actions[bot]';
-            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner,
               repo,
-              state: 'open',
+              state: 'all',
               creator: bot,
               per_page: 100,
             });
-            const existing = openIssues.find(issue => issue.title === title);
-            if (existing) {
-              if (existing.body?.includes(marker)) return;
+            const trackingIssues = issues.filter(issue => issue.title === title);
+            for (const issue of trackingIssues) {
+              if (issue.body?.includes(marker)) return;
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,
-                issue_number: existing.number,
+                issue_number: issue.number,
                 per_page: 100,
               });
               if (comments.some(comment => comment.user?.login === bot && comment.body?.includes(marker))) return;
+            }
+
+            const existing = trackingIssues.find(issue => issue.state === 'open');
+            if (existing) {
               await github.rest.issues.createComment({
                 owner,
                 repo,

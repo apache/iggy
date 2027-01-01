@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use strum::{EnumIter, IntoEnumIterator};
 
 mod cancellation;
+mod cut_proof;
 mod cut_report;
 mod epoch_entry;
 mod replacement;
@@ -97,6 +98,13 @@ enum Fault {
     WithheldBody,
     RackPair,
     RetainedDonor,
+}
+
+fn one_copy_replaced(source: &[u8], idle: &[u8]) -> Vec<u8> {
+    let mut target = source.to_vec();
+    *target.last_mut().expect("three source copies") = idle[0];
+    target.sort_unstable();
+    target
 }
 
 #[derive(Debug)]
@@ -1038,12 +1046,7 @@ impl Moving {
             .borrow();
         let bytes = stores.get(&self.namespace)?.1.read_latest_sync()?;
         let state = VsrState::try_from(bytes.as_slice()).ok()?;
-        Some(
-            state
-                .configuration
-                .as_deref()
-                .map_or(0, |recorded| u64::from(recorded.configuration.epoch())),
-        )
+        Some(u64::from(state.configuration_epoch()))
     }
 
     fn incoming(&self) -> Vec<u8> {

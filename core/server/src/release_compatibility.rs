@@ -74,6 +74,7 @@ mod tests {
         checkpoint_activated: u8,
         checkpoint_reservation: Option<(u8, u8, u8)>,
         transfer_local_expiry: Option<(u8, u8)>,
+        checkpoint_linked: u8,
         client_table_magic: [u8; 4],
         state_manifest_magic: [u8; 4],
         state_manifest_entry_len: u8,
@@ -104,6 +105,7 @@ mod tests {
             partitions::state_transfer::CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
             partitions::state_transfer::CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
         )),
+        checkpoint_linked: partitions::state_transfer::CONSUMER_OFFSETS_LINKED_VERSION,
         client_table_magic: consensus::client_table::CLIENT_TABLE_MAGIC,
         state_manifest_magic: consensus::state_manifest::STATE_MANIFEST_MAGIC,
         state_manifest_entry_len: consensus::state_manifest::STATE_MANIFEST_ENTRY_LEN,
@@ -135,6 +137,7 @@ mod tests {
         checkpoint_activated: 9,
         checkpoint_reservation: None,
         transfer_local_expiry: None,
+        checkpoint_linked: 9,
         client_table_magic: *b"ICT6",
         state_manifest_magic: *b"ISM1",
         state_manifest_entry_len: 25,
@@ -316,8 +319,8 @@ mod tests {
         assert_eq!(
             BUILD_FORMATS,
             Formats {
-                client_protocol: iggy_binary_protocol::version::pack_protocol_version(0, 12, 7),
-                replica_wire_revision: 32,
+                client_protocol: iggy_binary_protocol::version::pack_protocol_version(0, 12, 8),
+                replica_wire_revision: 36,
                 storage_marker: b"IGGY-METADATA-SEGMENTS-1\n",
                 min_readable_snapshot_version: 21,
                 snapshot_written_version: 25,
@@ -331,6 +334,7 @@ mod tests {
                 checkpoint_activated: 12,
                 checkpoint_reservation: Some((13, 14, 15)),
                 transfer_local_expiry: Some((16, 17)),
+                checkpoint_linked: 18,
                 client_table_magic: *b"ICT6",
                 state_manifest_magic: *b"ISM1",
                 state_manifest_entry_len: 25,
@@ -466,6 +470,10 @@ mod tests {
             },
             Formats {
                 checkpoint_activated: 10,
+                ..RELEASE_FORMATS
+            },
+            Formats {
+                checkpoint_linked: 10,
                 ..RELEASE_FORMATS
             },
             Formats {

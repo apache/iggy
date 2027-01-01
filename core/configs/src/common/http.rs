@@ -170,19 +170,17 @@ pub struct HttpOidcConfig {
     /// Serve the single sign-on routes under `/auth`.
     pub enabled: bool,
     /// Name of the provider on the sign-in button.
-    #[config_env(raw_string)]
     pub display_name: String,
     /// Issuer URL of the provider, exactly as its discovery document gives it.
     pub issuer: String,
     /// Client ID that the provider assigned to this server. It is also the
     /// `aud` claim that an ID token must carry.
-    #[config_env(raw_string)]
     pub client_id: String,
     // skip_serializing for the same reason as the JWT secrets above.
     /// Client secret that the provider assigned. Empty for a public client,
     /// which PKCE alone protects.
     #[serde(skip_serializing)]
-    #[config_env(secret, raw_string)]
+    #[config_env(secret)]
     pub client_secret: String,
     /// Origin at which browsers reach this server, without a path. The
     /// callback URL is this origin plus `/auth/callback`.
@@ -191,7 +189,6 @@ pub struct HttpOidcConfig {
     #[config_env(raw_string)]
     pub scopes: Vec<String>,
     /// Claim whose value is the Iggy username.
-    #[config_env(raw_string)]
     pub username_claim: String,
     /// Claims that must be present with the given value. A list claim matches
     /// when it contains the value. It can only be set in the config file, and
