@@ -808,7 +808,8 @@ where
         };
         let mut chain = self.segment_chain_snapshot(&without_log, offsets.next_offset);
         clamp_reserved_chain_trim(&mut chain, &offsets);
-        let sealed_tail = chain.is_none() && last_offered_sealed;
+        let sealed_tail =
+            chain.is_none() && last_offered_sealed && offsets.reserved_append_offset.is_none();
         Ok(TransferPlan {
             gaps: self.transfer_segment_gaps()?,
             checked_anchors: Cell::new(0),

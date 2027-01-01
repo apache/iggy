@@ -1577,10 +1577,15 @@ impl RetentionIoJob {
                 %error,
                 "cannot persist retained front before retention unlinks a segment"
             );
-            return if self.expiry.is_some() {
-                RetentionIoResult::ExpiryFailed(IggyError::CannotSyncFile)
-            } else {
-                RetentionIoResult::LogPending
+            return match self.expiry {
+                Some(_) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    RetentionIoResult::ExpiryRemovalFailed(IggyError::CannotReadFile)
+                }
+                Some(expiry) => match expiry.cleanup {
+                    Some((proof, stage)) => RetentionIoResult::ExpiryCleanupPending(proof, stage),
+                    None => RetentionIoResult::ExpiryFailed(IggyError::CannotSyncFile),
+                },
+                None => RetentionIoResult::LogPending,
             };
         }
         if let Some(expiry) = self.expiry {

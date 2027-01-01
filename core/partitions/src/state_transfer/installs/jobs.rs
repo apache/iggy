@@ -226,7 +226,7 @@ where
                         first_offset: install
                             .staged
                             .first()
-                            .map_or(install.next_offset, |segment| segment.start_offset),
+                            .map_or_else(|| install.append_start(), |segment| segment.start_offset),
                     }),
                 },
                 chain: install

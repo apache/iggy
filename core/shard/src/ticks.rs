@@ -1521,12 +1521,15 @@ where
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
                 // A nonce-preserving retry renews the same pinned offer
-                // while this node validates, syncs, or waits for a local writer.
+                // while this node validates or syncs its local files before
+                // every chunk has arrived. Once `waiting_for_local_writer` is
+                // true, all chunks are already local and nothing more is needed
+                // from the donor, so probing it would only abort on a peer
+                // view change or restart.
                 if session.target_accepted
                     && (session.scan.is_some()
                         || session.spill.is_some()
                         || preflight_pending
-                        || waiting_for_local_writer
                         || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
                     && session
                         .idle_ticks

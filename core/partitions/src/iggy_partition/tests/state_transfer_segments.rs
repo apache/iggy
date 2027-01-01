@@ -694,7 +694,7 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
 async fn given_a_partial_reuse_scan_when_an_offer_advances_should_keep_verified_files() {
     for spill_other in [false, true] {
         let records = segment_records(ORIGIN_OPS + 1);
-        let (_origin_directory, mut origin) =
+        let (origin_directory, mut origin) =
             Box::pin(partition_with_sealed_segments(&records)).await;
         let (directory, mut receiver) = Box::pin(partition_with_sealed_segments(
             &records[..usize::try_from(RECEIVER_OPS).unwrap()],
@@ -741,9 +741,12 @@ async fn given_a_partial_reuse_scan_when_an_offer_advances_should_keep_verified_
         );
         drop(index);
         Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+        let mut expected = offered_segment_bytes(&offer);
+        expected.push(Vec::new());
+        assert_eq!(segment_file_bytes(directory.path()), expected);
         assert_eq!(
             segment_file_bytes(directory.path()),
-            offered_segment_bytes(&offer)
+            segment_file_bytes(origin_directory.path())
         );
     }
 }

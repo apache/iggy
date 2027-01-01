@@ -49,7 +49,7 @@ use server_common::fs_utils::remove_dir_all;
 use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, warn};
 
 /// Create the on-disk directory hierarchy for a partition.
@@ -886,35 +886,58 @@ pub async fn ensure_initial_segment_with_storage<B: MessageBus, SB: SuperblockSt
             })?,
         ))
     };
+    let index_writer = open_initial_index_writer(
+        backend,
+        namespace,
+        &index_path,
+        index_size_counter,
+        persisted,
+    )
+    .await?;
+    let fallback_dir = messages_writer.as_ref().and_then(|_| {
+        Path::new(&messages_path)
+            .parent()
+            .map(|dir| dir.to_string_lossy().into_owned())
+    });
+    ensure_initial_retained_front(backend, partition, namespace, start_offset, fallback_dir)
+        .await?;
     partition.log.add_persisted_segment(
         Segment::new(start_offset, segment_size),
         storage,
         messages_writer,
-        Some(Rc::new(
-            IggyIndexWriter::new_with_storage(
-                backend,
-                &index_path,
-                index_size_counter,
-                persisted,
-                false,
-            )
-            .await
-            .inspect_err(|source| {
-                error!(
-                    stream_id,
-                    topic_id,
-                    partition_id,
-                    path = %index_path,
-                    error = %source,
-                    "failed to initialize initial sparse index writer"
-                );
-            })?,
-        )),
+        Some(index_writer),
     );
     partition.stats.increment_segments_count(1);
-    ensure_initial_retained_front(backend, partition, namespace, start_offset).await?;
 
     Ok(())
+}
+
+async fn open_initial_index_writer(
+    backend: &crate::WalStorage,
+    namespace: IggyNamespace,
+    index_path: &str,
+    index_size_counter: Rc<AtomicU64>,
+    persisted: bool,
+) -> Result<Rc<IggyIndexWriter>, PartitionRecoveryError> {
+    let writer = IggyIndexWriter::new_with_storage(
+        backend,
+        index_path,
+        index_size_counter,
+        persisted,
+        false,
+    )
+    .await
+    .inspect_err(|source| {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            path = %index_path,
+            error = %source,
+            "failed to initialize initial sparse index writer"
+        );
+    })?;
+    Ok(Rc::new(writer))
 }
 
 async fn ensure_initial_retained_front<B: MessageBus, SB: SuperblockStore>(
@@ -922,11 +945,12 @@ async fn ensure_initial_retained_front<B: MessageBus, SB: SuperblockStore>(
     partition: &IggyPartition<B, SB>,
     namespace: IggyNamespace,
     start_offset: u64,
+    fallback_dir: Option<String>,
 ) -> Result<(), PartitionRecoveryError> {
     if !partition.tracks_retained_front() {
         return Ok(());
     }
-    let Some(dir) = partition.partition_dir() else {
+    let Some(dir) = partition.partition_dir().or(fallback_dir) else {
         return Ok(());
     };
     let front = RetainedFront {

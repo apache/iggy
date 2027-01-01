@@ -834,10 +834,10 @@ async fn given_an_install_above_the_adopted_head_when_reopening_should_keep_the_
 
 /// The WAL drops a divergent run before the journal does. The canonical
 /// tail cannot extend that WAL branch and exists only in the journal.
-/// A crash before refill leaves the committed prefix uncertified,
-/// so the replica claims no commit point and waits for a state transfer.
+/// A crash before refill preserves the certified committed prefix so the
+/// replica keeps its durable history instead of forcing a state transfer.
 #[compio::test]
-async fn given_a_crash_after_a_divergent_run_truncation_when_reopening_should_keep_the_committed_prefix_and_await_a_transfer()
+async fn given_a_crash_after_a_divergent_run_truncation_when_reopening_should_keep_the_certified_committed_prefix()
  {
     const BACKUP: u8 = 1;
     const APPLIED: u64 = 2;
@@ -952,22 +952,29 @@ async fn given_a_crash_after_a_divergent_run_truncation_when_reopening_should_ke
                 header.op
             );
         }
-        assert!(reopened.requires_state_transfer(), "deferred {deferred}");
+        assert_eq!(
+            wal.certified_log_view(),
+            None,
+            "deferred {deferred}: truncation downgrades the full certificate"
+        );
+        assert_eq!(
+            wal.certified_prefix(),
+            Some((0, APPLIED)),
+            "deferred {deferred}: committed prefix remains certified"
+        );
+        assert_eq!(
+            wal.certified_head_view(),
+            Some(0),
+            "deferred {deferred}: head is covered by the preserved prefix certificate"
+        );
+        assert!(!reopened.requires_state_transfer(), "deferred {deferred}");
         assert_eq!(
             (
                 reopened.consensus().status(),
-                reopened.consensus().state_transfer_stage(),
+                reopened.consensus().log_view(),
             ),
-            (
-                consensus::Status::Recovering,
-                consensus::StateTransferStage::AwaitingTarget,
-            ),
+            (consensus::Status::Normal, 0),
             "deferred {deferred}"
-        );
-        assert_eq!(
-            reopened.consensus().commit_min(),
-            0,
-            "deferred {deferred}: the old certificate cannot vouch for the prefix"
         );
     }
 }

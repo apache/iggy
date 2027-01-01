@@ -983,7 +983,7 @@ where
         self.invalidate_segment_reads();
         self.segment_checksum_cache.borrow_mut().clear();
         self.drop_segment_chain();
-        let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
+        let _: Option<Box<ReuseScanMemo>> = self.reuse_scan_memo.borrow_mut().take();
         if let Some(persistence) = &self.persistence {
             persistence.retire_offset_files();
         }
@@ -1847,7 +1847,7 @@ where
         }
         self.segment_checksum_cache.borrow_mut().clear();
         self.drop_segment_chain();
-        let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
+        let _: Option<Box<ReuseScanMemo>> = self.reuse_scan_memo.borrow_mut().take();
         let frontier = install.recovery.established.next_offset;
         let end = frontier.saturating_sub(1);
         self.offset.store(end, Ordering::Release);

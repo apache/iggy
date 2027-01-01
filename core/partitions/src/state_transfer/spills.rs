@@ -53,12 +53,14 @@ where
     /// Publish only the result owned by the current transfer session.
     pub fn accept_transfer_segment_spill(&self, spilled: SpilledSegment) -> StagedSegmentMeta {
         let SpilledSegment { meta, hasher } = spilled;
-        *self.spilled_hasher.borrow_mut() = Some(hasher);
+        *self.spilled_hasher.borrow_mut() = Some(Box::new(hasher));
         let _: Option<StagedSegmentMeta> = self
             .reuse_scan_memo
             .borrow_mut()
-            .get_or_insert_with(|| ReuseScanMemo {
-                adopted: BTreeMap::new(),
+            .get_or_insert_with(|| {
+                Box::new(ReuseScanMemo {
+                    adopted: BTreeMap::new(),
+                })
             })
             .adopted
             .insert(meta.start_offset, meta.clone());
@@ -246,10 +248,11 @@ where
             let _: Option<StagedSegmentMeta> =
                 scanned.memoized.insert(meta.start_offset, meta.clone());
         }
-        *self.reuse_scan_memo.borrow_mut() =
-            (!scanned.memoized.is_empty()).then_some(ReuseScanMemo {
+        *self.reuse_scan_memo.borrow_mut() = (!scanned.memoized.is_empty()).then(|| {
+            Box::new(ReuseScanMemo {
                 adopted: scanned.memoized,
-            });
+            })
+        });
         reused
     }
 

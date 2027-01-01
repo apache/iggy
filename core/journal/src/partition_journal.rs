@@ -2503,16 +2503,16 @@ impl JournalState {
     }
 
     fn downgrade_certificate_to_prefix(&mut self, max_through: u64) {
-        self.log_view_certificate = match self.log_view_certificate {
-            LogViewCertificate::None => LogViewCertificate::None,
-            LogViewCertificate::Full(view) => LogViewCertificate::Prefix {
-                view,
-                through: self.head.min(max_through),
-            },
-            LogViewCertificate::Prefix { view, through } => LogViewCertificate::Prefix {
-                view,
-                through: through.min(max_through),
-            },
+        let (view, through) = match self.log_view_certificate {
+            LogViewCertificate::None => return,
+            LogViewCertificate::Full(view) => (view, self.head.min(max_through)),
+            LogViewCertificate::Prefix { view, through } => (view, through.min(max_through)),
+        };
+        // A prefix through op 0 certifies no ops, so leave the WAL uncertified.
+        self.log_view_certificate = if through == 0 {
+            LogViewCertificate::None
+        } else {
+            LogViewCertificate::Prefix { view, through }
         };
     }
 
@@ -2612,7 +2612,7 @@ impl JournalState {
         bytes[97] = u8::from(self.checkpoint_prepare);
         bytes[98] = u8::from(self.certified_log_view().is_some());
         bytes[120..124].copy_from_slice(&self.certified_log_view().unwrap_or(0).to_le_bytes());
-        if let Some((view, through)) = self.certified_prefix() {
+        if let LogViewCertificate::Prefix { view, through } = self.log_view_certificate {
             bytes[CERTIFIED_PREFIX_FLAG_OFFSET] = 1;
             bytes[CERTIFIED_PREFIX_VIEW_OFFSET..CERTIFIED_PREFIX_VIEW_OFFSET + size_of::<u32>()]
                 .copy_from_slice(&view.to_le_bytes());

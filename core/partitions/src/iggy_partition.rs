@@ -620,13 +620,13 @@ where
         RefCell<std::collections::HashMap<u64, crate::state_transfer::SegmentChecksumMemo>>,
     /// Verified staging files retained across partial scans and advancing offers.
     /// See [`crate::state_transfer::ReuseScanMemo`].
-    pub(crate) reuse_scan_memo: RefCell<Option<crate::state_transfer::ReuseScanMemo>>,
+    pub(crate) reuse_scan_memo: RefCell<Option<Box<crate::state_transfer::ReuseScanMemo>>>,
     /// Resolves when the last staging writer ends. Reuse scans and spills wait
     /// for it so abandoned tasks cannot race a new session on the same paths.
     pub(crate) staging_work_ended: Option<futures::channel::oneshot::Receiver<()>>,
     /// The checksum state of the last segment that a transfer spilled. The
     /// install keeps it as the memo of the segment it opens as active.
-    pub(crate) spilled_hasher: RefCell<Option<crate::state_transfer::SpilledHasher>>,
+    pub(crate) spilled_hasher: RefCell<Option<Box<crate::state_transfer::SpilledHasher>>>,
     /// Serving-side offer cache, keyed by the `commit_op` it was built at, so
     /// simultaneous rejoiners share one manifest instead of re-reading every
     /// segment per requester. Invalidated by segment removal (same commit
