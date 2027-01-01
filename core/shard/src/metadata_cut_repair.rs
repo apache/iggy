@@ -374,14 +374,13 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 let Some(op) = usize::try_from(header.op).ok() else {
                     return;
                 };
-                let existing = journal
-                    .header(op)
-                    .map(|stored| (stored.view, stored.checksum));
-                let replace = existing.is_some_and(|(_, checksum)| checksum != header.checksum);
+                // The donor serves only ops that it committed, and this one
+                // sits above the local commit point, so another local entry
+                // here lost. Its view says nothing: a view change carries a
+                // prepare with the view that journaled it first.
+                let existing = journal.header(op).map(|stored| stored.checksum);
+                let replace = existing.is_some_and(|checksum| checksum != header.checksum);
                 if replace {
-                    if existing.is_some_and(|(view, _)| view >= header.view) {
-                        return;
-                    }
                     consensus.lower_history_certificate(header.op, previous, header.parent);
                     if !metadata.persist_superblock_if_needed(consensus).await
                         || journal.truncate_from(header.op).await.is_err()

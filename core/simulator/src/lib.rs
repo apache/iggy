@@ -2854,6 +2854,9 @@ mod partition_move_tests;
 mod membership_recovery_tests;
 
 #[cfg(test)]
+mod metadata_cut_repair_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
