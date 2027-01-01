@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod close;
 mod uncertain_stores;
 
 use std::collections::btree_map::Entry;
@@ -26,6 +27,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::one::RefMut;
+use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
@@ -39,19 +41,21 @@ use tracing::{error, warn};
 
 use uncertain_stores::{PendingUncertainStore, UncertainStores};
 
-use super::ORDERING;
 use super::worker::{lasting_refusal, permanent_refusal, transient_refusal};
+use super::{CLOSE_BUDGET, ORDERING};
 use crate::client_wrappers::client_wrapper::{ClientWrapper, PollProbe};
 use crate::driver::{OperationDriver, STORE_DEADLINE, operation_deadline, with_deadline};
 
 /// Reader ids start at 1, so no reader shares an id within the process.
 static NEXT_READER: AtomicU64 = AtomicU64::new(1);
 
+/// Maximum number of partitions whose close or flush offset writes run concurrently so one
+/// silent primary cannot consume the close budget of healthy partitions.
+const MAX_CONCURRENT_CLOSE_STORES: usize = 16;
+
 tokio::task_local! {
-    /// Set for the writes of a close: the instant at which its budget ends. Then no read for
-    /// the owner starts, so each write of the close that did not go yet still goes, under its
-    /// own request timeout. Every other write retries its read for the owner until the close
-    /// starts, until its caller drops it, or until a deadline in force.
+    /// The deadline for owner lookups by the final writes. Other writes stop retrying
+    /// when the reader starts to close, even if the caller dropped the original seek.
     static CLOSE_BUDGET_END: Instant;
 }
 
@@ -125,8 +129,14 @@ pub struct Progress {
     /// True once the reader closes or drops. Then only a write of the close retries its read
     /// for the owner.
     stopping: watch::Sender<bool>,
-    pub(super) close_deadline: OnceLock<Instant>,
+    close_deadlines: OnceLock<CloseDeadlines>,
     pub(super) unresolved_probes: OnceLock<BTreeMap<u32, u64>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CloseDeadlines {
+    pub(crate) writes: Instant,
+    pub(super) leave: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +390,7 @@ impl Progress {
             refresh_requested: AtomicBool::new(false),
             retry_interval,
             stopping: watch::Sender::new(false),
-            close_deadline: OnceLock::new(),
+            close_deadlines: OnceLock::new(),
             unresolved_probes: OnceLock::new(),
         }
     }
@@ -710,6 +720,19 @@ impl Progress {
     /// without end. Their refusal stands.
     pub(crate) fn stop_retries(&self) {
         let _: bool = self.stopping.send_replace(true);
+    }
+
+    pub(crate) fn close_deadlines(&self, deadline: Option<Instant>) -> CloseDeadlines {
+        *self.close_deadlines.get_or_init(|| {
+            let now = Instant::now();
+            let leave = deadline.unwrap_or(now + CLOSE_BUDGET);
+            let writes = if self.consumer.kind == ConsumerKind::ConsumerGroup {
+                leave - leave.saturating_duration_since(now) / 4
+            } else {
+                leave
+            };
+            CloseDeadlines { writes, leave }
+        })
     }
 
     /// Resolves once the retries of the read for the owner of a write end: at the end of the
@@ -1261,7 +1284,8 @@ impl Progress {
 
     /// Stores each counted position that is ahead of the last store of its generation, the
     /// retired ones first. A position of an older generation is dropped. Every partition is
-    /// tried, and the first failure is the error.
+    /// tried (concurrently across partitions so one silent node does not exhaust the close
+    /// budget of the others), and the first failure is the error.
     pub(crate) async fn flush_counted(&self) -> Result<(), IggyError> {
         let mut failure = None;
         let retiring = std::mem::take(&mut *self.retiring_guard());
@@ -1293,25 +1317,43 @@ impl Progress {
         drop(guard);
         self.counted
             .retain(|_, counted| self.is_current(&counted.checkpoint));
-        let counted: Vec<Counted> = self.counted.iter().map(|entry| *entry.value()).collect();
-        for Counted {
-            checkpoint,
-            since_store,
-        } in counted
-        {
-            match self.commit_checkpoint(checkpoint, true).await {
+        let counted: Vec<_> = self
+            .counted
+            .iter()
+            .map(|entry| *entry.value())
+            .filter(|entry| !self.commit_covers(&entry.checkpoint))
+            .collect();
+        let mut stores = stream::iter(counted)
+            .map(|entry| async move {
+                let result = self.commit_checkpoint(entry.checkpoint, true).await;
+                (entry, result)
+            })
+            .buffer_unordered(MAX_CONCURRENT_CLOSE_STORES);
+        let mut first_failed = None;
+        while let Some((stored, result)) = stores.next().await {
+            let checkpoint = stored.checkpoint;
+            let partition = checkpoint.partition_id();
+            match result {
                 Ok(true) => {
-                    if let Some(mut entry) = self.counted.get_mut(&checkpoint.partition_id()) {
-                        entry.since_store = entry.since_store.saturating_sub(since_store);
+                    if let Some(mut entry) = self.counted.get_mut(&partition)
+                        && entry.checkpoint.stamp() == checkpoint.stamp()
+                    {
+                        entry.since_store = entry.since_store.saturating_sub(stored.since_store);
                     }
                 }
                 Ok(false) => {}
                 Err(error) => {
                     error!("Failed to store the counted offset: {checkpoint:?}. {error}");
-                    let _: &mut IggyError = failure.get_or_insert(error);
+                    if first_failed
+                        .as_ref()
+                        .is_none_or(|(first, _)| partition < *first)
+                    {
+                        first_failed = Some((partition, error));
+                    }
                 }
             }
         }
+        let failure = failure.or_else(|| first_failed.map(|(_, error)| error));
         failure.map_or(Ok(()), Err)
     }
 
@@ -1477,7 +1519,6 @@ impl Progress {
             .or_insert(start);
     }
 
-    #[cfg(test)]
     pub(crate) fn undecoded(&self, partition: u32) -> Option<Checkpoint> {
         self.undecoded.get(&partition).map(|start| *start)
     }
@@ -1528,209 +1569,6 @@ impl Progress {
     pub(crate) fn retain_undecoded(&self, partitions: &[u32]) {
         self.undecoded
             .retain(|partition, _| partitions.binary_search(partition).is_ok());
-    }
-
-    /// The `OnRead` close: the server stored the offsets of `undelivered`, so the offset of
-    /// each partition moves back to its last delivered message. A partition that delivered
-    /// nothing in the history of a batch moves before that batch, whatever the start of the
-    /// reader, because the next reader resumes after the stored offset. `owned` limits a group
-    /// member to the partitions that it still owns. Every partition is tried, and the first
-    /// failure is the error.
-    pub(crate) async fn rewind(
-        &self,
-        undelivered: Vec<PolledMessages>,
-        owned: Option<&[u32]>,
-    ) -> Result<(), IggyError> {
-        let unresolved = self.unresolved_probes.get();
-        let mut failure = unresolved
-            .and_then(|probes| probes.values().next().copied())
-            .map(IggyError::FetchProgressUncertain);
-        let verified = unresolved.map(|probes| {
-            self.generations()
-                .current
-                .keys()
-                .copied()
-                .filter(|partition| {
-                    !probes.contains_key(partition)
-                        && owned.is_none_or(|owned| owned.contains(partition))
-                })
-                .collect::<Vec<_>>()
-        });
-        let owned = verified.as_deref().or(owned);
-        let mut rewound = BTreeSet::new();
-        let mut rewound_partitions = BTreeSet::new();
-        for polled in undelivered {
-            let partition_id = polled.partition_id;
-            // A batch of an earlier assignment decides nothing: another member can have read the
-            // partition since, and the server refuses a store under the old owner.
-            if self.blocked.contains_key(&partition_id)
-                || owned.is_some_and(|owned| !owned.contains(&partition_id))
-                || polled.stamp().map(|stamp| stamp.generation) != self.generation(partition_id)
-            {
-                continue;
-            }
-            let (Some(first), Some(last)) = (polled.checkpoint_at(0), polled.checkpoint()) else {
-                continue;
-            };
-            // The server refuses the final store of a message delivered in
-            // another history, so that store cannot rewind this batch.
-            if self.delivered_here(partition_id).is_some_and(|delivered| {
-                same_incarnation_and_owner(delivered.context(), polled.context())
-            }) {
-                let _: Option<Checkpoint> = self.committed.insert(partition_id, last);
-                continue;
-            }
-            // The batches of one history arrive in offset order, so the first
-            // one holds the oldest undelivered message of that history.
-            let history = (
-                partition_id,
-                polled.context().incarnation,
-                polled.context().owner_generation,
-            );
-            if !rewound.insert(history) {
-                continue;
-            }
-            let assignment = self.assignment(partition_id, first.stamp());
-            let _: bool = rewound_partitions.insert(partition_id);
-            if let Err(error) = self.abandon_unknown(self.rewind_before(first).await).await
-                && !self.ended_by_other_member(partition_id, assignment, &error)
-            {
-                error!(
-                    "Failed to rewind the offset before undelivered messages in partition: {partition_id}. {error}"
-                );
-                let _: &mut IggyError = failure.get_or_insert(error);
-            }
-        }
-        let (restored, restore_failure) = self.rewind_restores(owned, &rewound_partitions).await;
-        failure = failure.or(restore_failure);
-        let undecoded: Vec<_> = self.undecoded.iter().map(|entry| *entry.value()).collect();
-        for start in undecoded {
-            let partition_id = start.partition_id();
-            let without_history = start.context() == PartitionContext::default();
-            // A known batch or a delivered message names the rewind of a start without a history.
-            if self.blocked.contains_key(&partition_id)
-                || owned.is_some_and(|owned| !owned.contains(&partition_id))
-                || restored.contains_key(&partition_id)
-                || (without_history && rewound_partitions.contains(&partition_id))
-                || self.delivered_here(partition_id).is_some_and(|delivered| {
-                    without_history
-                        || same_incarnation_and_owner(delivered.context(), start.context())
-                })
-                || self.last_committed(partition_id).is_some_and(|committed| {
-                    same_incarnation_and_owner(committed.context(), start.context())
-                        && committed.offset() >= start.offset()
-                })
-            {
-                continue;
-            }
-            let assignment = self.assignment(partition_id, start.stamp());
-            match self
-                .abandon_unknown(self.rewind_undecoded(start).await)
-                .await
-            {
-                Ok(()) => self.forget_undecoded(partition_id),
-                Err(error) if self.ended_by_other_member(partition_id, assignment, &error) => {
-                    self.forget_undecoded(partition_id);
-                }
-                Err(error) => {
-                    error!(?start, %error, "Failed to rewind an undecoded committed fetch section");
-                    let _: &mut IggyError = failure.get_or_insert(error);
-                }
-            }
-        }
-        let store_failure = self
-            .store_unstored_delivered(owned, &rewound_partitions)
-            .await;
-        failure.or(store_failure).map_or(Ok(()), Err)
-    }
-
-    async fn rewind_restores(
-        &self,
-        owned: Option<&[u32]>,
-        rewound_partitions: &BTreeSet<u32>,
-    ) -> (BTreeMap<u32, Option<u64>>, Option<IggyError>) {
-        let mut failure = None;
-        let restores = std::mem::take(&mut self.generations().restores);
-        for (&partition_id, &before) in &restores {
-            // A known batch or a delivered message names the rewind.
-            if self.blocked.contains_key(&partition_id)
-                || owned.is_some_and(|owned| !owned.contains(&partition_id))
-                || rewound_partitions.contains(&partition_id)
-                || self.delivered_here(partition_id).is_some()
-            {
-                continue;
-            }
-            // An offset at or past the start of a lost read shows that the read stored, so the
-            // offset moves before that start.
-            let start = self
-                .undecoded
-                .get(&partition_id)
-                .map(|start| *start)
-                .filter(|start| before.is_some_and(|before| before >= start.offset()))
-                .unwrap_or_else(|| {
-                    let resume = before.map_or(0, |before| before.saturating_add(1));
-                    Checkpoint::new(partition_id, resume, PartitionContext::default())
-                });
-            let assignment = self.assignment(partition_id, start.stamp());
-            let result = if self.consumer.kind == ConsumerKind::ConsumerGroup
-                && start.context() == PartitionContext::default()
-            {
-                self.rewind_group_restore(start).await
-            } else {
-                self.rewind_before(start).await
-            };
-            if let Err(error) = self.abandon_unknown(result).await
-                && !self.ended_by_other_member(partition_id, assignment, &error)
-            {
-                error!(partition_id, ?before, %error, "Failed to restore the offset from before a seek write");
-                let _: &mut IggyError = failure.get_or_insert(error);
-            }
-        }
-        (restores, failure)
-    }
-
-    /// The last step of [`Self::rewind`]: stores each delivered position that no commit covers.
-    /// Every partition is tried, and the first failure is returned.
-    async fn store_unstored_delivered(
-        &self,
-        owned: Option<&[u32]>,
-        rewound: &BTreeSet<u32>,
-    ) -> Option<IggyError> {
-        let mut failure = None;
-        for checkpoint in self.unstored_delivered(owned) {
-            let partition_id = checkpoint.partition_id();
-            // A message of an earlier assignment decides nothing. A rewind under a newer history
-            // replaced the commit record. The server refuses a position of the older history,
-            // which means nothing in the newer one.
-            if rewound.contains(&partition_id)
-                || self.blocked.contains_key(&partition_id)
-                || self.delivered_here(partition_id).is_none()
-                || self.last_committed(partition_id).is_some_and(|committed| {
-                    !same_incarnation_and_owner(committed.context(), checkpoint.context())
-                })
-            {
-                continue;
-            }
-            let assignment = self.assignment(partition_id, checkpoint.stamp());
-            if let Err(error) = self.abandon_unknown(self.store(checkpoint).await).await
-                && !self.ended_by_other_member(partition_id, assignment, &error)
-            {
-                error!("Failed to store delivered position: {checkpoint:?}. {error}");
-                let _: &mut IggyError = failure.get_or_insert(error);
-            }
-        }
-        failure
-    }
-
-    fn ended_by_other_member(
-        &self,
-        partition_id: u32,
-        assignment: Option<u64>,
-        error: &IggyError,
-    ) -> bool {
-        assignment.is_some()
-            && matches!(error, IggyError::ConsumerGroupPartitionNotOwned(..))
-            && self.assignment(partition_id, None) != assignment
     }
 
     /// Stores the offset of `checkpoint` without the generation rule, so it can move the
@@ -2119,9 +1957,17 @@ impl Progress {
     /// The lookup waits for the committing read in flight of the partition, as a store does.
     pub(crate) async fn stored_offset(&self, partition_id: u32) -> Result<Option<u64>, IggyError> {
         let stored = crate::clients::with_client!(self, client => {
-            client
-                .get_consumer_offset(&self.consumer, &self.stream, &self.topic, Some(partition_id))
-                .await
+            let read = client.get_consumer_offset(
+                &self.consumer,
+                &self.stream,
+                &self.topic,
+                Some(partition_id),
+            );
+            if client.is_http().await {
+                run_http_with_deadline(read, IggyError::TransientNotAccepted).await
+            } else {
+                read.await
+            }
         })?;
         Ok(stored.map(|stored| stored.stored_offset))
     }
@@ -2532,49 +2378,58 @@ impl Progress {
             )),
             OffsetMutation::Delete { partition_id: None } => None,
         };
-        let bound_http = STORE_DEADLINE.try_with(|_| ()).is_ok() && client.is_http().await;
-        let run = |op| bound_http_store(bound_http, op);
-        let result = match mutation {
-            OffsetMutation::Store {
-                partition_id,
-                offset,
-            } => {
-                run(client.store_consumer_offset(
-                    &self.consumer,
-                    &self.stream,
-                    &self.topic,
-                    Some(partition_id),
-                    offset,
-                ))
-                .await
-            }
-            OffsetMutation::Delete { partition_id } => {
-                run(client.delete_consumer_offset(
-                    &self.consumer,
-                    &self.stream,
-                    &self.topic,
+        let write = async {
+            match mutation {
+                OffsetMutation::Store {
                     partition_id,
-                ))
-                .await
+                    offset,
+                } => {
+                    client
+                        .store_consumer_offset(
+                            &self.consumer,
+                            &self.stream,
+                            &self.topic,
+                            Some(partition_id),
+                            offset,
+                        )
+                        .await
+                }
+                OffsetMutation::Delete { partition_id } => {
+                    client
+                        .delete_consumer_offset(
+                            &self.consumer,
+                            &self.stream,
+                            &self.topic,
+                            partition_id,
+                        )
+                        .await
+                }
+                OffsetMutation::StorePosition(checkpoint) => {
+                    client
+                        .store_consumer_position(
+                            &self.consumer,
+                            &self.stream,
+                            &self.topic,
+                            &checkpoint,
+                        )
+                        .await
+                }
+                OffsetMutation::DeletePosition(checkpoint) => {
+                    client
+                        .delete_consumer_position(
+                            &self.consumer,
+                            &self.stream,
+                            &self.topic,
+                            &checkpoint,
+                        )
+                        .await
+                }
             }
-            OffsetMutation::StorePosition(checkpoint) => {
-                run(client.store_consumer_position(
-                    &self.consumer,
-                    &self.stream,
-                    &self.topic,
-                    &checkpoint,
-                ))
-                .await
-            }
-            OffsetMutation::DeletePosition(checkpoint) => {
-                run(client.delete_consumer_position(
-                    &self.consumer,
-                    &self.stream,
-                    &self.topic,
-                    &checkpoint,
-                ))
-                .await
-            }
+        };
+        let result = if client.is_http().await {
+            run_http_with_deadline(write, IggyError::TransientNotCommitted).await
+        } else {
+            write.await
         };
         if let Err(error) = &result
             && unknown_outcome(error).is_none()
@@ -2821,20 +2676,6 @@ impl Drop for SeekHold {
     }
 }
 
-async fn wait_until_deadline(
-    notified: tokio::sync::futures::Notified<'_>,
-    deadline: Option<Instant>,
-) -> Result<(), IggyError> {
-    if let Some(deadline) = deadline {
-        timeout_at(deadline, notified)
-            .await
-            .map_err(|_| IggyError::TransientNotAccepted)
-    } else {
-        notified.await;
-        Ok(())
-    }
-}
-
 /// The server can store the offsets of a committing read whose reply never reaches the
 /// application. Dropping this forgets the commit record of each partition that it holds, where
 /// the record equals the delivered message, so the `OnRead` close stores that message again,
@@ -2892,23 +2733,8 @@ const fn unknown_outcome(error: &IggyError) -> Option<Option<u64>> {
 /// Resolves when the caller's deadline in force expires, or stays pending when none is set.
 async fn caller_deadline_reached() {
     match binary_deadline_in_force() {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        Some(deadline) => sleep_until(deadline).await,
         None => std::future::pending().await,
-    }
-}
-
-async fn bound_http_store(
-    bound_http: bool,
-    op: impl Future<Output = Result<(), IggyError>>,
-) -> Result<(), IggyError> {
-    if bound_http {
-        tokio::select! {
-            biased;
-            () = OperationDriver::store_deadline_reached() => Err(IggyError::TransientNotCommitted),
-            result = op => result,
-        }
-    } else {
-        op.await
     }
 }
 
@@ -2990,4 +2816,75 @@ const fn mutation_for_owner(
 /// partition.
 pub const fn same_incarnation_and_owner(left: PartitionContext, right: PartitionContext) -> bool {
     left.incarnation == right.incarnation && left.owner_generation == right.owner_generation
+}
+
+/// Awaits `notified`, bounding the wait by `deadline` when a caller-imposed deadline is in force.
+async fn wait_until_deadline(
+    notified: impl Future<Output = ()>,
+    deadline: Option<Instant>,
+) -> Result<(), IggyError> {
+    let Some(deadline) = deadline else {
+        notified.await;
+        return Ok(());
+    };
+    if Instant::now() >= deadline {
+        return Err(IggyError::TransientNotAccepted);
+    }
+    timeout_at(deadline, notified)
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)
+}
+
+/// The drain deadline can arrive after the HTTP request starts.
+async fn run_http_with_deadline<T>(
+    future: impl Future<Output = Result<T, IggyError>>,
+    on_timeout: IggyError,
+) -> Result<T, IggyError> {
+    let caller = binary_deadline_in_force();
+    let drain = STORE_DEADLINE.try_with(|rx| *rx.borrow()).ok().flatten();
+    if caller
+        .into_iter()
+        .chain(drain)
+        .any(|end| end <= Instant::now())
+    {
+        return Err(IggyError::TransientNotAccepted);
+    }
+    tokio::select! {
+        biased;
+        () = OperationDriver::store_deadline_reached() => Err(on_timeout),
+        () = caller_deadline_reached() => Err(on_timeout),
+        result = future => result,
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::future::pending;
+    use std::time::Duration;
+
+    use tokio::sync::watch;
+    use tokio::time::{Instant, sleep};
+
+    use super::{IggyError, STORE_DEADLINE, run_http_with_deadline};
+
+    #[tokio::test(start_paused = true)]
+    async fn given_an_active_http_store_when_drain_starts_should_observe_its_deadline() {
+        let (sender, receiver) = watch::channel(None);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        let store = STORE_DEADLINE.scope(
+            receiver,
+            run_http_with_deadline(
+                pending::<Result<(), IggyError>>(),
+                IggyError::TransientNotCommitted,
+            ),
+        );
+        let shutdown = async {
+            sleep(Duration::from_secs(1)).await;
+            sender.send(Some(deadline)).unwrap();
+        };
+        let (result, ()) = tokio::join!(store, shutdown);
+        assert_eq!(result, Err(IggyError::TransientNotCommitted));
+        assert_eq!(Instant::now(), deadline);
+    }
 }

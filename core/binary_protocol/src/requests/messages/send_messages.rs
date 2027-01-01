@@ -23,17 +23,19 @@
 
 use crate::batch::{
     BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE, BatchHeader, BatchProducer,
-    MAX_TIMESTAMP_DELTA_MICROS, calculate_batch_checksum,
+    MAX_TIMESTAMP_DELTA_MICROS, write_batch_header_fields,
 };
 use crate::codec::{WireDecode, WireEncode, read_u32_le};
 use crate::error::WireError;
 use crate::primitives::identifier::WireIdentifier;
 use crate::primitives::partitioning::WirePartitioning;
 use bytes::{BufMut, BytesMut};
+use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
 /// Borrowed message data for encoding. No allocation needed - the caller
 /// owns the payload and headers buffers.
+#[derive(Clone, Copy)]
 pub struct RawMessage<'a> {
     /// Message id, for example a UUID.
     pub id: u128,
@@ -50,6 +52,13 @@ impl RawMessage<'_> {
     fn frame_size(&self) -> usize {
         BATCH_MESSAGE_HEADER_SIZE + self.payload.len() + self.headers.map_or(0, <[u8]>::len)
     }
+}
+
+/// The size and earliest timestamp of the messages in a producer batch.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchLayout {
+    size: usize,
+    origin: u64,
 }
 
 /// Encoder for the `SendMessages` command payload.
@@ -80,8 +89,19 @@ impl SendMessagesEncoder {
     ) -> usize {
         let metadata_inner =
             stream_id.encoded_size() + topic_id.encoded_size() + partitioning.encoded_size() + 4;
-        let blob_total: usize = messages.iter().map(RawMessage::frame_size).sum();
-        4 + metadata_inner + BATCH_HEADER_SIZE + blob_total
+        4 + metadata_inner + Self::measure(messages.iter().copied()).size
+    }
+
+    /// Measures the batch without retaining the payloads or constructing a temporary vector.
+    #[must_use]
+    pub fn measure<'a>(messages: impl IntoIterator<Item = RawMessage<'a>>) -> BatchLayout {
+        let mut size = BATCH_HEADER_SIZE;
+        let mut origin = u64::MAX;
+        for message in messages {
+            origin = origin.min(message.origin_timestamp);
+            size = size.saturating_add(message.frame_size());
+        }
+        BatchLayout { size, origin }
     }
 
     /// Encode the full `SendMessages` body into `buf`.
@@ -114,7 +134,36 @@ impl SendMessagesEncoder {
         producer: Option<BatchProducer>,
         messages: &[RawMessage<'_>],
     ) -> Result<(), WireError> {
-        if messages.is_empty() {
+        Self::encode_iter_with_producer(
+            buf,
+            stream_id,
+            topic_id,
+            partitioning,
+            producer,
+            Self::measure(messages.iter().copied()),
+            messages.iter().copied(),
+        )
+    }
+
+    /// [`Self::encode_with_producer`] directly from an iterator of [`RawMessage`] without
+    /// collecting an intermediate slice. Supply the layout from [`Self::measure`].
+    ///
+    /// # Errors
+    /// See [`Self::encode`].
+    pub fn encode_iter_with_producer<'a, I>(
+        buf: &mut BytesMut,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        partitioning: &WirePartitioning,
+        producer: Option<BatchProducer>,
+        layout: BatchLayout,
+        messages: I,
+    ) -> Result<(), WireError>
+    where
+        I: ExactSizeIterator<Item = RawMessage<'a>>,
+    {
+        let messages_len = messages.len();
+        if messages_len == 0 {
             return Err(WireError::Validation(std::borrow::Cow::Borrowed(
                 "cannot encode an empty message batch",
             )));
@@ -123,6 +172,21 @@ impl SendMessagesEncoder {
         let metadata_inner =
             stream_id.encoded_size() + topic_id.encoded_size() + partitioning.encoded_size() + 4;
 
+        let batch_size = layout.size;
+        let origin_timestamp = layout.origin;
+        let max = (u32::MAX as usize).saturating_sub(metadata_inner + 4);
+        if batch_size > max {
+            return Err(WireError::PayloadTooLarge {
+                size: batch_size,
+                max,
+            });
+        }
+        let message_count =
+            u32::try_from(messages_len).map_err(|_| WireError::PayloadTooLarge {
+                size: messages_len,
+                max: u32::MAX as usize,
+            })?;
+        buf.reserve(4 + metadata_inner + batch_size);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "two identifiers and a partitioning take at most 257 bytes each, so the \
@@ -134,78 +198,67 @@ impl SendMessagesEncoder {
         topic_id.encode(buf);
         partitioning.encode(buf);
 
-        let message_count =
-            u32::try_from(messages.len()).map_err(|_| WireError::PayloadTooLarge {
-                size: messages.len(),
-                max: u32::MAX as usize,
-            })?;
         buf.put_u32_le(message_count);
 
-        let origin_timestamp = messages
-            .iter()
-            .map(|message| message.origin_timestamp)
-            .min()
-            .unwrap_or(0);
+        let mut batch_header =
+            BatchHeader::new(0, origin_timestamp, batch_size as u64, message_count);
+        batch_header.producer = producer;
+        let mut batch_hasher = XxHash3_64::new();
+        write_batch_header_fields(&mut batch_hasher, &batch_header);
 
         // The batch header depends on the frame checksums written below, so
         // reserve its slot and backpatch once the blob is in place.
         let header_start = buf.len();
         buf.resize(header_start + BATCH_HEADER_SIZE, 0);
 
-        let blob_start = buf.len();
-        for (index, message) in messages.iter().enumerate() {
-            let timestamp_delta = message.origin_timestamp - origin_timestamp;
+        let inconsistent =
+            || WireError::Validation("messages differ from the measured batch".into());
+        let mut written = 0;
+        let mut saw_origin = false;
+        for message in messages {
+            if written >= message_count
+                || message.frame_size() > batch_size - (buf.len() - header_start)
+            {
+                return Err(inconsistent());
+            }
+            let timestamp_delta = message
+                .origin_timestamp
+                .checked_sub(origin_timestamp)
+                .ok_or_else(inconsistent)?;
+            saw_origin |= timestamp_delta == 0;
             if timestamp_delta > MAX_TIMESTAMP_DELTA_MICROS {
                 return Err(WireError::InvalidMessageTimestampDelta(timestamp_delta));
             }
             let headers = message.headers.unwrap_or_default();
-            let user_headers_length =
-                u32::try_from(headers.len()).map_err(|_| WireError::PayloadTooLarge {
-                    size: headers.len(),
-                    max: u32::MAX as usize,
-                })?;
-            let payload_length =
-                u32::try_from(message.payload.len()).map_err(|_| WireError::PayloadTooLarge {
-                    size: message.payload.len(),
-                    max: u32::MAX as usize,
-                })?;
-
             let frame_start = buf.len();
             buf.put_u64_le(0); // checksum, backpatched below
             buf.put_u128_le(message.id);
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "`message_count` fits a `u32`, so every index does, and the check above \
-                          keeps `timestamp_delta` within `MAX_TIMESTAMP_DELTA_MICROS`, which is \
-                          `u32::MAX`"
+                reason = "`message_count` fits a `u32`, so every index does, lengths were \
+                          checked against `u32::MAX` above, and `timestamp_delta` fits within \
+                          `MAX_TIMESTAMP_DELTA_MICROS` (`u32::MAX`)"
             )]
             {
-                buf.put_u32_le(index as u32); // offset_delta
+                buf.put_u32_le(written); // offset_delta
+                written += 1;
                 buf.put_u32_le(timestamp_delta as u32);
+                buf.put_u32_le(headers.len() as u32);
+                buf.put_u32_le(message.payload.len() as u32);
             }
-            buf.put_u32_le(user_headers_length);
-            buf.put_u32_le(payload_length);
             buf.put_u64_le(0); // reserved
             buf.put_slice(message.payload);
             buf.put_slice(headers);
 
-            let checksum = XxHash3_64::oneshot(&buf[frame_start + 8..]);
-            buf[frame_start..frame_start + 8].copy_from_slice(&checksum.to_le_bytes());
+            let checksum = XxHash3_64::oneshot(&buf[frame_start + 8..]).to_le_bytes();
+            buf[frame_start..frame_start + 8].copy_from_slice(&checksum);
+            batch_hasher.write(&checksum);
         }
 
-        // Request framing carries the body size in a u32, so a batch past
-        // u32::MAX cannot ride any request frame.
-        let batch_size = BATCH_HEADER_SIZE + (buf.len() - blob_start);
-        if batch_size > u32::MAX as usize {
-            return Err(WireError::PayloadTooLarge {
-                size: batch_size,
-                max: u32::MAX as usize,
-            });
+        if !saw_origin || written != message_count || buf.len() - header_start != batch_size {
+            return Err(inconsistent());
         }
-        let batch_length = batch_size as u64;
-        let mut batch_header = BatchHeader::new(0, origin_timestamp, batch_length, message_count);
-        batch_header.producer = producer;
-        batch_header.batch_checksum = calculate_batch_checksum(&batch_header, &buf[blob_start..]);
+        batch_header.batch_checksum = batch_hasher.finish();
         let header_bytes: &mut [u8] = &mut buf[header_start..header_start + BATCH_HEADER_SIZE];
         batch_header.encode_into(header_bytes);
         Ok(())
@@ -279,6 +332,7 @@ impl WireDecode for SendMessagesHeader {
 mod tests {
     use super::*;
     use crate::batch::decode_batch_slice;
+    use std::cell::Cell;
 
     fn numeric_id(id: u32) -> WireIdentifier {
         WireIdentifier::numeric(id)
@@ -296,6 +350,81 @@ mod tests {
             .expect("encodes");
         assert_eq!(buf.len(), size);
         buf
+    }
+
+    #[test]
+    fn given_a_stateful_iterator_when_encoding_should_use_the_actual_frame() {
+        let calls = Cell::new(0);
+        let messages = (0..1).map(|_| {
+            let first = calls.replace(1) == 0;
+            RawMessage {
+                id: 1,
+                origin_timestamp: u64::from(first),
+                headers: None,
+                payload: if first { b"original" } else { b"other" },
+            }
+        });
+        let mut buf = BytesMut::new();
+        let layout = SendMessagesEncoder::measure([RawMessage {
+            id: 1,
+            origin_timestamp: 1,
+            headers: None,
+            payload: b"original",
+        }]);
+        SendMessagesEncoder::encode_iter_with_producer(
+            &mut buf,
+            &numeric_id(1),
+            &numeric_id(2),
+            &WirePartitioning::Balanced,
+            None,
+            layout,
+            messages,
+        )
+        .unwrap();
+        let start = 4 + u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+        let batch = decode_batch_slice(&buf[start..]).unwrap();
+        assert_eq!(batch.header.origin_timestamp, 1);
+        assert_eq!(batch.iter().next().unwrap().payload, b"original");
+    }
+
+    #[test]
+    fn given_inconsistent_layout_when_encoding_should_reject_bad_length_or_timestamp() {
+        let message = RawMessage {
+            id: 1,
+            origin_timestamp: 3,
+            headers: None,
+            payload: b"abc",
+        };
+        let layout = SendMessagesEncoder::measure([message]);
+        for actual in [
+            RawMessage {
+                payload: b"a",
+                ..message
+            },
+            RawMessage {
+                payload: b"abcd",
+                ..message
+            },
+            RawMessage {
+                origin_timestamp: 2,
+                ..message
+            },
+            RawMessage {
+                origin_timestamp: 4,
+                ..message
+            },
+        ] {
+            let result = SendMessagesEncoder::encode_iter_with_producer(
+                &mut BytesMut::new(),
+                &numeric_id(1),
+                &numeric_id(2),
+                &WirePartitioning::Balanced,
+                None,
+                layout,
+                [actual].into_iter(),
+            );
+            assert!(matches!(result, Err(WireError::Validation(_))));
+        }
     }
 
     #[test]
@@ -344,6 +473,48 @@ mod tests {
         assert_eq!(views[1].header.timestamp_delta, 1_000);
         assert_eq!(views[1].payload, b"second");
         assert_eq!(views[1].user_headers, b"hdr");
+    }
+
+    #[test]
+    fn encoded_batch_with_producer_matches_batch_checksum() {
+        let stream_id = numeric_id(1);
+        let topic_id = numeric_id(2);
+        let partitioning = WirePartitioning::PartitionId(3);
+        let producer = BatchProducer::new(77, 2, 19);
+        let messages = [
+            RawMessage {
+                id: 11,
+                origin_timestamp: 500,
+                headers: Some(b"k=v"),
+                payload: b"alpha",
+            },
+            RawMessage {
+                id: 22,
+                origin_timestamp: 900,
+                headers: None,
+                payload: b"beta-payload",
+            },
+        ];
+
+        let mut buf = BytesMut::new();
+        SendMessagesEncoder::encode_with_producer(
+            &mut buf,
+            &stream_id,
+            &topic_id,
+            &partitioning,
+            producer,
+            &messages,
+        )
+        .expect("encodes");
+
+        let metadata_len = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let batch_bytes = &buf[4 + metadata_len..];
+        let batch = decode_batch_slice(batch_bytes).unwrap();
+        assert_eq!(batch.header.producer, producer);
+        assert_eq!(
+            batch.header.batch_checksum,
+            crate::batch::calculate_batch_checksum(&batch.header, batch.blob())
+        );
     }
 
     #[test]
