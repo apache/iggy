@@ -40,7 +40,7 @@ const PROTOCOL_VERSION = 1;
 const CAPABILITIES = [
   'reader', 'consumer', 'resolve_operation', 'abandon_operation', 'raw_command',
   'raw_command_replica', 'describe_options', 'metadata_changes', 'connection_info', 'cluster_metadata', 'cluster_scaling',
-  'wire_operation_ids'
+  'wire_operation_ids', 'client_rack'
 ];
 
 const NULL_RESULT: Answer = { result: null };
@@ -195,15 +195,16 @@ export class Agent {
   }
 
   private async createClient(entity: string, args: unknown, signal: AbortSignal): Promise<Answer> {
-    const { transport, address, login } = fields(args, ['transport', 'address', 'login']);
+    const { transport, address, login, rack } = fields(args, ['transport', 'address', 'login', 'rack']);
     if (transport !== 'tcp') return { unsupported: `the ${String(transport)} transport` };
     const credentials = optional(login, (value) => {
       const { username, password } = fields(value, ['username', 'password']);
       return { username: text(username), password: text(password) };
     });
+    const clientRack = optional(rack, text);
     // Without configured credentials the client signs in only when the test
     // signs it in, so a client without login stays signed out.
-    const client = new Client({ transport: 'TCP', options: endpoint(text(address)) } as ClientConfig);
+    const client = new Client({ transport: 'TCP', options: endpoint(text(address)), clientRack } as ClientConfig);
     // The sign-in takes no signal, so the end of its client ends it.
     const abort = () => { void client.destroy(); };
     signal.addEventListener('abort', abort, { once: true });

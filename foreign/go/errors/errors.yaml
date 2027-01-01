@@ -1597,7 +1597,7 @@
   fields: []
 - name: ClusterMigrationUnsupportedProfile
   code: 15061
-  format: "export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+  format: "export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
   fields: []
 - name: ClusterImportNotEmpty
   code: 15062
@@ -1610,4 +1610,8 @@
 - name: ClusterImportSignatureInvalid
   code: 15064
   format: "import signature does not verify the prepared destination and grant evidence"
+  fields: []
+- name: ClusterOriginRecoveryPending
+  code: 15065
+  format: "the geo topics of a lost cluster wait for their origin recovery"
   fields: []

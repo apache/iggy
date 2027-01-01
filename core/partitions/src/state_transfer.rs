@@ -32,6 +32,7 @@
 //! cannot read its store waits for it before it requests the transfer of a
 //! tiered partition, and stays behind its group until then.
 
+use crate::LinkGeneration;
 use crate::WalStorage;
 pub use crate::free_space::TransferSlot;
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
@@ -92,7 +93,8 @@ use std::time::Instant;
 mod retry_checkpoints;
 
 pub use retry_checkpoints::{
-    ReceiptFrontier, inspect_retry_checkpoint, inspect_retry_checkpoint_frontier,
+    ReceiptCheckpoint, ReceiptFrontier, inspect_receipt_checkpoint, inspect_retry_checkpoint,
+    inspect_retry_checkpoint_frontier,
 };
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
@@ -134,6 +136,13 @@ pub const CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION: u8 = 15;
 pub const CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION: u8 = 16;
 /// Transfer of an empty partition with a nonzero lower bound on expired data.
 pub const CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION: u8 = 17;
+/// Version of a checkpoint or a transfer that carries the link generation of
+/// an external group's offset, before or after activation, with an optional
+/// append reservation of version 13 or 14.
+///
+/// A checkpoint that carries none keeps the versions above, and a retry
+/// checkpoint never carries one.
+pub const CONSUMER_OFFSETS_LINKED_VERSION: u8 = 18;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -745,6 +754,10 @@ pub(crate) struct ConsumerOffsetsWire {
     pub groups: Vec<(u32, u64)>,
     /// `(consumer group id, offset)` of external groups, ascending by id.
     pub external_groups: Vec<(u32, u64)>,
+    /// `(consumer group id, link generation)` of the external groups in
+    /// `external_groups` whose offset a link generation stored, ascending by
+    /// id.
+    pub link_generations: Vec<(u32, LinkGeneration)>,
     /// This group's dedup slice, ascending by client. Carried so a replica
     /// rejoining behind the repair floor can absorb a replay of what the group
     /// already committed instead of re-executing it.
@@ -848,6 +861,12 @@ pub enum ConsumerOffsetsWireError {
     InvalidStateMachines(SnapshotDecodeError),
     /// The release floor disagrees with the artifact version or exceeds its metadata frontier.
     InvalidActivationFloor,
+    /// A link generation is [`LinkGeneration::NONE`] or names an external
+    /// group without an offset.
+    InvalidLinkGeneration {
+        /// The external group it names.
+        id: u32,
+    },
     /// The reservation does not name the next append of an empty history.
     InvalidAppendReservation,
     /// A gap anchor is malformed or does not match the installed segment pair.
@@ -889,7 +908,8 @@ impl fmt::Display for ConsumerOffsetsWireError {
             Self::UnsupportedVersion { version } => write!(
                 f,
                 "consumer-offsets artifact version {version} is not understood \
-                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to {CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION})"
+                 (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to \
+                 {CONSUMER_OFFSETS_LINKED_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -934,6 +954,11 @@ impl fmt::Display for ConsumerOffsetsWireError {
                     "consumer offset artifact release version differs from its activation floor"
                 )
             }
+            Self::InvalidLinkGeneration { id } => write!(
+                f,
+                "consumer-offsets artifact link generation of external group {id} is zero or \
+                 names no offset"
+            ),
             Self::InvalidSegmentAnchor => write!(f, "invalid transferred segment gap anchor"),
             Self::InvalidAppendReservation => {
                 write!(
@@ -1529,6 +1554,13 @@ pub enum PartitionTransferUnavailable {
     LocalExpiryUnreadable(std::io::Error),
     /// The machines' snapshot is past the size a receiver accepts.
     StateMachines(StateMachineError),
+    /// The offset file of a consumer or a consumer group of a tiered
+    /// partition did not load, so the offer would carry no offset for it.
+    /// A receiver installs the offsets of the offer in place of its own, and
+    /// as the primary it would then delete objects that a peer still reads
+    /// for that consumer. The refusal ends once a store or a delete of the
+    /// key applies.
+    ConsumerOffsetUnloaded,
 }
 
 impl PartitionTransferUnavailable {
@@ -1549,6 +1581,7 @@ impl PartitionTransferUnavailable {
             | Self::FlushPending
             | Self::AnchorCheckPending
             | Self::StoreCheckPending
+            | Self::ConsumerOffsetUnloaded
             | Self::OfferBuildInProgress { .. } => true,
             Self::NoPartitionDir
             | Self::UnprovenAppendReservation { .. }
@@ -1640,6 +1673,11 @@ impl fmt::Display for PartitionTransferUnavailable {
             Self::StateMachines(source) => {
                 write!(f, "cannot offer the state machines: {source}")
             }
+            Self::ConsumerOffsetUnloaded => write!(
+                f,
+                "the offset file of a consumer or a consumer group did not load, so the \
+                 offer of the tiered partition would erase its offset"
+            ),
         }
     }
 }
@@ -1703,6 +1741,8 @@ pub enum PartitionInstallError {
     },
     /// The offer would rewind a committed message frontier, including a shadow's
     /// durable peer frontier while the matching manifest is still being replayed.
+    /// A shadow partition takes a lower frontier that a rewind of its peer log
+    /// explains, see `IggyPartition::proves_peer_rewind`.
     OfferRewindsDurableData {
         /// The next offset that the offer holds.
         offer_next_offset: u64,
@@ -2375,6 +2415,8 @@ pub struct PlannedOffsetWrite {
     pub(crate) id: u32,
     pub(crate) path: String,
     pub(crate) value: u64,
+    /// The link generation stored with an external group's offset.
+    pub(crate) generation: LinkGeneration,
 }
 
 pub(crate) type InlineInstallJob =
@@ -2386,6 +2428,10 @@ struct TransferProofs {
     local_expiry: Option<LocalExpiry>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "an isolated retry, the planted empty tail, the log sweep and a peer rewind are independent flags"
+)]
 pub(crate) struct PendingInstall {
     floor: Option<crate::repair_memory::InstallFloor>,
     transfer_slot: Option<TransferSlot>,
@@ -2411,6 +2457,10 @@ pub(crate) struct PendingInstall {
     emptied_at: u64,
     planned_offsets: Vec<PlannedOffsetWrite>,
     next_offset: u64,
+    /// Whether the offer ends below this replica's frontier, as a rewind of
+    /// the peer log that the replica missed leaves it. The final frontier
+    /// write then lowers the durable frontier to the installed one.
+    rewinds_peer: bool,
     phase: InstallPhase,
     /// The previous history may have log files outside the live segment list.
     sweep_untracked_logs: bool,
@@ -2572,7 +2622,7 @@ pub(crate) async fn stage_offset_writes(
             (
                 &write.path,
                 retry_offset_mutation(runtime, || {
-                    stage_offset_replacement(storage, &write.path, write.value)
+                    stage_offset_replacement(storage, &write.path, write.value, write.generation)
                 })
                 .await,
             )

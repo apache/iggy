@@ -16,9 +16,12 @@
 // under the License.
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
+use crate::clients::client::HeartbeatOwner;
 use crate::clients::reader::membership::{Membership, RejoinCheck};
 use crate::clients::reader::progress::{Progress, same_incarnation_and_owner};
-use crate::clients::reader::{Config, Hold, PartitionReader, ReadError, Shared};
+use crate::clients::reader::{
+    Config, Hold, PartitionReader, PartitionReaderState, ReadError, Shared,
+};
 use crate::clients::reader_builder::ReaderBuilder;
 use futures::Stream;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -310,6 +313,8 @@ pub struct IggyConsumer {
     /// Under `CommitAfter::Processing`: the message that the stream yielded last, with whether
     /// it ends its batch. It counts when the stream is polled again or shuts down.
     uncounted: Option<(Checkpoint, bool)>,
+    /// Keeps the client's heartbeat task alive until this consumer shuts down or drops.
+    heartbeat: Option<Arc<HeartbeatOwner>>,
 }
 
 /// The rest of the batch that the consumer yields one message at a time.
@@ -369,6 +374,7 @@ impl IggyConsumer {
         init_retry_interval: NonZeroIggyDuration,
         allow_replay: bool,
         offset_drain_timeout: IggyDuration,
+        heartbeat: Option<Arc<HeartbeatOwner>>,
     ) -> Self {
         let consumer = Arc::new(consumer);
         let stream_id = Arc::new(stream_id);
@@ -415,6 +421,7 @@ impl IggyConsumer {
             uninitialized_poll_warned: false,
             shutdown: AtomicBool::new(false),
             uncounted: None,
+            heartbeat,
         }
     }
 
@@ -442,9 +449,48 @@ impl IggyConsumer {
         self.state.progress.reader()
     }
 
-    /// As [`PartitionReader::end_wait`].
-    pub(crate) fn end_wait(&self) -> bool {
+    /// For language bindings: returns the underlying reader's lock-free state handle so
+    /// timeout cleanup can end `OnRead` demand without acquiring exclusive access to the consumer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reader_state(&self) -> Option<PartitionReaderState> {
+        self.reader.as_ref().map(PartitionReader::state)
+    }
+
+    /// Clears `OnRead` demand without cancelling already-parked committing reads.
+    pub(crate) fn pause_demand(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(PartitionReader::pause_demand)
+    }
+
+    /// For language bindings: the caller stopped waiting without a result. With
+    /// `CommitPolicy::OnRead`, no read starts until the next poll.
+    #[doc(hidden)]
+    pub fn end_wait(&self) -> bool {
         self.reader.as_ref().is_some_and(PartitionReader::end_wait)
+    }
+
+    /// For language bindings: yields the next already-buffered message synchronously without
+    /// entering the async runtime or allocating a waker. Returns `None` when the current batch
+    /// is empty, the consumer is not initialized, or shutdown has started.
+    #[doc(hidden)]
+    pub fn try_next_buffered(&mut self) -> Option<ReceivedMessage> {
+        if !self.initialized || self.shutdown.load(ORDERING) || self.current.is_none() {
+            return None;
+        }
+        self.count_uncounted();
+        let (received, ends_batch) = self.yield_current()?;
+        self.record_yield(received.checkpoint, ends_batch);
+        Some(received)
+    }
+
+    fn record_yield(&mut self, checkpoint: Checkpoint, ends_batch: bool) {
+        match self.counts_after() {
+            Some(CommitAfter::Delivery) => self.count(checkpoint, ends_batch),
+            Some(CommitAfter::Processing) => self.uncounted = Some((checkpoint, ends_batch)),
+            Some(CommitAfter::Marked) | None => {}
+        }
     }
 
     /// As [`Membership::check_rejoins`].
@@ -546,11 +592,12 @@ impl IggyConsumer {
     ///
     /// # Errors
     ///
-    /// [`IggyError::OperationUncertain`] means this store may have committed. The client retains
-    /// it, except with [`CommitPolicy::OnRead`], where the consumer abandons it, as a
-    /// [`seek`](Self::seek) does. [`IggyError::LaneBlocked`] means the earlier operation is still
-    /// unresolved and this store was not sent. Other failures include connection, permission,
-    /// history and ownership errors.
+    /// [`IggyError::OperationUncertain`] means this store may have committed and the client
+    /// retains its operation ID for resolution or abandonment, except with
+    /// [`CommitPolicy::OnRead`], where the consumer abandons it and returns
+    /// [`IggyError::TransientNotCommitted`], as a [`seek`](Self::seek) does. [`IggyError::LaneBlocked`]
+    /// means the earlier operation is still unresolved and this store was not sent. Other failures
+    /// include connection, permission, history and ownership errors.
     pub async fn store_offset(
         &self,
         offset: u64,
@@ -573,7 +620,8 @@ impl IggyConsumer {
     /// [`IggyError::InvalidCommand`] with [`CommitPolicy::OnRead`], and for a checkpoint that
     /// this consumer did not yield. Otherwise the recovery and error contract of
     /// [`Self::store_offset`], except that the consumer abandons a commit with an unknown
-    /// outcome on the client, so a later commit of the partition goes out.
+    /// outcome on the client and returns [`IggyError::TransientNotCommitted`] (without an
+    /// operation ID), so a later commit of the partition goes out.
     pub async fn commit(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
         self.state.commit(checkpoint).await
     }
@@ -1005,13 +1053,7 @@ impl Stream for IggyConsumer {
         consumer.count_uncounted();
         let polled = consumer.poll_message(cx);
         if let Poll::Ready(Some(Ok((received, ends_batch)))) = &polled {
-            match consumer.counts_after() {
-                Some(CommitAfter::Delivery) => consumer.count(received.checkpoint, *ends_batch),
-                Some(CommitAfter::Processing) => {
-                    consumer.uncounted = Some((received.checkpoint, *ends_batch));
-                }
-                Some(CommitAfter::Marked) | None => {}
-            }
+            consumer.record_yield(received.checkpoint, *ends_batch);
         }
         polled.map_ok(|(received, _)| received)
     }
@@ -1071,6 +1113,7 @@ impl IggyConsumer {
         }
 
         let Some(mut reader) = self.reader.take() else {
+            self.heartbeat = None;
             return Ok(());
         };
         // The stores go out while the member still owns its partitions, before the close leaves
@@ -1094,6 +1137,7 @@ impl IggyConsumer {
             Ok(())
         };
         let close_result = reader.close().await;
+        self.heartbeat = None;
         info!("Consumer: {} has been shut down.", self.consumer_name);
         flush_result.and(close_result)
     }

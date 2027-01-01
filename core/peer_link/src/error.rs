@@ -56,11 +56,16 @@ pub enum LinkError {
     /// created again, so its offsets start over.
     #[error("the partition history is not the one the request named")]
     Fenced,
-    /// The reply of a fetch carried no section for the partition: the peer
-    /// found no message at its start within the wait, the messages of
-    /// another partition ended the wait first, the partition could not serve
-    /// yet, or the poll quota left it for a later fetch. It says nothing of
-    /// what the peer holds.
+    /// The reply of a fetch carried no section for the partition, because
+    /// the peer read nothing of it: the partition held no committed message
+    /// at the start within the wait, the messages of another partition ended
+    /// the wait first, the budgets of the fetch left it for a later one while
+    /// another partition was read, its partition could not serve the
+    /// stored-offset read of a `Next` start yet, or the read before it in its
+    /// chain did not answer in time. A partition that cannot serve a read
+    /// with a start answers with an error instead. So only for a read named
+    /// by offset, alone in its request, does it tell that the partition holds
+    /// nothing at the start.
     #[error("the peer read nothing of the partition")]
     NotRead,
     /// The link was bound to a session it no longer holds, so it sent

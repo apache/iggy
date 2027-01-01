@@ -45,20 +45,31 @@
 //! positions, reads the identity object before and after it, see
 //! [`IdentityBracket`]. A pass that finds another claim than the one the
 //! node reads commits nothing and asks shard 0 to check the peer at once.
+//!
+//! A claim that recovery records prove the successor of an expected cluster
+//! comes with those records, see [`Succession`]. A shadow partition whose
+//! committed log a retired cluster wrote keeps of it only what the records
+//! say the successor took as it was. Its primary also follows the records
+//! from that cluster itself when it reads a manifest of another writer,
+//! since shard 0 holds them only until committed metadata expects the
+//! successor.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use consensus::PartitionsHandle;
 use futures::channel::{mpsc, oneshot};
 use futures::future::{self, Either, LocalBoxFuture};
 use futures::{FutureExt, StreamExt};
 use iggy_object_store::{
-    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange,
-    ObjectStoreError, ReadOnlyStore, TierExecutor, TierJobClass, TierJobRequest, TierScopeToken,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectPrefix, ObjectRange,
+    ObjectStoreError, ReadOnlyStore, RecoveryRecord, TierExecutor, TierJobClass, TierJobRequest,
+    TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -190,6 +201,23 @@ pub struct PeerStatus {
     pub retired: bool,
 }
 
+/// How long a node takes nothing of a peer's cluster from the peer's bucket
+/// into its shadows once a successor of that cluster asked about its log.
+///
+/// The successor restarts each partition past what the shadows held when it
+/// asked, and the node reads the root as the successor's at its next check
+/// after the successor claimed it, a minute later at most.
+pub const RECOVERY_PROBE_FENCE: Duration = Duration::from_mins(10);
+
+/// Whether a peer's cluster is fenced from bucket catch-up because a successor
+/// asked about its shadows, or permanently retired because its store already
+/// holds a [`RecoveryRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryFence {
+    Probed(Instant),
+    Retired,
+}
+
 /// The status of one peer, shared by every shard of the node. Shard 0 sets
 /// it after each check, and every shard reads it.
 #[derive(Debug, Clone, Default)]
@@ -199,9 +227,34 @@ pub struct SharedPeerStatus {
     /// reads, and asks shard 0 to check the peer at once. Shard 0 alone
     /// moves the status, so a pass on any shard sees one writer's view.
     check_requested: Arc<AtomicBool>,
+    /// The records that proved the claim the node reads the peer as, `None`
+    /// while it reads a cluster that committed metadata expects.
+    succession: Arc<Mutex<Option<Arc<Succession>>>>,
+    /// The clusters of the peer whose successor asked this node where it
+    /// holds their logs, with when it asked last or whether a recovery record
+    /// already retired them, see [`SharedPeerStatus::note_recovery_probe`].
+    recovery_probes: Arc<Mutex<BTreeMap<u128, RecoveryFence>>>,
     /// A shard's poll of a live shadow hit a missing remote object, and asks
     /// shard 0 to list that peer stream's manifests at once without backoff.
     manifest_refresh_streams: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+}
+
+/// The recovery records under a peer's root that prove its claim the
+/// successor of a cluster that committed metadata expects of the peer.
+///
+/// Each record retires one cluster that lost every disk and names, per
+/// partition, the published end: up to there the successor took the retired
+/// cluster's segments as they were. The retired cluster can store more
+/// segments after its successor read the store, at offsets where the
+/// successor holds other messages, so a shadow keeps a retired cluster's
+/// segments only below the published end of each record from the one that
+/// retired it to the claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Succession {
+    /// The cluster that the records lead to, which claims the root.
+    successor: u128,
+    /// The records that the check read, by the cluster each one retired.
+    records: BTreeMap<u128, RecoveryRecord>,
 }
 
 /// What the two reads of a peer's identity object around one pass found.
@@ -558,6 +611,68 @@ impl PeerStatus {
     }
 }
 
+impl Succession {
+    /// The records `records` that lead to `successor`.
+    #[must_use]
+    pub fn new(successor: u128, records: impl IntoIterator<Item = RecoveryRecord>) -> Self {
+        Self {
+            successor,
+            records: records
+                .into_iter()
+                .map(|record| (record.retired_cluster_uid, record))
+                .collect(),
+        }
+    }
+
+    /// The cluster that the records lead to.
+    #[must_use]
+    pub const fn successor(&self) -> u128 {
+        self.successor
+    }
+
+    /// Whether the records lead from the one that retired `writer` to the
+    /// successor, whichever partitions each of them took.
+    #[must_use]
+    pub fn leads_from(&self, writer: u128) -> bool {
+        let mut at = writer;
+        // Each record names one successor, so a walk that reads more records
+        // than there are came back to one it read.
+        for _ in 0..self.records.len() {
+            let Some(record) = self.records.get(&at) else {
+                return false;
+            };
+            if record.successor_cluster_uid == self.successor {
+                return true;
+            }
+            at = record.successor_cluster_uid;
+        }
+        false
+    }
+
+    /// Below which offset a shadow partition of the incarnation `prefix`
+    /// keeps the segments that the cluster `writer` listed: the lowest
+    /// published end of the records from the one that retired `writer` to
+    /// the successor. `None` when no record retired `writer`, the records
+    /// from it do not lead to the successor, or one of them did not take
+    /// the partition.
+    #[must_use]
+    pub fn keeps_below(&self, writer: u128, prefix: &ObjectPrefix) -> Option<u64> {
+        let mut at = writer;
+        let mut keeps_below = u64::MAX;
+        // Each record names one successor, so a walk that reads more records
+        // than there are came back to one it read.
+        for _ in 0..self.records.len() {
+            let record = self.records.get(&at)?;
+            keeps_below = keeps_below.min(record.cutover(prefix)?.published_end);
+            if record.successor_cluster_uid == self.successor {
+                return Some(keeps_below);
+            }
+            at = record.successor_cluster_uid;
+        }
+        None
+    }
+}
+
 impl IdentityBracket {
     /// The bracket of a pass whose reads of the identity object, before and
     /// after the pass, answered `before` and `after`.
@@ -614,6 +729,115 @@ impl SharedPeerStatus {
     #[must_use]
     pub fn take_check_request(&self) -> bool {
         self.check_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// The records that proved the claim the node reads the peer as, `None`
+    /// while it reads a cluster that committed metadata expects.
+    #[must_use]
+    pub fn succession(&self) -> Option<Arc<Succession>> {
+        self.succession
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the records of [`Self::succession`]. Shard 0 sets them before
+    /// the status that reads the peer as their successor, so no shard
+    /// commits a manifest of the successor without them.
+    pub fn set_succession(&self, succession: Option<Arc<Succession>>) {
+        *self
+            .succession
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = succession;
+    }
+
+    /// Note that a cluster that recovers `retired` asked this node at `now`
+    /// where it holds the linked shadow of a partition of `retired`. The
+    /// recovery restarts the partition past what the shadow holds when
+    /// asked, so for [`RECOVERY_PROBE_FENCE`] the shadows of `retired` take
+    /// nothing more of it from the peer's bucket, see
+    /// [`Self::recovery_probed`]. Returns whether the question starts that
+    /// stop, which no earlier question holds any more.
+    pub fn note_recovery_probe(&self, retired: u128, now: Instant) -> bool {
+        let mut probes = self
+            .recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        probes.retain(|_, fence| match fence {
+            RecoveryFence::Probed(asked) => {
+                now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE
+            }
+            RecoveryFence::Retired => true,
+        });
+        match probes.get_mut(&retired) {
+            Some(RecoveryFence::Retired) => false,
+            Some(RecoveryFence::Probed(asked)) => {
+                *asked = now;
+                false
+            }
+            None => {
+                let _: Option<RecoveryFence> = probes.insert(retired, RecoveryFence::Probed(now));
+                true
+            }
+        }
+    }
+
+    /// Whether a successor of `cluster_uid` asked this node about the log of
+    /// `cluster_uid` less than [`RECOVERY_PROBE_FENCE`] before `now`, or a
+    /// recovery record in the peer's store already retired `cluster_uid`.
+    #[must_use]
+    pub fn recovery_probed(&self, cluster_uid: u128, now: Instant) -> bool {
+        self.recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_uid)
+            .is_some_and(|fence| match fence {
+                RecoveryFence::Probed(asked) => {
+                    now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE
+                }
+                RecoveryFence::Retired => true,
+            })
+    }
+
+    /// Whether `cluster_uid` has an active time-bounded recovery probe whose
+    /// store should be checked for a [`RecoveryRecord`]. Returns `false` when
+    /// unprobed or already permanently retired.
+    #[must_use]
+    pub fn needs_recovery_record_check(&self, cluster_uid: u128, now: Instant) -> bool {
+        self.recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_uid)
+            .is_some_and(|fence| match fence {
+                RecoveryFence::Probed(asked) => {
+                    now.saturating_duration_since(*asked) < RECOVERY_PROBE_FENCE
+                }
+                RecoveryFence::Retired => false,
+            })
+    }
+
+    /// Permanently fence bucket catch-up for `cluster_uid` once its peer
+    /// store holds a [`RecoveryRecord`] retiring it, even if `StoreIdentity`
+    /// has not changed hands yet.
+    pub fn mark_recovery_retired(&self, cluster_uid: u128) {
+        let _: Option<RecoveryFence> = self
+            .recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_uid, RecoveryFence::Retired);
+    }
+
+    /// Extend an active probe fence for `cluster_uid` when checking its
+    /// [`RecoveryRecord`] failed transiently, so an outage cannot lift the
+    /// fence while a record may already exist.
+    pub fn extend_recovery_probe(&self, cluster_uid: u128, now: Instant) {
+        let mut probes = self
+            .recovery_probes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(RecoveryFence::Probed(asked)) = probes.get_mut(&cluster_uid) {
+            *asked = now;
+        }
     }
 
     /// Ask shard 0 to list the manifests of `peer_stream_id` at once without
@@ -938,7 +1162,7 @@ where
                         peer.origin().to_owned(),
                         PeerManifestSource {
                             objects: peer.manifest_objects(),
-                            identity_key: peer.layout().identity_key(),
+                            layout: peer.layout().clone(),
                             status: peer.status.clone(),
                         },
                     )

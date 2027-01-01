@@ -17,20 +17,23 @@
 
 use crate::connection::{Connection, Expect, FetchedSection, Reply};
 use crate::error::LinkError;
-use crate::fetch::{FetchRequest, FetchedPartition};
+use crate::fetch::{FetchRequest, FetchedPartition, ServedPartition};
 use crate::routes::{PartitionKey, PartitionRoute, RouteCache};
 use crate::session::{Bound, PeerSession, Session};
 use crate::settings::PeerLinkSettings;
 use crate::transport::TlsContext;
 use crate::wire::request_frame;
+use bytes::BytesMut;
 use futures::future::join_all;
 use futures::lock::Mutex;
 use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::codes::{
-    FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
-    GET_PARTITION_ROUTE_CODE,
+    CREATE_CONSUMER_GROUP_CODE, FETCH_MESSAGES_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, operation_for_code};
+use iggy_binary_protocol::requests::consumer_groups::CreateLinkGroupRequest;
+use iggy_binary_protocol::requests::consumer_offsets::StoreLinkOffsetRequest;
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesTarget;
 use iggy_binary_protocol::requests::messages::get_partition_route::GetPartitionRouteRequest;
 use iggy_binary_protocol::requests::system::get_cluster_metadata::GetClusterMetadataRequest;
@@ -38,7 +41,7 @@ use iggy_binary_protocol::responses::messages::partition_route::{
     PartitionEpochRouteResponse, PartitionRouteResponse,
 };
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
-use iggy_binary_protocol::version::ROUTES_BY_EPOCH;
+use iggy_binary_protocol::version::{LINK_GENERATION_PROTOCOL, ROUTES_BY_EPOCH};
 use iggy_binary_protocol::{PartitionContext, STATUS_OK, WireDecode, WireEncode, WireError};
 use iggy_common::{ClusterNodeRole, IggyError};
 use server_common::MESSAGE_ALIGN;
@@ -115,6 +118,9 @@ struct Inner {
     /// The node that the next [`PeerLink::connect_separate`] signs in at.
     registrar: Cell<Option<SocketAddr>>,
     nodes_known: Cell<bool>,
+    /// Whether the last clustered roster omitted any node whose host name had
+    /// no resolved address or whose TCP port was zero.
+    omitted_roster_nodes: Cell<bool>,
     /// The host names of the last roster that the settings give no address
     /// for.
     unresolved_hosts: RefCell<Vec<String>>,
@@ -177,8 +183,42 @@ pub struct PartitionTarget {
     /// The partition history the request is for. `None` takes the history
     /// the partition has now.
     pub incarnation: Option<u64>,
-    /// The consumer group owner generation, zero without a group.
-    pub owner_generation: u64,
+    /// What the request names in its owner generation.
+    pub generation: TargetGeneration,
+}
+
+/// The generation that a partition request names in the owner generation
+/// of its header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TargetGeneration {
+    /// None: the field is zero.
+    #[default]
+    None,
+    /// The owner generation of a consumer group.
+    Owner(u64),
+    /// The link generation that a store of an external group's offset
+    /// names. It goes out only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, and as zero to an earlier one,
+    /// which refuses such a store unless the field is zero.
+    Link(u64),
+}
+
+impl TargetGeneration {
+    /// The owner generation that the request carries to a node bound at
+    /// `protocol`.
+    const fn at(self, protocol: u32) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Owner(generation) => generation,
+            Self::Link(generation) => {
+                if reads_link_fields(protocol) {
+                    generation
+                } else {
+                    0
+                }
+            }
+        }
+    }
 }
 
 impl PeerLink {
@@ -250,6 +290,7 @@ impl PeerLink {
                 bounded_reader: Cell::new(None),
                 registrar: Cell::new(None),
                 nodes_known: Cell::new(false),
+                omitted_roster_nodes: Cell::new(false),
                 unresolved_hosts: RefCell::new(Vec::new()),
                 roster: Cell::new(RosterKind::Unknown),
                 routes: RefCell::new(RouteCache::default()),
@@ -258,6 +299,17 @@ impl PeerLink {
             }),
             bound_to: None,
         })
+    }
+
+    /// Close every open connection of this link and drop its cached roster
+    /// state. For links that are no longer needed, such as recovery-only
+    /// links once origin recovery finishes.
+    pub fn close(&self) {
+        for node in self.inner.nodes.borrow().iter() {
+            node.close_connection();
+        }
+        self.inner.nodes_known.set(false);
+        self.inner.omitted_roster_nodes.set(false);
     }
 
     /// Reaches the peer cluster, signs in and learns its nodes. Optional:
@@ -485,6 +537,24 @@ impl PeerLink {
         self.cluster_exchange(code, request, 0).await.map(drop)
     }
 
+    /// [`Self::send`] of the `CreateConsumerGroup` of this cluster's link
+    /// group. The revision of the topic goes only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later. An earlier node would commit
+    /// the op with the revision unchecked, and a later build that replays it
+    /// from the log checks it, so a topic replaced in between would lose
+    /// the group on replay and shift the ids of the groups after it.
+    ///
+    /// # Errors
+    /// As [`Self::call`].
+    pub async fn create_link_group(
+        &self,
+        request: &CreateLinkGroupRequest,
+    ) -> Result<(), LinkError> {
+        self.cluster_exchange(CREATE_CONSUMER_GROUP_CODE, &LinkGroupBody(request), 0)
+            .await
+            .map(drop)
+    }
+
     /// Sends the request of command `code` to the primary of a partition and
     /// decodes the reply as `S`.
     ///
@@ -517,6 +587,24 @@ impl PeerLink {
         request: &R,
     ) -> Result<(), LinkError> {
         self.partition_exchange(code, target, request)
+            .await
+            .map(drop)
+    }
+
+    /// [`Self::send_partition`] of the `StoreConsumerOffset` of a shadow
+    /// partition's position in this cluster's link group. The revision of
+    /// the shadow partition goes only to a node bound at
+    /// [`LINK_GENERATION_PROTOCOL`] or later, as the link generation in
+    /// `target` does. An earlier node gets the store alone.
+    ///
+    /// # Errors
+    /// As [`Self::call_partition`].
+    pub async fn store_link_offset(
+        &self,
+        target: &PartitionTarget,
+        request: &StoreLinkOffsetRequest,
+    ) -> Result<(), LinkError> {
+        self.partition_exchange(STORE_CONSUMER_OFFSET_CODE, target, &LinkStoreBody(request))
             .await
             .map(drop)
     }
@@ -563,7 +651,10 @@ impl PeerLink {
             if let Some(Err(error)) = &roster {
                 visit(target, Err(error.clone()));
             } else {
-                visit(target, self.lookup_route(&key, deadline, &refreshed).await);
+                visit(
+                    target,
+                    self.lookup_route(&key, None, deadline, &refreshed).await,
+                );
             }
         }
     }
@@ -587,6 +678,22 @@ impl PeerLink {
     /// partition, also [`LinkError::InvalidRequest`] for limits the peer
     /// would refuse.
     pub async fn fetch(&self, request: &FetchRequest) -> Result<Vec<FetchedPartition>, LinkError> {
+        Ok(self
+            .fetch_served(request)
+            .await?
+            .into_iter()
+            .map(|served| served.partition)
+            .collect())
+    }
+
+    /// [`Self::fetch`], with the node that each partition's read went to.
+    ///
+    /// # Errors
+    /// As [`Self::fetch`].
+    pub async fn fetch_served(
+        &self,
+        request: &FetchRequest,
+    ) -> Result<Vec<ServedPartition>, LinkError> {
         if request.targets.is_empty() {
             return Err(LinkError::InvalidRequest(WireError::Validation(
                 "fetch names no partition".into(),
@@ -604,7 +711,9 @@ impl PeerLink {
                     topic_id: request.topic_id.clone(),
                     partition_id: target.partition_id,
                 };
-                let route = self.lookup_route(&key, deadline, &refreshed).await;
+                let route = self
+                    .lookup_route(&key, target.incarnation, deadline, &refreshed)
+                    .await;
                 if let Ok(resolved) = &route
                     && self.replica_node(resolved.primary_replica).is_none()
                 {
@@ -620,7 +729,10 @@ impl PeerLink {
             let route = match result {
                 Ok(route) => route,
                 Err(error) => {
-                    partitions.push(Some(FetchedPartition::failed(target.partition_id, error)));
+                    partitions.push(Some(ServedPartition {
+                        partition: FetchedPartition::failed(target.partition_id, error),
+                        node: None,
+                    }));
                     continue;
                 }
             };
@@ -673,8 +785,10 @@ impl PeerLink {
         let deadline = self.deadline();
         self.ensure_nodes(deadline).await?;
         let nodes = self.roster_nodes();
-        if nodes.is_empty() {
-            // The peer listed no node the link can reach, so it asks again.
+        if nodes.is_empty() || self.inner.omitted_roster_nodes.get() {
+            // The peer listed no reachable node, or omitted nodes whose names
+            // are not resolved or have no TCP port yet, so ask again once the
+            // full roster can be reached.
             self.inner.nodes_known.set(false);
             return Err(LinkError::Unreachable);
         }
@@ -723,6 +837,9 @@ impl PeerLink {
 /// The targets of a fetch that one node serves.
 struct FetchGroup {
     replica: u8,
+    /// The node the read went to, `None` until it is sent there over a
+    /// connection of the current session.
+    node: Option<SocketAddr>,
     fence: u64,
     /// Where each target sits in the request, with the key of its route.
     members: Vec<(usize, PartitionKey, PartitionRoute)>,
@@ -740,6 +857,7 @@ impl FetchGroup {
     ) -> Self {
         let mut group = Self {
             replica: route.primary_replica,
+            node: None,
             fence,
             members: Vec::with_capacity(capacity),
             targets: Vec::with_capacity(capacity),
@@ -760,6 +878,52 @@ impl FetchGroup {
     }
 }
 
+/// Whether a node bound at `protocol` reads what [`LINK_GENERATION_PROTOCOL`]
+/// added for the link of a peer cluster.
+const fn reads_link_fields(protocol: u32) -> bool {
+    protocol & !ROUTES_BY_EPOCH >= LINK_GENERATION_PROTOCOL
+}
+
+/// The body of a request, which can depend on the client protocol that the
+/// node taking it negotiated.
+trait RequestBody {
+    /// The frame of the request to a node bound at `protocol`, with room for
+    /// the header.
+    fn frame(&self, protocol: u32) -> BytesMut;
+}
+
+impl<R: WireEncode> RequestBody for R {
+    fn frame(&self, _protocol: u32) -> BytesMut {
+        request_frame(self)
+    }
+}
+
+/// The body of [`PeerLink::create_link_group`].
+struct LinkGroupBody<'a>(&'a CreateLinkGroupRequest);
+
+impl RequestBody for LinkGroupBody<'_> {
+    fn frame(&self, protocol: u32) -> BytesMut {
+        if reads_link_fields(protocol) {
+            request_frame(self.0)
+        } else {
+            request_frame(&self.0.group)
+        }
+    }
+}
+
+/// The body of [`PeerLink::store_link_offset`].
+struct LinkStoreBody<'a>(&'a StoreLinkOffsetRequest);
+
+impl RequestBody for LinkStoreBody<'_> {
+    fn frame(&self, protocol: u32) -> BytesMut {
+        if reads_link_fields(protocol) {
+            request_frame(self.0)
+        } else {
+            request_frame(&self.0.store)
+        }
+    }
+}
+
 /// The reply frame of a call and where its payload sits.
 struct Payload {
     frame: Owned<MESSAGE_ALIGN>,
@@ -773,7 +937,7 @@ impl Payload {
 }
 
 impl PeerLink {
-    async fn cluster_exchange<R: WireEncode>(
+    async fn cluster_exchange<R: RequestBody>(
         &self,
         code: u32,
         request: &R,
@@ -849,7 +1013,7 @@ impl PeerLink {
         }
     }
 
-    async fn partition_exchange<R: WireEncode>(
+    async fn partition_exchange<R: RequestBody>(
         &self,
         code: u32,
         target: &PartitionTarget,
@@ -878,7 +1042,7 @@ impl PeerLink {
         }
     }
 
-    async fn partition_attempt<R: WireEncode>(
+    async fn partition_attempt<R: RequestBody>(
         &self,
         code: u32,
         target: &PartitionTarget,
@@ -887,7 +1051,9 @@ impl PeerLink {
     ) -> Result<Payload, LinkError> {
         let refreshed = Mutex::new(RosterRefresh::for_batch(self.inner.nodes_known.get()));
         self.ensure_nodes(deadline).await?;
-        let route = self.lookup_route(&target.key, deadline, &refreshed).await?;
+        let route = self
+            .lookup_route(&target.key, target.incarnation, deadline, &refreshed)
+            .await?;
         let replica = route.primary_replica;
         if *refreshed.lock().await == RosterRefresh::Available
             && self.replica_node(replica).is_none()
@@ -902,14 +1068,18 @@ impl PeerLink {
             let session = self.inner.session.borrow();
             (session.fence(), session.metadata_watermark())
         };
-        let context = PartitionContext {
-            incarnation: target.incarnation.unwrap_or(route.incarnation),
-            owner_generation: target.owner_generation,
-            metadata_op,
+        let reply = match self.connection(&node).await {
+            Ok(connection) => {
+                let context = PartitionContext {
+                    incarnation: target.incarnation.unwrap_or(route.incarnation),
+                    owner_generation: target.generation.at(connection.bound().protocol),
+                    metadata_op,
+                };
+                self.request_on((&node, &connection), code, context, request, deadline)
+                    .await
+            }
+            Err(error) => Err(error),
         };
-        let reply = self
-            .node_request(&node, code, context, request, deadline)
-            .await;
         if let Err(error) = &reply {
             self.note_partition_error(&target.key, fence, route, error);
         }
@@ -934,16 +1104,25 @@ impl PeerLink {
         }
         self.ensure_nodes(deadline).await?;
         let refreshed = Mutex::new(RosterRefresh::Available);
-        self.lookup_route(key, deadline, &refreshed).await
+        self.lookup_route(key, None, deadline, &refreshed).await
     }
 
+    /// The route of `key`, from the cache or from the nodes in the order of
+    /// [`Self::route_candidates`]. With `incarnation`, a route of another
+    /// history is passed over while a later node may name that one, since a
+    /// node whose metadata lags the create of a recreated topic names the
+    /// old one. When no node names it, the first route of another history is
+    /// taken, so the request goes out and the peer fences it.
     async fn lookup_route(
         &self,
         key: &PartitionKey,
+        incarnation: Option<u64>,
         deadline: Instant,
         refreshed: &Mutex<RosterRefresh>,
     ) -> Result<PartitionRoute, LinkError> {
-        if let Some(route) = self.cached_route(key) {
+        let names_history =
+            |route: &PartitionRoute| incarnation.is_none_or(|named| named == route.incarnation);
+        if let Some(route) = self.cached_route(key).filter(names_history) {
             return Ok(route);
         }
         let request = GetPartitionRouteRequest {
@@ -961,6 +1140,7 @@ impl PeerLink {
         // No node named a primary that the link can use: the route settles.
         let mut last = LinkError::NotPrimary;
         let mut unconfirmed_miss = false;
+        let mut other_histories = Vec::new();
         for node in candidates {
             let connection = match self.connection(&node).await {
                 Ok(connection) => connection,
@@ -997,20 +1177,16 @@ impl PeerLink {
                     } else {
                         PartitionEpochRouteResponse::decode_from(payload.bytes())?.into()
                     };
-                    let session = self.inner.session.borrow();
                     // Zero is the answer of a node that does not serve the
                     // partition yet.
-                    if route.incarnation != 0
-                        && session.fence() == fence
-                        && source == node.replica_id.get()
-                        && route.metadata_op >= session.metadata_watermark()
-                        && let Some(merged) =
-                            self.inner
-                                .routes
-                                .borrow_mut()
-                                .merge(key, fence, route, confirmation)
-                    {
-                        return Ok(merged);
+                    if route.incarnation != 0 && source == node.replica_id.get() {
+                        if !names_history(&route) {
+                            other_histories.push((fence, route, confirmation));
+                        } else if let Some(merged) =
+                            self.merge_route(key, fence, route, confirmation)
+                        {
+                            return Ok(merged);
+                        }
                     }
                 }
                 // A backup can miss a new topic, so only the node with the
@@ -1038,6 +1214,25 @@ impl PeerLink {
                 Err(error) => last = error,
             }
         }
+        self.settle_lookup(key, other_histories, unconfirmed_miss, last)
+    }
+
+    /// How a lookup ends that no node answered with a route of the history
+    /// it names: with the first of `other_histories`, the answers of another
+    /// history each with its session fence and confirmation, that the cache
+    /// takes, else with `last`.
+    fn settle_lookup(
+        &self,
+        key: &PartitionKey,
+        other_histories: Vec<(u64, PartitionRoute, Option<u64>)>,
+        unconfirmed_miss: bool,
+        last: LinkError,
+    ) -> Result<PartitionRoute, LinkError> {
+        for (fence, route, confirmation) in other_histories {
+            if let Some(merged) = self.merge_route(key, fence, route, confirmation) {
+                return Ok(merged);
+            }
+        }
         if !unconfirmed_miss
             && matches!(
                 last,
@@ -1047,6 +1242,26 @@ impl PeerLink {
             self.inner.nodes_known.set(false);
         }
         Err(last)
+    }
+
+    /// Merge the route a node answered in the session `fence`, while that
+    /// session lasts and the answer is not older than the newest metadata
+    /// reply the link has seen. `None` when the cache does not take it.
+    fn merge_route(
+        &self,
+        key: &PartitionKey,
+        fence: u64,
+        route: PartitionRoute,
+        confirmation: Option<u64>,
+    ) -> Option<PartitionRoute> {
+        let session = self.inner.session.borrow();
+        if session.fence() != fence || route.metadata_op < session.metadata_watermark() {
+            return None;
+        }
+        self.inner
+            .routes
+            .borrow_mut()
+            .merge(key, fence, route, confirmation)
     }
 
     async fn refresh_once(
@@ -1121,6 +1336,7 @@ impl PeerLink {
             return Err(LinkError::ConnectionLost);
         }
         self.check_bound_session()?;
+        group.node = Some(node.address);
         let reply = compio::time::timeout(
             request.request_timeout(reply_margin) + FETCH_REPLY_SLACK,
             connection.request(
@@ -1152,15 +1368,21 @@ impl PeerLink {
         &self,
         group: &FetchGroup,
         reply: Result<Vec<FetchedSection>, LinkError>,
-        partitions: &mut [Option<FetchedPartition>],
+        partitions: &mut [Option<ServedPartition>],
     ) {
+        let served = |partition| ServedPartition {
+            partition,
+            node: group.node,
+        };
         let mut sections = match reply {
             Ok(sections) => sections,
             Err(error) => {
                 for (index, key, route) in &group.members {
                     self.note_partition_error(key, group.fence, *route, &error);
-                    partitions[*index] =
-                        Some(FetchedPartition::failed(key.partition_id, error.clone()));
+                    partitions[*index] = Some(served(FetchedPartition::failed(
+                        key.partition_id,
+                        error.clone(),
+                    )));
                 }
                 return;
             }
@@ -1187,7 +1409,7 @@ impl PeerLink {
                 }
                 None => FetchedPartition::failed(key.partition_id, LinkError::NotRead),
             };
-            partitions[*index] = Some(partition);
+            partitions[*index] = Some(served(partition));
         }
     }
 
@@ -1212,7 +1434,7 @@ impl PeerLink {
         .await
     }
 
-    async fn request_on<R: WireEncode>(
+    async fn request_on<R: RequestBody>(
         &self,
         (node, connection): (&Node, &Rc<Connection>),
         code: u32,
@@ -1230,7 +1452,7 @@ impl PeerLink {
             connection.request(
                 code,
                 context,
-                request_frame(request),
+                request.frame(connection.bound().protocol),
                 request_id,
                 Expect::Frame,
             ),
@@ -1280,17 +1502,13 @@ impl PeerLink {
             return Err(LinkError::Unreachable);
         }
         let settings = &self.inner.settings;
-        let opened = compio::time::timeout(
-            settings.connect_timeout,
-            Connection::open(
-                node.address,
-                self.inner.tls.as_ref(),
-                settings,
-                Rc::clone(&self.inner.session),
-            ),
-        )
-        .await
-        .unwrap_or(Err(LinkError::Unreachable));
+        let opened = Box::pin(Connection::open(
+            node.address,
+            self.inner.tls.as_ref(),
+            settings,
+            Rc::clone(&self.inner.session),
+        ))
+        .await;
         match opened {
             Ok(connection) => {
                 let connection = Rc::new(connection);
@@ -1340,11 +1558,18 @@ impl PeerLink {
     }
 
     /// A refusal as unauthenticated on a bound connection means the peer
-    /// dropped the session, so the next call signs in again. A link without epoch routing also resets on `EpochRoutesRequired` so login can negotiate that capability.
+    /// dropped the session, and one as an invalid session that it holds
+    /// another session of the client, so the next call signs in again. A
+    /// link without epoch routing also resets on `EpochRoutesRequired` so
+    /// login can negotiate that capability.
     fn note_session_error(&self, connection: &Connection, error: &LinkError) {
         let bound = connection.bound();
-        let should_reset = matches!(error, LinkError::Permission(IggyError::Unauthenticated))
-            || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
+        let should_reset =
+            matches!(
+                error,
+                LinkError::Permission(IggyError::Unauthenticated)
+                    | LinkError::Rejected(IggyError::InvalidSession(_))
+            ) || (matches!(error, LinkError::Rejected(IggyError::EpochRoutesRequired))
                 && bound.protocol & ROUTES_BY_EPOCH == 0);
         if should_reset
             && let Err(reset_error) = self
@@ -1383,9 +1608,8 @@ impl PeerLink {
             | LinkError::Transient(IggyError::TransientNotAccepted) => {
                 routes.failed(key, fence, replica);
             }
-            LinkError::Fenced | LinkError::Rejected(IggyError::EpochRoutesRequired) => {
-                routes.invalidate(key, fence);
-            }
+            LinkError::Fenced => routes.fenced(key, fence, replica),
+            LinkError::Rejected(IggyError::EpochRoutesRequired) => routes.invalidate(key, fence),
             LinkError::Transient(_)
             | LinkError::NotCommitted
             | LinkError::NotRead
@@ -1461,6 +1685,7 @@ impl PeerLink {
             inner.leader.set(Some(via.address));
             inner.roster.set(RosterKind::Single);
             inner.nodes_known.set(true);
+            inner.omitted_roster_nodes.set(false);
             inner.unresolved_hosts.borrow_mut().clear();
             self.keep_nodes(&[via.address]);
             return;
@@ -1473,15 +1698,18 @@ impl PeerLink {
         let mut listed_addresses = Vec::with_capacity(roster.nodes.len());
         let mut leader = None;
         let mut unresolved = Vec::new();
+        let mut omitted = false;
         for listed in &roster.nodes {
             let Some(ip) = inner.settings.host_address(&listed.ip) else {
                 if !inner.unresolved_hosts.borrow().contains(&listed.ip) {
                     warn!(node = %listed.name, host = %listed.ip, "no address for the host name of a peer node");
                 }
                 unresolved.push(listed.ip.clone());
+                omitted = true;
                 continue;
             };
             if listed.tcp_port == 0 {
+                omitted = true;
                 continue;
             }
             let address = SocketAddr::new(ip, listed.tcp_port);
@@ -1506,6 +1734,7 @@ impl PeerLink {
         }
         inner.leader.set(leader);
         inner.nodes_known.set(true);
+        inner.omitted_roster_nodes.set(omitted);
         let _: Vec<String> = inner.unresolved_hosts.replace(unresolved);
         drop(nodes);
         self.keep_nodes(&listed_addresses);

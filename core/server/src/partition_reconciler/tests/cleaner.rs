@@ -16,6 +16,11 @@
 // under the License.
 
 use super::*;
+use crate::segment_cleaner::CleanerMemory;
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_common::{GeoMode, TopicCreateOptions, TopicType};
+use partitions::LinkHoldCap;
+use shard::link_holds::LinkHoldSettings;
 
 /// A committed truncate reaches its partition through the change feed. The
 /// partition stays in the work set, with its trim requested on every pass,
@@ -38,6 +43,7 @@ async fn given_committed_truncate_when_reconciling_should_request_the_trim_until
                 namespace,
                 created_revision,
                 up_to_offset,
+                ..
             }) = frame
             {
                 trims.push((namespace, created_revision, up_to_offset));
@@ -102,6 +108,7 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
                 namespace,
                 created_revision,
                 up_to_offset,
+                ..
             }) = frame
             {
                 trims.push((namespace, created_revision, up_to_offset));
@@ -170,6 +177,102 @@ async fn assert_trims_a_one_message_segment(watermark: u64) {
     assert!(!ctx.pending.borrow().contains(&namespace));
 }
 
+/// A primary that removed the front of a `geo_link` partition before link
+/// trims existed holds nothing at or below the watermark, yet its backups
+/// remove what they hold of that front only once its log commits a trim. So
+/// the partition stays in the work set, with its trim requested on every
+/// pass, while the committed trim trails the removed front.
+#[compio::test]
+async fn given_a_geo_link_partition_without_its_front_when_no_link_trim_committed_should_request_the_trim()
+ {
+    const WATERMARK: u64 = 10;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "linked-stream");
+    let options = TopicCreateOptions {
+        topic_type: Some(TopicType::Geo),
+        geo_mode: Some(GeoMode::GeoLink),
+        ..TopicCreateOptions::default()
+    };
+    mux.update(build_prepare(
+        2,
+        Operation::CreateTopicWithAssignments,
+        &CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+                name: WireName::new("linked-topic").unwrap(),
+                options: options.to_wire().unwrap(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![assignment(0, 1)],
+            initial_segments_count: 1,
+        },
+    ))
+    .expect("CreateTopicWithAssignments apply succeeds");
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    shard.set_link_hold_settings(LinkHoldSettings {
+        peers: vec!["dc-b".to_owned()],
+        cap: LinkHoldCap::default(),
+    });
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let trims = || {
+        let mut trims = Vec::new();
+        while let Ok(frame) = lanes.main.try_recv() {
+            if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::TruncatePartition {
+                up_to_offset,
+                ..
+            }) = frame
+            {
+                trims.push(up_to_offset);
+            }
+        }
+        trims
+    };
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    {
+        let partitions = shard.plane.partitions();
+        let first = &mut partitions
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .log
+            .segments_mut()[0];
+        first.start_offset = WATERMARK + 1;
+        first.end_offset = WATERMARK + 1;
+    }
+    let stm = &shard.plane.metadata().mux_stm;
+    let created_revision = stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    stm.update(build_prepare(
+        3,
+        Operation::TruncatePartition,
+        &TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            up_to_offset: WATERMARK,
+            delete_first_offset: false,
+            expected_history: Some(created_revision),
+        },
+    ))
+    .expect("TruncatePartition apply succeeds");
+
+    for _ in 0..2 {
+        reconcile_pass(&ctx).await;
+        assert_eq!(
+            trims(),
+            [WATERMARK],
+            "the primary commits the trim that lets its backups remove the front"
+        );
+        assert!(ctx.pending.borrow().contains(&namespace));
+    }
+}
+
 /// A tiered topic gets no per-replica expiry. Its retention is a pass on
 /// the partition primary, which needs the watermark already committed to
 /// tell a new decision from the one it made on the last tick.
@@ -209,7 +312,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
     // The retention passes the cleaner staged, and how many per-replica
     // expiry passes went with them.
     let staged = || {
-        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
         let mut retention = Vec::new();
         let mut expiry_passes = 0;
         while let Ok(frame) = lanes.main.try_recv() {
@@ -254,7 +357,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
         "a tiered topic without a retention policy stages no retention"
     );
     // Uploads do not depend on a retention policy.
-    crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
     let mut upload_passes = Vec::new();
     while let Ok(frame) = lanes.main.try_recv() {
         if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::UploadSegments {
@@ -312,7 +415,7 @@ async fn given_a_tiered_topic_when_the_cleaner_passes_should_stage_retention_wit
     );
     // The upload pass carries the watermark too: a primary holds back
     // its uploads until it covers the trim point.
-    crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
     let mut upload_watermarks = Vec::new();
     while let Ok(frame) = lanes.main.try_recv() {
         if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::UploadSegments {
@@ -360,7 +463,7 @@ async fn given_a_topic_that_places_its_batches_when_the_cleaner_passes_should_st
     reconcile_pass(&ctx).await;
     let namespace = IggyNamespace::new(0, 0, 0);
     let deletes = || {
-        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
         let mut deletes = Vec::new();
         while let Ok(frame) = lanes.main.try_recv() {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::DeleteObjects {
@@ -388,6 +491,392 @@ async fn given_a_topic_that_places_its_batches_when_the_cleaner_passes_should_st
     });
 
     assert_eq!(deletes(), [(namespace, created_revision, None)]);
+}
+
+/// A topic without retention removes nothing, so its partitions take no
+/// frame on the bounded shard inbox. Only a voter whose start an earlier
+/// policy moved past the floor reports it.
+#[compio::test]
+async fn given_a_topic_without_retention_when_the_cleaner_passes_should_stage_nothing_for_an_untrimmed_partition()
+ {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "unretained-stream");
+    seed_topic(&mux, 2, 0, "unretained-topic", vec![assignment(0, 1)]);
+    let (shard, lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    assert!(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&IggyNamespace::new(0, 0, 0))
+            .is_some()
+    );
+    while lanes.main.try_recv().is_ok() {}
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
+
+    let mut frames = 0;
+    while lanes.main.try_recv().is_ok() {
+        frames += 1;
+    }
+    assert_eq!(frames, 0);
+}
+
+/// The retention starts of a pass share shard 0's bounded inbox. A pass
+/// starts at the partition whose report the inbox refused first in the last
+/// pass, so the partitions early in the slot order cannot starve the rest.
+#[compio::test]
+async fn given_a_full_shard_inbox_when_the_cleaner_passes_again_should_report_first_the_partition_it_refused()
+ {
+    const INBOX: usize = 2;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "unretained-stream");
+    seed_topic(&mux, 2, 0, "unretained-topic", assignments(0..=INBOX, 1));
+    let mut shard = reconciled_shard(&config, mux).await;
+    let inbox = shrink_inbox(&mut shard, INBOX);
+    let namespaces: Vec<IggyNamespace> = (0..=INBOX)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    for (&namespace, op) in namespaces.iter().zip(3..) {
+        seed_retracted_start(&shard, namespace, op);
+    }
+    let mut memory = CleanerMemory::default();
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let first = drain(&inbox);
+    assert_eq!(first.len(), INBOX);
+    let refused = *namespaces
+        .iter()
+        .find(|namespace| !first.contains(&Staged::Report(**namespace)))
+        .unwrap();
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let second = drain(&inbox);
+
+    assert_eq!(second.first(), Some(&Staged::Report(refused)));
+    assert_eq!(second.len(), INBOX);
+}
+
+/// On shard 0 the retention passes share the inbox with the retention
+/// starts. A pass that the inbox refused goes first on the next cleaner pass,
+/// so the reports of the partitions before it cannot keep its retention from
+/// ever running.
+#[compio::test]
+async fn given_reports_that_fill_the_shard_inbox_when_the_cleaner_passes_again_should_stage_the_refused_retention_first()
+ {
+    const INBOX: usize = 2;
+    const EXPIRY_MICROS: u64 = 60_000_000;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "cleaner-stream");
+    seed_topic(&mux, 2, 0, "unretained-topic", assignments(0..INBOX, 1));
+    seed_topic(&mux, 3, 0, "retained-topic", assignments(0..1, INBOX + 1));
+    let explicit = ResourceOptions::from([(
+        HeaderKey::from(OptionKey::MessageExpiry),
+        OptionValue::explicit(HeaderValue::from(EXPIRY_MICROS)),
+    )]);
+    let expiry = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(1),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All)
+            .expect("options fit the wire"),
+        derived_options: WireOptions::empty(),
+    };
+    mux.update(build_prepare(4, Operation::UpdateTopicResolved, &expiry))
+        .expect("UpdateTopic apply succeeds");
+    let mut shard = reconciled_shard(&config, mux).await;
+    let inbox = shrink_inbox(&mut shard, INBOX);
+    for (partition_id, op) in (0..INBOX).zip(5..) {
+        seed_retracted_start(&shard, IggyNamespace::new(0, 0, partition_id), op);
+    }
+    let retained = IggyNamespace::new(0, 1, 0);
+    let mut memory = CleanerMemory::default();
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let first = drain(&inbox);
+    assert_eq!(first.len(), INBOX);
+    assert!(
+        !first.contains(&Staged::Clean(retained)),
+        "the reports filled the inbox before the retention pass: {first:?}"
+    );
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let second = drain(&inbox);
+
+    assert_eq!(second.first(), Some(&Staged::Clean(retained)));
+}
+
+/// The long-term retention of a partition that places its batches is the
+/// expiry of its topic, as the retention of a shadow partition of a retired
+/// origin is. A long-term pass that the inbox refused goes first on the next
+/// cleaner pass, so the reports of the partitions before it cannot keep the
+/// topic from ever expiring.
+#[compio::test]
+async fn given_reports_that_fill_the_shard_inbox_when_the_cleaner_passes_again_should_stage_the_refused_long_term_retention_first()
+ {
+    const INBOX: usize = 2;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "cleaner-stream");
+    seed_topic(&mux, 2, 0, "unretained-topic", assignments(0..INBOX, 1));
+    seed_topic(&mux, 3, 0, "placing-topic", assignments(0..1, INBOX + 1));
+    let mut shard = reconciled_shard(&config, mux).await;
+    let inbox = shrink_inbox(&mut shard, INBOX);
+    for (partition_id, op) in (0..INBOX).zip(4..) {
+        seed_retracted_start(&shard, IggyNamespace::new(0, 0, partition_id), op);
+    }
+    let placing = IggyNamespace::new(0, 1, 0);
+    shard
+        .plane
+        .partitions()
+        .get_mut_by_ns(&placing)
+        .expect("the reconciler materialized the partition")
+        .set_runtime_options(iggy_common::TopicRuntimeOptions {
+            places_batches: true,
+            ..Default::default()
+        });
+    let mut memory = CleanerMemory::default();
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let first = drain(&inbox);
+    assert_eq!(first.len(), INBOX);
+    assert!(
+        !first.contains(&Staged::RetainLongTerm(placing)),
+        "the reports filled the inbox before the long-term pass: {first:?}"
+    );
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let second = drain(&inbox);
+
+    assert!(
+        second.contains(&Staged::RetainLongTerm(placing)),
+        "the refused long-term pass goes before the reports: {second:?}"
+    );
+    assert!(
+        !second
+            .iter()
+            .any(|staged| matches!(staged, Staged::Report(_))),
+        "{second:?}"
+    );
+}
+
+/// The timed upload pass is what retries an upload the store refused, and
+/// it goes after the reports of a pass. A pass after the inbox refused an
+/// upload pass stages its upload passes before its reports, so the reports
+/// cannot take the last slot before every retry of a quiet tiered topic.
+#[compio::test]
+async fn given_reports_that_fill_the_shard_inbox_when_the_cleaner_passes_again_should_stage_the_refused_upload_before_the_reports()
+ {
+    const REPORTS: usize = 2;
+    // The manifest and object delete passes of the tiered partition and the
+    // reports fill the inbox before its upload pass.
+    const INBOX: usize = REPORTS + 2;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "cleaner-stream");
+    seed_topic(&mux, 2, 0, "tiered-topic", assignments(0..1, 1));
+    seed_topic(&mux, 3, 0, "unretained-topic", assignments(0..REPORTS, 2));
+    let tiered = ResourceOptions::from([(
+        HeaderKey::from(OptionKey::TieredStorage),
+        OptionValue::explicit(HeaderValue::from(true)),
+    )]);
+    let update = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&tiered, OptionsProvenance::All)
+            .expect("options fit the wire"),
+        derived_options: WireOptions::empty(),
+    };
+    mux.update(build_prepare(4, Operation::UpdateTopicResolved, &update))
+        .expect("UpdateTopic apply succeeds");
+    let mut shard = reconciled_shard(&config, mux).await;
+    let inbox = shrink_inbox(&mut shard, INBOX);
+    for (partition_id, op) in (0..REPORTS).zip(5..) {
+        seed_retracted_start(&shard, IggyNamespace::new(0, 1, partition_id), op);
+    }
+    let uploaded = IggyNamespace::new(0, 0, 0);
+    let mut memory = CleanerMemory::default();
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let first = drain(&inbox);
+    assert_eq!(first.len(), REPORTS);
+    assert!(
+        !first.contains(&Staged::Upload(uploaded)),
+        "the reports filled the inbox before the upload pass: {first:?}"
+    );
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut memory);
+    let second = drain(&inbox);
+
+    let upload = second
+        .iter()
+        .position(|staged| *staged == Staged::Upload(uploaded))
+        .unwrap_or_else(|| panic!("the upload pass is staged again: {second:?}"));
+    assert!(
+        second[..upload]
+            .iter()
+            .all(|staged| !matches!(staged, Staged::Report(_))),
+        "{second:?}"
+    );
+}
+
+/// After shard 0's inbox refused a retention start, the rest of the pass
+/// reports nothing: the inbox would refuse each of those starts as well. The
+/// next pass starts at the refused one.
+#[compio::test]
+async fn given_a_refused_report_when_the_cleaner_passes_should_report_no_other_partition_in_that_pass()
+ {
+    const PARTITIONS: usize = 4;
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "unretained-stream");
+    seed_topic(
+        &mux,
+        2,
+        0,
+        "unretained-topic",
+        assignments(0..PARTITIONS, 1),
+    );
+    let mut shard = reconciled_shard(&config, mux).await;
+    let inbox = shrink_inbox(&mut shard, 1);
+    for (partition_id, op) in (0..PARTITIONS).zip(3..) {
+        seed_retracted_start(&shard, IggyNamespace::new(0, 0, partition_id), op);
+    }
+    let dropped = || {
+        shard.metrics().frame_drop_count(
+            shard::metrics::frame_drop_variant::CONSENSUS,
+            shard::metrics::frame_drop_reason::FULL,
+        )
+    };
+    let before = dropped();
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
+
+    assert_eq!(drain(&inbox).len(), 1);
+    assert_eq!(dropped() - before, 1);
+}
+
+/// What a cleaner pass put in a shard inbox, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum Staged {
+    Report(IggyNamespace),
+    Clean(IggyNamespace),
+    RetainLongTerm(IggyNamespace),
+    Upload(IggyNamespace),
+}
+
+/// The assignments of partitions `partition_ids` of a topic, whose consensus
+/// groups are numbered from `first_group` on.
+fn assignments(
+    partition_ids: impl IntoIterator<Item = usize>,
+    first_group: usize,
+) -> Vec<CreatedPartitionAssignment> {
+    partition_ids
+        .into_iter()
+        .zip(first_group..)
+        .map(|(partition_id, group)| {
+            assignment(
+                u32::try_from(partition_id).unwrap(),
+                u64::try_from(group).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Shard 0 with the partitions of `mux` built.
+async fn reconciled_shard(config: &ServerConfig, mux: TestMux) -> Rc<TestShard> {
+    let (shard, _lanes) = build_test_shard_with_inbox(0, config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config.clone()));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+    drop(ctx);
+    shard
+}
+
+/// Give `shard` an inbox of `slots` frames, which the returned receiver drains.
+fn shrink_inbox(shard: &mut Rc<TestShard>, slots: usize) -> shard::Receiver<shard::ShardFrame> {
+    let (inbox_tx, inbox, _reply_inbox) = shard::shard_channel(0, slots, slots);
+    Rc::get_mut(shard)
+        .expect("the test holds the only handle to the shard")
+        .attach_senders(vec![inbox_tx]);
+    inbox
+}
+
+/// Commit, at metadata op `op`, a retention start of the voter of
+/// `namespace` on `shard` that it no longer holds, so that it retracts the
+/// start on each pass.
+fn seed_retracted_start(shard: &TestShard, namespace: IggyNamespace, op: u64) {
+    let (incarnation, configuration_epoch, node) = shard
+        .plane
+        .partitions()
+        .with_partition(&namespace, |partition| {
+            let consensus = partition.consensus();
+            (
+                partition.created_revision(),
+                consensus.configuration_epoch(),
+                consensus.node_id(),
+            )
+        })
+        .expect("the reconcile pass built the partition");
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .seed_cluster_report(
+            ReportClusterTransitionRequest::RetentionStart {
+                namespace: namespace.inner(),
+                incarnation,
+                configuration_epoch,
+                node,
+                start_offset: 20,
+                metadata_op: 0,
+            },
+            op,
+        );
+}
+
+/// What a cleaner pass put in `inbox`, in order.
+fn drain(inbox: &shard::Receiver<shard::ShardFrame>) -> Vec<Staged> {
+    let mut staged = Vec::new();
+    while let Ok(frame) = inbox.try_recv() {
+        match frame {
+            shard::ShardFrame::Lifecycle(shard::LifecycleFrame::MetadataSubmit(
+                shard::MetadataSubmit::ReportClusterTransition(
+                    ReportClusterTransitionRequest::RetentionStart { namespace, .. },
+                ),
+            )) => staged.push(Staged::Report(IggyNamespace::from_raw(namespace))),
+            shard::ShardFrame::Lifecycle(shard::LifecycleFrame::CleanPartition {
+                namespace,
+                ..
+            }) => staged.push(Staged::Clean(namespace)),
+            shard::ShardFrame::Lifecycle(shard::LifecycleFrame::RetainLongTerm {
+                namespace,
+                ..
+            }) => staged.push(Staged::RetainLongTerm(namespace)),
+            shard::ShardFrame::Lifecycle(shard::LifecycleFrame::UploadSegments {
+                namespace,
+                ..
+            }) => staged.push(Staged::Upload(namespace)),
+            shard::ShardFrame::Consensus { .. }
+            | shard::ShardFrame::Replica { .. }
+            | shard::ShardFrame::Lifecycle(_)
+            | _ => {}
+        }
+    }
+    staged
 }
 
 /// The segments of a partition that places its batches hold where the
@@ -440,7 +929,7 @@ async fn given_a_retention_policy_when_the_cleaner_passes_should_stage_long_term
     // The long-term retention passes the cleaner staged, and the byte
     // budgets of the per-replica expiry passes that went with them.
     let staged = || {
-        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
         let mut long_term = Vec::new();
         let mut expiry_budgets = Vec::new();
         while let Ok(frame) = lanes.main.try_recv() {
@@ -533,7 +1022,7 @@ async fn given_a_tiered_topic_when_the_node_cannot_tier_topics_should_stage_no_e
         .update(build_prepare(3, Operation::UpdateTopicResolved, &enable))
         .expect("UpdateTopic apply succeeds");
     let evictions = || {
-        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
         let mut evicted = Vec::new();
         while let Ok(frame) = lanes.main.try_recv() {
             if let shard::ShardFrame::Lifecycle(shard::LifecycleFrame::EvictPartition {
@@ -581,7 +1070,7 @@ async fn given_a_tiered_topic_when_the_cleaner_stages_its_passes_should_stage_th
     let namespace = IggyNamespace::new(0, 0, 0);
     assert!(shard.plane.partitions().contains(&namespace));
     let passes = || {
-        crate::segment_cleaner::stage_owned_partitions(&shard, &mut HashSet::new());
+        crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
         let mut passes = Vec::new();
         while let Ok(frame) = lanes.main.try_recv() {
             match frame {

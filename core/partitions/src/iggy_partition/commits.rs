@@ -34,7 +34,7 @@ use consensus::{
 use iggy_binary_protocol::placement::Placement;
 use iggy_binary_protocol::requests::consumer_offsets::{
     DeleteConsumerOffsetRequest, PREPARED_OFFSET_TAG, StoreConsumerOffsetRequest,
-    split_prepared_offset,
+    StoreLinkOffsetRequest, split_prepared_offset,
 };
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
 use iggy_binary_protocol::{
@@ -239,7 +239,7 @@ where
             return Ok(CommitStep::Progress);
         }
         let first_plan = self.plan_committed_offset(&next_header, commit)?;
-        if let ConsumerOffsetAction::Ready(effect) = first_plan.action {
+        if let Some(effect) = first_plan.ready_effect() {
             self.accept_committed_offset_effect(&first_plan, effect)?;
         } else {
             let mut batch = Vec::new();
@@ -1569,6 +1569,7 @@ impl PendingConsumerOffsetCommit {
             _ => return Err(IggyError::InvalidCommand),
         };
         pending.owner_generation = owner_generation;
+        pending.link_revision = link_store_revision(header.operation, kind, payload);
         pending.geo_effects = body.first() == Some(&PREPARED_OFFSET_TAG);
         Ok(pending)
     }
@@ -1610,4 +1611,17 @@ impl PendingConsumerOffsetCommit {
         };
         Ok((kind, consumer_id, offset, ack))
     }
+}
+
+/// The revision that the body `body` of an `operation` of a `kind` consumer
+/// names after the request, which only a link's store of an external group's
+/// offset carries, see [`StoreLinkOffsetRequest`].
+pub(super) fn link_store_revision(
+    operation: Operation,
+    kind: ConsumerKind,
+    body: &[u8],
+) -> Option<u64> {
+    (operation == Operation::StoreConsumerOffset && kind == ConsumerKind::ExternalGroup)
+        .then(|| StoreLinkOffsetRequest::revision_of(body))
+        .flatten()
 }

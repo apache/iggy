@@ -592,9 +592,10 @@ mod tests {
         );
     }
 
-    /// The environment provider hands every all-digit value over as a number,
-    /// so a setting that parses the same digits from text has to take the
-    /// number too. Settings that take any text are plain strings and exempt.
+    /// The environment provider hands an all-digit value over as a number,
+    /// unless the setting is a `String`, so a setting that parses the same
+    /// digits from text has to take the number too. The string lists that also
+    /// take one bare value accept any text and are exempt.
     #[test]
     #[serial_test::serial]
     fn given_digits_from_env_for_a_setting_parsing_them_as_text_when_loading_should_accept_them() {
@@ -1250,6 +1251,64 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn given_recover_link_env_vars_when_loading_should_set_a_link_that_only_the_recovery_dials() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            (
+                "IGGY_GEO_RECOVER_CLUSTER_UID",
+                "0000000000000000000000000000000a",
+            ),
+            ("IGGY_GEO_RECOVER_LINKS_0_ORIGIN", "dc-q"),
+            (
+                "IGGY_GEO_RECOVER_LINKS_0_LINK_ADDRESSES",
+                r#"["dc-q-1.example.com:8090"]"#,
+            ),
+            (
+                "IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN",
+                "recoverLinkTokenExample",
+            ),
+            ("IGGY_GEO_RECOVER_LINKS_0_LINK_TLS_ENABLED", "true"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [entry] = cfg.geo.active_recover_links() else {
+            panic!("one recover link: {}", cfg.geo);
+        };
+        assert_eq!(entry.origin, "dc-q");
+        assert_eq!(entry.link.addresses, ["dc-q-1.example.com:8090"]);
+        assert_eq!(entry.link.token, "recoverLinkTokenExample");
+        assert!(entry.link.tls.enabled);
+        assert!(cfg.geo.peers.is_empty());
+        cfg.validate()
+            .expect("a recover link from the environment validates");
+        assert!(!cfg.to_string().contains("recoverLinkTokenExample"));
+        assert!(
+            ServerConfig::secret_env_names().contains(&"IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN"),
+            "the token is a secret"
+        );
+        assert!(
+            !known.contains(&"IGGY_GEO_RECOVER_LINKS_16_ORIGIN"),
+            "env overrides stop at geo::MAX_RECOVER_LINKS"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn given_geo_env_vars_when_loading_should_set_the_origin_and_a_peer() {
         let vars = [
             ("IGGY_GEO_ORIGIN", "dc-a"),
@@ -1495,7 +1554,7 @@ mod tests {
     }
 
     /// Whether `file` deserializes with `text` written as a string at `path`,
-    /// the form the environment cannot produce for digits.
+    /// the form the environment produces for digits only in a `String` setting.
     fn loads_as_text(file: &Figment, path: &str, text: &str) -> bool {
         file.clone()
             .merge(Serialized::default(path, text))

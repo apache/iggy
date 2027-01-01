@@ -21,7 +21,7 @@ use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use iggy_common::{
     AutoLogin, ConnectionString, ConnectionStringUtils, IggyError, NonZeroIggyDuration,
-    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol,
+    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol, validate_client_rack,
 };
 use std::str::FromStr;
 use std::sync::Arc;
@@ -103,8 +103,9 @@ impl TcpClient {
     ///
     /// # Errors
     ///
-    /// None: every TCP config is accepted.
+    /// [`IggyError::InvalidConfiguration`] when the client rack is empty.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
+        validate_client_rack(config.client_rack.as_deref())?;
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;
         // WebSocket and QUIC already default to validation disabled.
@@ -131,10 +132,8 @@ impl TcpClient {
             ReconnectPolicy::from(&config.reconnection),
             session,
         );
-        Ok(Self {
-            config,
-            driver: OperationDriver::new(links),
-        })
+        let driver = OperationDriver::new(links).with_client_rack(config.client_rack.clone());
+        Ok(Self { config, driver })
     }
 
     /// Whether the connection to the server on the host of this client uses

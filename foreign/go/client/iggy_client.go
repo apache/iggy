@@ -127,6 +127,8 @@ func (c *IggyClient) Unwrap() iggcon.Client {
 // NewIggyClient creates the IggyClient instance without connecting.
 // Call Connect to establish the connection to the server.
 // If no Option is provided, NewIggyClient will create a default TCP client.
+// It refuses the TCP options that Connect would refuse, such as an empty
+// tcp.WithClientRack, with ierror.ErrInvalidConfiguration.
 func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	opts := GetDefaultOptions()
 
@@ -147,6 +149,9 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 		cli = tcp.NewIggyTcpClient(opts.logger, opts.tcpOptions...)
 	default:
 		return nil, fmt.Errorf("unknown protocol type: %v", opts.protocol)
+	}
+	if err := cli.ConfigErr(); err != nil {
+		return nil, err
 	}
 	return newIggyClient(cli, opts.encryptor), nil
 }
@@ -421,7 +426,7 @@ func clusterCall[Request, Response any](ctx context.Context, transport iggcon.Cl
 ) (*Response, error) {
 	cluster, ok := transport.(iggcon.ClusterClient)
 	if !ok {
-		return nil, errors.ErrUnsupported
+		return nil, fmt.Errorf("%w: cluster calls need a transport that implements ClusterClient, got %T", errors.ErrUnsupported, transport)
 	}
 	return call(cluster, ctx, request)
 }

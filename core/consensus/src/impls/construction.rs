@@ -326,6 +326,7 @@ where
             quorum_lease_established,
             heartbeat_schedule,
             heartbeat_due,
+            heartbeat_requested,
             group_idle,
             heartbeat_activity,
             eager_commit,
@@ -464,6 +465,8 @@ where
         self.heartbeat_schedule
             .replace(heartbeat_schedule.into_inner());
         self.heartbeat_due.replace(heartbeat_due.into_inner());
+        self.heartbeat_requested
+            .replace(heartbeat_requested.into_inner());
         self.group_idle.replace(group_idle.into_inner());
         self.heartbeat_activity
             .replace(heartbeat_activity.into_inner());
@@ -957,6 +960,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             quorum_lease_established: Cell::new(false),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),
             heartbeat_due: Cell::new(false),
+            heartbeat_requested: Cell::new(false),
             group_idle: Cell::new(false),
             heartbeat_activity: Cell::new(((0, 0), 0)),
             eager_commit: Cell::new(false),
@@ -1539,7 +1543,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// This life voted in a higher view, so it acknowledges nothing in this one.
     #[must_use]
     pub const fn acks_fenced(&self) -> bool {
-        self.view.get() < self.vote_view.get()
+        self.acks_fenced_in(self.view.get())
+    }
+
+    /// This life voted in a view above `view`, so it would acknowledge nothing
+    /// in `view` either.
+    #[must_use]
+    pub const fn acks_fenced_in(&self, view: u32) -> bool {
+        view < self.vote_view.get()
     }
 
     /// Members whose registered incarnation changed since the last call.
