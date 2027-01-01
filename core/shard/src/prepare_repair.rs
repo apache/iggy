@@ -34,7 +34,6 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
-use metadata::impls::metadata::StreamsFrontend;
 use metadata::{CommitWalkStop, IggyMetadata};
 use partitions::state_transfer::TransferPeer;
 use partitions::{IggyPartition, PartitionsConfig, RepairIngest};
@@ -538,7 +537,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: StreamsFrontend,
+        M: MetadataStm,
     {
         tracing::debug!(
             target: "shard",
@@ -676,6 +675,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         let session = *self.metadata_repair.borrow();
@@ -832,6 +832,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         // Journal only in a state the superblock holds. A refill toward a view
@@ -857,6 +858,7 @@ where
         // takes the gate itself.
         let appended = {
             let _journal_writes = metadata.hold_journal_writes().await;
+            metadata.make_journal_room().await;
             journal.append(msg).await
         };
         if let Err(error) = appended {

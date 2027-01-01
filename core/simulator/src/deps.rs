@@ -151,6 +151,10 @@ pub struct SimJournal<S: Storage> {
     slot_count: Cell<Option<usize>>,
     #[cfg(test)]
     fail_next_truncate: Cell<bool>,
+    /// Appends into the slot of an op above the watermark fail while set, as
+    /// they do in a WAL ring. See [`SimJournal::refuse_slot_collisions`].
+    #[cfg(test)]
+    slot_collisions_refused: Cell<bool>,
     /// Appends park while set, the way a write in flight stays unfinished in a
     /// stopped process. See [`SimJournal::hold_appends`].
     #[cfg(test)]
@@ -198,6 +202,8 @@ impl<S: Storage + Default> Default for SimJournal<S> {
             slot_count: Cell::new(None),
             #[cfg(test)]
             fail_next_truncate: Cell::new(false),
+            #[cfg(test)]
+            slot_collisions_refused: Cell::new(false),
             #[cfg(test)]
             append_hold: Cell::new(false),
             #[cfg(test)]
@@ -263,6 +269,33 @@ impl<S: Storage> SimJournal<S> {
         offsets.insert(header.op, offset);
         let head = self.last_op.get().map_or(header.op, |op| op.max(header.op));
         self.last_op.set(Some(head));
+    }
+
+    #[cfg(test)]
+    fn refuse_slot_collision(&self, op: u64) -> std::io::Result<()> {
+        let Some(slots) = self
+            .slot_count
+            .get()
+            .filter(|_| self.slot_collisions_refused.get())
+        else {
+            return Ok(());
+        };
+        let headers = unsafe { &*self.headers.get() };
+        let snapshot_op = self.snapshot_op.get();
+        let resident = std::iter::successors(op.checked_sub(slots as u64), |earlier| {
+            earlier.checked_sub(slots as u64)
+        })
+        .take_while(|earlier| *earlier > snapshot_op)
+        .find(|earlier| headers.contains_key(earlier));
+        resident.map_or(Ok(()), |resident| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "journal slot collision: appending op {op} would evict op {resident} \
+                     which has not been snapshotted (snapshot_op={snapshot_op})"
+                ),
+            ))
+        })
     }
 }
 
@@ -519,6 +552,8 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         })
         .await;
         let header = *entry.header();
+        #[cfg(test)]
+        self.refuse_slot_collision(header.op)?;
         let offset = {
             // Held across the write `.await`; see `entry` for the single-accessor
             // invariant this tripwire guards.
@@ -763,6 +798,14 @@ impl SimJournal<MemStorage> {
     #[must_use]
     pub const fn last_op(&self) -> Option<u64> {
         self.last_op.get()
+    }
+
+    /// Refuse an append whose slot in a ring of `slot_count` still holds an op
+    /// above the watermark, as `PrepareJournal::append` does, instead of
+    /// keeping every op.
+    #[cfg(test)]
+    pub fn refuse_slot_collisions(&self) {
+        self.slot_collisions_refused.set(true);
     }
 
     /// Bound this journal to `slots`, so running low forces a checkpoint. Unbounded

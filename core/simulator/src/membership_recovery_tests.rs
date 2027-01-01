@@ -349,6 +349,56 @@ fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_shoul
 }
 
 #[test]
+fn given_a_learner_stopped_before_the_half_wal_checkpoint_when_it_repairs_past_a_view_change_should_reach_the_commit_point()
+ {
+    const SLOTS: u64 = 256;
+    const LEARNER: u8 = 3;
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client) = checkpointing_voters(24_668, directory.path());
+    start_learner(&mut sim, &client, LEARNER);
+    // A process started later gets an unbounded journal.
+    sim.set_metadata_journal_slots(usize::try_from(SLOTS).expect("the slot count fits usize"));
+    for replica in &sim.replicas {
+        replica.metadata_journal.refuse_slot_collisions();
+    }
+    assert_eq!(
+        sim.replicas[usize::from(LEARNER)]
+            .metadata_journal
+            .snapshot_op(),
+        0
+    );
+    let due = SLOTS / 2;
+    commit_until(&mut sim, &client, 0, due - 1);
+    wait(&mut sim, |sim| applied(sim, LEARNER) == due - 1);
+    split(&mut sim, &[LEARNER], &[0, 1, 2], false);
+    commit_until(&mut sim, &client, 0, due + 12);
+    split(&mut sim, &[0], &[1, 2], false);
+    wait(&mut sim, |sim| {
+        sim.metadata_primary_index()
+            .is_some_and(|primary| primary != 0)
+    });
+    let leader = sim.metadata_primary_index().expect("the new primary");
+    commit_until(&mut sim, &client, leader, SLOTS - 1);
+    split(&mut sim, &[0], &[1, 2], true);
+    split(&mut sim, &[LEARNER], &[0, 1, 2], true);
+    // The learner journals the whole window before the proof of the new view
+    // lets it apply the first op.
+    wait(&mut sim, |sim| applied(sim, LEARNER) == SLOTS - 1);
+    let head = commit_until(&mut sim, &client, leader, SLOTS + 44);
+    for _ in 0..4 {
+        settle(&mut sim, 10_000);
+        if applied(&sim, LEARNER) >= head {
+            break;
+        }
+    }
+    assert!(
+        applied(&sim, LEARNER) >= head,
+        "the learner applied {} of the {head} committed ops",
+        applied(&sim, LEARNER)
+    );
+}
+
+#[test]
 fn given_a_learner_that_a_voter_change_does_not_name_when_it_commits_should_follow_the_new_voters()
 {
     for (primary_node, stopped_before_entry) in [(0, false), (0, true), (PROMOTED, false)] {
@@ -586,6 +636,26 @@ impl MetadataDisk {
             None => {}
         }
     }
+}
+
+/// Create streams through `leader` until it committed `op`. The op it
+/// reached.
+fn commit_until(sim: &mut Simulator, client: &SimClient, leader: u8, op: u64) -> u64 {
+    let mut committed = applied(sim, leader);
+    while committed < op {
+        committed = commit_write(
+            sim,
+            client.client_id(),
+            leader,
+            client.create_stream(&format!("fill-{}", committed + 1)),
+        );
+    }
+    committed
+}
+
+fn applied(sim: &Simulator, node: u8) -> u64 {
+    sim.metadata_consensus(usize::from(node))
+        .map_or(0, VsrConsensus::commit_min)
 }
 
 fn start_learner(sim: &mut Simulator, client: &SimClient, node: u8) {
