@@ -21,7 +21,7 @@
 use crate::Simulator;
 use crate::client::SimClient;
 use crate::membership_growth_tests::{
-    admit_and_bind, checkpointing_voters, drive_membership, initial_voters, manage, streams,
+    admit_and_bind, checkpointing_voters, drive_membership, manage, streams,
 };
 use crate::metadata_read_frontier_tests::commit_write;
 use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
@@ -32,15 +32,19 @@ use iggy_binary_protocol::requests::cluster::{
     WirePromoteMetadataVoters,
 };
 use iggy_binary_protocol::{
-    Command, Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode,
+    Command, GenericHeader, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode,
+    WireEncode,
 };
-use iggy_common::UserStatus;
+use iggy_common::{IggyError, UserStatus};
 use journal::Journal;
+use rand::RngExt;
+use rand_xoshiro::Xoshiro256PlusPlus;
+use rand_xoshiro::rand_core::SeedableRng;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const SEED: u64 = 24_611;
 /// The voter that wins a view of the old epoch, journals its own op at the
@@ -55,17 +59,25 @@ const SLOW_LINK_TICKS: u64 = 60;
 const FETCH_AT_TICK: u32 = 250;
 /// How long a client retries a write on that source voter.
 const RETRY_TICKS: u32 = 3_000;
-/// A learner of [`four_voters`].
+/// A learner of four [`ordered_voters`].
 const FOLLOWER: u8 = 4;
 /// The stream of the prepare that no quorum stores.
 const DEAD_STREAM: &str = "never-committed";
 /// How long the frames of a stalled link stay held after the learner took the
 /// committed op.
 const LATE_DELIVERY_STEPS: u32 = 150;
+/// The seeds of [`keep_acknowledged_writes`], which draw the extra one-way
+/// delay of each link and when the later primary is cut off.
+const ACKNOWLEDGED_SEEDS: [u64; 2] = [SEED, 1];
+/// The most extra one-way delay, in ticks, that a seed draws for a link.
+const MAX_LINK_DELAY_TICKS: u64 = 8;
+/// The most steps that a seed lets the later view run before its primary is
+/// cut off.
+const MAX_SETTLE_STEPS: u32 = 40;
 
-/// The op of the last metadata cut prepare that [`drop_cut`] dropped.
-static DROPPED_CUT: AtomicU64 = AtomicU64::new(0);
 thread_local! {
+    /// The op of the last metadata cut prepare that [`drop_cut`] dropped.
+    static DROPPED_CUT: Cell<u64> = const { Cell::new(0) };
     /// The op whose `RepairPrepare` [`hold_from_body`] starts to hold at.
     static HELD_OP: Cell<u64> = const { Cell::new(0) };
     /// Whether [`hold_from_body`] holds every frame.
@@ -75,17 +87,17 @@ thread_local! {
 #[test]
 fn given_a_stale_entry_of_a_later_view_when_the_cut_commits_below_it_should_enter_the_target_epoch()
 {
-    let (mut sim, client) = initial_voters(SEED);
+    let (mut sim, client) = ordered_voters(SEED, 3);
     start_learner(&mut sim, &client, LEARNER);
     hook_link(&mut sim, 0, 1, drop_cut);
     hook_link(&mut sim, 0, 2, drop_cut);
     promote(&mut sim, &client, 10, &[LEARNER]);
     let below_cut = |sim: &Simulator| {
-        let cut = DROPPED_CUT.load(Ordering::Relaxed);
+        let cut = DROPPED_CUT.get();
         cut != 0 && [1, 2].iter().all(|node| commit_min(sim, *node) + 1 == cut)
     };
     assert!(step_until_true(&mut sim, QUIET_STEPS, below_cut));
-    let cut_op = DROPPED_CUT.load(Ordering::Relaxed);
+    let cut_op = DROPPED_CUT.get();
 
     // Nodes 1 and 2 elect node 1, and its `StartView` never leaves.
     cut_off(&mut sim, &[0], &[1, 2, LEARNER]);
@@ -140,6 +152,249 @@ fn given_a_stale_entry_of_a_later_view_when_the_cut_commits_below_it_should_ente
         client.client_id(),
         leader,
         client.create_stream("with-three-of-four"),
+    );
+}
+
+#[test]
+fn given_a_replaced_cut_entry_when_clients_got_replies_around_it_should_keep_every_acknowledged_write()
+ {
+    for seed in ACKNOWLEDGED_SEEDS {
+        for (acknowledger, adopted) in [
+            (Acknowledger::Source, false),
+            (Acknowledger::Source, true),
+            (Acknowledger::Later, true),
+            (Acknowledger::Reply, true),
+            (Acknowledger::Target, false),
+            (Acknowledger::Target, true),
+        ] {
+            keep_acknowledged_writes(seed, acknowledger, adopted);
+        }
+    }
+}
+
+/// The primary that answers the client writes around the cut of
+/// [`keep_acknowledged_writes`].
+#[derive(Clone, Copy, Debug)]
+enum Acknowledger {
+    /// Node 0 in view 0, before it prepares the cut.
+    Source,
+    /// The voter that wins view 1, while node 0 holds a cut prepare that no
+    /// other voter stored. That primary journals another op and loses power.
+    Later,
+    /// [`Acknowledger::Later`], whose primary loses power as soon as the
+    /// client holds the reply, so it can return with the acknowledged op
+    /// above its commit point.
+    Reply,
+    /// The primaries of the target epoch, in views newer than the committed
+    /// cut prepare, while the voter with the stranded entry is down.
+    Target,
+}
+
+/// Voters 0, 1 and 2 promote node 3, and node 0 journals the cut without
+/// sending it. Nodes 1 and 2 elect one of them, which loses power with ops
+/// above its commit point, and node 0 commits a cut with the other voter. The
+/// voter that lost power returns through cut repair, which replaces every one
+/// of those ops that lost. Cut repair must replace no write that a client got
+/// a success reply for, and each of them must be readable on every node of
+/// the target epoch.
+///
+/// Unless the other voter `adopted` the view of the later primary, the view
+/// change commits the cut prepare of view 0, so each replaced op is newer than
+/// the committed one.
+fn keep_acknowledged_writes(seed: u64, acknowledger: Acknowledger, adopted: bool) {
+    let context = format!("seed {seed}, {acknowledger:?}, adopted {adopted}");
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut cluster = dropped_cut(seed, &mut rng, &context);
+    let deposed = strand_later_primary(&mut cluster, &mut rng, acknowledger, adopted, &context);
+    let survivor = 3 - deposed;
+
+    for to in [1, 2] {
+        *cluster
+            .sim
+            .network
+            .link_drop_packet_fn(ProcessId::Replica(0), ProcessId::Replica(to)) = None;
+    }
+    let kept = [0, survivor, LEARNER];
+    split(&mut cluster.sim, &[0], &[survivor, LEARNER], true);
+    assert!(
+        cluster.step_until(QUIET_STEPS, |sim| {
+            kept.iter().all(|node| epoch(sim, *node) == 1)
+        }),
+        "{context}: nodes {kept:?} never entered the target epoch"
+    );
+    if matches!(acknowledger, Acknowledger::Target) {
+        for index in 0..2 {
+            cluster.write_to_primary(&kept, &format!("target-{index}"));
+        }
+    }
+
+    split(&mut cluster.sim, &[deposed], &kept, true);
+    cluster.sim.replica_restart(deposed);
+    drive_membership(&cluster.sim, deposed);
+    let restarted_commit = commit_min(&cluster.sim, deposed);
+    // What cut repair may replace: every op above the commit point that the
+    // returned voter recovered.
+    let exposed = uncommitted(&cluster.sim, deposed);
+    assert!(
+        cluster.step_until(QUIET_STEPS, |sim| epoch(sim, deposed) == 1),
+        "{context}: node {deposed} stayed in epoch 0"
+    );
+    follow_returned_voter(&mut cluster, &context);
+
+    let replaced = exposed
+        .iter()
+        .filter(|header| {
+            journal_header(&cluster.sim, deposed, header.op).map(|repaired| repaired.checksum)
+                != Some(header.checksum)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        replaced.iter().all(|header| !cluster.acknowledges(header)),
+        "{context}: cut repair replaced an acknowledged write among {:?}",
+        op_views(replaced.iter().copied())
+    );
+    if matches!(acknowledger, Acknowledger::Reply) {
+        assert!(
+            exposed.iter().any(|header| cluster.acknowledges(header)),
+            "{context}: node {deposed} returned at commit {restarted_commit} with no \
+             acknowledged op above it"
+        );
+    }
+    if !adopted {
+        assert!(
+            !replaced.is_empty(),
+            "{context}: cut repair replaced none of {:?}",
+            op_views(&exposed)
+        );
+        assert!(
+            replaced.iter().all(|header| {
+                journal_header(&cluster.sim, survivor, header.op)
+                    .is_some_and(|committed| committed.view < header.view)
+            }),
+            "{context}: the committed cut is newer than the replaced ops {:?}",
+            op_views(replaced.iter().copied())
+        );
+    }
+}
+
+/// Three ordered voters, with the extra delay of each link drawn from `rng`,
+/// and learner 3. Node 0 acknowledges two writes and prepares a cut that it
+/// sends to no other voter.
+fn dropped_cut(seed: u64, rng: &mut Xoshiro256PlusPlus, context: &str) -> Cluster {
+    let (mut sim, client) = ordered_voters(seed, 3);
+    for from in 0..=LEARNER {
+        for to in (0..=LEARNER).filter(|to| *to != from) {
+            *sim.network
+                .link_extra_delay(ProcessId::Replica(from), ProcessId::Replica(to)) =
+                rng.random_range(0..=MAX_LINK_DELAY_TICKS);
+        }
+    }
+    start_learner(&mut sim, &client, LEARNER);
+    let mut cluster = Cluster::new(sim, client);
+    for index in 0..2 {
+        let name = format!("source-{index}");
+        assert!(
+            cluster.write(0, &name),
+            "{context}: node 0 never acknowledged {name}"
+        );
+    }
+    DROPPED_CUT.set(0);
+    hook_link(&mut cluster.sim, 0, 1, drop_cut);
+    hook_link(&mut cluster.sim, 0, 2, drop_cut);
+    promote(&mut cluster.sim, &cluster.client, 10, &[LEARNER]);
+    assert!(
+        cluster.step_until(QUIET_STEPS, |sim| {
+            let cut = DROPPED_CUT.get();
+            cut != 0 && [1, 2].iter().all(|node| commit_min(sim, *node) + 1 == cut)
+        }),
+        "{context}: node 0 never prepared the cut"
+    );
+    cluster
+}
+
+/// Cut node 0 off, let nodes 1 and 2 elect one of them, and return it once
+/// it lost power with ops above its commit point.
+fn strand_later_primary(
+    cluster: &mut Cluster,
+    rng: &mut Xoshiro256PlusPlus,
+    acknowledger: Acknowledger,
+    adopted: bool,
+    context: &str,
+) -> u8 {
+    cut_off(&mut cluster.sim, &[0], &[1, 2, LEARNER]);
+    assert!(
+        cluster.step_until(QUIET_STEPS, |sim| later_primary(sim).is_some()),
+        "{context}: nodes 1 and 2 elected no primary"
+    );
+    let deposed = later_primary(&cluster.sim).expect("a primary of a later view");
+    let survivor = 3 - deposed;
+    if adopted {
+        assert!(
+            cluster.step_until(QUIET_STEPS, |sim| log_view(sim, survivor) > 0),
+            "{context}: node {survivor} never adopted the view of node {deposed}"
+        );
+        if matches!(acknowledger, Acknowledger::Later | Acknowledger::Reply) {
+            assert!(
+                cluster.write(deposed, "later"),
+                "{context}: node {deposed} never acknowledged a write"
+            );
+        }
+        if !matches!(acknowledger, Acknowledger::Reply) {
+            for _ in 0..rng.random_range(0..=MAX_SETTLE_STEPS) {
+                cluster.step();
+            }
+        }
+    }
+    if !matches!(acknowledger, Acknowledger::Reply) {
+        cut_off(&mut cluster.sim, &[deposed], &[survivor, LEARNER]);
+        assert_eq!(
+            log_view(&cluster.sim, survivor) > 0,
+            adopted,
+            "{context}: node {survivor} and the view of node {deposed}"
+        );
+        assert!(
+            cluster.strand(deposed, "stranded"),
+            "{context}: node {deposed} never journaled the stranded write"
+        );
+    }
+    cluster.sim.replica_crash(deposed);
+    deposed
+}
+
+/// Acknowledge a write, cut the power of the primary that acknowledged it so
+/// that the returned voter votes in the next view, where its repaired log can
+/// become the log of that view, and acknowledge another write. Then wait
+/// until every node reads every acknowledged write.
+fn follow_returned_voter(cluster: &mut Cluster, context: &str) {
+    let every_node = [0, 1, 2, LEARNER];
+    let leader = cluster.write_to_primary(&every_node, "returned-0");
+    let view = cluster
+        .sim
+        .metadata_consensus(usize::from(leader))
+        .map_or(0, VsrConsensus::view);
+    cluster.sim.replica_crash(leader);
+    cluster.sim.replica_restart(leader);
+    drive_membership(&cluster.sim, leader);
+    assert!(
+        cluster.step_until(QUIET_STEPS, |sim| {
+            normal_primary(sim, &every_node).is_some_and(|primary| {
+                sim.metadata_consensus(usize::from(primary))
+                    .is_some_and(|group| group.view() > view)
+            })
+        }),
+        "{context}: no primary after view {view}"
+    );
+    cluster.write_to_primary(&every_node, "returned-1");
+    for _ in 0..QUIET_STEPS {
+        if cluster.unread().is_empty() {
+            break;
+        }
+        cluster.step();
+    }
+    assert_eq!(
+        cluster.unread(),
+        Vec::new(),
+        "{context}: acknowledged writes that a node of the target epoch cannot read"
     );
 }
 
@@ -294,7 +549,7 @@ fn given_a_learner_that_adopted_a_dead_head_when_its_body_arrives_late_should_no
 /// at the body of the prepare. The other voters then commit a voter change
 /// over that op and enter epoch 1, and the learner reaches them again.
 fn learner_behind_a_dead_head() -> (Simulator, SimClient, u8, u64) {
-    let (mut sim, client) = four_voters(SEED);
+    let (mut sim, client) = ordered_voters(SEED, 4);
     start_learner(&mut sim, &client, FOLLOWER);
     assert!(step_until_true(&mut sim, QUIET_STEPS, |sim| {
         commit_min(sim, FOLLOWER) == commit_min(sim, 0)
@@ -364,10 +619,10 @@ fn hold_from_body(packet: &Packet) -> bool {
     HOLDING.get()
 }
 
-fn four_voters(seed: u64) -> (Simulator, SimClient) {
+fn ordered_voters(seed: u64, voters: u8) -> (Simulator, SimClient) {
     let client = SimClient::new(4321);
     let mut sim = Simulator::new(
-        4,
+        usize::from(voters),
         [client.client_id()].into_iter(),
         PacketSimulatorOptions {
             node_count: 5,
@@ -380,9 +635,9 @@ fn four_voters(seed: u64) -> (Simulator, SimClient) {
     sim.bind_static_disks();
     sim.register_client_with_primary(&client);
     assert!(step_until_true(&mut sim, QUIET_STEPS, |sim| {
-        (0..4).all(|node| streams(sim, 0).static_binding(node).is_some())
+        (0..voters).all(|node| streams(sim, 0).static_binding(node).is_some())
     }));
-    for node in 0..4 {
+    for node in 0..voters {
         drive_membership(&sim, node);
     }
     (sim, client)
@@ -438,7 +693,7 @@ fn drop_cut(packet: &Packet) -> bool {
                 )
             });
     if cut {
-        DROPPED_CUT.store(header.op, Ordering::Relaxed);
+        DROPPED_CUT.set(header.op);
     }
     cut
 }
@@ -560,4 +815,180 @@ fn source_prepares_above(sim: &Simulator, node: u8, cut_op: u64) -> Option<u64> 
         .into_iter()
         .find(|header| header.configuration_epoch == 0)
         .map(|header| header.op)
+}
+
+/// The simulator of [`keep_acknowledged_writes`] and its client, with the
+/// stream writes that the client sent and the ones that it got a success reply
+/// for.
+struct Cluster {
+    sim: Simulator,
+    client: SimClient,
+    sent: HashMap<u64, String>,
+    acknowledged: BTreeSet<String>,
+}
+
+impl Cluster {
+    fn new(sim: Simulator, client: SimClient) -> Self {
+        Self {
+            sim,
+            client,
+            sent: HashMap::new(),
+            acknowledged: BTreeSet::new(),
+        }
+    }
+
+    fn step(&mut self) -> Vec<Message<ReplyHeader>> {
+        let replies = self.sim.step();
+        for reply in &replies {
+            if let Some(name) = self.sent.get(&reply.header().request)
+                && reply.header().status == 0
+                && iggy_binary_protocol::result_code(reply.body()) == Some(0)
+            {
+                self.acknowledged.insert(name.clone());
+            }
+        }
+        replies
+    }
+
+    fn step_until(&mut self, steps: u32, done: impl Fn(&Simulator) -> bool) -> bool {
+        for _ in 0..steps {
+            if done(&self.sim) {
+                return true;
+            }
+            self.step();
+        }
+        done(&self.sim)
+    }
+
+    /// Whether `header` is the prepare of a write that got a success reply.
+    fn acknowledges(&self, header: &PrepareHeader) -> bool {
+        header.client == self.client.client_id()
+            && self
+                .sent
+                .get(&header.request)
+                .is_some_and(|name| self.acknowledged.contains(name))
+    }
+
+    /// The acknowledged writes that a node cannot read in the target epoch.
+    fn unread(&self) -> Vec<(u8, String)> {
+        (0..=LEARNER)
+            .flat_map(|node| {
+                self.acknowledged
+                    .iter()
+                    .filter(move |name| {
+                        epoch(&self.sim, node) != 1 || !has_stream(&self.sim, node, name)
+                    })
+                    .map(move |name| (node, name.clone()))
+            })
+            .collect()
+    }
+
+    /// Send a `CreateStream` of `name` to `node` until it answers other than
+    /// with a refusal to retry, and return whether that answer was a success.
+    fn write(&mut self, node: u8, name: &str) -> bool {
+        let (request_id, request) = self.track(name);
+        self.sim
+            .submit_request(self.client.client_id(), node, request.deep_copy());
+        for _ in 0..QUIET_STEPS {
+            let Some(reply) = self
+                .step()
+                .into_iter()
+                .find(|reply| reply.header().request == request_id)
+            else {
+                continue;
+            };
+            if iggy_binary_protocol::result_code(reply.body())
+                == Some(IggyError::TransientNotAccepted.as_code())
+            {
+                self.sim
+                    .submit_request(self.client.client_id(), node, request.deep_copy());
+                continue;
+            }
+            return self.acknowledged.contains(name);
+        }
+        false
+    }
+
+    /// [`Cluster::write`] to the normal primary among `nodes`, which it
+    /// returns.
+    fn write_to_primary(&mut self, nodes: &[u8], name: &str) -> u8 {
+        assert!(self.step_until(QUIET_STEPS, |sim| normal_primary(sim, nodes).is_some()));
+        let primary = normal_primary(&self.sim, nodes).expect("a normal primary");
+        assert!(
+            self.write(primary, name),
+            "node {primary} never acknowledged {name}"
+        );
+        primary
+    }
+
+    /// Leave the isolated primary `node` with an op above its commit point:
+    /// one that it journaled already, or a `CreateStream` of `name` that it
+    /// journals. Returns whether it holds one.
+    fn strand(&mut self, node: u8, name: &str) -> bool {
+        let stranded = |sim: &Simulator| !uncommitted(sim, node).is_empty();
+        if stranded(&self.sim) {
+            return true;
+        }
+        let (request_id, request) = self.track(name);
+        self.sim
+            .submit_request(self.client.client_id(), node, request.deep_copy());
+        for _ in 0..QUIET_STEPS {
+            if stranded(&self.sim) {
+                return true;
+            }
+            if self
+                .step()
+                .iter()
+                .any(|reply| reply.header().request == request_id)
+            {
+                self.sim
+                    .submit_request(self.client.client_id(), node, request.deep_copy());
+            }
+        }
+        false
+    }
+
+    /// A `CreateStream` of `name` whose replies [`Cluster::step`] records.
+    fn track(&mut self, name: &str) -> (u64, Message<GenericHeader>) {
+        let request = self.client.create_stream(name);
+        let request_id = request.header().request;
+        self.sent.insert(request_id, name.to_owned());
+        (request_id, request.into_generic())
+    }
+}
+
+/// The voter of nodes 1 and 2 that leads a normal view after view 0.
+fn later_primary(sim: &Simulator) -> Option<u8> {
+    [1, 2].into_iter().find(|node| {
+        sim.metadata_consensus(usize::from(*node))
+            .is_some_and(|group| group.is_primary() && group.is_normal() && group.log_view() > 0)
+    })
+}
+
+fn normal_primary(sim: &Simulator, nodes: &[u8]) -> Option<u8> {
+    nodes.iter().copied().find(|node| {
+        !sim.is_crashed(*node)
+            && sim
+                .metadata_consensus(usize::from(*node))
+                .is_some_and(|group| group.is_primary() && group.is_normal())
+    })
+}
+
+fn op_views<'a>(headers: impl IntoIterator<Item = &'a PrepareHeader>) -> Vec<(u64, u32)> {
+    headers
+        .into_iter()
+        .map(|header| (header.op, header.view))
+        .collect()
+}
+
+fn log_view(sim: &Simulator, node: u8) -> u32 {
+    sim.metadata_consensus(usize::from(node))
+        .map_or(0, VsrConsensus::log_view)
+}
+
+/// The journal headers of `node` above its commit point.
+fn uncommitted(sim: &Simulator, node: u8) -> Vec<PrepareHeader> {
+    sim.replicas[usize::from(node)]
+        .metadata_journal
+        .iter_headers_from(commit_min(sim, node) + 1)
 }
