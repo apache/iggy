@@ -1041,9 +1041,11 @@ where
                 } else {
                     0
                 };
-            // A checkpoint drains the entries below its op.
-            let doomed: Vec<u64> = (journal.snapshot_op().max(1)..replaced_below)
-                .filter(held)
+            // An earlier install that paired no checkpoint moved the floor
+            // without draining, so the entries below the floor go too.
+            let doomed: Vec<u64> = journal
+                .ops_below(replaced_below)
+                .into_iter()
                 .chain(unvouched.iter().copied())
                 .collect();
             if doomed.is_empty() {

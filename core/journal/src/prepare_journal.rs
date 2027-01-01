@@ -1487,6 +1487,19 @@ where
         Some(self.slot_count)
     }
 
+    fn ops_below(&self, op: u64) -> Vec<u64> {
+        let mut ops: Vec<u64> = self
+            .headers
+            .borrow()
+            .iter()
+            .flatten()
+            .map(|header| header.op)
+            .filter(|held| (1..op).contains(held))
+            .collect();
+        ops.sort_unstable();
+        ops
+    }
+
     fn remaining_capacity(&self) -> Option<usize> {
         let Some(last) = self.last_op.get() else {
             return Some(self.slot_count);

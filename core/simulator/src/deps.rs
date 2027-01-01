@@ -382,6 +382,19 @@ impl<S: Storage<Buffer = Vec<u8>>> Journal for SimJournal<S> {
         self.slot_count.get()
     }
 
+    fn ops_below(&self, op: u64) -> Vec<u64> {
+        #[cfg(debug_assertions)]
+        let _guard = JournalAccessGuard::new(&self.accessing);
+        let headers = unsafe { &*self.headers.get() };
+        let mut ops: Vec<u64> = headers
+            .keys()
+            .copied()
+            .filter(|held| (1..op).contains(held))
+            .collect();
+        ops.sort_unstable();
+        ops
+    }
+
     /// Slots left before a checkpoint is forced, mirroring
     /// `PrepareJournal::remaining_capacity`: the ring holds `slot_count`, everything
     /// at or below the watermark is reclaimable, so `last_op - snapshot_op` is

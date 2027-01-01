@@ -146,6 +146,21 @@ pub trait Journal {
     /// looking for a suffix ABOVE some op has no bound to probe up to.
     fn last_op(&self) -> Option<u64>;
 
+    /// The ops of every entry the index holds below `op`, in op order. A move
+    /// of the snapshot watermark drains nothing, so entries can stay below
+    /// it. The default probes only from the watermark up, for journals that
+    /// keep nothing below it.
+    fn ops_below(&self, op: u64) -> Vec<u64> {
+        (self.snapshot_op().max(1)..op)
+            .filter(|held| {
+                usize::try_from(*held)
+                    .ok()
+                    .and_then(|slot| self.header(slot))
+                    .is_some()
+            })
+            .collect()
+    }
+
     /// Remove entries with ops in `ops` from the journal without reading
     /// them, returning how many were removed.
     ///

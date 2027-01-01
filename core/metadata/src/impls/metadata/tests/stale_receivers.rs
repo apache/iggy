@@ -394,6 +394,54 @@ async fn given_a_wal_below_the_checkpoint_when_the_pairing_is_durable_should_dro
     );
 }
 
+/// An install whose superblock write failed moved the floor without
+/// draining the entries below it. The next install with a durable pairing
+/// drops them as well, not only those from the floor up.
+#[compio::test]
+async fn given_an_install_that_paired_no_checkpoint_when_a_later_install_pairs_one_should_drop_the_entries_below_both()
+ {
+    const FIRST: u64 = TRANSFER_FLOOR;
+    const SECOND: u64 = TRANSFER_RECEIVER_HEAD;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    // A proven log keeps its entries above the floor, so the first install
+    // lowers no binding and a failed write only delays its pairing.
+    consensus.set_log_view(CERTIFIED_VIEW);
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    // The receiver's write used A. Refuse B's atomic rename.
+    let blocked = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join(journal::superblock::SLOT_FILE_NAMES[1]);
+    std::fs::create_dir(&blocked).unwrap();
+    for (checkpoint, durable) in [(FIRST, false), (SECOND, true)] {
+        if durable {
+            std::fs::remove_dir(&blocked).unwrap();
+        }
+        let table = ClientTable::new(CLIENTS_TABLE_MAX);
+        let mut snapshot = IggySnapshot::create(&TestMux::default(), checkpoint, 1).unwrap();
+        snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+        let installed = metadata
+            .install_state_transfer(
+                &snapshot.encode().unwrap(),
+                Vec::new(),
+                table,
+                checkpoint,
+                checkpoint,
+                0,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(installed.pairing_durable, durable);
+        assert_eq!(consensus.commit_min(), checkpoint);
+    }
+    assert_eq!(journal.snapshot_op(), SECOND);
+    assert!((1..SECOND).all(|op| journal.header(usize::try_from(op).unwrap()).is_none()));
+}
+
 /// A backup adopted a view of its epoch that names its entries above the
 /// transferred checkpoint, and a donor of a newer epoch sends state at or
 /// past the cut out of that epoch. No op of that view above the cut can
