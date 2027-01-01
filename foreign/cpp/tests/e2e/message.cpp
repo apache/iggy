@@ -28,6 +28,7 @@
 
 #include <gtest/gtest.h>
 
+#include "src/send_staging_test.hpp"
 #include "tests/e2e/test_helpers.hpp"
 
 class E2E_Message : public E2ETestFixture {};
@@ -435,17 +436,83 @@ TEST_F(E2E_Message, SendMessageWithOversizedPayloadThrows) {
         .SetMessageExpiry(iggy::Expiry::NeverExpire());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
 
-    // Build a payload one byte over the SDK's max payload size (64 MB).
+    // Build a payload one byte over the SDK's max payload size (64 MB) alongside a valid second message.
     constexpr std::uint32_t kOversizedPayloadBytes = 64'000'001u;
     const std::string oversized_payload(kOversizedPayloadBytes, 'A');
 
     std::vector<iggy::IggyMessageToSend> messages;
-    auto msg = iggy::IggyMessageToSend::Create(oversized_payload, std::vector<iggy::HeaderEntry>());
-    messages.push_back(std::move(msg));
+    messages.push_back(iggy::IggyMessageToSend::Create(oversized_payload, std::vector<iggy::HeaderEntry>()));
+    messages.push_back(iggy::IggyMessageToSend::Create("valid-second-message", std::vector<iggy::HeaderEntry>()));
 
+    const auto allocs_before = iggy::ffi::send_payload_buffer_allocations();
     ASSERT_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                      iggy::Partitioning::PartitionId(0), messages),
-                 std::exception);
+                 iggy::IggyException);
+    EXPECT_EQ(iggy::ffi::send_payload_buffer_allocations(), allocs_before)
+        << "oversized payload must be rejected during the size pass before allocating a batch buffer";
+}
+
+TEST_F(E2E_Message, SendMessagesBoundsThreadLocalStagingCapacityOnSuccessAndException) {
+    RecordProperty("description",
+                   "Thread-local send staging trims metas, headers, and header bytes on both large successful sends "
+                   "and rejected sends with duplicate headers on the same thread.");
+    constexpr std::size_t kMaxRetainedBytes = 4 * 1024 * 1024;
+    const std::string stream_name           = GetRandomName();
+    auto client                             = GetLoggedInHighLevelClient();
+
+    client.CreateStream(stream_name);
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
+    TrackStream(stream.Id());
+    const std::string topic_name = GetRandomName();
+    iggy::TopicCreateOptions topic_options;
+    topic_options.SetPartitionsCount(1)
+        .SetCompressionAlgorithm(iggy::CompressionAlgorithm::None())
+        .SetMessageExpiry(iggy::Expiry::NeverExpire());
+    client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
+
+    // 1. Large successful batch whose metadata + header descriptors + header bytes all exceed 4 MiB.
+    {
+        std::vector<iggy::IggyMessageToSend> large_batch;
+        constexpr std::size_t kLargeCount = 100'000;
+        large_batch.reserve(kLargeCount);
+        std::vector<iggy::HeaderEntry> hdrs;
+        hdrs.push_back(
+            iggy::HeaderEntry::Create(iggy::HeaderField::Create(iggy::HeaderKind::String, "k"),
+                                      iggy::HeaderField::Create(iggy::HeaderKind::String, std::string(48, 'v'))));
+        for (std::size_t i = 0; i < kLargeCount; ++i) {
+            large_batch.push_back(iggy::IggyMessageToSend::Create("x", hdrs, 0));
+        }
+        ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                                            iggy::Partitioning::PartitionId(0), large_batch));
+        const auto caps = iggy::detail::ThreadSendStagingCapacities();
+        EXPECT_LE(caps.metas_bytes, kMaxRetainedBytes);
+        EXPECT_LE(caps.headers_bytes, kMaxRetainedBytes);
+        EXPECT_LE(caps.header_bytes_capacity, kMaxRetainedBytes);
+    }
+
+    // 2. Rejected batch with duplicate headers exceeding 4 MiB on the same thread.
+    {
+        std::vector<iggy::IggyMessageToSend> rejected_batch;
+        constexpr std::size_t kRejectedCount = 100'000;
+        rejected_batch.reserve(kRejectedCount);
+        std::vector<iggy::HeaderEntry> dup_hdrs;
+        dup_hdrs.push_back(
+            iggy::HeaderEntry::Create(iggy::HeaderField::Create(iggy::HeaderKind::String, "dup"),
+                                      iggy::HeaderField::Create(iggy::HeaderKind::String, std::string(48, 'a'))));
+        dup_hdrs.push_back(
+            iggy::HeaderEntry::Create(iggy::HeaderField::Create(iggy::HeaderKind::String, "dup"),
+                                      iggy::HeaderField::Create(iggy::HeaderKind::String, std::string(48, 'b'))));
+        for (std::size_t i = 0; i < kRejectedCount; ++i) {
+            rejected_batch.push_back(iggy::IggyMessageToSend::Create("x", dup_hdrs, 0));
+        }
+        ASSERT_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                                         iggy::Partitioning::PartitionId(0), rejected_batch),
+                     iggy::IggyException);
+        const auto caps = iggy::detail::ThreadSendStagingCapacities();
+        EXPECT_LE(caps.metas_bytes, kMaxRetainedBytes);
+        EXPECT_LE(caps.headers_bytes, kMaxRetainedBytes);
+        EXPECT_LE(caps.header_bytes_capacity, kMaxRetainedBytes);
+    }
 }
 
 TEST_F(E2E_Message, SendMessagesPreservesOrder) {
@@ -1946,6 +2013,85 @@ TEST_F(E2E_Message, SendAndPollMessageWithEmptyPayload) {
     EXPECT_EQ(message.PayloadLength(), 0u);
     EXPECT_TRUE(message.Payload().empty());
     EXPECT_TRUE(message.UserHeaders().empty());
+}
+
+TEST_F(E2E_Message, PolledMessageOutlivesItsBatchAndMixedFlatBatchRoundTrips) {
+    RecordProperty("description",
+                   "Verifies zero-copy IggyMessagePolled payload views stay valid after PolledMessages is destroyed, "
+                   "and flat batch sends round-trip empty/non-empty payloads, user headers, explicit 128-bit IDs, "
+                   "and auto-generated IDs.");
+    const std::string stream_name = GetRandomName();
+    auto client                   = GetLoggedInHighLevelClient();
+
+    client.CreateStream(stream_name);
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
+    TrackStream(stream.Id());
+    const std::string topic_name = GetRandomName();
+    iggy::TopicCreateOptions topic_options;
+    topic_options.SetPartitionsCount(1)
+        .SetCompressionAlgorithm(iggy::CompressionAlgorithm::None())
+        .SetMessageExpiry(iggy::Expiry::NeverExpire());
+    client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name, topic_options);
+
+    const absl::uint128 explicit_id = absl::MakeUint128(0x123456789ABCDEF0ULL, 0x0FEDCBA987654321ULL);
+    std::vector<iggy::HeaderEntry> headers;
+    headers.push_back(iggy::HeaderEntry::Create(iggy::HeaderField::Create(iggy::HeaderKind::String, "k1"),
+                                                iggy::HeaderField::Create(iggy::HeaderKind::String, "v1")));
+    headers.push_back(iggy::HeaderEntry::Create(iggy::HeaderField::Create(iggy::HeaderKind::String, "k2"),
+                                                iggy::HeaderField::Create(iggy::HeaderKind::String, "v2")));
+
+    std::vector<iggy::IggyMessageToSend> messages;
+    messages.push_back(iggy::IggyMessageToSend::Create("first-payload", headers, 0));
+    messages.push_back(iggy::IggyMessageToSend::Create("", {}, explicit_id));
+    messages.push_back(iggy::IggyMessageToSend::Create("third-payload", {}, 0));
+
+    ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                                        iggy::Partitioning::PartitionId(0), messages));
+
+    // Mutate/destroy input batch after send to ensure nothing retains pointers to caller input.
+    messages.clear();
+
+    std::vector<iggy::IggyMessagePolled> saved;
+    {
+        auto polled = client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                          iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                          iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10));
+        ASSERT_EQ(polled.Messages().size(), 3u);
+        for (const auto &msg : polled.Messages()) {
+            saved.push_back(msg);
+        }
+    }  // `polled` is destroyed here; copied `saved` messages must still keep backing payloads alive.
+
+    EXPECT_NE(saved[0].Id(), absl::uint128(0));
+    EXPECT_NE(saved[2].Id(), absl::uint128(0));
+    EXPECT_NE(saved[0].Id(), saved[2].Id());
+    EXPECT_EQ(saved[1].Id(), explicit_id);
+
+    EXPECT_EQ(std::string(saved[0].Payload().begin(), saved[0].Payload().end()), "first-payload");
+    EXPECT_TRUE(saved[1].Payload().empty());
+    EXPECT_EQ(std::string(saved[2].Payload().begin(), saved[2].Payload().end()), "third-payload");
+    ASSERT_EQ(saved[0].UserHeaders().size(), 2u);
+    EXPECT_TRUE(saved[1].UserHeaders().empty());
+    EXPECT_TRUE(saved[2].UserHeaders().empty());
+
+    // Retain a span obtained before moving, move-construct into a nested scope and destroy the destination.
+    const auto span_before_move_ctor = saved[0].Payload();
+    {
+        auto moved_ctor = std::move(saved[0]);
+        EXPECT_EQ(std::string(moved_ctor.Payload().begin(), moved_ctor.Payload().end()), "first-payload");
+    }
+    EXPECT_EQ(std::string(span_before_move_ctor.begin(), span_before_move_ctor.end()), "first-payload");
+    EXPECT_EQ(std::string(saved[0].Payload().begin(), saved[0].Payload().end()), "first-payload");
+
+    // Repeat for move assignment.
+    const auto span_before_move_assign = saved[2].Payload();
+    {
+        auto moved_assign = saved[1];
+        moved_assign      = std::move(saved[2]);
+        EXPECT_EQ(std::string(moved_assign.Payload().begin(), moved_assign.Payload().end()), "third-payload");
+    }
+    EXPECT_EQ(std::string(span_before_move_assign.begin(), span_before_move_assign.end()), "third-payload");
+    EXPECT_EQ(std::string(saved[2].Payload().begin(), saved[2].Payload().end()), "third-payload");
 }
 
 class LowLevelE2E_Message : public E2ETestFixture {};

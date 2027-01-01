@@ -40,9 +40,10 @@ use std::fmt;
 use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
+use tokio::time::{Instant, sleep, timeout_at};
 
 pub mod connect;
 mod dial;
@@ -85,12 +86,100 @@ pub fn tls_crypto_provider() -> Result<Arc<CryptoProvider>, IggyError> {
 /// Takes the one reply of a cancelled committing request, or the error that ended its link.
 pub type LateReply = Box<dyn FnOnce(Result<Reply, IggyError>) + Send>;
 
+/// Whether the link may abort a committing deferred request before dispatch when the
+/// committing-cancel signal fires. Uncertain replays skip pre-dispatch cancellation so the
+/// driver does not mistake them for a fresh refusal and mark a healthy route stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreDispatchCancel {
+    Allow,
+    Skip,
+}
+
 tokio::task_local! {
     /// Turns true when the reader cancels the committing read of this task: at its close, or
     /// for the seek or the offset store of one of its partitions. A committing deferred request
     /// then sends its cancel and still takes its one reply, which tells whether the server
     /// stored.
     pub(crate) static CANCEL_COMMITTING: watch::Receiver<bool>;
+    /// Turned true only when cancellation actually prevents dispatch of an unsent committing poll
+    /// or sends a server cancel frame for it, so callers can distinguish cancellation from an
+    /// independent `TransientNotAccepted` (such as deferred admission timeout or server refusal).
+    pub(crate) static CANCEL_TRIGGERED: Arc<AtomicBool>;
+    /// Per-consumer share of the client's deferred-request admission limit.
+    pub static DEFERRED_CONSUMER_CAPACITY: Arc<Semaphore>;
+}
+
+/// Readiness fanout and fetches share the consumer's wire admission limit.
+pub struct DeferredLease<'a> {
+    _client: SemaphorePermit<'a>,
+    _consumer: Option<OwnedSemaphorePermit>,
+}
+
+impl<'a> DeferredLease<'a> {
+    pub(crate) async fn acquire(
+        client: &'a Semaphore,
+        deadline: Instant,
+        committing: bool,
+    ) -> Result<Self, IggyError> {
+        if committing && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
+        timeout_at(deadline, async {
+            // Queued work from one consumer must not reserve every client slot.
+            let consumer = match DEFERRED_CONSUMER_CAPACITY.try_with(Arc::clone) {
+                Ok(capacity) => Some(tokio::select! {
+                    biased;
+                    () = committing_cancelled(), if committing => {
+                        mark_committing_cancelled();
+                        return Err(IggyError::TransientNotAccepted);
+                    }
+                    permit = capacity.acquire_owned() => {
+                        permit.map_err(|_| IggyError::ClientShutdown)?
+                    }
+                }),
+                Err(_) => None,
+            };
+            let client = tokio::select! {
+                biased;
+                () = committing_cancelled(), if committing => {
+                    mark_committing_cancelled();
+                    return Err(IggyError::TransientNotAccepted);
+                }
+                permit = client.acquire() => {
+                    permit.map_err(|_| IggyError::ClientShutdown)?
+                }
+            };
+            Ok(Self {
+                _client: client,
+                _consumer: consumer,
+            })
+        })
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)?
+    }
+}
+
+/// For language bindings: runs `future` under the committing-cancel signal so cancelling a
+/// parked committing poll sends its cancel frame and still receives the server's one
+/// definitive reply, while `triggered` distinguishes confirmed cancellation from unrelated
+/// `TransientNotAccepted` failures.
+#[doc(hidden)]
+pub fn with_committing_cancel<F: Future>(
+    cancel: watch::Receiver<bool>,
+    triggered: Arc<AtomicBool>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CANCEL_COMMITTING.scope(cancel, CANCEL_TRIGGERED.scope(triggered, future))
+}
+
+/// Records that cancellation actually acted on the current committing poll.
+pub fn mark_committing_cancelled() {
+    let _: Option<()> = CANCEL_TRIGGERED
+        .try_with(|flag| {
+            flag.store(true, Ordering::Release);
+        })
+        .ok();
 }
 
 /// Resolves once the committing reads of this task are to cancel. Never without the signal.
@@ -180,7 +269,7 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Reply, IggyError> {
-        self.send_settled(frame, deadline, sent, None)
+        self.send_settled(frame, deadline, sent, None, PreDispatchCancel::Skip)
             .await
             .map_err(|error| {
                 if matches!(error, IggyError::StaleClient) {
@@ -201,13 +290,20 @@ impl Link {
         deadline: Instant,
         sent: &mut bool,
         late: Option<LateReply>,
+        pre_dispatch_cancel: PreDispatchCancel,
     ) -> Result<Reply, IggyError> {
         if Instant::now() >= deadline {
             return Err(IggyError::NotConnected);
         }
         match self {
-            Self::Mux(link) => link.send(frame, deadline, sent, late).await,
-            Self::Quic(link) => link.send(frame, deadline, sent, late).await,
+            Self::Mux(link) => {
+                link.send(frame, deadline, sent, late, pre_dispatch_cancel)
+                    .await
+            }
+            Self::Quic(link) => {
+                link.send(frame, deadline, sent, late, pre_dispatch_cancel)
+                    .await
+            }
         }
     }
 
@@ -417,6 +513,23 @@ pub mod test_support {
     /// A QUIC server on a free local port, and the certificate it presents.
     pub fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
         quic_server_on(LOCALHOST)
+    }
+
+    /// A [`quic_server`] limiting concurrent bidirectional streams to `max_bidi`.
+    pub fn quic_server_with_max_bidi(max_bidi: u32) -> (quinn::Endpoint, CertificateDer<'static>) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let mut config =
+            quinn::ServerConfig::with_single_cert(vec![certificate.clone()], key.into()).unwrap();
+        let mut transport = quinn::TransportConfig::default();
+        let _ = transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(max_bidi));
+        let _ = config.transport_config(std::sync::Arc::new(transport));
+        (
+            quinn::Endpoint::server(config, LOCALHOST).unwrap(),
+            certificate,
+        )
     }
 
     /// A [`quic_server`] on `address`.

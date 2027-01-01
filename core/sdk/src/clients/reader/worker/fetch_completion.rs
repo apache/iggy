@@ -656,13 +656,7 @@ impl Worker {
     /// Probes any remaining unverified owner-change catch-ups during `finish_fetches` so `close`
     /// can discard the old rewind point and rewind a retained batch when no trim explains the skip.
     pub(super) async fn resolve_unverified_catch_ups(&mut self) {
-        let deadline = self
-            .shared
-            .progress
-            .close_deadline
-            .get()
-            .copied()
-            .unwrap_or_else(|| Instant::now() + super::super::CLOSE_BUDGET);
+        let deadline = self.shared.progress.close_deadlines(None).writes;
         let mut unresolved = BTreeMap::new();
         let pending: Vec<_> = self
             .catch_up

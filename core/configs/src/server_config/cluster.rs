@@ -741,8 +741,6 @@ pub struct ClusterNodeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     /// Stable DNS name resolved on each replica connection.
-    // Single-label names such as "true" and "1e3" must retain their spelling.
-    #[config_env(raw_string)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     /// Optional client-facing address: a literal IP or a DNS hostname,

@@ -25,31 +25,31 @@ use std::{
 
 use bytes::Bytes;
 use ext_php_rs::{
-    binary::Binary,
-    exception::PhpResult,
+    binary_slice::BinarySlice,
+    exception::{PhpException, PhpResult},
     php_class, php_impl,
     types::{ZendHashTable, Zval},
+    zend::ce,
 };
 use iggy::prelude::{
     ActivateRelease, AdmitClusterNode, CancelClusterOperation, Client, ClusterClient,
-    ClusterRequestId, CompressionAlgorithm, Consumer as RustConsumer, ConsumerGroupClient,
-    ConsumerOffsetClient, EvacuateClusterNode, GeoMode, GeoTopicDurations, Identifier,
-    IggyByteSize, IggyClient as RustIggyClient, IggyClientBuilder, IggyConsumerBuilder,
-    IggyDuration, IggyError, IggyExpiry, IggyMessage as RustMessage, IggyTimestamp,
-    JoinGrantSecret, MaintainClusterNode, MaxTopicSize, MessageClient, MetadataChangesQuery,
-    MoveClusterPartition, NonZeroIggyDuration, OptionKey, PartitionClient, PartitionResizePolicy,
-    Partitioning, PollOptions as RustPollOptions, PollingStrategy as RustPollingStrategy,
-    PromoteMetadataVoters, ReaderBuilder, RedistributeClusterNodes, RemoveMetadataVoter,
-    ReplaceClusterNode, StreamClient, StreamCreateOptions, StreamEncryptionKey,
-    StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions, TopicReadCache, TopicType,
-    TopicUpdateOptions, TransportProtocol, UserClient, UserCreateOptions, UserStatus,
-    UserUpdateOptions,
+    ClusterRequestId, CommitPolicy as RustCommitPolicy, CompressionAlgorithm,
+    Consumer as RustConsumer, ConsumerGroupClient, ConsumerOffsetClient, EvacuateClusterNode,
+    GeoMode, GeoTopicDurations, Identifier, IggyByteSize, IggyClient as RustIggyClient,
+    IggyClientBuilder, IggyConsumerBuilder, IggyDuration, IggyError, IggyExpiry,
+    IggyMessage as RustMessage, IggyTimestamp, JoinGrantSecret, MaintainClusterNode, MaxTopicSize,
+    MessageClient, MetadataChangesQuery, MoveClusterPartition, NonZeroIggyDuration, OptionKey,
+    PartitionClient, PartitionResizePolicy, Partitioning, PollOptions as RustPollOptions,
+    PollingStrategy as RustPollingStrategy, PromoteMetadataVoters, ReaderBuilder,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, StreamClient,
+    StreamCreateOptions, StreamEncryptionKey, StreamUpdateOptions, SystemClient, TopicClient,
+    TopicCreateOptions, TopicReadCache, TopicType, TopicUpdateOptions, TransportProtocol,
+    UserClient, UserCreateOptions, UserStatus, UserUpdateOptions,
 };
 use iggy_common::ConnectionStringUtils;
-use tokio::sync::Mutex;
 
 use crate::cluster::{self, ClusterIdentity, ClusterMetadata, ConnectionInfo};
-use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
+use crate::consumer::{ConsumerHandle, ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
 use crate::error::to_php_exception;
@@ -61,12 +61,12 @@ use crate::page::{
     ConsumerGroupsPage, PageOrder, PartitionsPage, StreamsPage, TopicsPage, UsersPage,
     named_page_query, page_query,
 };
-use crate::pending_poll::PendingPoll;
+use crate::pending_poll::{CommittingCancel, PendingPoll};
 use crate::permissions::permissions_from_array;
 use crate::poll_options::PollOptions;
 use crate::reader::PartitionReader;
-use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy};
-use crate::runtime::runtime;
+use crate::receive_message::{Checkpoint, PhpBytes, PolledMessages, PollingStrategy, copy_message};
+use crate::runtime::{block_on_result, runtime};
 use crate::send_message::{SendMessage, SendMessagesResponse};
 use crate::stream::{Stream, StreamDetails};
 use crate::topic::{Topic, TopicDetails};
@@ -181,44 +181,32 @@ impl IggyClient {
 
     /// Sends a ping request to the server.
     pub fn ping(&self) -> PhpResult {
-        let inner = self.inner.clone();
-        runtime().block_on(async move { inner.ping().await.map_err(to_php_exception) })
+        block_on_result(self.inner.ping())
     }
 
     /// Logs in the user with the given credentials and returns its identity.
     ///
     /// The password is marked `#[\SensitiveParameter]`, so exception traces never hold it.
-    pub fn login_user(&self, username: String, password: String) -> PhpResult<IdentityInfo> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .login_user(&username, &password)
-                .await
-                .map(IdentityInfo::from)
-                .map_err(to_php_exception)
-        })
+    pub fn login_user(&self, username: &str, password: &str) -> PhpResult<IdentityInfo> {
+        block_on_result(self.inner.login_user(username, password)).map(IdentityInfo::from)
     }
 
     /// Logs out the user and keeps the connection. Until the next `loginUser()`, requests that need
     /// a user throw Unauthenticated (40).
     pub fn logout_user(&self) -> PhpResult {
-        let inner = self.inner.clone();
-        runtime().block_on(async move { inner.logout_user().await.map_err(to_php_exception) })
+        block_on_result(self.inner.logout_user())
     }
 
     /// Connects the `IggyClient` to its service.
     pub fn connect(&self) -> PhpResult {
-        let inner = self.inner.clone();
-        runtime().block_on(async move { inner.connect().await.map_err(to_php_exception) })
+        block_on_result(self.inner.connect())
     }
 
     /// Closes binary connections and clears the session. Call `connect()` to reconnect. Configured credentials can sign the client in again. Without them, call `loginUser()` explicitly. HTTP keeps its token. Repeated calls are safe.
     ///
     /// A binary `CommitPolicy::onRead()` poll interrupted by disconnect throws `FetchProgressUncertain` (14010). The closed link cannot deliver a late reply. The partition stays blocked across reconnects with `PartitionLaneBlocked` (14009) until `abandonOperation()` releases it.
     pub fn disconnect(&self) -> PhpResult {
-        let inner = self.inner.clone();
-        runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
+        block_on_result(self.inner.disconnect())
     }
 
     /// The transport of the client and the address of the server that it talks to now. A client
@@ -230,29 +218,13 @@ impl IggyClient {
 
     /// Reads the nodes of the cluster with their addresses, roles and states.
     pub fn get_cluster_metadata(&self) -> PhpResult<ClusterMetadata> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_cluster_metadata()
-                .await
-                .map(ClusterMetadata::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_cluster_metadata()).map(ClusterMetadata::from)
     }
 
     /// Reads the name, the geo origin and the cluster uid of the cluster that the client talks
     /// to. Compare them with what you expect before you trust the cluster behind an address.
     pub fn get_cluster_identity(&self) -> PhpResult<ClusterIdentity> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_cluster_identity()
-                .await
-                .map(ClusterIdentity::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_cluster_identity()).map(ClusterIdentity::from)
     }
 
     /// Generates a nonzero request ID of 32 hexadecimal digits.
@@ -296,10 +268,7 @@ impl IggyClient {
         cursor: Option<&str>,
     ) -> PhpResult<cluster::ClusterMembers> {
         let query = page_query(order, descending, limit, cursor)?;
-        runtime()
-            .block_on(self.inner.get_cluster_members_page(&query))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        block_on_result(self.inner.get_cluster_members_page(&query)).map(Into::into)
     }
 
     /// Reads one page of group progress. Pass `'active'`, `['operation' => $operation_id]` or `['request' => $request_id]` as `$selector`. An operation ID is an unsigned integer or a decimal string. A request ID has 32 hexadecimal digits.
@@ -314,10 +283,7 @@ impl IggyClient {
     ) -> PhpResult<cluster::ClusterOperation> {
         let query = page_query(order, descending, limit, cursor)?;
         let selector = cluster::selector(selector)?;
-        runtime()
-            .block_on(self.inner.get_cluster_operation(selector, &query))
-            .map(Into::into)
-            .map_err(to_php_exception)
+        block_on_result(self.inner.get_cluster_operation(selector, &query)).map(Into::into)
     }
 
     /// Admits a learner. The `$endpoint` array requires strings `name` and `ip` and the `replica` port. Optional `tcp`, `quic`, `http` and `websocket` ports default to zero. Pass `$expires_at` as Unix microseconds, as an integer or a decimal string.
@@ -540,18 +506,14 @@ impl IggyClient {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| to_php_exception("'timeout_micros' is too large"))?;
-        runtime()
-            .block_on(self.inner.resolve_operation(operation_id, deadline))
-            .map_err(to_php_exception)
+        block_on_result(self.inner.resolve_operation(operation_id, deadline))
     }
 
     /// Releases a retained operation without claiming whether it committed. If a definitive late
     /// binary reply already released a fetch block, this throws `OperationNotRetained` (14008).
     pub fn abandon_operation(&self, operation_id: &str) -> PhpResult {
         let operation_id = operation_id_from_decimal(operation_id)?;
-        runtime()
-            .block_on(self.inner.abandon_operation(operation_id))
-            .map_err(to_php_exception)
+        block_on_result(self.inner.abandon_operation(operation_id))
     }
 
     /// Creates a new stream and returns its details.
@@ -565,25 +527,21 @@ impl IggyClient {
     /// server with encryption enabled generates one. `raw` sends string-valued keys this
     /// build does not know, and the server decides whether to accept them. It is marked
     /// `#[\SensitiveParameter]` too, because an unknown key may hold a secret.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ext-php-rs extracts Option<BinarySlice> by value"
+    )]
     pub fn create_stream(
         &self,
-        name: String,
-        encryption_key: Option<Binary<u8>>,
+        name: &str,
+        encryption_key: Option<BinarySlice<'_, u8>>,
         raw: Option<BTreeMap<String, String>>,
     ) -> PhpResult<StreamDetails> {
         let options = StreamCreateOptions {
-            encryption_key: encryption_key.map(stream_key).transpose()?,
+            encryption_key: encryption_key.as_ref().map(stream_key).transpose()?,
             raw: raw.unwrap_or_default(),
         };
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .create_stream(&name, &options)
-                .await
-                .map(StreamDetails::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.create_stream(name, &options)).map(StreamDetails::from)
     }
 
     /// Renames a stream.
@@ -611,21 +569,18 @@ impl IggyClient {
             raw_reset,
             raw: raw.unwrap_or_default(),
         };
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .update_stream(&stream, &options)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.update_stream(&stream, &options))
     }
 
     /// Fingerprint of a stream key given as canonical padded standard base64 of 32 bytes, the
     /// value `StreamDetails::$encryption_key_fingerprint` reports for a stream created with it.
     /// The key is marked `#[\SensitiveParameter]`, so exception traces never hold it.
-    pub fn encryption_key_fingerprint(key: Binary<u8>) -> PhpResult<String> {
-        stream_key(key).map(|key| key.fingerprint())
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ext-php-rs extracts BinarySlice by value"
+    )]
+    pub fn encryption_key_fingerprint(key: BinarySlice<'_, u8>) -> PhpResult<String> {
+        stream_key(&key).map(|key| key.fingerprint())
     }
 
     /// Gets a stream by id or name.
@@ -635,15 +590,8 @@ impl IggyClient {
     /// page by page.
     pub fn get_stream(&self, stream_id: PhpIdentifier) -> PhpResult<Option<StreamDetails>> {
         let stream_id = self.identifier(stream_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_stream(&stream_id)
-                .await
-                .map(|stream| stream.map(StreamDetails::from))
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_stream(&stream_id))
+            .map(|stream| stream.map(StreamDetails::from))
     }
 
     /// Reads all the streams the caller may read, in id order.
@@ -652,15 +600,8 @@ impl IggyClient {
     /// creates or deletes during the read can appear or not appear. `getStreamsPage()` reads the
     /// list one page at a time.
     pub fn get_streams(&self) -> PhpResult<Vec<Stream>> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_streams()
-                .await
-                .map(|streams| streams.into_iter().map(Stream::from).collect())
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_streams())
+            .map(|streams| streams.into_iter().map(Stream::from).collect())
     }
 
     /// Creates a topic and returns its details.
@@ -730,7 +671,7 @@ impl IggyClient {
     pub fn create_topic(
         &self,
         stream: PhpIdentifier,
-        name: String,
+        name: &str,
         partitions_count: u32,
         compression_algorithm: Option<String>,
         message_expiry_micros: Option<&Zval>,
@@ -789,15 +730,7 @@ impl IggyClient {
             read_ahead,
         )?;
         let stream = self.identifier(stream)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .create_topic(&stream, &name, &options)
-                .await
-                .map(TopicDetails::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.create_topic(&stream, name, &options)).map(TopicDetails::from)
     }
 
     /// Renames a topic or changes its message expiry and size cap.
@@ -877,28 +810,14 @@ impl IggyClient {
         )?;
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .update_topic(&stream, &topic, &options)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.update_topic(&stream, &topic, &options))
     }
 
     /// The server's option catalog for one resource: each key's kind and whether an update
     /// may set or reset it, whether it is secret, read-only or critical.
     pub fn describe_options(&self, scope: OptionsScope) -> PhpResult<Vec<OptionSpec>> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .describe_options(scope.into())
-                .await
-                .map(|specs| specs.into_iter().map(OptionSpec::from).collect())
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.describe_options(scope.into()))
+            .map(|specs| specs.into_iter().map(OptionSpec::from).collect())
     }
 
     /// Reads one page of the metadata change log, or of the current state.
@@ -931,15 +850,7 @@ impl IggyClient {
                 .unwrap_or_else(|| MetadataChangesQuery::default().limit),
         };
         let _: iggy_common::MetadataChangeGroups = query.validate().map_err(to_php_exception)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_metadata_changes(&query)
-                .await
-                .map(MetadataChanges::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_metadata_changes(&query)).map(MetadataChanges::from)
     }
 
     /// Retires the geo origin of a datacenter that never returns.
@@ -948,15 +859,8 @@ impl IggyClient {
     /// hold until their retention removes it, and a client may delete them. Retiring an origin
     /// that is retired already changes nothing. A datacenter that comes back needs another
     /// origin name. Needs root or the global `manage_servers` permission.
-    pub fn retire_geo_origin(&self, origin: String) -> PhpResult {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .retire_geo_origin(&origin)
-                .await
-                .map_err(to_php_exception)
-        })
+    pub fn retire_geo_origin(&self, origin: &str) -> PhpResult {
+        block_on_result(self.inner.retire_geo_origin(origin))
     }
 
     /// Gets a topic by stream and topic id/name.
@@ -971,30 +875,16 @@ impl IggyClient {
     ) -> PhpResult<Option<TopicDetails>> {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_topic(&stream_id, &topic_id)
-                .await
-                .map(|topic| topic.map(TopicDetails::from))
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_topic(&stream_id, &topic_id))
+            .map(|topic| topic.map(TopicDetails::from))
     }
 
     /// Reads all the topics the caller may read in a stream, in id order. A missing stream gives
     /// an empty list. The list is read page by page, as in `getStreams()`.
     pub fn get_topics(&self, stream_id: PhpIdentifier) -> PhpResult<Vec<Topic>> {
         let stream_id = self.identifier(stream_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_topics(&stream_id)
-                .await
-                .map(|topics| topics.into_iter().map(Topic::from).collect())
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_topics(&stream_id))
+            .map(|topics| topics.into_iter().map(Topic::from).collect())
     }
 
     /// Reads one page of the streams the caller may read.
@@ -1017,15 +907,7 @@ impl IggyClient {
         name: Option<String>,
     ) -> PhpResult<StreamsPage> {
         let query = named_page_query(order, descending, limit, cursor, name)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_streams_page(&query)
-                .await
-                .map(StreamsPage::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_streams_page(&query)).map(StreamsPage::from)
     }
 
     /// Reads one page of the topics the caller may read in a stream. A missing stream, or one the
@@ -1045,15 +927,7 @@ impl IggyClient {
     ) -> PhpResult<TopicsPage> {
         let stream_id = self.identifier(stream_id)?;
         let query = named_page_query(order, descending, limit, cursor, name)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_topics_page(&stream_id, &query)
-                .await
-                .map(TopicsPage::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_topics_page(&stream_id, &query)).map(TopicsPage::from)
     }
 
     /// Reads one page of the partitions of a topic. Partition ids follow creation, so both
@@ -1072,15 +946,11 @@ impl IggyClient {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
         let query = page_query(order, descending, limit, cursor)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_partitions_page(&stream_id, &topic_id, &query)
-                .await
-                .map(PartitionsPage::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .get_partitions_page(&stream_id, &topic_id, &query),
+        )
+        .map(PartitionsPage::from)
     }
 
     /// Reads one page of the consumer groups of a topic. Group ids follow creation, so both
@@ -1103,15 +973,11 @@ impl IggyClient {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
         let query = named_page_query(order, descending, limit, cursor, name)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_consumer_groups_page(&stream_id, &topic_id, &query)
-                .await
-                .map(ConsumerGroupsPage::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .get_consumer_groups_page(&stream_id, &topic_id, &query),
+        )
+        .map(ConsumerGroupsPage::from)
     }
 
     /// Reads one page of the users, and `name` matches the username. The other arguments are
@@ -1126,15 +992,7 @@ impl IggyClient {
         name: Option<String>,
     ) -> PhpResult<UsersPage> {
         let query = named_page_query(order, descending, limit, cursor, name)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_users_page(&query)
-                .await
-                .map(UsersPage::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_users_page(&query)).map(UsersPage::from)
     }
 
     /// Creates a consumer group and returns its details. `consumerGroup()` creates a missing group
@@ -1143,19 +1001,15 @@ impl IggyClient {
         &self,
         stream_id: PhpIdentifier,
         topic_id: PhpIdentifier,
-        name: String,
+        name: &str,
     ) -> PhpResult<ConsumerGroupDetails> {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .create_consumer_group(&stream_id, &topic_id, &name)
-                .await
-                .map(ConsumerGroupDetails::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .create_consumer_group(&stream_id, &topic_id, name),
+        )
+        .map(ConsumerGroupDetails::from)
     }
 
     /// Gets a consumer group with its members by id or name, or null when it does not exist.
@@ -1168,15 +1022,11 @@ impl IggyClient {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
         let group_id = self.identifier(group_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_consumer_group(&stream_id, &topic_id, &group_id)
-                .await
-                .map(|group| group.map(ConsumerGroupDetails::from))
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .get_consumer_group(&stream_id, &topic_id, &group_id),
+        )
+        .map(|group| group.map(ConsumerGroupDetails::from))
     }
 
     /// Deletes a consumer group by id or name.
@@ -1189,14 +1039,10 @@ impl IggyClient {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
         let group_id = self.identifier(group_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .delete_consumer_group(&stream_id, &topic_id, &group_id)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .delete_consumer_group(&stream_id, &topic_id, &group_id),
+        )
     }
 
     /// Creates a user and returns its details.
@@ -1211,8 +1057,8 @@ impl IggyClient {
     /// `raw` are marked `#[\SensitiveParameter]`, so exception traces never hold them.
     pub fn create_user(
         &self,
-        username: String,
-        password: String,
+        username: &str,
+        password: &str,
         status: Option<&str>,
         permissions: Option<&ZendHashTable>,
         raw: Option<BTreeMap<String, String>>,
@@ -1222,30 +1068,18 @@ impl IggyClient {
         let options = UserCreateOptions {
             raw: raw.unwrap_or_default(),
         };
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .create_user(&username, &password, status, permissions, &options)
-                .await
-                .map(UserInfoDetails::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .create_user(username, password, status, permissions, &options),
+        )
+        .map(UserInfoDetails::from)
     }
 
     /// Gets a user with its permissions by id or username, or null when it does not exist. A
     /// caller that may not read users can read only itself.
     pub fn get_user(&self, user_id: PhpIdentifier) -> PhpResult<Option<UserInfoDetails>> {
         let user_id = self.identifier(user_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .get_user(&user_id)
-                .await
-                .map(|user| user.map(UserInfoDetails::from))
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.get_user(&user_id)).map(|user| user.map(UserInfoDetails::from))
     }
 
     /// Renames a user or changes its status, `active` or `inactive`. An inactive user cannot sign
@@ -1272,23 +1106,13 @@ impl IggyClient {
             raw_reset,
             raw: raw.unwrap_or_default(),
         };
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .update_user(&user_id, &options)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.update_user(&user_id, &options))
     }
 
     /// Deletes a user by id or username. Its sessions end.
     pub fn delete_user(&self, user_id: PhpIdentifier) -> PhpResult {
         let user_id = self.identifier(user_id)?;
-        let inner = self.inner.clone();
-
-        runtime()
-            .block_on(async move { inner.delete_user(&user_id).await.map_err(to_php_exception) })
+        block_on_result(self.inner.delete_user(&user_id))
     }
 
     /// Sends messages to a topic and returns the commit confirmations, one per
@@ -1298,24 +1122,27 @@ impl IggyClient {
         stream: PhpIdentifier,
         topic: PhpIdentifier,
         partition_id: u32,
-        messages: Vec<&SendMessage>,
+        messages: &ZendHashTable,
     ) -> PhpResult<SendMessagesResponse> {
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
         let partitioning = Partitioning::partition_id(partition_id);
-        let mut messages: Vec<RustMessage> = messages
-            .into_iter()
-            .map(|message| (*message).clone().inner)
-            .collect();
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .send_messages(&stream, &topic, &partitioning, messages.as_mut())
-                .await
-                .map(SendMessagesResponse::from)
-                .map_err(to_php_exception)
-        })
+        let mut batch: Vec<RustMessage> = Vec::with_capacity(messages.len());
+        for (_, value) in messages {
+            let message = value.extract::<&SendMessage>().ok_or_else(|| {
+                PhpException::new(
+                    "each element of 'messages' must be an Iggy\\SendMessage".into(),
+                    0,
+                    ce::type_error(),
+                )
+            })?;
+            batch.push(copy_message(&message.inner));
+        }
+        block_on_result(
+            self.inner
+                .send_messages(&stream, &topic, &partitioning, batch.as_mut()),
+        )
+        .map(SendMessagesResponse::from)
     }
 
     /// Polls messages from one partition of a topic, as the standalone consumer `consumer`.
@@ -1360,15 +1187,15 @@ impl IggyClient {
         let topic = self.identifier(topic)?;
         let strategy: RustPollingStrategy = polling_strategy.into();
         let options = options.map_or_else(RustPollOptions::default, |options| options.inner);
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
-                .await
-                .map(PolledMessages::from)
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.poll_messages(
+            &stream,
+            &topic,
+            partition_id,
+            &consumer,
+            &strategy,
+            options,
+        ))
+        .map(PolledMessages::from)
     }
 
     /// Starts the poll of `pollMessages()` in the background and returns at once, so the caller
@@ -1395,12 +1222,30 @@ impl IggyClient {
         let options = options.map_or_else(RustPollOptions::default, |options| options.inner);
         let inner = self.inner.clone();
 
-        let task = runtime().spawn(async move {
-            inner
-                .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
-                .await
-        });
-        Ok(PendingPoll::from(task))
+        let (task, cancel_committing) = if options.commit == RustCommitPolicy::OnRead
+            && !self.is_http
+        {
+            let (cancel, cancel_rx) = CommittingCancel::new();
+            let triggered = cancel.triggered();
+            let task = runtime().spawn(iggy::with_committing_cancel(
+                cancel_rx,
+                triggered,
+                async move {
+                    inner
+                        .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
+                        .await
+                },
+            ));
+            (task, Some(cancel))
+        } else {
+            let task = runtime().spawn(async move {
+                inner
+                    .poll_messages(&stream, &topic, partition_id, &consumer, &strategy, options)
+                    .await
+            });
+            (task, None)
+        };
+        Ok(PendingPoll::new(task, cancel_committing))
     }
 
     /// Deletes the stored offset of the partition of a checkpoint for a standalone consumer, or
@@ -1423,14 +1268,12 @@ impl IggyClient {
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
         let checkpoint = checkpoint.inner;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .delete_consumer_position(&consumer, &stream, &topic, &checkpoint)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.delete_consumer_position(
+            &consumer,
+            &stream,
+            &topic,
+            &checkpoint,
+        ))
     }
 
     /// Stores the offset of a checkpoint for a standalone consumer, or for a consumer group
@@ -1452,14 +1295,10 @@ impl IggyClient {
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
         let checkpoint = checkpoint.inner;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .store_consumer_position(&consumer, &stream, &topic, &checkpoint)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(
+            self.inner
+                .store_consumer_position(&consumer, &stream, &topic, &checkpoint),
+        )
     }
 
     /// Stores `offset` on `partition_id` for a standalone consumer, or for a consumer group
@@ -1478,14 +1317,13 @@ impl IggyClient {
         let consumer = self.consumer_identity(consumer, group)?;
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .store_consumer_offset(&consumer, &stream, &topic, Some(partition_id), offset)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.store_consumer_offset(
+            &consumer,
+            &stream,
+            &topic,
+            Some(partition_id),
+            offset,
+        ))
     }
 
     /// Returns the offset stored on `partition_id` for a standalone consumer, or for a consumer
@@ -1502,18 +1340,18 @@ impl IggyClient {
         let consumer = self.consumer_identity(consumer, group)?;
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            let offset = inner
-                .get_consumer_offset(&consumer, &stream, &topic, Some(partition_id))
-                .await
-                .map_err(to_php_exception)?;
-            Ok(offset.map(|offset| ConsumerOffsetInfo {
+        block_on_result(self.inner.get_consumer_offset(
+            &consumer,
+            &stream,
+            &topic,
+            Some(partition_id),
+        ))
+        .map(|offset| {
+            offset.map(|offset| ConsumerOffsetInfo {
                 partition_id: offset.partition_id,
                 current_offset: offset.current_offset,
                 stored_offset: offset.stored_offset,
-            }))
+            })
         })
     }
 
@@ -1531,14 +1369,12 @@ impl IggyClient {
         let consumer = self.consumer_identity(consumer, group)?;
         let stream = self.identifier(stream)?;
         let topic = self.identifier(topic)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .delete_consumer_offset(&consumer, &stream, &topic, Some(partition_id))
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.delete_consumer_offset(
+            &consumer,
+            &stream,
+            &topic,
+            Some(partition_id),
+        ))
     }
 
     /// Builds a reader of chosen partitions as a standalone consumer.
@@ -1607,28 +1443,14 @@ impl IggyClient {
     /// Deletes a stream by id or name.
     pub fn delete_stream(&self, stream_id: PhpIdentifier) -> PhpResult {
         let stream_id = self.identifier(stream_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .delete_stream(&stream_id)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.delete_stream(&stream_id))
     }
 
     /// Deletes a topic by stream and topic id/name.
     pub fn delete_topic(&self, stream_id: PhpIdentifier, topic_id: PhpIdentifier) -> PhpResult {
         let stream_id = self.identifier(stream_id)?;
         let topic_id = self.identifier(topic_id)?;
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .delete_topic(&stream_id, &topic_id)
-                .await
-                .map_err(to_php_exception)
-        })
+        block_on_result(self.inner.delete_topic(&stream_id, &topic_id))
     }
 
     /// Creates and initializes a consumer group consumer.
@@ -1738,9 +1560,7 @@ impl IggyClient {
             builder = builder.discovery_interval(interval);
         }
         let mut consumer = builder.build();
-        runtime()
-            .block_on(consumer.init())
-            .map_err(to_php_exception)?;
+        block_on_result(consumer.init())?;
         Ok(IggyGeoConsumer::new(consumer))
     }
 
@@ -1793,16 +1613,20 @@ impl IggyClient {
 
     /// Sends a command code with a payload and returns the raw response bytes.
     /// Session-control codes return an invalid-command exception.
-    pub fn send_binary_request(&self, code: u32, payload: Binary<u8>) -> PhpResult<Binary<u8>> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .send_binary_request(code, Bytes::from(Vec::<u8>::from(payload)))
-                .await
-                .map(|response| Binary::new(Vec::from(response)))
-                .map_err(to_php_exception)
-        })
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ext-php-rs extracts BinarySlice by value"
+    )]
+    pub fn send_binary_request(
+        &self,
+        code: u32,
+        payload: BinarySlice<'_, u8>,
+    ) -> PhpResult<PhpBytes> {
+        block_on_result(
+            self.inner
+                .send_binary_request(code, Bytes::copy_from_slice(&payload)),
+        )
+        .map(PhpBytes)
     }
 
     /// Sends a command code with a payload to the replica with the given id, as
@@ -1810,25 +1634,22 @@ impl IggyClient {
     /// Replicated commands, polls, consumer-offset reads and session-control
     /// codes return an invalid-command exception, and a replica that cluster
     /// metadata does not name returns an invalid-identifier exception.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "ext-php-rs extracts BinarySlice by value"
+    )]
     pub fn send_binary_request_to_replica(
         &self,
         code: u32,
-        payload: Binary<u8>,
+        payload: BinarySlice<'_, u8>,
         replica_id: u8,
-    ) -> PhpResult<Binary<u8>> {
-        let inner = self.inner.clone();
-
-        runtime().block_on(async move {
-            inner
-                .send_binary_request_to_replica(
-                    code,
-                    Bytes::from(Vec::<u8>::from(payload)),
-                    replica_id,
-                )
-                .await
-                .map(|response| Binary::new(Vec::from(response)))
-                .map_err(to_php_exception)
-        })
+    ) -> PhpResult<PhpBytes> {
+        block_on_result(self.inner.send_binary_request_to_replica(
+            code,
+            Bytes::copy_from_slice(&payload),
+            replica_id,
+        ))
+        .map(PhpBytes)
     }
 }
 
@@ -2163,10 +1984,7 @@ fn build_reader(
         builder = builder.prefetch_messages(messages);
     }
 
-    runtime()
-        .block_on(builder.build())
-        .map(PartitionReader::from)
-        .map_err(to_php_exception)
+    block_on_result(builder.build()).map(PartitionReader::from)
 }
 
 /// The settings that a standalone consumer and a consumer group member share, checked before
@@ -2262,19 +2080,17 @@ impl ConsumerSettings {
 /// Builds the consumer and initializes it, which joins a group member to its group.
 fn initialized_consumer(builder: IggyConsumerBuilder) -> PhpResult<IggyConsumer> {
     let mut consumer = builder.build();
-    runtime().block_on(async move {
-        consumer.init().await.map_err(to_php_exception)?;
-        let name = consumer.name().to_string();
-        let stream = consumer.stream().to_string();
-        let topic = consumer.topic().to_string();
-        let state = consumer.state();
-        Ok(IggyConsumer {
-            inner: Arc::new(Mutex::new(consumer)),
-            state,
-            name,
-            stream,
-            topic,
-        })
+    block_on_result(consumer.init())?;
+    let name = consumer.name().to_string();
+    let stream = consumer.stream().to_string();
+    let topic = consumer.topic().to_string();
+    let state = consumer.state();
+    Ok(IggyConsumer {
+        handle: Arc::new(ConsumerHandle::new(consumer)),
+        state,
+        name,
+        stream,
+        topic,
     })
 }
 
@@ -2336,9 +2152,8 @@ fn positive_update(value: u64, field: &str) -> PhpResult<u64> {
     Ok(value)
 }
 
-fn stream_key(key: Binary<u8>) -> PhpResult<StreamEncryptionKey> {
-    let bytes: Vec<u8> = key.into();
-    str::from_utf8(&bytes)
+fn stream_key(key: &BinarySlice<'_, u8>) -> PhpResult<StreamEncryptionKey> {
+    str::from_utf8(key)
         .map_err(|_| IggyError::InvalidEncryptionKey)
         .and_then(StreamEncryptionKey::from_str)
         .map_err(to_php_exception)
@@ -2392,10 +2207,7 @@ fn cluster_request_id(text: &str) -> PhpResult<ClusterRequestId> {
 fn cluster_mutation(
     mutation: impl Future<Output = Result<iggy::prelude::ClusterMutation, IggyError>>,
 ) -> PhpResult<cluster::ClusterMutation> {
-    runtime()
-        .block_on(mutation)
-        .map(Into::into)
-        .map_err(to_php_exception)
+    block_on_result(mutation).map(Into::into)
 }
 
 #[cfg(test)]

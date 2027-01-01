@@ -157,6 +157,43 @@ struct PartitionReaderRecoveryTests {
         await server.stop()
     }
 
+    @Test func aSeekToNextDuringOwnershipVerificationKeepsTheNewOwnersProgress() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let topic = FakeTopic(ends: [1: 12])
+        topic.installOwner(1)
+        let checking = Locked(false)
+        let release = AsyncSemaphore(permits: 0)
+        defer { release.release(2) }
+        await serve(server, topic: topic) { request in
+            if request.code == CommandCode.getConsumerOffset.rawValue, checking.withLock({ $0 }) {
+                _ = try? await release.acquire(1, deadline: .now + .seconds(5))
+            }
+            return nil
+        }
+        let client = try await signedInClient(server)
+        defer { Task { await client.shutdown() } }
+        let reader = try await member(client, commit: .onRead)
+        let batch = try #require(try await reader.nextBatch())
+        let first = try await reader.takeFromHeldBatch(batch, at: 0, counting: .onNext)
+        #expect(first?.offset == 0)
+        topic.store(7, for: 1)
+        checking.withLock { $0 = true }
+        try await changeSession(of: client, topic, owner: 3)
+        let pending = Task { try await reader.next() }
+        try #require(await eventually { release.hasWaiters })
+        pending.cancel()
+        _ = await pending.result
+        let seeking = Task { try await reader.seek(partitionID: 1, to: .next) }
+        try #require(await eventually { await reader.storesWaiting[1] != nil })
+        checking.withLock { $0 = false }
+        release.release(2)
+        try await seeking.value
+        #expect(topic.stored[1] == 7)
+        #expect(try await batches(reader, 1) == [[8, 9]])
+        try await reader.close()
+    }
+
     @Test func aSeekToNextAfterRejoiningPreservesTheNewOwnersProgress() async throws {
         let server = try await FakeVSRServer.started()
         let topic = FakeTopic(ends: [1: 12])
