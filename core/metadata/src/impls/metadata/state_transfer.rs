@@ -467,13 +467,18 @@ where
         reason = "state transfer runs only on shard 0, and shard 0 always owns the metadata \
                   consensus"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered sequence of durable steps, each reading the state that the \
+                  step before it left"
+    )]
     pub async fn install_state_transfer(
         &self,
         snapshot_bytes: &[u8],
         segment_payloads: Vec<Vec<u8>>,
-        client_table: ClientTable,
-        table_frontier: u64,
-        commit_op: u64,
+        mut client_table: ClientTable,
+        mut table_frontier: u64,
+        mut commit_op: u64,
         donor_view: u32,
     ) -> Result<InstallOutcome, SnapshotError>
     where
@@ -487,13 +492,30 @@ where
         let mut snapshot = self
             .decode_transferred_snapshot(snapshot_bytes, &segment_payloads)
             .await?;
-        let snapshot_seq = snapshot.sequence_number();
+        let mut snapshot_seq = snapshot.sequence_number();
 
         // The descriptor gate checked the frontier that the manifest declares
         // for the snapshot, not the op of the decoded snapshot. Refuse rather
         // than install, which drops the caller back to journal repair with the
         // local state untouched.
         verify_state_transfer_manifest(snapshot_seq, commit_op, table_frontier)?;
+
+        // A failed install can leave its root durable above the applied state,
+        // and an older snapshot may not replace that root. The root holds
+        // committed state, so the install finishes from it instead. The donor
+        // of that root can be gone, and the one left can offer only older
+        // checkpoints.
+        if let Some((root, root_table)) =
+            self.interrupted_install_root(consensus, snapshot_seq).await
+        {
+            snapshot_seq = root.sequence_number();
+            snapshot = root;
+            if table_frontier < snapshot_seq {
+                client_table = root_table;
+                table_frontier = snapshot_seq;
+            }
+            commit_op = commit_op.max(snapshot_seq);
+        }
 
         // Checkpoints are node-local, so a healthy serving primary can offer
         // a snapshot BEHIND this replica's own applied frontier (each node
@@ -690,6 +712,64 @@ where
             "decoded a transferred metadata snapshot"
         );
         Ok(snapshot)
+    }
+
+    /// The local root and its client table when an earlier install wrote that
+    /// root above the applied state and then failed, and the snapshot at
+    /// `snapshot_seq` is older than it, for [`Self::install_state_transfer`].
+    /// `None` otherwise, and when the root does not load as the checkpoint
+    /// that the coordinator recorded: the older snapshot is then refused.
+    async fn interrupted_install_root(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+    ) -> Option<(IggySnapshot, ClientTable)> {
+        let coordinator = self.coordinator.as_ref()?;
+        let (checkpoint_op, checkpoint_checksum) = coordinator.last_checkpoint();
+        if snapshot_seq >= checkpoint_op || checkpoint_op <= consensus.commit_min() {
+            return None;
+        }
+        let io = &coordinator.io;
+        let loaded = IggySnapshot::load_using(&coordinator.snapshot_path(), async |path| {
+            io.read(path).await
+        })
+        .await
+        .and_then(|(root, checksum)| {
+            if checksum != checkpoint_checksum || root.sequence_number() != checkpoint_op {
+                return Err(SnapshotError::InvalidState(
+                    "the local root is not the recorded checkpoint",
+                ));
+            }
+            let table = root
+                .snapshot()
+                .client_table
+                .clone()
+                .ok_or(SnapshotError::MissingClientTable)?;
+            let table = ClientTable::from_snapshot(table).map_err(SnapshotError::ClientTable)?;
+            Ok((root, table))
+        });
+        match loaded {
+            Ok(root) => {
+                warn!(
+                    target: "metadata::impls::metadata",
+                    checkpoint_op,
+                    snapshot_seq,
+                    "an earlier install left its root above the applied state; \
+                     finishing that install instead of taking an older snapshot"
+                );
+                Some(root)
+            }
+            Err(error) => {
+                error!(
+                    target: "metadata::impls::metadata",
+                    checkpoint_op,
+                    snapshot_seq,
+                    %error,
+                    "the root of an earlier install does not load"
+                );
+                None
+            }
+        }
     }
 
     /// Write the transferred snapshot as the local root and record its

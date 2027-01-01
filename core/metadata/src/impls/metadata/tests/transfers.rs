@@ -1818,10 +1818,12 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
     let before = std::fs::read(metadata_dir.join("snapshot.bin")).unwrap();
     let failed_image = crash_image(directory.path());
 
+    // An older offer must not replace the newer durable checkpoint. The
+    // install finishes from that checkpoint instead, and leaves it on disk.
     let older_table = ClientTable::new(CLIENTS_TABLE_MAX);
     let mut older = IggySnapshot::create(&TestMux::default(), OLDER, 1).unwrap();
     older.snapshot_mut().client_table = Some(older_table.to_snapshot());
-    let refused = md
+    let finished = md
         .install_state_transfer(
             &older.encode().unwrap(),
             Vec::new(),
@@ -1830,18 +1832,30 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
             OLDER,
             0,
         )
-        .await;
-    assert!(
-        matches!(refused, Err(SnapshotError::InvalidState(_))),
-        "an older offer must not replace a newer durable checkpoint: {refused:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(finished.installed_frontier, TRANSFER_FLOOR);
     assert_eq!(
         std::fs::read(metadata_dir.join("snapshot.bin")).unwrap(),
         before
     );
-    assert_eq!(consensus.commit_min(), 0);
-    let refused_image = crash_image(directory.path());
-    for image in [failed_image, refused_image] {
+    assert_eq!(consensus.commit_min(), TRANSFER_FLOOR);
+    assert_eq!(
+        IggySnapshot::create(&*md.mux_stm, TRANSFER_FLOOR, 1)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        IggySnapshot::create(&incoming_state, TRANSFER_FLOOR, 1)
+            .unwrap()
+            .encode()
+            .unwrap()
+    );
+    // The finished install also made the WAL cut that failed.
+    let finished_image = crash_image(directory.path());
+    for (image, wal_head) in [
+        (failed_image, TRANSFER_FLOOR),
+        (finished_image, TRANSFER_FLOOR - 1),
+    ] {
         let recovered = recover::<TestMux>(
             image.path(),
             TRANSFER_RECEIVER,
@@ -1853,7 +1867,7 @@ async fn given_a_failed_install_when_an_older_offer_arrives_should_keep_the_dura
         .await
         .unwrap();
         assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
-        assert_eq!(recovered.journal.last_op(), Some(TRANSFER_FLOOR));
+        assert_eq!(recovered.journal.last_op(), Some(wal_head));
     }
 
     // The durable floor must not make an equal retry skip the STM restore.
