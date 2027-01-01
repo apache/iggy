@@ -1575,10 +1575,11 @@ async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_k
                 "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
             );
             // A suffix cached before a removal offers bodies this replica
-            // no longer holds.
+            // no longer holds. A durable pairing also removes the entry below
+            // the floor.
             assert_eq!(
                 consensus.local_dvc_suffix_stale(),
-                retained < TRANSFER_RECEIVER_HEAD || !boundary_matches,
+                retained < TRANSFER_RECEIVER_HEAD || !boundary_matches || coordinated,
                 "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
             );
             for (op, checksum) in &expected {

@@ -358,6 +358,42 @@ async fn given_an_unvouched_boundary_under_a_vouched_suffix_when_installing_shou
     );
 }
 
+/// A receiver whose WAL ends below the transferred checkpoint holds only
+/// entries that the checkpoint replaces. With a durable pairing the install
+/// drops them as well, so a damaged one cannot fail a later rewrite that
+/// would keep it.
+#[compio::test]
+async fn given_a_wal_below_the_checkpoint_when_the_pairing_is_durable_should_drop_the_replaced_entries()
+ {
+    const CHECKPOINT: u64 = TRANSFER_RECEIVER_HEAD + 2;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), CHECKPOINT, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            CHECKPOINT,
+            CHECKPOINT,
+            ADOPTED_VIEW,
+        )
+        .await
+        .unwrap();
+
+    assert!(installed.pairing_durable);
+    assert_eq!(consensus.commit_min(), CHECKPOINT);
+    assert!(
+        (1..=TRANSFER_RECEIVER_HEAD)
+            .all(|op| journal.header(usize::try_from(op).unwrap()).is_none())
+    );
+}
+
 /// Replica `id` in view 0, with the root user and the sessions of both clients.
 async fn replica(directory: &Path, id: u8) -> ReplicaPlane {
     let metadata_dir = directory.join(crate::impls::METADATA_DIR);

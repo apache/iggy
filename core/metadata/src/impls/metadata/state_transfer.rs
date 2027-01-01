@@ -1016,13 +1016,12 @@ where
                 .chain((remove_boundary && snapshot_seq < truncate_from).then_some(snapshot_seq))
                 .filter(held)
                 .collect();
-            if unvouched.is_empty() {
-                return Ok(());
-            }
-            // The rewrite reads back every entry that it keeps, so one damaged
-            // entry that the checkpoint replaces would fail each install. A
-            // durable pairing restores the state below the snapshot op without
-            // them, and without a coordinator only the WAL can.
+            // A rewrite reads back every entry that it keeps, so one damaged
+            // entry that the checkpoint replaces would fail each install and
+            // each later rewrite until a checkpoint drains it. A durable
+            // pairing restores the state below the snapshot op without them,
+            // also when nothing above it goes, and without a coordinator only
+            // the WAL can.
             let replaced_below =
                 if pairing_durable && self.coordinator.is_some() && self.superblock.is_some() {
                     snapshot_seq.min(wal_head.saturating_add(1))
@@ -1034,6 +1033,9 @@ where
                 .filter(held)
                 .chain(unvouched.iter().copied())
                 .collect();
+            if doomed.is_empty() {
+                return Ok(());
+            }
             #[cfg(test)]
             checkpoint_boundary(CheckpointBoundary::TransferPaired)?;
             let removed = journal
@@ -1047,13 +1049,15 @@ where
                 consensus.note_journal_mutation();
             }
             let dropped = unvouched.len();
-            tracing::warn!(
-                target: "metadata::impls::metadata",
-                snapshot_seq,
-                truncate_from,
-                removed = dropped,
-                "state transfer dropped {dropped} unvouched journal entries"
-            );
+            if dropped > 0 {
+                tracing::warn!(
+                    target: "metadata::impls::metadata",
+                    snapshot_seq,
+                    truncate_from,
+                    removed = dropped,
+                    "state transfer dropped {dropped} unvouched journal entries"
+                );
+            }
         }
         Ok(())
     }
