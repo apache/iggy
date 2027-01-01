@@ -258,6 +258,76 @@ async fn given_conflicting_cut_history_when_repaired_should_reopen_the_prefix_an
     assert_eq!(group.commit_min(), 3);
 }
 
+/// A backup adopted the view of a primary cut off with two prepares that no
+/// quorum stored, and the committed op at the first of them arrives as cut
+/// history. That view lost with both, so the head that it named goes too, or
+/// the backup never stands at its commit point to enter the newer epoch.
+#[compio::test]
+async fn given_a_superseded_view_with_ops_above_the_cut_history_when_it_lands_should_drop_them() {
+    const PEER: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join(METADATA_JOURNAL_FILE), 0)
+        .await
+        .unwrap();
+    let committed = metadata_prepares(4, 1);
+    let dead_at_cut = restamped(&committed[2], 2, committed[1].header().checksum);
+    let dead_head = restamped(&committed[3], 2, dead_at_cut.header().checksum);
+    for prepare in [&committed[0], &committed[1], &dead_head] {
+        journal.append(prepare.clone()).await.unwrap();
+    }
+    let (mut owner, _inbox) = crate::partition_placement_tests::owner(0);
+    let group = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        Rc::clone(&owner.bus),
+        LocalPipeline::new(),
+    );
+    group.init_as_backup();
+    group.sequencer().set_sequence(2);
+    group.set_last_prepare_checksum(committed[1].header().checksum);
+    group.certify_view_log(2, committed[1].header().checksum);
+    let metadata = &mut owner.plane.inner_mut().0;
+    metadata.consensus = Some(group);
+    metadata.journal = Some(journal);
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    group.advance_commit_max(2);
+    metadata.commit_journal().await;
+    group.restore_adopted_view(Some(&consensus::AdoptedView {
+        view: 2,
+        group: METADATA_GROUP,
+        partition_incarnation: 0,
+        op_head: 4,
+        commit_max: 2,
+        headers: vec![*dead_head.header(), *dead_at_cut.header()],
+    }));
+    group.resume_adopted_view();
+    assert!(group.view_log_unproven());
+    assert_eq!(group.sequencer().current_sequence(), 4);
+    let next = requested_cut_ops(&owner, PEER);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 3);
+
+    owner
+        .install_metadata_cut_history(&cut_reply(PEER, nonce, &committed[2]), PEER)
+        .await;
+    assert_eq!(
+        (group.commit_min(), group.sequencer().current_sequence()),
+        (3, 3)
+    );
+    assert!(!group.view_log_unproven());
+    let journal = metadata.journal.as_ref().unwrap();
+    assert_eq!(journal.last_op(), Some(3));
+    assert_eq!(
+        journal.header(3).unwrap().checksum,
+        committed[2].header().checksum
+    );
+    assert_eq!(next.take().unwrap().0, 4);
+}
+
 /// An install that stopped between its superblock write and its WAL cut left
 /// the entry that its checkpoint replaced at the snapshot op. The cut history
 /// above that op chains to the checkpoint, so the entry goes and the history

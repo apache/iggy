@@ -23,8 +23,8 @@ use consensus::{
 };
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{
-    Command, ConsensusHeader, HEADER_SIZE, PrepareHeader, RepairRangeReplyHeader,
-    RequestPreparesHeader,
+    CHECKSUM_UNSEALED, Command, ConsensusHeader, HEADER_SIZE, PrepareHeader,
+    RepairRangeReplyHeader, RequestPreparesHeader,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -384,9 +384,15 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 // The donor serves only ops that it committed, and this one
                 // sits above the local commit point, so another local entry
                 // here lost. Its view says nothing: a view change carries a
-                // prepare with the view that journaled it first.
+                // prepare with the view that journaled it first. A view log
+                // that names another prepare here lost with every op that it
+                // names above, so its head and entries above go too.
                 let existing = journal.header(op).map(|stored| stored.checksum);
-                let replace = existing.is_some_and(|checksum| checksum != header.checksum);
+                let superseded_above = names_superseded_prepare(consensus, &header)
+                    && (consensus.sequencer().current_sequence() > header.op
+                        || journal.last_op().is_some_and(|last| last > header.op));
+                let replace = existing.is_some_and(|checksum| checksum != header.checksum)
+                    || superseded_above;
                 if replace {
                     consensus.lower_history_certificate(header.op, previous, header.parent);
                     if !metadata.persist_superblock_if_needed(consensus).await
@@ -450,17 +456,7 @@ fn settle_superseded_view_log<B, J>(
     B: MessageBus,
     J: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
-    let superseded = consensus.view_log_unproven()
-        && consensus
-            .with_pending_view_log(|pending| {
-                pending.headers.iter().any(|named| {
-                    named.op == header.op
-                        && named.checksum != 0
-                        && named.checksum != header.checksum
-                })
-            })
-            .unwrap_or(false);
-    if !superseded {
+    if !names_superseded_prepare(consensus, header) {
         return;
     }
     consensus.settle_view_log_proof();
@@ -468,6 +464,24 @@ fn settle_superseded_view_log<B, J>(
         let (op, checksum) = metadata_wal_head(journal, u64::MAX);
         consensus.certify_view_log(op, checksum);
     }
+}
+
+/// Whether the unproven view log names a prepare other than the committed
+/// `header` at its op.
+fn names_superseded_prepare<B: MessageBus>(
+    consensus: &VsrConsensus<B>,
+    header: &PrepareHeader,
+) -> bool {
+    consensus.view_log_unproven()
+        && consensus
+            .with_pending_view_log(|pending| {
+                pending.headers.iter().any(|named| {
+                    named.op == header.op
+                        && named.checksum != CHECKSUM_UNSEALED
+                        && named.checksum != header.checksum
+                })
+            })
+            .unwrap_or(false)
 }
 
 /// The checksum that the cut prepare after `previous` must name as its
