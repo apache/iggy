@@ -16,12 +16,17 @@
 // under the License.
 
 //! A client that is shut down stays shut down, and an explicit disconnect
-//! stays in effect until the caller connects again. These tests pin that
-//! contract.
+//! stays in effect until the caller connects again. A reader or consumer of a
+//! dropped client recovers once its server is back, even after the retries run
+//! out. These tests pin that contract.
 
+use futures::StreamExt;
+use iggy::prelude::locking::{IggyRwLock, IggyRwLockFn};
 use iggy::prelude::*;
-use integration::harness::TestHarness;
+use iggy_common::{BinaryTransport, ClientState};
+use integration::harness::{TestBinary, TestHarness};
 use integration::iggy_harness;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
@@ -44,6 +49,21 @@ const SDK_SIDE_FAILURE: Duration = Duration::from_millis(500);
 /// and a connect already past the caller-intent check can still make it
 /// (problem 6 of #4287).
 const DISCONNECT_BOUND: Duration = Duration::from_secs(5);
+/// One retry after a short pause, so the retries run out during a test.
+const ONE_SHORT_RETRY: &str =
+    "reconnection_max_retries=1&reconnection_interval=100ms&reestablish_after=100ms";
+/// Much longer than a client with `ONE_SHORT_RETRY` takes to run out of retries.
+const GIVE_UP_BOUND: Duration = Duration::from_secs(30);
+const STATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// A read returns well within this, even one that has to wait for the next
+/// heartbeat, 5s apart by default, to reconnect its client.
+const READ_BOUND: Duration = Duration::from_secs(10);
+const STREAM_NAME: &str = "dropped-client-stream";
+const TOPIC_NAME: &str = "dropped-client-topic";
+const CONSUMER_NAME: &str = "dropped-client-consumer";
+const PARTITION_ID: u32 = 0;
+const SEED_MESSAGE: &str = "sent before the restart";
+const MESSAGE_AFTER_RESTART: &str = "sent after the restart";
 
 #[iggy_harness]
 async fn given_a_shut_down_websocket_client_when_connecting_should_fail(harness: &TestHarness) {
@@ -122,6 +142,147 @@ async fn given_a_disconnected_auto_login_client_when_sending_requests_should_fai
         matches!(me, Err(IggyError::Disconnected)),
         "the failed requests must not reconnect the client, got {me:?}"
     );
+}
+
+#[iggy_harness(cluster_nodes = 1)]
+async fn given_a_reader_of_a_dropped_client_when_retries_run_out_should_receive_a_message_sent_after_restart(
+    harness: &mut TestHarness,
+) {
+    seed_topic(harness).await;
+    let client = one_retry_client(harness).await;
+    let consumer = Consumer::new(Identifier::named(CONSUMER_NAME).unwrap());
+    let mut reader = client
+        .reader(&stream_id(), &topic_id(), &consumer)
+        .partitions([PARTITION_ID])
+        .build()
+        .await
+        .unwrap();
+    let transport = client.client();
+    drop(client);
+    let seed = timeout(READ_BOUND, reader.next())
+        .await
+        .expect("the reader keeps working after its client is dropped")
+        .unwrap();
+    assert_eq!(seed.messages[0].payload, SEED_MESSAGE.as_bytes());
+
+    restart_after_retries_run_out(harness, &transport).await;
+
+    let received = timeout(READ_BOUND, reader.next())
+        .await
+        .expect("the reader recovers once the server is back")
+        .unwrap();
+    assert_eq!(
+        received.messages[0].payload,
+        MESSAGE_AFTER_RESTART.as_bytes()
+    );
+}
+
+#[iggy_harness(cluster_nodes = 1)]
+async fn given_a_consumer_of_a_dropped_client_when_retries_run_out_should_receive_a_message_sent_after_restart(
+    harness: &mut TestHarness,
+) {
+    seed_topic(harness).await;
+    let client = one_retry_client(harness).await;
+    let mut consumer = client
+        .consumer(CONSUMER_NAME, STREAM_NAME, TOPIC_NAME)
+        .unwrap()
+        .partitions([PARTITION_ID])
+        .build();
+    consumer.init().await.unwrap();
+    let transport = client.client();
+    drop(client);
+    let seed = timeout(READ_BOUND, consumer.next())
+        .await
+        .expect("the consumer keeps working after its client is dropped")
+        .expect("the stream stays open")
+        .unwrap();
+    assert_eq!(seed.message.payload, SEED_MESSAGE.as_bytes());
+
+    restart_after_retries_run_out(harness, &transport).await;
+
+    let received = timeout(READ_BOUND, consumer.next())
+        .await
+        .expect("the consumer recovers once the server is back")
+        .expect("the stream stays open")
+        .unwrap();
+    assert_eq!(received.message.payload, MESSAGE_AFTER_RESTART.as_bytes());
+}
+
+/// Creates the topic of the dropped client tests with one message in it.
+async fn seed_topic(harness: &TestHarness) {
+    let client = harness.root_client().await.unwrap();
+    client
+        .create_stream(STREAM_NAME, &StreamCreateOptions::default())
+        .await
+        .unwrap();
+    client
+        .create_topic(
+            &stream_id(),
+            TOPIC_NAME,
+            &TopicCreateOptions {
+                partitions_count: Some(1),
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    send_message(&client, SEED_MESSAGE).await;
+}
+
+async fn send_message(client: &IggyClient, text: &str) {
+    client
+        .send_messages(
+            &stream_id(),
+            &topic_id(),
+            &Partitioning::partition_id(PARTITION_ID),
+            &mut [IggyMessage::from_str(text).unwrap()],
+        )
+        .await
+        .unwrap();
+}
+
+async fn one_retry_client(harness: &TestHarness) -> IggyClient {
+    let client = IggyClient::from_connection_string(&format!(
+        "iggy+tcp://{DEFAULT_ROOT_USERNAME}:{DEFAULT_ROOT_PASSWORD}@{}?{ONE_SHORT_RETRY}",
+        harness.server().tcp_addr().unwrap()
+    ))
+    .unwrap();
+    client.connect().await.unwrap();
+    client
+}
+
+/// Keeps the server away until the retries run out, then brings it back with a
+/// new message. No retry is left by then, so the client only gets the message
+/// if the heartbeat reconnects it.
+async fn restart_after_retries_run_out(
+    harness: &mut TestHarness,
+    transport: &IggyRwLock<ClientWrapper>,
+) {
+    harness.server_mut().stop().unwrap();
+    timeout(GIVE_UP_BOUND, async {
+        while transport_state(transport).await != ClientState::Disconnected {
+            sleep(STATE_POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the client disconnects once its retries run out");
+    harness.server_mut().start().unwrap();
+    send_message(&harness.root_client().await.unwrap(), MESSAGE_AFTER_RESTART).await;
+}
+
+async fn transport_state(transport: &IggyRwLock<ClientWrapper>) -> ClientState {
+    let ClientWrapper::Tcp(client) = &*transport.read().await else {
+        panic!("one_retry_client() connects over TCP");
+    };
+    client.get_state().await
+}
+
+fn stream_id() -> Identifier {
+    Identifier::named(STREAM_NAME).unwrap()
+}
+
+fn topic_id() -> Identifier {
+    Identifier::named(TOPIC_NAME).unwrap()
 }
 
 /// Builds a client whose auto-login credentials live in its configuration.
