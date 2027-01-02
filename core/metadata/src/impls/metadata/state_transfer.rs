@@ -1131,12 +1131,13 @@ where
     /// floor move only raises it, and a voter enters a new configuration only
     /// from a head at its commit point. The op below the first dropped entry
     /// can be a gap. The snapshot op and a head that the view being adopted
-    /// names are lower bounds, and a head under an in-flight prepare stays.
+    /// names are lower bounds. [`leave_lost_view`] emptied the pipeline of
+    /// such a log.
     fn lower_dead_head(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64, donor_view: u32) {
         let Some(journal) = &self.journal else {
             return;
         };
-        if consensus.log_view() >= donor_view || !consensus.pipeline_is_empty() {
+        if consensus.log_view() >= donor_view {
             return;
         }
         let sequence = consensus.sequencer().current_sequence();
