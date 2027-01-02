@@ -38,6 +38,9 @@ type Options struct {
 	logger      *slog.Logger
 	encryptor   iggcon.Encryptor
 	partitioner iggcon.PartitionerFunc
+	// partitionerSet tells WithPartitioner(nil) from no WithPartitioner, so
+	// that a nil can still remove a tcp.WithPartitioner.
+	partitionerSet bool
 }
 
 func GetDefaultOptions() Options {
@@ -90,10 +93,11 @@ func WithEncryptor(encryptor iggcon.Encryptor) Option {
 // WithPartitioner sets the function that picks the partition of each
 // SendMessages call with iggcon.Custom partitioning. See iggcon.PartitionerFunc
 // for what the function receives and must return. It works in any order with
-// WithTcp and replaces a tcp.WithPartitioner given there.
+// WithTcp and replaces a tcp.WithPartitioner given there; a nil removes it.
 func WithPartitioner(partitioner iggcon.PartitionerFunc) Option {
 	return func(opts *Options) {
 		opts.partitioner = partitioner
+		opts.partitionerSet = true
 	}
 }
 
@@ -158,7 +162,7 @@ func NewIggyClient(options ...Option) (iggcon.Client, error) {
 	switch opts.protocol {
 	case iggcon.Tcp:
 		tcpOptions := opts.tcpOptions
-		if opts.partitioner != nil {
+		if opts.partitionerSet {
 			tcpOptions = append(slices.Clone(tcpOptions), tcp.WithPartitioner(opts.partitioner))
 		}
 		cli = tcp.NewIggyTcpClient(opts.logger, tcpOptions...)

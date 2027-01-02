@@ -152,6 +152,9 @@ func TestWithPartitioner_ReachesTheTcpClientWhateverTheOptionOrder(t *testing.T)
 		{name: "alone", options: []Option{WithPartitioner(partitioner)}, want: true},
 		{name: "before WithTcp", options: []Option{WithPartitioner(partitioner), WithTcp(tcp.WithNoDelay(true))}, want: true},
 		{name: "after WithTcp", options: []Option{WithTcp(tcp.WithNoDelay(true)), WithPartitioner(partitioner)}, want: true},
+		{name: "only tcp.WithPartitioner", options: []Option{WithTcp(tcp.WithPartitioner(partitioner))}, want: true},
+		{name: "nil before tcp.WithPartitioner", options: []Option{WithPartitioner(nil), WithTcp(tcp.WithPartitioner(partitioner))}, want: false},
+		{name: "nil after tcp.WithPartitioner", options: []Option{WithTcp(tcp.WithPartitioner(partitioner)), WithPartitioner(nil)}, want: false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
