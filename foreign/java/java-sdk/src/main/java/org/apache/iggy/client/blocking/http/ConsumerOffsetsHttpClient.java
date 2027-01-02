@@ -105,7 +105,9 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
     }
 
     private static BasicNameValuePair partitionQuery(Optional<Long> partitionId) {
-        return partitionId.map(id -> new BasicNameValuePair("partition_id", id.toString())).orElse(null);
+        return partitionId
+                .map(id -> new BasicNameValuePair("partition_id", id.toString()))
+                .orElse(null);
     }
 
     private void store(StreamId streamId, TopicId topicId, StoreConsumerOffset command) {
