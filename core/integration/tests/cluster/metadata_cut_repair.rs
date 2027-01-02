@@ -132,13 +132,12 @@ async fn given_a_voter_behind_a_checkpoint_when_the_cut_lands_above_it_should_en
 #[parallel]
 async fn given_an_old_primary_with_a_pending_prepare_when_the_voters_change_without_it_should_enter_the_target_epoch()
  {
-    let mut harness = relayed_voters(&VOTERS, Arc::default());
+    let withheld = Arc::new(Withheld::default());
+    let mut harness = relayed_voters(&VOTERS, Arc::clone(&withheld));
     harness.start().await.expect("start the cluster");
     let old = metadata_primary(&harness, &VOTERS).await;
     let stranded = logged_in(&harness, usize::from(old)).await;
-    harness
-        .isolate_node(usize::from(old))
-        .expect("cut the primary off");
+    withheld.prepares.store(true, Ordering::Release);
     let pending = timeout(
         STRANDED_WRITE,
         stranded.create_stream("never-committed", &StreamCreateOptions::default()),
@@ -148,10 +147,21 @@ async fn given_an_old_primary_with_a_pending_prepare_when_the_voters_change_with
         !matches!(pending, Ok(Ok(_))),
         "a primary without its voters committed a write"
     );
+    // A refusal before the prepare leaves the old primary nothing pending.
+    assert!(
+        withheld.dropped_creates.load(Ordering::Acquire) > 0,
+        "the old primary never prepared the create: {pending:?}"
+    );
     drop(stranded);
+    harness
+        .isolate_node(usize::from(old))
+        .expect("cut the primary off");
 
     let rest: Vec<u8> = VOTERS.into_iter().filter(|node| *node != old).collect();
     let primary = metadata_primary(&harness, &rest).await;
+    // Only once the others left the view of the old primary: a link can still
+    // forward a retransmit of its prepare that it read before the cut.
+    withheld.prepares.store(false, Ordering::Release);
     let removed = rest
         .iter()
         .copied()
@@ -322,6 +332,8 @@ struct Withheld {
     /// The `TruncatePartition` prepares of the watched partition that the
     /// relay dropped.
     dropped_truncations: AtomicUsize,
+    /// The `CreateStream` prepares that the relay dropped.
+    dropped_creates: AtomicUsize,
 }
 
 impl Withheld {
@@ -331,6 +343,12 @@ impl Withheld {
             && group_of(frame, offset_of!(PrepareHeader, group)) == Some(METADATA_GROUP);
         if dropped && self.truncates_watched(frame) {
             self.dropped_truncations.fetch_add(1, Ordering::AcqRel);
+        }
+        if dropped
+            && frame.get(offset_of!(PrepareHeader, operation)).copied()
+                == Some(Operation::CreateStream as u8)
+        {
+            self.dropped_creates.fetch_add(1, Ordering::AcqRel);
         }
         !dropped
     }
