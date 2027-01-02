@@ -1074,6 +1074,86 @@ async fn given_a_chunk_read_in_flight_when_retention_removes_its_segment_should_
     );
 }
 
+/// A chunk of a segment that retention removed evicts the offer, and the
+/// requester starts again under a new nonce. Nothing else releases the
+/// repair-tail lease of the evicted nonce when that request gets no slot, and
+/// the progress replies of the requester renew it, so the eviction releases it.
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_served_offer_when_a_chunk_of_a_removed_segment_evicts_it_should_release_its_lease()
+{
+    const NONCE: u128 = 1;
+    const RETIRED_ARTIFACT: u32 = 0;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 8 * 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let chunk_len = owner.state_chunk_len_max();
+    commit_retention_segments(&owner, namespace, directory.path(), chunk_len * 2).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    let leased = || {
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .touch_transfer_tail(
+                TransferPeer::Member(TRANSFER_REQUESTER),
+                NONCE,
+                owner.ticks(),
+            )
+    };
+    assert!(leased(), "the request leases the repair tail");
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .remove_sealed_segments_up_to(0)
+        .await;
+    owner.accept_partition_io_completion(queued_retention(&owner).await);
+
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (RETIRED_ARTIFACT, 0),
+            u32::try_from(chunk_len).unwrap(),
+        ))
+        .await;
+    owner.settle_served_reads().await;
+
+    assert_eq!(
+        *targets.borrow(),
+        [
+            (namespace.inner(), NONCE, OFFERED),
+            (namespace.inner(), NONCE, REFUSED)
+        ]
+    );
+    assert!(
+        !owner
+            .state_transfer_offers
+            .borrow()
+            .contains_key(&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+    );
+    assert!(!leased(), "the evicted nonce still leases the repair tail");
+}
+
 /// Commit two sealed segments, the second big enough for multiple chunks.
 #[cfg(unix)]
 async fn commit_retention_segments(

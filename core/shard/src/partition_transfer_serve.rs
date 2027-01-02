@@ -914,8 +914,13 @@ where
         ))))
     }
 
-    /// Evict the offer whose segment could not be loaded, and its builder
-    /// cache. Returns whether the cause was transient.
+    /// Evict the offer whose segment could not be loaded, its repair-tail
+    /// lease and its builder cache. Returns whether the cause was transient.
+    ///
+    /// The requester starts again under a new nonce. If that request gets no
+    /// slot, nothing else releases the lease, and the progress replies of the
+    /// requester keep renewing it, so it would pin repair memory that other
+    /// partitions share.
     fn evict_partition_chunk_offer(
         &self,
         partition: &IggyPartition<B, SB>,
@@ -943,6 +948,7 @@ where
             .state_transfer_offers
             .borrow_mut()
             .remove(&(header.group, requester));
+        partition.release_transfer_tail(requester, header.nonce);
         // The builder cache too: it is keyed by commit_op alone,
         // and GC unlinks files WITHOUT a commit, so the restarted
         // requester would otherwise be handed the same offer with
