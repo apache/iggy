@@ -115,7 +115,7 @@ where
                 let position = self
                     .log
                     .segment_indexes(segment_index)
-                    .and_then(|cache| cache.timestamp_lower_bound(*timestamp))
+                    .and_then(|cache| cache.timestamp_poll_start(*timestamp))
                     .map_or(0, |index| index.position);
                 (segment_index, position, None)
             }
