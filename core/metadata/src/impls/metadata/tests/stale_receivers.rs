@@ -540,6 +540,66 @@ async fn given_an_install_past_the_cut_that_stopped_before_its_superblock_write_
     assert_eq!(inspection.applied_op, TRANSFER_FLOOR);
 }
 
+/// As above, but on a fresh voter of the static roster that never wrote a
+/// superblock record, so boot finds none. Its WAL holds entries of epoch 0
+/// above a checkpoint past the cut out of that epoch, which boot must drop
+/// as for a voter that recorded epoch 0.
+#[compio::test]
+async fn given_a_voter_without_a_superblock_record_when_it_boots_from_a_past_cut_install_should_drop_the_dead_entries()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
+
+    STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::DirectorySynced));
+    let stopped = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        )
+        .await;
+    assert_eq!(
+        STOP_CHECKPOINT_AFTER.take(),
+        None,
+        "the install must reach its snapshot rename"
+    );
+    assert!(stopped.is_err());
+    let image = crash_image(directory.path());
+    for slot in journal::superblock::SLOT_FILE_NAMES {
+        let path = image.path().join(crate::impls::METADATA_DIR).join(slot);
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let recovered = recover::<TestMux>(
+        image.path(),
+        TRANSFER_RECEIVER,
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+
+    assert!(recovered.recovered_state.is_none());
+    assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
+    assert!(
+        recovered
+            .journal
+            .last_op()
+            .is_none_or(|op| op <= TRANSFER_FLOOR),
+        "{:?}",
+        recovered.journal.last_op()
+    );
+}
+
 /// A damaged entry above the checkpoint refuses the rewrite that drops the
 /// replaced entries below it, and only the commit walk after the install can
 /// repair it. The install keeps the replaced entries for the next drain.

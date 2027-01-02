@@ -1315,13 +1315,16 @@ async fn settle_past_cut(
 /// The recorded configuration epoch when the restored snapshot holds the cut
 /// out of it, for [`recover`] and [`inspect_recovery`]. No view of that epoch
 /// commits above its cut.
+///
+/// A node without a superblock record is in epoch 0: a fresh voter of the
+/// static roster writes its first record in the install that can stop before
+/// that write.
 fn recorded_epoch_past_cut(
     recovered_state: Option<&VsrState>,
     snapshot: Option<&IggySnapshot>,
 ) -> Option<u64> {
-    let epoch = recovered_state?
-        .configuration
-        .as_deref()
+    let epoch = recovered_state
+        .and_then(|state| state.configuration.as_deref())
         .map_or(0, |recorded| u64::from(recorded.configuration.epoch()));
     snapshot?
         .snapshot()
