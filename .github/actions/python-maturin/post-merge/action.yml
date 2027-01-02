@@ -39,8 +39,10 @@ runs:
   using: "composite"
   steps:
     - name: Validate version format
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUTS_VERSION}"
 
         # Check if version matches Python/PEP 440 versioning
         if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?(\.[a-z0-9]+)?$'; then
@@ -53,6 +55,8 @@ runs:
       shell: bash
 
     - name: Validate package metadata
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
         PACKAGE=$(python3 -c 'import tomllib; print(tomllib.load(open("foreign/python/pyproject.toml", "rb"))["project"]["name"])')
         VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("foreign/python/pyproject.toml", "rb"))["project"]["version"])')
@@ -61,21 +65,23 @@ runs:
           echo "❌ pyproject.toml project name must be apache-iggy, got: $PACKAGE"
           exit 1
         fi
-        if [ "$VERSION" != "${{ inputs.version }}" ]; then
-          echo "❌ pyproject.toml version ($VERSION) does not match ${{ inputs.version }}"
+        if [ "$VERSION" != "${INPUTS_VERSION}" ]; then
+          echo "❌ pyproject.toml version ($VERSION) does not match ${INPUTS_VERSION}"
           exit 1
         fi
       shell: bash
 
     - name: Download pre-built wheels
-      uses: actions/download-artifact@v8
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: ${{ inputs.wheels_artifact }}
         path: ${{ inputs.wheels_path }}
 
     - name: Validate downloaded wheels
+      env:
+        INPUTS_WHEELS_PATH: ${{ inputs.wheels_path }}
       run: |
-        WHEELS_PATH="${{ inputs.wheels_path }}"
+        WHEELS_PATH="${INPUTS_WHEELS_PATH}"
 
         echo "📋 Validating downloaded wheels and source distribution:"
         echo ""
@@ -131,9 +137,12 @@ runs:
 
     - name: Display publishing information (dry run)
       if: inputs.dry_run == 'true'
+      env:
+        INPUTS_WHEELS_PATH: ${{ inputs.wheels_path }}
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
-        WHEELS_PATH="${{ inputs.wheels_path }}"
-        VERSION="${{ inputs.version }}"
+        WHEELS_PATH="${INPUTS_WHEELS_PATH}"
+        VERSION="${INPUTS_VERSION}"
 
         echo "🔍 DRY RUN - Would publish to PyPI:"
         echo ""

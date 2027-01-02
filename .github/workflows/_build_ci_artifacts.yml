@@ -60,10 +60,12 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare artifacts
-        uses: ./.github/actions/rust/pre-merge
+        uses: $/.github/actions/rust/pre-merge
         with:
           task: ${{ inputs.task }}
           test-scope: ${{ inputs.test-scope }}
@@ -74,7 +76,7 @@ jobs:
 
       - name: Upload artifacts
         if: inputs.task != 'runtime' || inputs.archive-runtime
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-${{ inputs.task }}-${{ github.run_id }}
           path: ${{ runner.temp }}/rust-${{ inputs.task }}/

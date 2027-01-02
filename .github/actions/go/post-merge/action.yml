@@ -31,8 +31,10 @@ runs:
   using: "composite"
   steps:
     - name: Validate version format
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUTS_VERSION}"
 
         # Check if version matches semantic versioning
         if ! echo "$VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$' > /dev/null; then
@@ -45,8 +47,11 @@ runs:
       shell: bash
 
     - name: Prepare Go module for tagging
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
       run: |
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUTS_VERSION}"
         TAG="foreign/go/v${VERSION}"
 
         echo "📦 Go Module Publishing Information"
@@ -55,7 +60,7 @@ runs:
         echo "Git tag: ${TAG}"
         echo ""
 
-        if [ "${{ inputs.dry_run }}" = "true" ]; then
+        if [ "${INPUTS_DRY_RUN}" = "true" ]; then
           echo "🔍 DRY RUN MODE - No tag will be created"
           echo ""
           echo "Would create tag: ${TAG}"
@@ -91,8 +96,11 @@ runs:
 
     - name: Output tag information
       id: tag-info
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
       run: |
-        VERSION="${{ inputs.version }}"
+        VERSION="${INPUTS_VERSION}"
         TAG="foreign/go/v${VERSION}"
 
         # Set outputs for use in other jobs
@@ -109,7 +117,7 @@ runs:
           echo "| **Git Tag** | \`${TAG}\` |"
           echo "| **Import Path** | \`github.com/${{ github.repository }}/foreign/go\` |"
           echo ""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "${INPUTS_DRY_RUN}" = "true" ]; then
             echo "**Note:** This is a dry run - no actual tag will be created"
           else
             echo "**Note:** Tag will be created by the publish workflow"

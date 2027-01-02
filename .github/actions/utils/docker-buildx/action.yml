@@ -61,10 +61,15 @@ runs:
     - name: Resolve component from publish.yml
       id: config
       shell: bash
+      env:
+        INPUTS_COMPONENT: ${{ inputs.component }}
+        INPUTS_TASK: ${{ inputs.task }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
         set -euxo pipefail
 
-        comp="${{ inputs.component }}"
+        comp="${INPUTS_COMPONENT}"
         image=""
         dockerfile=""
         cfg_platforms=""
@@ -102,7 +107,7 @@ runs:
         fi
 
         should_push="false"
-        if [ "${{ inputs.task }}" = "publish" ] && [ "${{ inputs.dry_run }}" != "true" ]; then
+        if [ "${INPUTS_TASK}" = "publish" ] && [ "${INPUTS_DRY_RUN}" != "true" ]; then
           should_push="true"
         fi
 
@@ -116,7 +121,7 @@ runs:
         echo "  image:     ${image:-<unset>}"
         echo "  dockerfile:${dockerfile:-<unset>}"
         echo "  push:      ${should_push}"
-        echo "  version:   ${{ inputs.version }}"
+        echo "  version:   ${INPUTS_VERSION}"
 
         if [ -n "$comp" ] && [ -z "$image" ]; then
           echo "Component '${comp}' missing image mapping in publish.yml" >&2
@@ -139,7 +144,7 @@ runs:
 
     - name: Login to Docker Hub
       if: steps.config.outputs.should_push == 'true'
-      uses: ./.github/actions/utils/docker-login
+      uses: ./.github/actions/utils/docker-login # zizmor: ignore[self-repository] -- use_latest_ci selects actions from the release checkout.
       with:
         username: ${{ env.DOCKERHUB_USER }}
         password: ${{ env.DOCKERHUB_TOKEN }}
@@ -147,8 +152,10 @@ runs:
     - name: Compute platform suffix
       id: suffix
       shell: bash
+      env:
+        INPUTS_PLATFORM: ${{ inputs.platform }}
       run: |
-        platform="${{ inputs.platform }}"
+        platform="${INPUTS_PLATFORM}"
         if [ -n "$platform" ]; then
           # Extract arch from platform (e.g., linux/amd64 -> amd64)
           suffix="${platform##*/}"
@@ -177,9 +184,13 @@ runs:
     - name: Determine platforms
       id: platforms
       shell: bash
+      env:
+        INPUTS_PLATFORM: ${{ inputs.platform }}
+        STEPS_CONFIG_OUTPUTS_CFG_PLATFORMS: ${{ steps.config.outputs.cfg_platforms }}
+        STEPS_CONFIG_OUTPUTS_SHOULD_PUSH: ${{ steps.config.outputs.should_push }}
       run: |
-        p_input="${{ inputs.platform }}"
-        p_cfg="${{ steps.config.outputs.cfg_platforms }}"
+        p_input="${INPUTS_PLATFORM}"
+        p_cfg="${STEPS_CONFIG_OUTPUTS_CFG_PLATFORMS}"
 
         # Priority: input platform > config platforms > defaults
         if [ -n "$p_input" ]; then
@@ -189,7 +200,7 @@ runs:
         elif [ -n "$p_cfg" ]; then
           platforms="$p_cfg"
           echo "🖥️ Platforms from config: $platforms"
-        elif [ "${{ steps.config.outputs.should_push }}" = "true" ]; then
+        elif [ "${STEPS_CONFIG_OUTPUTS_SHOULD_PUSH}" = "true" ]; then
           platforms="linux/amd64,linux/arm64"
           echo "🖥️ Multi-arch build: $platforms"
         else
@@ -201,12 +212,17 @@ runs:
     - name: Compose cache config (no registry on dry-run)
       id: cachecfg
       shell: bash
+      env:
+        INPUTS_COMPONENT: ${{ inputs.component }}
+        STEPS_CONFIG_OUTPUTS_IMAGE: ${{ steps.config.outputs.image }}
+        INPUTS_DRY_RUN: ${{ inputs.dry_run }}
+        INPUTS_GHA_CACHE: ${{ inputs.gha-cache }}
       run: |
         set -euo pipefail
-        comp="${{ inputs.component }}"
+        comp="${INPUTS_COMPONENT}"
         os="${{ runner.os }}"
         arch="${{ runner.arch }}"
-        img="${{ steps.config.outputs.image }}"
+        img="${STEPS_CONFIG_OUTPUTS_IMAGE}"
 
         # Include architecture in cache scope to prevent collisions between
         # native amd64 and arm64 builds (both have runner.os = "Linux")
@@ -216,7 +232,7 @@ runs:
         # Shared deps cache image - apache/iggy has the most deps, others can reuse
         shared_deps="apache/iggy"
 
-        if [ "${{ inputs.dry_run }}" = "true" ]; then
+        if [ "${INPUTS_DRY_RUN}" = "true" ]; then
           # dry-run/forks: avoid Docker Hub completely, use shared GHA scope for deps
           CACHE_TO=$(
             printf '%s\n' \
@@ -274,7 +290,7 @@ runs:
         fi
 
         # Filter out GHA cache entries if gha-cache is disabled
-        if [ "${{ inputs.gha-cache }}" = "false" ]; then
+        if [ "${INPUTS_GHA_CACHE}" = "false" ]; then
           CACHE_TO=$(echo "$CACHE_TO" | grep -v "type=gha" || true)
           CACHE_FROM=$(echo "$CACHE_FROM" | grep -v "type=gha" || true)
         fi
@@ -294,26 +310,30 @@ runs:
         printf '%s\n' "$CACHE_FROM"
 
     - name: Determine Rust toolchain version (labels)
+      id: rust-version
       shell: bash
       run: |
         if [[ -f rust-toolchain.toml ]]; then
           ver="$(sed -En 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -1)"
           : "${ver:=unknown}"
-          echo "RUST_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "Using toolchain: $ver"
         else
-          echo "RUST_VERSION=1.93" >> "$GITHUB_ENV"
+          echo "version=1.93" >> "$GITHUB_OUTPUT"
           echo "No rust-toolchain.toml found; labeling as 1.93"
         fi
 
     - name: Compose build args
       id: bargs
       shell: bash
+      env:
+        INPUTS_VERSION: ${{ inputs.version }}
+        RUST_VERSION: ${{ steps.rust-version.outputs.version }}
       run: |
         set -euo pipefail
-        args="VERSION=${{ inputs.version }}
+        args="VERSION=${INPUTS_VERSION}
         BUILD_DATE=${{ github.event.repository.updated_at }}
-        RUST_VERSION=${{ env.RUST_VERSION }}
+        RUST_VERSION=${RUST_VERSION}
         IGGY_CI_BUILD=true"
         {
           echo "all<<__EOF__"
@@ -326,8 +346,10 @@ runs:
     - name: Determine build context
       id: ctx
       shell: bash
+      env:
+        INPUTS_CONTEXT: ${{ inputs.context }}
       run: |
-        context="${{ inputs.context }}"
+        context="${INPUTS_CONTEXT}"
         echo "context=$context" >> "$GITHUB_OUTPUT"
         echo "📁 Build context: $context"
 
@@ -365,39 +387,51 @@ runs:
     - name: Consolidate build output
       id: build
       shell: bash
+      env:
+        STEPS_BUILD_PUSH_OUTPUTS_DIGEST: ${{ steps.build-push.outputs.digest }}
       run: |
         # Output digest from push step (dry-run builds don't produce useful digests)
-        echo "digest=${{ steps.build-push.outputs.digest }}" >> "$GITHUB_OUTPUT"
+        echo "digest=${STEPS_BUILD_PUSH_OUTPUTS_DIGEST}" >> "$GITHUB_OUTPUT"
 
     - name: Export image (if not pushing)
       if: steps.config.outputs.should_push == 'false' && inputs.task != 'publish'
       shell: bash
+      env:
+        STEPS_CONFIG_OUTPUTS_IMAGE: ${{ steps.config.outputs.image }}
+        INPUTS_VERSION: ${{ inputs.version }}
       run: |
-        echo "Built: ${{ steps.config.outputs.image }}:${{ inputs.version }}"
-        echo "To save: docker save ${{ steps.config.outputs.image }}:${{ inputs.version }} -o image.tar"
+        echo "Built: ${STEPS_CONFIG_OUTPUTS_IMAGE}:${INPUTS_VERSION}"
+        echo "To save: docker save ${STEPS_CONFIG_OUTPUTS_IMAGE}:${INPUTS_VERSION} -o image.tar"
 
     - name: Summary
       if: always()
       shell: bash
+      env:
+        STEPS_CONFIG_OUTPUTS_IMAGE: ${{ steps.config.outputs.image }}
+        INPUTS_VERSION: ${{ inputs.version }}
+        STEPS_CONFIG_OUTPUTS_DOCKERFILE: ${{ steps.config.outputs.dockerfile }}
+        STEPS_PLATFORMS_OUTPUTS_PLATFORMS: ${{ steps.platforms.outputs.platforms }}
+        STEPS_CONFIG_OUTPUTS_SHOULD_PUSH: ${{ steps.config.outputs.should_push }}
+        STEPS_BUILD_OUTPUTS_DIGEST: ${{ steps.build.outputs.digest }}
       run: |
         {
           echo "## 🐳 Docker Build Summary"
           echo ""
           echo "| Property | Value |"
           echo "|----------|-------|"
-          echo "| Image | \`${{ steps.config.outputs.image }}\` |"
-          echo "| Version | \`${{ inputs.version }}\` |"
-          echo "| Dockerfile | \`${{ steps.config.outputs.dockerfile }}\` |"
-          echo "| Platforms | \`${{ steps.platforms.outputs.platforms }}\` |"
-          echo "| Pushed | ${{ steps.config.outputs.should_push }} |"
-          if [ -n "${{ steps.build.outputs.digest }}" ]; then
-            echo "| Digest | \`${{ steps.build.outputs.digest }}\` |"
+          echo "| Image | \`${STEPS_CONFIG_OUTPUTS_IMAGE}\` |"
+          echo "| Version | \`${INPUTS_VERSION}\` |"
+          echo "| Dockerfile | \`${STEPS_CONFIG_OUTPUTS_DOCKERFILE}\` |"
+          echo "| Platforms | \`${STEPS_PLATFORMS_OUTPUTS_PLATFORMS}\` |"
+          echo "| Pushed | ${STEPS_CONFIG_OUTPUTS_SHOULD_PUSH} |"
+          if [ -n "${STEPS_BUILD_OUTPUTS_DIGEST}" ]; then
+            echo "| Digest | \`${STEPS_BUILD_OUTPUTS_DIGEST}\` |"
           fi
           echo ""
-          if [ "${{ steps.config.outputs.should_push }}" = "true" ]; then
+          if [ "${STEPS_CONFIG_OUTPUTS_SHOULD_PUSH}" = "true" ]; then
             echo "### Digest (for manifest creation)"
             echo '```'
-            echo "${{ steps.config.outputs.image }}@${{ steps.build.outputs.digest }}"
+            echo "${STEPS_CONFIG_OUTPUTS_IMAGE}@${STEPS_BUILD_OUTPUTS_DIGEST}"
             echo '```'
           fi
         } >> "$GITHUB_STEP_SUMMARY"

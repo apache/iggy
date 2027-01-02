@@ -41,7 +41,7 @@ runs:
     # pinned shard nor the inboxes of every core.
     - name: Start Iggy server (no quorum)
       id: server
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         replica-id: "0"

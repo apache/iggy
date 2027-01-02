@@ -27,7 +27,7 @@ The agent reads. It cannot run a command, build the workspace or start a test. T
 - Tools: Read, Grep, Glob, Write and Agent. The CLI runs with `--restricted`, which removes every command tool and confines the file tools to two directories: the checkout and the agent directory under the runner temp. Subagents get the same set.
 - Writes: one allow rule, the agent directory. `--permission-prompts none` denies every other write, a write into the checkout included.
 - Inputs: the diff, its stat and file list, the CI status of the commit, and `comment-style.md`, all in the agent directory.
-- Model: the Claude Code CLI at `CLAUDE_CODE_VERSION`, pointed at the DeepSeek Anthropic-compatible endpoint with the model in `DEEPSEEK_MODEL`. Both pins live in one job-level `env` block, and the posted review closes with a footer that names them.
+- Model: the Claude Code CLI locked in `package-lock.json`, pointed at the DeepSeek Anthropic-compatible endpoint with the model in the job-level `DEEPSEEK_MODEL`. After installation, the workflow records the installed CLI version for the posted review footer.
 
 A skill written for a terminal session still works. The prompt tells the agent which file replaces which command: the diff files replace `git diff` and `gh pr diff`, and the CI status file replaces a build or a test run. A finding that only a test can settle is dropped.
 

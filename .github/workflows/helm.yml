@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 10
     if: github.repository == 'apache/iggy' && github.event.deleted != true
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
@@ -142,7 +142,7 @@ jobs:
 
       - name: Set up Helm
         if: steps.charts.outputs.targets != ''
-        uses: ./.github/actions/utils/setup-helm-tools
+        uses: $/.github/actions/utils/setup-helm-tools
         with:
           install-helm-docs: "true"
 
@@ -172,7 +172,7 @@ jobs:
 
       - name: Save packages for testing and release review
         if: steps.charts.outputs.targets != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: helm-charts-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/helm/
@@ -182,7 +182,7 @@ jobs:
       - name: Check Nightlies access
         id: nightlies
         if: steps.charts.outputs.edge == 'true'
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           CONFIGURED: >-
             ${{ secrets.NIGHTLIES_RSYNC_PATH != '' && secrets.NIGHTLIES_RSYNC_HOST != '' &&

@@ -31,7 +31,7 @@ runs:
     # Each SDK sets up its own toolchain, since the script builds its agent.
     - name: Setup Go
       if: inputs.task == 'conformance-go'
-      uses: ./.github/actions/utils/setup-go
+      uses: $/.github/actions/utils/setup-go
       with:
         # go build fetches the modules of the agent, and no other Go module builds here.
         download-deps: "false"
@@ -60,18 +60,9 @@ runs:
     # The Python, C++ and PHP SDKs wrap the Rust SDK, so their builds need Rust.
     - name: Setup Rust
       if: inputs.task == 'conformance-python' || inputs.task == 'conformance-cpp' || inputs.task == 'conformance-php'
-      uses: ./.github/actions/utils/setup-rust
+      uses: $/.github/actions/utils/setup-rust
       with:
         free-disk-space: "false"
-
-    # The C++ bridge and the PHP extension build into the target directory
-    # that the Rust cache restores, so their dependencies come from the cache.
-    # Set before Setup Rust, CARGO_TARGET_DIR changes the cache key, and no
-    # saved cache has that key.
-    - name: Point the C++ bridge and the PHP extension at the Rust cache
-      if: inputs.task == 'conformance-cpp' || inputs.task == 'conformance-php'
-      shell: bash
-      run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
 
     - name: Setup uv
       if: inputs.task == 'conformance-python'
@@ -79,25 +70,25 @@ runs:
 
     - name: Setup .NET
       if: inputs.task == 'conformance-csharp'
-      uses: actions/setup-dotnet@v6
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
       with:
         dotnet-version: "10.0.x"
 
     - name: Setup Java
       if: inputs.task == 'conformance-java'
-      uses: ./.github/actions/utils/setup-java
+      uses: $/.github/actions/utils/setup-java
 
     - name: Setup Swift
       id: setup-swift
       if: inputs.task == 'conformance-swift'
-      uses: ./.github/actions/utils/setup-swift
+      uses: $/.github/actions/utils/setup-swift
       with:
         package-path: conformance/agents/swift/agent
         cache-key: conformance-agent
 
     - name: Setup Node
       if: inputs.task == 'conformance-node'
-      uses: ./.github/actions/utils/setup-node
+      uses: $/.github/actions/utils/setup-node
       with:
         # The script installs the dependencies of the SDK and of the agent.
         install-dependencies: "false"
@@ -106,7 +97,7 @@ runs:
     # binaries come after Setup Rust, because a partial hit of the Rust cache
     # deletes the files in target/debug.
     - name: Download runtime binaries
-      uses: ./.github/actions/utils/download-runtime
+      uses: $/.github/actions/utils/download-runtime
 
     # The Go agent runs with the race detector. A race stops the agent, so the
     # run fails.
@@ -114,6 +105,8 @@ runs:
       shell: bash
       env:
         TASK: ${{ inputs.task }}
+        # Set after Setup Rust so the cache key still matches other Rust jobs.
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target
         CONFORMANCE_GO_BUILD_FLAGS: ${{ inputs.task == 'conformance-go' && '-race' || '' }}
         GORACE: halt_on_error=1
       run: ./scripts/run-conformance-tests.sh "${TASK#conformance-}"
@@ -141,7 +134,7 @@ runs:
 
     - name: Run golangci-lint on the Go agent
       if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
-      uses: golangci/golangci-lint-action@v9
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       with:
         version: v2.13.2
         working-directory: conformance/agents/go
@@ -179,7 +172,7 @@ runs:
     # that the run filled.
     - name: Save the SwiftPM build directory of the Swift agent
       if: inputs.task == 'conformance-swift' && steps.setup-swift.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6.1.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: conformance/agents/swift/agent/.build
         key: ${{ steps.setup-swift.outputs.cache-key }}
@@ -217,7 +210,7 @@ runs:
 
     - name: Upload reports
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.component }}-${{ inputs.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
         path: reports/**

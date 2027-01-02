@@ -36,10 +36,12 @@ jobs:
       matrix:
         plane: [partition, metadata]
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: ./.github/actions/utils/setup-rust
+        uses: $/.github/actions/utils/setup-rust
         with:
           read-cache: "false"
           free-disk-space: "false"
@@ -59,7 +61,7 @@ jobs:
 
       - name: Keep the results and failed runs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: simulator-${{ matrix.plane }}-transfer-campaign
           path: transfer-campaign
@@ -80,7 +82,7 @@ jobs:
       issues: write
     steps:
       - name: Open or update the issue
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const title = 'Simulator transfer nightly run failed';

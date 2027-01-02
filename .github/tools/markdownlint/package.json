@@ -1,0 +1,8 @@
+{
+  "name": "iggy-ci-markdownlint",
+  "private": true,
+  "license": "Apache-2.0",
+  "dependencies": {
+    "markdownlint-cli": "0.50.1"
+  }
+}

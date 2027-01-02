@@ -27,6 +27,21 @@ repos:
         exclude: ^helm/charts/.*/templates/
       - id: mixed-line-ending
 
+  # GitHub Actions security
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: main
+    hooks:
+      - id: zizmor
+        args:
+          - "--offline"
+          - "--no-progress"
+          - "--strict-collection"
+          - ".github/workflows"
+          - ".github/actions"
+          - ".github/dependabot.yml"
+        files: ^\.github/(workflows/[^/]+\.ya?ml|actions/(.*/)?action\.ya?ml|dependabot\.ya?ml)$
+        pass_filenames: false
+
   # Python formatting
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.0

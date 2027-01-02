@@ -53,7 +53,7 @@ runs:
         SWIFT_VERSION: "6.4.0"
         SWIFT_PLATFORM: ubuntu26.04
         SWIFT_SHA256: c966d52a195724238fcc082afefac8f274dff1f30cf2ace5f93ec684c17b0026
-      run: |
+      run: | # zizmor: ignore[github-env] -- Only the checksum-verified toolchain under RUNNER_TEMP enters PATH.
         # Same packages as the official swift:6.4 Ubuntu 26.04 image.
         ./scripts/ci/apt-install.sh \
           binutils \
@@ -101,7 +101,7 @@ runs:
     - name: Restore SwiftPM build directory
       id: cache
       if: inputs.read-cache == 'true'
-      uses: actions/cache/restore@v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.package-path }}/.build
         key: swiftpm-${{ runner.os }}-${{ steps.swift.outputs.version }}-${{ inputs.cache-key }}-${{ hashFiles(format('{0}/Package.resolved', inputs.package-path)) }}

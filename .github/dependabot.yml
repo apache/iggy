@@ -120,6 +120,10 @@ updates:
       - "/foreign/node"
       - "/examples/node"
       - "/conformance/agents/node"
+      - "/.github/tools/npm"
+      - "/.github/tools/markdownlint"
+      - "/.github/actions/node-npm/post-merge"
+      - "/.github/review-bot"
     schedule:
       interval: "weekly"
       day: "thursday"

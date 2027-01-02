@@ -31,7 +31,7 @@ runs:
     - name: Setup Swift
       id: setup-swift
       if: inputs.task != 'build-macos' && inputs.task != 'golden'
-      uses: ./.github/actions/utils/setup-swift
+      uses: $/.github/actions/utils/setup-swift
 
     # swift-format ships with the toolchain. The configuration lives in
     # foreign/swift/.swift-format and covers the examples too, which compile
@@ -68,7 +68,7 @@ runs:
     # builds the same debug products, and every lane reuses the checkouts.
     - name: Save SwiftPM build directory
       if: inputs.task == 'test' && steps.setup-swift.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6.1.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: foreign/swift/.build
         key: ${{ steps.setup-swift.outputs.cache-key }}
@@ -96,7 +96,7 @@ runs:
     # the lane skips the disk cleanup, the apt install, and the cache restore.
     - name: Setup Rust for the golden vectors
       if: inputs.task == 'golden'
-      uses: ./.github/actions/utils/setup-rust
+      uses: $/.github/actions/utils/setup-rust
       with:
         free-disk-space: "false"
         read-cache: "false"
@@ -128,14 +128,14 @@ runs:
 
     - name: Download runtime binaries
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/download-runtime
+      uses: $/.github/actions/utils/download-runtime
 
     # The SDK speaks the VSR wire protocol, so every e2e lane runs against the
     # VSR server from the shared runtime archive.
     - name: Start Iggy server (plain)
       id: iggy
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -161,7 +161,7 @@ runs:
 
     - name: Stop Iggy server (plain)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy.outputs.pid_file }}
         log-file: ${{ steps.iggy.outputs.log_file }}
@@ -169,7 +169,7 @@ runs:
     - name: Start Iggy server (shipped default)
       id: iggy-default
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         replica-id: "0"
@@ -193,7 +193,7 @@ runs:
 
     - name: Stop Iggy server (shipped default)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-default.outputs.pid_file }}
         log-file: ${{ steps.iggy-default.outputs.log_file }}
@@ -201,7 +201,7 @@ runs:
     - name: Start Iggy server (TLS)
       id: iggy-tls
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -231,7 +231,7 @@ runs:
 
     - name: Stop Iggy server (TLS)
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-tls.outputs.pid_file }}
         log-file: ${{ steps.iggy-tls.outputs.log_file }}
@@ -244,7 +244,7 @@ runs:
     - name: Start Iggy VSR cluster node 0
       id: iggy-cluster-0
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -260,7 +260,7 @@ runs:
     - name: Start Iggy VSR cluster node 1
       id: iggy-cluster-1
       if: inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-start
+      uses: $/.github/actions/utils/server-start
       with:
         bin: target/debug/iggy-server
         encryption-enabled: "true"
@@ -289,14 +289,14 @@ runs:
 
     - name: Stop Iggy VSR cluster node 1
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-1.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-1.outputs.log_file }}
 
     - name: Stop Iggy VSR cluster node 0
       if: always() && inputs.task == 'e2e'
-      uses: ./.github/actions/utils/server-stop
+      uses: $/.github/actions/utils/server-stop
       with:
         pid-file: ${{ steps.iggy-cluster-0.outputs.pid_file }}
         log-file: ${{ steps.iggy-cluster-0.outputs.log_file }}
