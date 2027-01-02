@@ -25,29 +25,43 @@ import (
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
 
-func TestSerialize_LoginUser_ContainsVersion(t *testing.T) {
-	request := LoginUser{
-		Username: "iggy",
-		Password: "iggy",
-	}
+// The live TCP client uses VSR login; this covers only the legacy command's wire format.
+func TestLegacyLoginUserMarshalBinary(t *testing.T) {
+	versionSuffix := binary.LittleEndian.AppendUint32(nil, uint32(len(iggcon.Version)))
+	versionSuffix = append(versionSuffix, iggcon.Version...)
+	versionSuffix = binary.LittleEndian.AppendUint32(versionSuffix, 0)
 
-	serialized, err := request.MarshalBinary()
-	if err != nil {
-		t.Fatalf("Failed to serialize LoginUser: %v", err)
-	}
-
-	// Skip past username (1-byte len + "iggy") and password (1-byte len + "iggy")
-	pos := 1 + len("iggy") + 1 + len("iggy")
-
-	// Read version length (u32 LE)
-	versionLen := binary.LittleEndian.Uint32(serialized[pos : pos+4])
-	pos += 4
-
-	// Read version string
-	version := string(serialized[pos : pos+int(versionLen)])
-
-	if version != iggcon.Version {
-		t.Errorf("Version mismatch. Expected: %q, Got: %q", iggcon.Version, version)
+	for _, test := range []struct {
+		name    string
+		request Command
+		code    Code
+		want    []byte
+	}{
+		{
+			name:    "default credentials",
+			request: &LoginUser{Username: "iggy", Password: "iggy"},
+			code:    38,
+			want:    append([]byte{4, 'i', 'g', 'g', 'y', 4, 'i', 'g', 'g', 'y'}, versionSuffix...),
+		},
+		{
+			name:    "distinct username and password lengths",
+			request: &LoginUser{Username: "alice", Password: "secret!"},
+			code:    38,
+			want:    append([]byte{5, 'a', 'l', 'i', 'c', 'e', 7, 's', 'e', 'c', 'r', 'e', 't', '!'}, versionSuffix...),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.request.Code(); got != test.code {
+				t.Fatalf("command code = %d, want %d", got, test.code)
+			}
+			got, err := test.request.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, test.want) {
+				t.Fatalf("command body = % x, want % x", got, test.want)
+			}
+		})
 	}
 }
 

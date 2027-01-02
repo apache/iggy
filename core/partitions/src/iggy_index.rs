@@ -95,6 +95,15 @@ impl IggyIndexCache {
         }
     }
 
+    /// A timestamp poll includes every batch stamped at its target. A sparse
+    /// index can omit the first such batch, so start strictly before it.
+    pub(crate) fn timestamp_poll_start(&self, timestamp: u64) -> Option<&IggyIndex> {
+        let before = self
+            .entries
+            .partition_point(|entry| entry.timestamp < timestamp);
+        self.entries[..before].last()
+    }
+
     /// Entry at or below `timestamp`; `None` semantics match
     /// [`Self::offset_lower_bound`].
     #[must_use]
