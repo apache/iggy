@@ -156,16 +156,7 @@ async fn given_a_replicated_copy_that_evicted_nothing_when_its_consumer_needs_re
  {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
-    let runtime = Box::pin(write_the_segments(&config, REPLICAS)).await;
-    let partitions_config = solo_partitions_config(&config);
-    for start_offset in [0, 2] {
-        std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, start_offset)).unwrap();
-        if let Err(error) =
-            std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, start_offset))
-        {
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        }
-    }
+    let runtime = Box::pin(remove_segments_before_tiering(&config)).await;
     store_offset(&config, CONSUMER, BARRIER).await;
 
     let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, REPLICAS, Some(3)))
@@ -302,12 +293,9 @@ async fn given_a_sole_copy_with_a_damaged_offset_file_when_its_chain_is_lost_sho
     );
 }
 
-/// The offset file says the consumer of the sole copy passed the
-/// watermark, and a store that the WAL holds past its checkpoint rewinds it
-/// to 1. A view change can discard that store, and a later one can move the
-/// consumer on, so the skip is only possible.
+/// A sole copy commits the rewind before it reports what the consumer skips.
 #[compio::test]
-async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_a_possible_skip()
+async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost_should_report_the_committed_skip()
  {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
@@ -318,13 +306,49 @@ async fn given_a_sole_copy_whose_wal_rewinds_its_consumer_when_its_chain_is_lost
         .await
         .unwrap();
 
-    assert!(partition.is_some());
+    let partition = partition.expect("the sole copy loads");
+    assert_eq!(
+        partition.committed_offset_barrier(),
+        ConsumerBarrier::At(BARRIER)
+    );
+    assert!(!partition.stages_consumer_offset_stores());
     assert_eq!(
         chain,
         ChainRecovery::Started {
             skipped: Some(SkippedOffsets {
                 barrier: BARRIER,
                 resume: 6,
+                possible: false,
+            }),
+        }
+    );
+}
+
+/// A view change can still discard the replicated copy's staged rewind.
+#[compio::test]
+async fn given_a_replicated_copy_with_a_staged_rewind_when_its_chain_is_lost_should_report_a_possible_skip()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = Box::pin(remove_segments_before_tiering(&config)).await;
+    store_offset(&config, CONSUMER, PASSED).await;
+    store_offset_past_the_checkpoint(&config, CONSUMER, BARRIER).await;
+
+    let (partition, chain) = Box::pin(load_tiered_copy(&config, runtime, REPLICAS, Some(3)))
+        .await
+        .unwrap();
+    let partition = partition.expect("the replicated copy loads");
+    assert_eq!(
+        partition.committed_offset_barrier(),
+        ConsumerBarrier::At(PASSED)
+    );
+    assert!(partition.stages_consumer_offset_stores());
+    assert_eq!(
+        chain,
+        ChainRecovery::Started {
+            skipped: Some(SkippedOffsets {
+                barrier: BARRIER,
+                resume: 4,
                 possible: true,
             }),
         }
@@ -667,6 +691,20 @@ pub async fn store_offset_past_the_checkpoint(
         .await
         .unwrap();
     journal.append(prepare.into_frozen()).await.unwrap();
+}
+
+async fn remove_segments_before_tiering(config: &ServerConfig) -> TopicRuntimeOptions {
+    let runtime = Box::pin(write_the_segments(config, REPLICAS)).await;
+    let partitions_config = solo_partitions_config(config);
+    for start_offset in [0, 2] {
+        std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, start_offset)).unwrap();
+        if let Err(error) =
+            std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, start_offset))
+        {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+    runtime
 }
 
 /// Remove segment 0, evict segments 2 and 4, and store `barrier` as the
