@@ -175,14 +175,14 @@ fn given_a_checkpoint_and_a_wal_tail_when_power_is_lost_should_reopen_and_contin
         let reply = send_messages_to(&mut sim, &client, 0, namespace, b"tail");
         assert_eq!(reply.header().status, 0);
         let tail = reply.header().op;
-        let checksum = partition_copy(&sim, 0, namespace)
-            .wal_checksum(tail)
-            .unwrap();
+        let partition = partition_copy(&sim, 0, namespace);
+        assert_eq!(partition.simulated_checkpoint_op(), checkpoint);
+        let checksum = partition.wal_checksum(tail).unwrap();
         let before = sim.offsets(0, namespace).unwrap();
         sim.replica_crash(0);
         sim.replica_restart(0);
         let recovered = partition_copy(&sim, 0, namespace);
-        assert_eq!(recovered.simulated_checkpoint_op(), checkpoint);
+        assert_eq!(recovered.simulated_checkpoint_op(), tail);
         assert_eq!(recovered.wal_checksum(tail), Some(checksum));
         assert!(!recovered.requires_state_transfer());
         assert!(step_until_committed(
