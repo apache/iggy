@@ -1523,14 +1523,13 @@ where
                 session.idle_ticks += 1;
                 // A nonce-preserving retry renews the same pinned offer
                 // while this node validates or syncs its local files before
-                // every chunk has arrived. Once `waiting_for_local_writer` is
-                // true, all chunks are already local and nothing more is needed
-                // from the donor, so probing it would only abort on a peer
-                // view change or restart.
+                // every chunk has arrived. Once all chunks are local
+                // (`preflight_pending` or `waiting_for_local_writer`), nothing
+                // more is needed from the donor, so probing it would only abort
+                // on a peer view change or restart.
                 if session.target_accepted
                     && (session.scan.is_some()
                         || session.spill.is_some()
-                        || preflight_pending
                         || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
                     && session
                         .idle_ticks
@@ -1546,6 +1545,7 @@ where
                 // stopped reuse scan leaves the rest to the pull. Work that
                 // landed resumes the pull here when no I/O turn did.
                 if let Some(scan) = &session.scan {
+                    session.local_writer_wait_ticks = 0;
                     if scan.landed() {
                         local_work_landed = true;
                     } else if session.idle_ticks >= sweep.local_work_ticks_max && scan.stop() {
@@ -1554,15 +1554,18 @@ where
                     return None;
                 }
                 if let Some(spill) = &session.spill {
+                    session.local_writer_wait_ticks = 0;
                     local_work_landed = spill.work.landed();
                     return None;
                 }
                 if preflight_pending {
+                    session.local_writer_wait_ticks = 0;
                     local_work_landed = preflight_landed;
                     return None;
                 }
                 if waiting_for_local_writer {
-                    if session.idle_ticks >= sweep.local_work_ticks_max {
+                    session.local_writer_wait_ticks += 1;
+                    if session.local_writer_wait_ticks >= sweep.local_work_ticks_max {
                         local_writer_wait_expired = Some(session.peer);
                     }
                     return None;
@@ -1571,6 +1574,7 @@ where
                     local_work_landed = true;
                     return None;
                 }
+                session.local_writer_wait_ticks = 0;
                 if let Some(PrefixSeed::Reading { read, .. }) = &session.seed {
                     if read.landed() {
                         local_work_landed = true;
@@ -1594,6 +1598,36 @@ where
             local_writer_wait_expired,
             transfer_stalled,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tick_transfer_local_writer_wait_for_test(
+        &self,
+        namespace: IggyNamespace,
+        repair_retry_ticks: u32,
+        local_work_ticks_max: u32,
+    ) -> Option<u8> {
+        let sweep = GroupSweep {
+            repair_retry_ticks,
+            gap_debounce_ticks: 1,
+            local_work_ticks_max,
+            view_changes_inflight: 0,
+            repair_arms: 0,
+            votes: HeartbeatBudget {
+                skip: 0,
+                ordinary: 0,
+                priority: 0,
+            },
+            held_by_sweep: 0,
+            held_by_inflight: 0,
+            walks: 0,
+            walk_cursor: None,
+            fatal: None,
+        };
+        match self.tick_transfer_session(namespace, &sweep) {
+            ControlFlow::Continue(tick) => tick.local_writer_wait_expired,
+            ControlFlow::Break(()) => None,
+        }
     }
 
     /// Transfer stall retry, second part: log the local work that outlived

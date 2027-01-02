@@ -222,6 +222,15 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
             steps.push(coordinated_restart(from.clone(), to.key.clone(), 1, &[]));
         }
     }
+    let edge_20_wire_35 = ReleaseKey::parse(EDGE_20_SERVER_RELEASE, 35)?;
+    if edge_20_wire_35 != candidate_key {
+        steps.push(coordinated_restart(
+            edge_20_wire_35,
+            candidate_key.clone(),
+            1,
+            &[STOPPED_VOTERS_EVIDENCE],
+        ));
+    }
     steps.push(coordinated_restart(
         candidate_key.clone(),
         candidate_key.clone(),

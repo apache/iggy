@@ -438,8 +438,10 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
     }));
 
     // Reconnect LAGGING (2) so the donor builds its offer without delay, then
-    // hold every bucket call for 600 simulated seconds once LAGGING accepts the
-    // offer so the remote replacement validation stays held across the election.
+    // hold every bucket call for 3 simulated seconds once LAGGING accepts the
+    // offer: long enough to outlast primary failover and reads, while staying
+    // within the per-object validation timeout so post-election revalidation
+    // completes under the same transfer nonce.
     let accesses_before = bucket.accesses().len();
     crate::stale_prepare_commit_tests::isolate(&mut sim, LAGGING, false);
     assert!(
@@ -451,8 +453,8 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
         "lagging replica did not accept transfer offer"
     );
     bucket.set_faults(BucketFaults {
-        latency_min: Duration::from_secs(600),
-        latency_max: Duration::from_secs(600),
+        latency_min: Duration::from_secs(3),
+        latency_max: Duration::from_secs(3),
         ..BucketFaults::default()
     });
 
@@ -464,6 +466,11 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
         }),
         "lagging replica did not start remote replacement preflight"
     );
+    let initial_session = partition_copy(&sim, LAGGING, namespace)
+        .transfer()
+        .expect("lagging replica should hold an active transfer session");
+    let initial_nonce = initial_session.nonce;
+    let pulled_before = initial_session.pulled_len;
 
     // Crash the primary and keep it down so the remaining non-lagging voter
     // MUST obtain LAGGING's vote while the remote validation answer is held.
@@ -490,6 +497,55 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
     assert_eq!(
         actual_payloads, expected_payloads,
         "new primary must serve every exact acknowledged message while lagging validation is held"
+    );
+
+    // View change must revalidate in place without abandoning the transfer or
+    // re-pulling artifacts under a new nonce.
+    let post_election = partition_copy(&sim, LAGGING, namespace)
+        .transfer()
+        .expect("view change must keep the pulled transfer session instead of abandoning it");
+    assert_eq!(
+        post_election.nonce, initial_nonce,
+        "view change must preserve the transfer session nonce"
+    );
+    assert_eq!(
+        post_election.pulled_len, pulled_before,
+        "view change must not pull additional transfer bytes"
+    );
+
+    bucket.set_faults(BucketFaults::default());
+    let target_op = sent.last().unwrap().op;
+    assert!(
+        step_until_true(&mut sim, 40_000, |sim| {
+            let copy = partition_copy(sim, LAGGING, namespace);
+            if let Some(session) = copy.transfer() {
+                assert_eq!(
+                    session.nonce, initial_nonce,
+                    "lagging replica must install under the original transfer nonce after view change"
+                );
+                assert_eq!(
+                    session.pulled_len, pulled_before,
+                    "lagging replica must not pull transfer bytes again after view change"
+                );
+            }
+            copy.transfer().is_none()
+                && !copy.requires_state_transfer()
+                && !copy.read_history_is_changing()
+                && sim
+                    .partition_consensus_state(usize::from(LAGGING), namespace)
+                    .is_some_and(|state| {
+                        state.status == Status::Normal && state.commit_min >= target_op
+                    })
+        }),
+        "lagging replica did not finish revalidating and installing after bucket latency cleared"
+    );
+    let lagging_payloads: Vec<String> = polled(&mut sim, LAGGING, namespace)
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(
+        lagging_payloads, expected_payloads,
+        "lagging replica must serve every exact acknowledged message after install"
     );
 }
 

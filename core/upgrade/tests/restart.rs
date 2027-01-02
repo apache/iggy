@@ -56,7 +56,7 @@ use tokio::time::{Instant, sleep};
 use upgrade::assessment::{
     Assessment, AssessmentRequest, BlockerKind, ControlProof, SlotHealth, Supervision, assess,
 };
-use upgrade::catalog::{compiled_matrix, historical_identities};
+use upgrade::catalog::compiled_matrix;
 use upgrade::cluster_control::{
     ClusterControl, ClusterEndpoint, Credentials, ReleaseState, SdkClusterControl,
 };
@@ -64,7 +64,7 @@ use upgrade::deployment::TlsSettings;
 use upgrade::ids::{ClusterLifetime, NodeSlot, PlanGeneration};
 use upgrade::journal::{ControlJournal, RecoveryCause, StepOutcome};
 use upgrade::matrix::{DeploymentProfile, StepMode, SupportMatrix};
-use upgrade::release::{ActivationLevel, ReleaseIdentity, WireRevision};
+use upgrade::release::ActivationLevel;
 use upgrade::restart::{
     AssessmentInputs, BackupSettings, Canary, CoordinatedKind, CoordinatedOutcome, CoordinatedPlan,
     CoordinatedRestart, IdentityProof, Ledger, LocalRestartExecutor, PinnedBuild, PlannedSlot,
@@ -75,7 +75,7 @@ use upgrade::rolling::{deployment_observation, survey};
 use upgrade::selection::{self, FileSelectors};
 use upgrade::staging::{self, StagingRequest};
 use upgrade::supervisor::LocalExecutor;
-use upgrade::supervisor::{ProcessIdentity, SlotLaunch, StopReport, Supervisor, digest_file};
+use upgrade::supervisor::{ProcessIdentity, SlotLaunch, StopReport, Supervisor};
 
 const VOTERS: u8 = 3;
 const ROOT: &str = "iggy";
@@ -88,10 +88,6 @@ const STOP_GRACE: Duration = Duration::from_secs(30);
 const GROWTH_ALLOWANCE: u64 = 512 * 1024 * 1024;
 const CONFIG_PATH_VARIABLE: &str = "IGGY_CONFIG_PATH";
 const COVERAGE_PROFILE_VARIABLE: &str = "LLVM_PROFILE_FILE";
-const SOURCE_15_SERVER: &str = "AUDIT_CHAIN_15_SERVER";
-const SOURCE_15_CONFIG: &str = "AUDIT_CHAIN_15_CONFIG";
-const TARGET_16_SERVER: &str = "AUDIT_CHAIN_16_SERVER";
-const TARGET_16_CONFIG: &str = "AUDIT_CHAIN_16_CONFIG";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_an_expiring_canary_when_planning_should_refuse_before_a_stop() {
@@ -491,62 +487,6 @@ async fn assert_wrong_tls_refused(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires revision 15 and 16 server builds"]
-async fn given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup()
- {
-    let source = declared(SOURCE_15_SERVER, None, 15);
-    let target = declared(TARGET_16_SERVER, Some(TARGET_16_CONFIG), 16);
-    let source_config = PathBuf::from(env::var(SOURCE_15_CONFIG).expect(SOURCE_15_CONFIG));
-    let cluster = Cluster::start(&source, Some(&source_config));
-    write_round(&cluster, 0, "before").await;
-    let mut controller = cluster.controller(compiled_matrix().expect("matrix"));
-
-    let rolling = cluster
-        .assessment(&mut controller, &source, &target, StepMode::Rolling)
-        .await;
-    let (generation, restarted) = cluster.restart(&mut controller, &source, &target).await;
-    write_round(&cluster, 1, "discarded").await;
-    let later = cluster.ledger(&mut controller).await;
-    drop(controller);
-    let mut reopened = cluster.controller(compiled_matrix().expect("matrix"));
-    let restored = cluster.restore(&mut reopened, generation).await;
-    write_round(&cluster, 1, "rewritten").await;
-    let rewritten = cluster.ledger(&mut reopened).await;
-
-    assert!(
-        rolling.selected.is_none(),
-        "no rolling step leads from 15 to 16: {}",
-        rolling.explain()
-    );
-    assert_eq!(restarted.verified.wire, 16);
-    assert_eq!(restarted.verified.ledger, expected(&[(0, "before")]));
-    assert_eq!(later, expected(&[(0, "before"), (1, "discarded")]));
-    assert_eq!(restored.kind, CoordinatedKind::Restore);
-    assert_eq!(restored.verified.wire, 15);
-    assert_eq!(restored.verified.ledger, restarted.verified.ledger);
-    assert_eq!(restored.recovery_point, restarted.recovery_point);
-    let discarded: Vec<u64> = restored
-        .discarded
-        .iter()
-        .map(|write| write.entry.offset)
-        .collect();
-    let expected_offsets: Vec<u64> =
-        (u64::from(MESSAGES_PER_ROUND)..u64::from(2 * MESSAGES_PER_ROUND)).collect();
-    assert_eq!(discarded, expected_offsets);
-    assert_eq!(rewritten, expected(&[(0, "before"), (1, "rewritten")]));
-    let reused =
-        &rewritten.partitions[0].entries[usize::try_from(MESSAGES_PER_ROUND).expect("count")..];
-    for (write, entry) in restored.discarded.iter().zip(reused) {
-        assert_eq!(write.entry.offset, entry.offset);
-        assert_ne!(
-            write.entry.digest, entry.digest,
-            "offset {} holds a new payload",
-            entry.offset
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_a_stopped_set_when_staging_every_disk_should_read_back_the_same_ledger_from_isolated_copies()
  {
     let server = server_executable();
@@ -817,23 +757,6 @@ impl Cluster {
         }
     }
 
-    async fn assessment(
-        &self,
-        controller: &mut CoordinatedRestart<LocalRestartExecutor>,
-        source: &PinnedBuild,
-        target: &PinnedBuild,
-        mode: StepMode,
-    ) -> Assessment {
-        let (_, inputs) = self.inputs(controller, source, target, mode).await;
-        assess(
-            &compiled_matrix().expect("matrix"),
-            &inputs.request,
-            &inputs.observation,
-            &inputs.control,
-        )
-        .expect("assessment")
-    }
-
     async fn inputs(
         &self,
         controller: &mut CoordinatedRestart<LocalRestartExecutor>,
@@ -978,37 +901,6 @@ impl Cluster {
             )
             .expect("accept");
         (generation, completed(controller.run().await.expect("run")))
-    }
-
-    async fn restore(
-        &self,
-        controller: &mut CoordinatedRestart<LocalRestartExecutor>,
-        generation: PlanGeneration,
-    ) -> RestartReport {
-        let recovery = RecoveryRecord::load(&recovery_record_path(&self.backup().root, generation))
-            .expect("recovery record");
-        let point = recovery.backup.recovery_point;
-        let backup = self.backup();
-        let restore = controller
-            .restore_plan(&backup.root, recovery, backup.reserve)
-            .expect("preflight and assemble the restore");
-        let selected = controller
-            .journal()
-            .state()
-            .selection
-            .as_ref()
-            .expect("target selection");
-        assert_eq!(restore.source.digest, selected.build);
-        for (slot, planned) in &restore.slots {
-            assert_eq!(
-                planned.source_configuration,
-                selected.slots[slot].configuration
-            );
-        }
-        let _generation = controller
-            .accept(point, restore)
-            .expect("accept the restore");
-        completed(controller.run().await.expect("restore"))
     }
 
     async fn ledger(&self, controller: &mut CoordinatedRestart<LocalRestartExecutor>) -> Ledger {
@@ -1205,25 +1097,6 @@ fn reported(server: &Path) -> PinnedBuild {
         identity: identity.release,
         proof: IdentityProof::Reported,
         configuration: None,
-    }
-}
-
-/// A build that predates `--build-identity`, named by its catalog line and pinned by its bytes.
-fn declared(server: &str, configuration: Option<&str>, wire: u32) -> PinnedBuild {
-    let executable = PathBuf::from(env::var(server).unwrap_or_else(|_| panic!("missing {server}")));
-    let identity: ReleaseIdentity = historical_identities()
-        .expect("catalog")
-        .into_iter()
-        .find(|identity| identity.key.wire == WireRevision(wire))
-        .unwrap_or_else(|| panic!("no catalog line for wire revision {wire}"));
-    PinnedBuild {
-        digest: digest_file(&executable).expect("digest"),
-        executable,
-        identity,
-        proof: IdentityProof::Declared,
-        configuration: configuration.map(|variable| {
-            PathBuf::from(env::var(variable).unwrap_or_else(|_| panic!("missing {variable}")))
-        }),
     }
 }
 

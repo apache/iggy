@@ -287,7 +287,9 @@ On a large cluster, the first [maintenance assessment](/docs/sdk/cluster-placeme
 
 ### How the supervisor handles a restart
 
-`iggy-upgrade` manages processes and disks on one Linux host. Disable competing service-manager restart policies (`restart_policies_disabled = true` in the deployment TOML) and keep its journal outside every slot's data directory. Give it access to the per-slot lease file that protects each data directory. If the replicas run on different machines, their service managers need separate coordination.
+`iggy-upgrade` manages processes and disks on one Linux host. Disable competing service-manager restart policies (`restart_policies_disabled = true` in the deployment TOML) and keep its journal outside every slot's data directory. If the replicas run on different machines, their service managers need separate coordination.
+
+Each slot needs a writable lease file at `<data_directory>.iggy-upgrade.lock` next to its data directory (for example `/var/lib/iggy/node-0.iggy-upgrade.lock`). The supervisor opens or creates the lease in the parent directory during assessment and passes it to the new server as standard input, so that parent directory must be writable or a writable file must be provisioned in advance.
 
 Use absolute paths for `journal`, `slots.executable`, `slots.data_directory`, `slots.configuration`, `slots.working_directory`, `slots.log_file`, and any password or CA files. Keep `http.metrics.enabled = true` on every slot so the supervisor can read readiness gauges, and never put `-f`, `--fresh`, or `--lost-voter` in `slots.arguments`. Supply cluster credentials via a file or environment variable (passwords never appear in output) and configure `cluster.replica_auth` when replica authentication is enabled:
 
@@ -881,13 +883,39 @@ Apache Iggy 0.10.0 changes the wire protocol, data directory format and public S
 
 ### Preserve data before the upgrade
 
-There is no in-place migration from a 0.9.x data directory. Back up and export messages you need with the old server and compatible clients, then start 0.10.0 with a separate, empty data directory and re-ingest through a compatible client. Stop all 0.9 nodes before starting the 0.10 cluster and keep the old deployment and data available until cutover verification completes.
+There is no migration from a 0.9.x data directory. Keep a backup and export messages that you need with the old server and compatible clients. Start 0.10.0 with a separate, empty data directory. Import the retained data through a compatible client. Do not point the new server at the old directory.
 
-### Upgrade clients, configuration and checkpoints
+Stop all 0.9 nodes before starting the 0.10 cluster. See [Release compatibility](#release-compatibility) for later upgrades. Keep the old deployment and its data available until you finish the cutover checks.
 
-Server 0.10.0 uses client protocol `0.12.2` and rejects incompatible binary clients at login. See [Server compatibility](/docs/sdk/introduction#server-compatibility) and the [0.9 documentation](/docs/0.9).
+### Upgrade clients and tools
 
-- Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` before first boot (`--with-default-root-credentials` is for development only).
-- Remove `consumer_group.session_timeout` (derived from `consumer_group.heartbeat_interval`), replace `user_id` with `username` in `http.jwt.trusted_issuers`, and supply a valid `logging.level`.
-- Review SDK API changes: typed create options, set/reset update patches, manual default consumer commits, and connector sink `max_wait` / `min_count` replacing `poll_interval`.
-- Keep all encryption keys required to read retained streams and backups. See [Stream options](/docs/server/stream-options).
+Server 0.10.0 uses client protocol 0.12.2. The server rejects incompatible binary clients at login. Use the versions in [Server compatibility](/docs/sdk/introduction#server-compatibility). The [0.9 documentation](/docs/0.9) remains available for the old deployment.
+
+Review API changes before recompiling applications. Resource creation uses typed options. Updates change only the fields supplied through set/reset patches. Stream and topic purge, flush unsaved buffer, and the old UpdateStream, UpdateTopic and UpdateUser wire commands are removed. The SDK update methods use UpdateResource internally.
+
+Rust stream builders take stream and topic names, without caller-assigned IDs. Python requires Python 3.11 or later. The [SDK guides](/docs/sdk/introduction) describe the release APIs and examples.
+
+### Review server configuration
+
+Compare your configuration with the [0.10 reference](/docs/server/configuration). Do not copy obsolete keys into the new deployment.
+
+- Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` before first boot. The server no longer generates a root password. Use `--with-default-root-credentials` only for development.
+- Remove `consumer_group.session_timeout`. Session expiry derives from `heartbeat.interval` with a factor of 1.2. `consumer_group.heartbeat_interval` controls membership heartbeat pacing.
+- Replace `user_id` with `username` in `http.jwt.trusted_issuers`. The mapped account must exist and cannot be root. HTTP clients and the Web UI must log in again because old self-issued access and refresh tokens are rejected.
+- Supply a valid `logging.level`. An invalid filter stops startup. Log files rotate by size, with retention and total-size cleanup.
+- Keep the replica link count identical on all nodes. Cluster membership is limited to 32 nodes.
+- Keep node clocks synchronized. Authenticated HTTP forwarding uses short-lived proofs.
+
+New topics inherit `cluster.default_replication_factor`, which defaults to `all`. Select a different factor at topic creation with `replication_factor`. Existing topics retain their stored value. See [Multi-leader partitions](/docs/clustering/multi-leader).
+
+### Review consumer checkpoints
+
+A checkpoint records how far a consumer processed a partition. The current poll API defaults to manual commits. Rust high-level consumers also default to manual commits, and the stream builder starts with `PollingStrategy::next()`.
+
+Store offsets after processing, or select an explicit automatic commit policy. Without stored offsets, a restarted consumer can read retained messages again. Committing on read can advance the offset before application processing. See [Deferred polling](/docs/sdk/deferred-polling).
+
+Connector sinks use deferred polling. Replace `poll_interval` with `max_wait` and `min_count`. The runtime rejects a sink configuration that still sets `poll_interval`.
+
+### Review encryption
+
+Encryption is selected when a stream is created. Each encrypted stream has its own data key. Enabling server encryption does not encrypt an existing unencrypted stream. Keep all keys required to read retained streams and backups. See [Stream options](/docs/server/stream-options) for key creation and rotation.

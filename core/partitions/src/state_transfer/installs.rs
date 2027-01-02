@@ -19,12 +19,14 @@ mod chain_validation;
 mod jobs;
 mod remote_preflight;
 
+pub use remote_preflight::{TransferPreflightStep, TransferRemotePreflight, ValidatedReplacements};
+
 use super::{
     ConsumerOffsetsWire, ConsumerOffsetsWireError, InstallDisposition, InstallFilePhase,
     InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError, PartitionInstallOutcome,
     PartitionStateTransferOffer, PendingInstall, RemoteInstallCheck, RemoteReplacementProof,
     ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
-    TransferredChain, ValidatedReplacements, checked_retry_table, retry_checkpoint_bytes,
+    TransferredChain, checked_retry_table, retry_checkpoint_bytes,
 };
 use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::iggy_partition::{

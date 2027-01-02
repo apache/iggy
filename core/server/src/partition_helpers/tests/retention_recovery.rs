@@ -708,6 +708,7 @@ async fn install_learner_offer(
         target_accepted: true,
         hash_seals: offer.chain.is_some(),
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: None,
         seed: None,

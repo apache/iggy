@@ -629,7 +629,9 @@ async fn given_unreadable_superblock_for_staged_singleton_when_reloading_should_
         let config = solo_config(&root);
         let partitions = solo_partitions(&config);
         let directory = config.get_partition_path(1, 1, 0);
-        std::fs::create_dir_all(Path::new(&directory).join("superblock.a")).unwrap();
+        let superblock_dir = Path::new(&directory).join("superblock.a");
+        std::fs::create_dir_all(&superblock_dir).unwrap();
+        std::fs::write(superblock_dir.join("entry"), b"x").unwrap();
         record_created_revision(&directory, metadata.created_revision)
             .await
             .unwrap();
@@ -670,6 +672,82 @@ async fn given_unreadable_superblock_for_staged_singleton_when_reloading_should_
             "cut_committed={cut_committed}: unreadable superblock on a staged singleton must not tombstone"
         );
     }
+}
+
+#[compio::test]
+async fn given_leftover_removing_dir_next_to_live_copy_when_loading_should_sweep_and_load() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    let dates = StorageDates {
+        revision: Some(5),
+        birth: Some(5),
+        incarnation: Some(incarnation(0)),
+        ..StorageDates::default()
+    };
+    let placement = GroupPlacement::from(ReplicaSet::all(1));
+
+    // Build a real live copy on disk first.
+    let built = build_partition_fresh(
+        &config,
+        dates,
+        &solo_partitions_config(&config),
+        FreshPartition {
+            namespace,
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: metadata.created_revision,
+            created_op: metadata.created_op,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        placement,
+        0,
+        Rc::new(IggyMessageBus::new(0)),
+    )
+    .await
+    .expect("initial partition build");
+    drop(built);
+
+    // Plant a leftover `.removing` sibling next to the live copy and reload.
+    let directory = config.get_partition_path(1, 1, 0);
+    let removing = PathBuf::from(format!("{directory}.removing"));
+    std::fs::create_dir_all(&removing).unwrap();
+    std::fs::write(removing.join("stale.log"), b"leftover").unwrap();
+    assert!(removing.exists());
+
+    let reloaded_partitions = solo_partitions(&config);
+    let (loaded, _) = load_partition_or_fence(
+        PartitionLoad {
+            config: &config,
+            dates,
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        placement,
+        Rc::new(IggyMessageBus::new(0)),
+        &reloaded_partitions,
+        None,
+    )
+    .await
+    .expect("live partition copy must load cleanly alongside a leftover .removing directory");
+
+    assert!(loaded.is_some());
+    assert!(!reloaded_partitions.is_tombstoned(&namespace));
+    assert!(
+        !removing.exists(),
+        "loading the live copy should sweep the leftover .removing directory"
+    );
 }
 
 /// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.

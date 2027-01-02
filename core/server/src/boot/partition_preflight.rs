@@ -560,7 +560,7 @@ impl Preflight<'_> {
         )
         .await
         .map_err(|error| RefusalReason::Segments(SegmentInspectionError::Recovery(error)))?;
-        let (mut persistence, mut prepares) = PartitionPersistence::open_with_recovery_chain(
+        let (mut persistence, prepares) = PartitionPersistence::open_with_recovery_chain(
             &located.wal_directory,
             namespace.inner(),
             created_revision,
@@ -596,18 +596,19 @@ impl Preflight<'_> {
         let required =
             recorded.required_log_view(placement, &persistence, copy.metadata.created_view);
         inspect_wal_view(required, recovered, &persistence, certified_view)?;
-        let head = if let Some((_, through)) = truncatable_prefix {
-            prepares.retain(|message| message.header().op <= through);
-            through
+        let (head, certified_prepares) = if let Some((_, through)) = truncatable_prefix {
+            let kept = prepares.partition_point(|message| message.header().op <= through);
+            (through, &prepares[..kept])
         } else {
-            persistence.head()
+            (persistence.head(), prepares.as_slice())
         };
-        let data_end = inspect_prepared_data(copy, &prepares, machines, checkpoint_op)?;
+        let data_end = inspect_prepared_data(copy, certified_prepares, machines, checkpoint_op)?;
         let commit_max = inspect_recorded_commit(copy, recovered, replicas, head)?;
-        let proven_commit = persistence.replay_commit(&prepares, replicas);
+        let proven_commit = persistence.replay_commit(certified_prepares, replicas);
         let tiered_floor =
-            recovered_tiered_floor(machines, &prepares, checkpoint_op, proven_commit);
-        let import_end = recovered_import_end(machines, &prepares, checkpoint_op, proven_commit);
+            recovered_tiered_floor(machines, certified_prepares, checkpoint_op, proven_commit);
+        let import_end =
+            recovered_import_end(machines, certified_prepares, checkpoint_op, proven_commit);
         let peer_end = recovered_peer_end(
             copy.peer_prefix,
             machines.machine::<PeerManifests>(PEER_MANIFEST_MACHINE),
@@ -665,7 +666,7 @@ impl Preflight<'_> {
             committed_checkpoint_next_offset: peer_end.or(committed_checkpoint_next_offset),
             data_end,
             owner_retirement: receipt.owner_retirement,
-            staged_offset_floor: staged_offset_floor(&prepares, checkpoint_op),
+            staged_offset_floor: staged_offset_floor(certified_prepares, checkpoint_op),
         };
         Ok((wal, segments))
     }

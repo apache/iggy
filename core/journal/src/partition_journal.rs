@@ -892,12 +892,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             if self.sparse {
                 let mut updated = self.state;
                 updated.downgrade_sparse_certificate_to_prefix(max_through);
-                if updated.log_view_certificate != self.state.log_view_certificate {
-                    self.poisoned = true;
-                    self.publish(&updated).await?;
-                    self.state = updated;
-                    self.poisoned = false;
-                }
+                self.publish_certificate_update(&updated).await?;
             }
             return Ok(());
         }
@@ -920,16 +915,25 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if from_op > self.state.head {
             let mut updated = self.state;
             updated.cap_prefix_certificate(max_through);
-            if updated.log_view_certificate != self.state.log_view_certificate {
-                self.poisoned = true;
-                self.publish(&updated).await?;
-                self.state = updated;
-                self.poisoned = false;
-            }
+            self.publish_certificate_update(&updated).await?;
             return Ok(());
         }
         self.state.cap_prefix_certificate(max_through);
         self.drop_tail(from_op).await
+    }
+
+    async fn publish_certificate_update(&mut self, updated: &JournalState) -> io::Result<()> {
+        if updated.log_view_certificate == self.state.log_view_certificate {
+            return Ok(());
+        }
+        self.poisoned = true;
+        self.sync_unpublished_records().await?;
+        self.publish(updated).await?;
+        self.state = *updated;
+        self.durable_head = updated.head;
+        self.retain_active_segment_file();
+        self.poisoned = false;
+        Ok(())
     }
 
     fn validate_truncation(&self, from_op: u64) -> io::Result<()> {

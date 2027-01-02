@@ -93,15 +93,15 @@ pub async fn create_partition_file_hierarchy_with_storage(
     config: &PartitionsConfig,
 ) -> Result<(), IggyError> {
     let partition_path = config.get_partition_path(stream_id, topic_id, partition_id);
-    if sweep_removing_partition_dir_with_storage(storage, &partition_path)
-        .await
-        .is_err()
-    {
-        return Err(IggyError::CannotCreatePartitionDirectory(
-            partition_id,
+    if let Err(error) = sweep_removing_partition_dir_with_storage(storage, &partition_path).await {
+        tracing::warn!(
             stream_id,
             topic_id,
-        ));
+            partition_id,
+            partition_dir = %partition_path,
+            %error,
+            "failed to sweep leftover .removing partition directory; continuing create"
+        );
     }
     if storage
         .create_directories(Path::new(&partition_path))

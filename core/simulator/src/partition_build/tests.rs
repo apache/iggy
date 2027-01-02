@@ -1025,7 +1025,9 @@ fn given_ordinary_copy_missing_first_segment_when_rebuilt_from_peer_should_recov
     assert!(
         step_until_true(&mut sim, 40_000, |sim| {
             sim.partition_consensus_state(usize::from(BACKUP), namespace)
-                .is_some_and(|s| s.status == consensus::Status::Normal && s.commit_min >= op)
+                .is_some_and(|state| {
+                    state.status == consensus::Status::Normal && state.commit_min >= op
+                })
                 && !partition_copy(sim, BACKUP, namespace).requires_state_transfer()
         }),
         "rebuilt copy did not catch up from intact peers"

@@ -249,13 +249,17 @@ where
             .is_some_and(|preflight| preflight.work.is_some())
     }
 
-    /// Whether an in-flight remote replacement preflight has completed.
+    /// Whether an in-flight remote replacement preflight has completed, or was
+    /// started in an older view and needs to be cancelled and revalidated now.
     #[must_use]
     pub fn transfer_remote_preflight_landed(&self) -> bool {
-        self.transfer_preflight
-            .as_ref()
-            .and_then(|preflight| preflight.work.as_ref())
-            .is_some_and(crate::state_transfer::LocalWork::landed)
+        self.transfer_preflight.as_ref().is_some_and(|preflight| {
+            preflight.view != self.consensus().view()
+                || preflight
+                    .work
+                    .as_ref()
+                    .is_some_and(crate::state_transfer::LocalWork::landed)
+        })
     }
 
     /// Burn one transfer stall round; `true` once the budget is exhausted.

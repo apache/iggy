@@ -99,6 +99,8 @@ pub use retry_checkpoints::{
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;
+pub use installs::TransferPreflightStep;
+pub(crate) use installs::{TransferRemotePreflight, ValidatedReplacements};
 mod local_expiry;
 pub use local_expiry::LocalExpiry;
 pub(crate) use local_expiry::{EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE};
@@ -234,6 +236,9 @@ pub struct PartitionTransferSession {
     /// configured repair-retry threshold, the missing piece is requested
     /// again.
     pub idle_ticks: u32,
+    /// Ticks spent waiting for local history writers to go idle after all
+    /// chunks, spills, and remote preflight checks have completed.
+    pub local_writer_wait_ticks: u32,
     /// The reuse scan of the accepted manifest. The pull waits for it,
     /// because the scan writes the staging names that the pull spills to.
     pub scan: Option<LocalWork<ReuseScanned>>,
@@ -249,6 +254,26 @@ pub struct PartitionTransferSession {
 }
 
 impl PartitionTransferSession {
+    /// Start a new transfer session awaiting an offer from `peer`.
+    #[must_use]
+    pub const fn new(nonce: u128, peer: u8, slot: TransferSlot) -> Self {
+        Self {
+            nonce,
+            peer,
+            commit_op: 0,
+            artifacts: Vec::new(),
+            target_accepted: false,
+            hash_seals: false,
+            idle_ticks: 0,
+            local_writer_wait_ticks: 0,
+            scan: None,
+            spill: None,
+            seed: None,
+            pulled_len: 0,
+            slot,
+        }
+    }
+
     /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
     #[must_use]
     pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
@@ -2540,49 +2565,6 @@ struct TransferredChain {
         reason = "share the existing buffer without allocating and copying all records into an Rc slice"
     )]
     remote: Rc<Vec<SegmentRecord>>,
-}
-
-/// Step returned by [`crate::IggyPartition::drive_transfer_remote_preflight`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferPreflightStep {
-    /// No remote replacements remain to validate before queueing the install.
-    Ready,
-    /// Object-store validation is still running outside the install slot.
-    Running,
-    /// A stored replacement segment failed validation.
-    Refused(u64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PreflightStateKey {
-    pub(crate) view: u32,
-    pub(crate) segment_count: usize,
-    pub(crate) first_local_offset: Option<u64>,
-    pub(crate) last_segment_end: Option<(u64, u64)>,
-    pub(crate) untrimmed_range: Option<(u64, u64)>,
-    pub(crate) oldest_resident: Option<u64>,
-    pub(crate) sequence: u64,
-    pub(crate) fence_floor: u64,
-    pub(crate) wal_head: u64,
-    pub(crate) unreplayed_count: usize,
-}
-
-pub(crate) struct TransferRemotePreflight {
-    pub(crate) nonce: u128,
-    pub(crate) view: u32,
-    pub(crate) work: Option<LocalWork<Result<ValidatedReplacements, u64>>>,
-    pub(crate) validated: Option<ValidatedReplacements>,
-    pub(crate) scope: Option<iggy_object_store::TierScope>,
-    pub(crate) ready: bool,
-    pub(crate) ready_state_key: PreflightStateKey,
-}
-
-pub(crate) struct ValidatedReplacements {
-    pub(crate) prefix: ObjectPrefix,
-    pub(crate) store: Rc<crate::RemoteSegments>,
-    pub(crate) first_offset: u64,
-    pub(crate) versions: Vec<crate::remote_segments::ReplacementVersion>,
-    pub(crate) records: Vec<SegmentRecord>,
 }
 
 struct RemoteInstallCheck<T> {

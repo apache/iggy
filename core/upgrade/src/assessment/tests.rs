@@ -291,9 +291,10 @@ fn given_a_same_build_roll_when_groups_are_unsafe_should_name_each_group() {
 
 #[test]
 fn given_shuffled_pages_and_new_health_samples_when_reassessing_should_keep_the_digest() {
-    let matrix = compiled_matrix().expect("catalog");
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let original = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
+    assert!(original.is_executable(), "{}", original.explain());
     let mut shuffled = observation(15);
     shuffled.slots.reverse();
     shuffled.groups.reverse();
@@ -309,9 +310,10 @@ fn given_shuffled_pages_and_new_health_samples_when_reassessing_should_keep_the_
 
 #[test]
 fn given_configuration_drift_when_reassessing_should_refuse_the_earlier_plan() {
-    let matrix = compiled_matrix().expect("catalog");
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let original = assess(&matrix, &request, &observation(15), &exclusive()).expect("assess");
+    assert!(original.is_executable(), "{}", original.explain());
     let mut drifted = observation(15);
     drifted.slots[2].configuration = Digest::of(b"another configuration");
 
@@ -328,7 +330,7 @@ fn given_configuration_drift_when_reassessing_should_refuse_the_earlier_plan() {
 
 #[test]
 fn given_slots_on_different_builds_when_assessing_should_block_before_any_route() {
-    let matrix = compiled_matrix().expect("catalog");
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut observation = observation(15);
     observation.slots[0].release = Some(wire_key(14));
@@ -865,22 +867,28 @@ fn given_a_new_volume_or_binding_when_reassessing_should_require_another_plan() 
 
 #[test]
 fn given_a_partition_voting_learner_when_assessing_should_refuse_the_report() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     snapshot.slots[2].role = SlotRole::Learner;
     assert!(snapshot.groups[0].voters.remove(&NodeSlot(2)));
     assert!(snapshot.groups[0].eligible.remove(&NodeSlot(2)));
+    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert!(assessment.selected.is_some());
+    assert!(!assessment.is_executable());
     assert!(
-        !assess(&matrix, &request, &snapshot, &exclusive())
-            .unwrap()
-            .is_executable()
+        assessment
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::IncompleteObservation),
+        "{}",
+        assessment.explain()
     );
 }
 
 #[test]
 fn given_an_out_of_range_slot_when_assessing_should_refuse_even_consistent_bindings() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     let slot = NodeSlot(iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS);
@@ -896,10 +904,16 @@ fn given_an_out_of_range_slot_when_assessing_should_refuse_even_consistent_bindi
         .insert(slot, extra.disk);
     assert!(snapshot.volumes[0].slots.insert(slot));
     snapshot.slots.push(extra);
+    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert!(assessment.selected.is_some());
+    assert!(!assessment.is_executable());
     assert!(
-        !assess(&matrix, &request, &snapshot, &exclusive())
-            .unwrap()
-            .is_executable()
+        assessment
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::IncompleteObservation),
+        "{}",
+        assessment.explain()
     );
 }
 
@@ -1051,7 +1065,7 @@ fn given_an_unsupported_epoch_client_when_refused_should_show_only_the_login_ver
 
 #[test]
 fn given_a_cloned_disk_when_the_backup_also_matches_should_refuse_the_second_slot() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     let duplicate = snapshot.slots[0].disk;
@@ -1062,10 +1076,16 @@ fn given_a_cloned_disk_when_the_backup_also_matches_should_refuse_the_second_slo
         .unwrap()
         .disks
         .insert(NodeSlot(1), duplicate);
+    let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
+    assert!(assessment.selected.is_some());
+    assert!(!assessment.is_executable());
     assert!(
-        !assess(&matrix, &request, &snapshot, &exclusive())
-            .unwrap()
-            .is_executable()
+        assessment
+            .blockers
+            .iter()
+            .any(|blocker| blocker.kind == BlockerKind::IncompleteObservation),
+        "{}",
+        assessment.explain()
     );
 }
 
@@ -1455,6 +1475,7 @@ fn given_wire_37_when_assessing_development_sources_should_require_a_manual_rest
     let matrix = compiled_matrix().unwrap();
     let target = crate::catalog::candidate_identity().unwrap().key;
     assert_eq!(target, ReleaseKey::parse("0.10.1-edge.20", 37).unwrap());
+    let qualified_source = ReleaseKey::parse("0.10.1-edge.20", 35).unwrap();
     assert_manual_restarts(
         &matrix,
         &target,
@@ -1474,12 +1495,27 @@ fn given_wire_37_when_assessing_development_sources_should_require_a_manual_rest
             ("0.10.1-edge.17", 32),
             ("0.10.1-edge.18", 33),
             ("0.10.1-edge.19", 34),
-            ("0.10.1-edge.20", 35),
             ("0.10.1-edge.20", 36),
         ],
     );
+    let edge_20_step = matrix
+        .steps()
+        .iter()
+        .find(|step| step.from == qualified_source && step.to == target)
+        .expect("edge.20 wire 35 coordinated restart to candidate");
+    assert_eq!(edge_20_step.mode, StepMode::CoordinatedRestart);
+    assert_eq!(edge_20_step.conditions.max_source_level, ActivationLevel(1));
+    assert_eq!(
+        edge_20_step.qualification,
+        Qualification::Qualified {
+            evidence: vec![crate::catalog::STOPPED_VOTERS_EVIDENCE.to_owned()],
+        }
+    );
     assert!(matrix.steps().iter().all(|step| {
-        step.to != target || step.from == target || step.qualification == Qualification::Unqualified
+        step.to != target
+            || step.from == target
+            || step.from == qualified_source
+            || step.qualification == Qualification::Unqualified
     }));
 }
 

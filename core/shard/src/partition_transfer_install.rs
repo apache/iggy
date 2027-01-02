@@ -149,20 +149,9 @@ where
         partition.transfer_rearm = None;
         partition.set_repair(None);
         partition.restart_repair_budget();
-        partition.set_transfer(Some(partitions::state_transfer::PartitionTransferSession {
-            nonce,
-            peer,
-            commit_op: 0,
-            artifacts: Vec::new(),
-            target_accepted: false,
-            hash_seals: false,
-            idle_ticks: 0,
-            spill: None,
-            scan: None,
-            seed: None,
-            pulled_len: 0,
-            slot,
-        }));
+        partition.set_transfer(Some(
+            partitions::state_transfer::PartitionTransferSession::new(nonce, peer, slot),
+        ));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
     }

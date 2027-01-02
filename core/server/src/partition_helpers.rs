@@ -652,12 +652,18 @@ impl LoadScope<'_> {
         let stream_id = namespace.stream_id();
         let topic_id = namespace.topic_id();
         let storage = WalStorage::new(self.load.config.partition.disk_io);
-        partitions::sweep_removing_partition_dir_with_storage(&storage, partition_path)
-            .await
-            .map_err(|source| ServerError::PartitionCreatedRevisionIo {
-                dir: PathBuf::from(partition_path),
-                source,
-            })?;
+        if let Err(error) =
+            partitions::sweep_removing_partition_dir_with_storage(&storage, partition_path).await
+        {
+            warn!(
+                stream_id,
+                topic_id,
+                partition_id = partition_metadata.id,
+                partition_dir = partition_path,
+                %error,
+                "failed to sweep leftover .removing partition directory; continuing load"
+            );
+        }
         recovery::recover_install(&storage, partition_path).await?;
         let revision_io = |source| ServerError::PartitionCreatedRevisionIo {
             dir: PathBuf::from(partition_path),

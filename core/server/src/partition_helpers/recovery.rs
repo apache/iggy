@@ -85,12 +85,18 @@ impl LocalPartitionBoot<'_> {
         recovered: Option<&VsrState>,
     ) -> Result<Option<RecoveredPartitionWal>, ServerError> {
         let directory = self.directory();
-        partitions::sweep_removing_partition_dir_with_storage(self.storage, &directory)
-            .await
-            .map_err(|source| ServerError::PartitionCreatedRevisionIo {
-                dir: PathBuf::from(&directory),
-                source,
-            })?;
+        if let Err(error) =
+            partitions::sweep_removing_partition_dir_with_storage(self.storage, &directory).await
+        {
+            tracing::warn!(
+                stream_id = self.namespace.stream_id(),
+                topic_id = self.namespace.topic_id(),
+                partition_id = self.namespace.partition_id(),
+                partition_dir = %directory,
+                %error,
+                "failed to sweep leftover .removing partition directory; continuing boot"
+            );
+        }
         recover_install(self.storage, &directory).await?;
         let wal = self.wal_directory(&directory);
         let revision_error = |source| ServerError::PartitionCreatedRevisionIo {

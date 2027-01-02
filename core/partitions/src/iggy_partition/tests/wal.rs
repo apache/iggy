@@ -771,6 +771,7 @@ fn receiver_reading_prefix(
         target_accepted: true,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: None,
         seed: Some(crate::state_transfer::PrefixSeed::Planned {
@@ -867,6 +868,7 @@ fn fetching_with_a_landed_prefix_read() -> IggyPartition<RecordingBus> {
         target_accepted: true,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: None,
         seed: Some(crate::state_transfer::PrefixSeed::Reading {

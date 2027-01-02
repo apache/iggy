@@ -266,8 +266,9 @@ fn run_missed_offset_delete_transfer(restart_primary_without_write: bool) {
     assert_eq!(reply.header().status, 0);
     let g0_op = reply.header().op;
     assert!(step_until_true(&mut sim, 60_000, |sim| {
-        (0..CLUSTER_REPLICAS)
-            .all(|r| partition_copy(sim, r, namespace).simulated_checkpoint_op() >= g0_op)
+        (0..CLUSTER_REPLICAS).all(|replica| {
+            partition_copy(sim, replica, namespace).simulated_checkpoint_op() >= g0_op
+        })
     }));
 
     let g1 = client.store_consumer_offset(namespace, KIND_EXTERNAL_GROUP, 1, 2, AckLevel::Quorum);

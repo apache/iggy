@@ -27,14 +27,14 @@ use upgrade::assessment::{
     AssessmentRequest, ControlProof, DeploymentObservation, GroupEvidence, GroupRevision,
     SlotHealth, SlotObservation, SlotRole, Supervision, VolumeCapacity, assess,
 };
-use upgrade::catalog::{compiled_matrix, historical_identities};
+use upgrade::catalog::{candidate_identity, compiled_matrix, historical_identities};
 use upgrade::cluster_control::ReleaseState;
 use upgrade::ids::{
     BootIdentity, ClusterLifetime, Digest, DiskIncarnation, MetadataPosition, NodeSlot,
     PlanGeneration,
 };
 use upgrade::journal::{ControlJournal, RecoveryCause, RecoveryChoice, Terminal};
-use upgrade::matrix::{DeploymentProfile, StepMode};
+use upgrade::matrix::{DeploymentProfile, Qualification, StepMode, SupportMatrix};
 use upgrade::release::{ActivationLevel, ReleaseIdentity, ReleaseKey};
 use upgrade::restart::{
     AssessmentInputs, BackupCopy, BackupRecord, BackupSettings, Canary, CanaryLedger,
@@ -765,6 +765,33 @@ impl RestartExecutor for SimExecutor {
     }
 }
 
+fn restart_matrix() -> SupportMatrix {
+    let base = compiled_matrix().expect("matrix");
+    let source_key = source().identity.key;
+    let target_key = target().identity.key;
+    let steps = base
+        .steps()
+        .iter()
+        .cloned()
+        .map(|mut step| {
+            if step.from == source_key
+                && step.to == target_key
+                && step.mode == StepMode::CoordinatedRestart
+            {
+                step.qualification = Qualification::Qualified {
+                    evidence: vec!["simulator-restart-fixture".to_owned()],
+                };
+            }
+            step
+        })
+        .collect();
+    let candidate = candidate_identity().expect("candidate");
+    let mut identities = historical_identities().expect("catalog");
+    identities.retain(|identity| identity.key != candidate.key);
+    identities.push(candidate);
+    SupportMatrix::new(steps, identities).expect("restart test matrix")
+}
+
 fn restart_controller(
     world: &World,
     journal: ControlJournal<CoordinatedPlan>,
@@ -774,14 +801,14 @@ fn restart_controller(
         SimExecutor {
             world: world.clone(),
         },
-        compiled_matrix().expect("matrix"),
+        restart_matrix(),
     )
 }
 
 fn restart_digest() -> Digest {
     let inputs = restart_inputs();
     assess(
-        &compiled_matrix().expect("matrix"),
+        &restart_matrix(),
         &inputs.request,
         &inputs.observation,
         &inputs.control,

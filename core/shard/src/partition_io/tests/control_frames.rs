@@ -1572,6 +1572,7 @@ async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_ses
                     target_accepted: command == Command::StateChunk,
                     hash_seals: false,
                     idle_ticks: IDLE_TICKS,
+                    local_writer_wait_ticks: 0,
                     spill: None,
                     scan: None,
                     seed: None,

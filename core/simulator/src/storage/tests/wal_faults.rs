@@ -1342,3 +1342,110 @@ fn given_failed_parent_sync_during_partition_removal_when_retried_and_losing_pow
         }
     });
 }
+
+#[test]
+fn given_sparse_wal_with_buffered_append_when_truncating_above_head_should_survive_power_loss() {
+    block_on(async {
+        const OTHER_LOG_CHECKSUM: u128 = 0x51a7_4000;
+        let storage = storage_for_partition().await;
+        let options = journal::partition_journal::WalOpenOptions {
+            sparse: true,
+            ..journal::partition_journal::WalOpenOptions::default()
+        };
+        let mut journal = PartitionPrepareJournal::open_with_options(
+            Path::new(WAL),
+            42,
+            7,
+            storage.clone(),
+            options,
+        )
+        .await
+        .unwrap();
+        let first = prepare(1, 0);
+        let second = prepare(2, first.header().checksum);
+        let third = prepare(3, second.header().checksum);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal
+            .certify_log_view(3, 4, OTHER_LOG_CHECKSUM)
+            .await
+            .unwrap();
+        journal.append_buffered(second.into_frozen()).await.unwrap();
+        assert_eq!(journal.durable_op(), 1);
+
+        journal.truncate_from(4).await.unwrap();
+        assert_eq!(journal.durable_op(), 2);
+        assert_eq!(journal.certified_prefix(), Some((3, 3)));
+        drop(journal);
+
+        storage.crash(Crash::PowerLoss);
+        let mut reopened = PartitionPrepareJournal::open_with_options(
+            Path::new(WAL),
+            42,
+            7,
+            storage.clone(),
+            options,
+        )
+        .await
+        .expect("frontier published by sparse truncate_from must survive power loss");
+        assert_eq!(reopened.head(), 2);
+        assert_eq!(reopened.durable_op(), 2);
+        assert_eq!(reopened.certified_prefix(), Some((3, 3)));
+        assert_eq!(reopened.take_recovered_prepares().len(), 2);
+
+        // Also verify discard_unacknowledged_tail syncs buffered records before
+        // publishing a capped prefix certificate.
+        reopened
+            .certify_log_view(4, 6, OTHER_LOG_CHECKSUM)
+            .await
+            .unwrap();
+        reopened.truncate_from(6).await.unwrap();
+        assert_eq!(reopened.certified_prefix(), Some((4, 5)));
+        reopened.append_buffered(third.into_frozen()).await.unwrap();
+        assert_eq!(reopened.durable_op(), 2);
+        reopened.discard_unacknowledged_tail(5).await.unwrap();
+        assert_eq!(reopened.durable_op(), 3);
+        assert_eq!(reopened.certified_prefix(), Some((4, 4)));
+        drop(reopened);
+
+        storage.crash(Crash::PowerLoss);
+        let mut reopened =
+            PartitionPrepareJournal::open_with_options(Path::new(WAL), 42, 7, storage, options)
+                .await
+                .expect(
+                    "frontier published by discard_unacknowledged_tail must survive power loss",
+                );
+        assert_eq!(reopened.head(), 3);
+        assert_eq!(reopened.durable_op(), 3);
+        assert_eq!(reopened.certified_prefix(), Some((4, 4)));
+        assert_eq!(reopened.take_recovered_prepares().len(), 3);
+    });
+}
+
+#[test]
+fn given_unremovable_removing_dir_when_creating_partition_hierarchy_should_log_and_continue() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let config = crate::FileBackedConfig::default().partitions_config();
+        let live_path = config.get_partition_path(1, 1, 0);
+        let removing_path = format!("{live_path}.removing");
+        storage
+            .create_directories(Path::new(&removing_path))
+            .await
+            .unwrap();
+        replace(
+            &storage,
+            &Path::new(&removing_path).join("stale.log"),
+            b"stale",
+        )
+        .await
+        .unwrap();
+
+        storage
+            .fail_next(StorageOperation::RemoveTree, FaultMode::Before)
+            .unwrap();
+        partitions::create_partition_file_hierarchy_with_storage(&storage, 1, 1, 0, &config)
+            .await
+            .expect("failed .removing sweep must not abort live partition creation");
+        assert!(storage.exists(Path::new(&live_path)).await.unwrap());
+    });
+}

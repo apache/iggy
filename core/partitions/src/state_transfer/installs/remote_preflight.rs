@@ -21,18 +21,65 @@
 //! transition slot lets a lagging backup keep voting and answering view changes while
 //! slow object-store reads run.
 
-use super::super::{
-    ConsumerOffsetsWire, LocalWork, PreflightStateKey, TransferArtifact, TransferPreflightStep,
-    TransferRemotePreflight, ValidatedReplacements,
-};
+use super::super::{ConsumerOffsetsWire, LocalWork, TransferArtifact};
 use crate::IggyPartition;
+use crate::iggy_partition::materialization_batch_meta;
 use crate::segment::SegmentLocation;
 use crate::segment_chain::{ObjectPrefix, SegmentRecord};
-use consensus::Sequencer as _;
+use consensus::StateArtifactHasher;
+use iggy_binary_protocol::PrepareHeader;
 use iggy_object_store::TierScope;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use std::mem::size_of;
 use std::rc::Rc;
+
+/// Step returned by [`crate::IggyPartition::drive_transfer_remote_preflight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferPreflightStep {
+    /// No remote replacements remain to validate before queueing the install.
+    Ready,
+    /// Object-store validation is still running outside the install slot.
+    Running,
+    /// A stored replacement segment failed validation.
+    Refused(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreflightStateKey {
+    pub(crate) view: u32,
+    pub(crate) fence_floor: u64,
+    pub(crate) untrimmed_range: Option<(u64, u64)>,
+    pub(crate) local_segments_hash: u64,
+    pub(crate) resident_hash: u64,
+    pub(crate) wal_unreplayed_hash: u64,
+    pub(crate) repair_headers_hash: u64,
+}
+
+pub struct TransferRemotePreflight {
+    pub(crate) nonce: u128,
+    pub(crate) view: u32,
+    pub(crate) last_remote_end: Option<u64>,
+    pub(crate) work: Option<LocalWork<Result<ValidatedReplacements, u64>>>,
+    pub(crate) validated: Option<ValidatedReplacements>,
+    pub(crate) scope: Option<iggy_object_store::TierScope>,
+    pub(crate) ready: bool,
+    pub(crate) ready_state_key: PreflightStateKey,
+}
+
+pub struct ValidatedReplacements {
+    pub(crate) prefix: ObjectPrefix,
+    pub(crate) store: Rc<crate::RemoteSegments>,
+    pub(crate) first_offset: u64,
+    pub(crate) versions: Vec<crate::remote_segments::ReplacementVersion>,
+    pub(crate) records: Vec<SegmentRecord>,
+}
+
+struct TransferReplacementPlan {
+    prefix: ObjectPrefix,
+    last_remote_end: Option<u64>,
+    needed: Vec<SegmentRecord>,
+}
 
 impl ValidatedReplacements {
     pub(crate) fn merge(&mut self, incoming: Self) {
@@ -135,22 +182,55 @@ where
             return TransferPreflightStep::Ready;
         };
         let current_view = self.consensus().view();
-        let state_key = self.remote_preflight_state_key(current_view);
-        if let Some(step) = self.poll_existing_remote_preflight(nonce, current_view, state_key) {
+        if let Some(step) = self.poll_existing_remote_preflight(nonce, current_view, commit_op) {
             return step;
         }
-        let Some((prefix, needed)) = self.transfer_needed_replacements(commit_op) else {
-            self.transfer_preflight = Some(Box::new(TransferRemotePreflight {
-                nonce,
-                view: current_view,
-                work: None,
-                validated: None,
-                scope: None,
-                ready: true,
-                ready_state_key: state_key,
-            }));
+        let Some(plan) = self.transfer_needed_replacements(commit_op) else {
+            let state_key = self.remote_preflight_state_key(current_view, commit_op, None);
+            self.store_ready_preflight(nonce, current_view, None, None, state_key);
             return TransferPreflightStep::Ready;
         };
+        let state_key =
+            self.remote_preflight_state_key(current_view, commit_op, plan.last_remote_end);
+        if plan.needed.is_empty() {
+            self.store_ready_preflight(nonce, current_view, plan.last_remote_end, None, state_key);
+            return TransferPreflightStep::Ready;
+        }
+        self.start_or_finish_remote_preflight(nonce, current_view, plan, state_key)
+    }
+
+    fn store_ready_preflight(
+        &mut self,
+        nonce: u128,
+        view: u32,
+        last_remote_end: Option<u64>,
+        validated: Option<ValidatedReplacements>,
+        ready_state_key: PreflightStateKey,
+    ) {
+        self.transfer_preflight = Some(Box::new(TransferRemotePreflight {
+            nonce,
+            view,
+            last_remote_end,
+            work: None,
+            validated,
+            scope: None,
+            ready: true,
+            ready_state_key,
+        }));
+    }
+
+    fn start_or_finish_remote_preflight(
+        &mut self,
+        nonce: u128,
+        current_view: u32,
+        plan: TransferReplacementPlan,
+        state_key: PreflightStateKey,
+    ) -> TransferPreflightStep {
+        let TransferReplacementPlan {
+            prefix,
+            last_remote_end,
+            needed,
+        } = plan;
         let existing_validated = self
             .transfer_preflight
             .as_deref_mut()
@@ -169,15 +249,13 @@ where
         if missing.is_empty() {
             let validated =
                 ValidatedReplacements::from_pairs(prefix, store, &needed, reused, Vec::new());
-            self.transfer_preflight = Some(Box::new(TransferRemotePreflight {
+            self.store_ready_preflight(
                 nonce,
-                view: current_view,
-                work: None,
-                validated: Some(validated),
-                scope: None,
-                ready: true,
-                ready_state_key: state_key,
-            }));
+                current_view,
+                last_remote_end,
+                Some(validated),
+                state_key,
+            );
             return TransferPreflightStep::Ready;
         }
         let reused_validated = (!reused.is_empty()).then(|| {
@@ -216,6 +294,7 @@ where
         self.transfer_preflight = Some(Box::new(TransferRemotePreflight {
             nonce,
             view: current_view,
+            last_remote_end,
             work: Some(work),
             validated: reused_validated,
             scope: Some(scope),
@@ -225,32 +304,171 @@ where
         TransferPreflightStep::Running
     }
 
-    fn remote_preflight_state_key(&self, view: u32) -> PreflightStateKey {
+    pub(crate) fn remote_preflight_state_key(
+        &self,
+        view: u32,
+        commit_op: u64,
+        last_remote_end: Option<u64>,
+    ) -> PreflightStateKey {
+        let Some(last_remote_end) = last_remote_end else {
+            return PreflightStateKey {
+                view,
+                fence_floor: 0,
+                untrimmed_range: None,
+                local_segments_hash: 0,
+                resident_hash: 0,
+                wal_unreplayed_hash: 0,
+                repair_headers_hash: 0,
+            };
+        };
+        let fence_floor = self.fence_floor();
+        let untrimmed_range = self
+            .untrimmed_local_segment_range()
+            .filter(|&(start, _)| start <= last_remote_end)
+            .map(|(start, end)| (start, end.min(last_remote_end)));
+        let local_segments_hash = self.local_segments_preflight_hash(last_remote_end);
+        let (resident_count, resident_hash) =
+            self.resident_preflight_hash(commit_op, last_remote_end);
+        let (wal_count, wal_unreplayed_hash) =
+            self.wal_unreplayed_preflight_hash(commit_op, last_remote_end);
+        let repair_headers_hash =
+            if (resident_count != 0 || wal_count != 0) && commit_op > fence_floor {
+                self.repair_headers_preflight_hash(fence_floor, commit_op)
+            } else {
+                0
+            };
+        PreflightStateKey {
+            view,
+            fence_floor,
+            untrimmed_range,
+            local_segments_hash,
+            resident_hash,
+            wal_unreplayed_hash,
+            repair_headers_hash,
+        }
+    }
+
+    fn local_segments_preflight_hash(&self, last_remote_end: u64) -> u64 {
         let segments = self.log.segments();
         let first_local =
             segments.partition_point(|segment| segment.location == SegmentLocation::Remote);
-        let first_local_offset = segments
-            .get(first_local)
-            .map(|segment| segment.start_offset);
-        let last_segment_end = segments
-            .last()
-            .map(|segment| (segment.end_offset, segment.size.as_bytes_u64()));
-        let (wal_head, unreplayed_count) =
-            self.persistence.as_ref().map_or((0, 0), |persistence| {
-                (persistence.head(), persistence.unreplayed_messages().len())
-            });
-        PreflightStateKey {
-            view,
-            segment_count: segments.len(),
-            first_local_offset,
-            last_segment_end,
-            untrimmed_range: self.untrimmed_local_segment_range(),
-            oldest_resident: self.log.journal().inner.oldest_resident_offset(),
-            sequence: self.consensus().sequencer().current_sequence(),
-            fence_floor: self.fence_floor(),
-            wal_head,
-            unreplayed_count,
+        let mut hasher = StateArtifactHasher::new();
+        let mut count = 0u64;
+        for segment in &segments[first_local..] {
+            if segment.start_offset > last_remote_end {
+                break;
+            }
+            if segment.size.as_bytes_u64() == 0 {
+                continue;
+            }
+            count += 1;
+            hasher.update(&segment.start_offset.to_le_bytes());
+            hasher.update(&segment.end_offset.min(last_remote_end).to_le_bytes());
         }
+        if count == 0 {
+            0
+        } else {
+            hasher.update(&count.to_le_bytes());
+            hasher.finish()
+        }
+    }
+
+    fn resident_preflight_hash(&self, commit_op: u64, last_remote_end: u64) -> (u64, u64) {
+        let journal = &self.log.journal().inner;
+        if commit_op == 0
+            || journal
+                .oldest_resident_offset()
+                .is_none_or(|offset| offset > last_remote_end)
+        {
+            return (0, 0);
+        }
+        let mut hasher = StateArtifactHasher::new();
+        let mut count = 0u64;
+        for entry in journal.resident_message_entries() {
+            let Some(header) = entry
+                .as_slice()
+                .get(..size_of::<PrepareHeader>())
+                .and_then(|bytes| bytemuck::checked::try_from_bytes::<PrepareHeader>(bytes).ok())
+            else {
+                continue;
+            };
+            if header.op > commit_op {
+                continue;
+            }
+            let Ok(Some(batch)) = materialization_batch_meta(&entry, None) else {
+                continue;
+            };
+            if batch.base_offset > last_remote_end {
+                continue;
+            }
+            count += 1;
+            hasher.update(&header.op.to_le_bytes());
+            hasher.update(&header.checksum.to_le_bytes());
+            hasher.update(&batch.base_offset.to_le_bytes());
+            hasher.update(&batch.message_count.to_le_bytes());
+        }
+        if count == 0 {
+            (0, 0)
+        } else {
+            hasher.update(&count.to_le_bytes());
+            (count, hasher.finish())
+        }
+    }
+
+    fn wal_unreplayed_preflight_hash(&self, commit_op: u64, last_remote_end: u64) -> (usize, u64) {
+        let mut wal_entries: Vec<(u64, u64, u64, u128, Option<u128>)> =
+            self.persistence.as_ref().map_or_default(|persistence| {
+                persistence
+                    .unreplayed_messages()
+                    .iter()
+                    .filter(|batch| batch.op <= commit_op && batch.start <= last_remote_end)
+                    .map(|batch| {
+                        (
+                            batch.op,
+                            batch.start,
+                            batch.end.min(last_remote_end),
+                            batch.checksum,
+                            persistence.checksum(batch.op),
+                        )
+                    })
+                    .collect()
+            });
+        if wal_entries.is_empty() {
+            return (0, 0);
+        }
+        wal_entries.sort_unstable();
+        let mut hasher = StateArtifactHasher::new();
+        for (op, start, end, checksum, wal_checksum) in &wal_entries {
+            hasher.update(&op.to_le_bytes());
+            hasher.update(&start.to_le_bytes());
+            hasher.update(&end.to_le_bytes());
+            hasher.update(&checksum.to_le_bytes());
+            hasher.update(&u8::from(wal_checksum.is_some()).to_le_bytes());
+            if let Some(wal_checksum) = wal_checksum {
+                hasher.update(&wal_checksum.to_le_bytes());
+            }
+        }
+        hasher.update(&(wal_entries.len() as u64).to_le_bytes());
+        (wal_entries.len(), hasher.finish())
+    }
+
+    fn repair_headers_preflight_hash(&self, fence_floor: u64, commit_op: u64) -> u64 {
+        let headers = self
+            .log
+            .journal()
+            .inner
+            .repair_headers_in(fence_floor.saturating_add(1)..=commit_op);
+        if headers.is_empty() {
+            return 0;
+        }
+        let mut hasher = StateArtifactHasher::new();
+        for (op, header) in &headers {
+            hasher.update(&op.to_le_bytes());
+            hasher.update(&header.checksum.to_le_bytes());
+            hasher.update(&header.parent.to_le_bytes());
+        }
+        hasher.update(&(headers.len() as u64).to_le_bytes());
+        hasher.finish()
     }
 
     fn active_chain_transfer(&self) -> Option<(u128, u64)> {
@@ -269,7 +487,7 @@ where
         &mut self,
         nonce: u128,
         current_view: u32,
-        state_key: PreflightStateKey,
+        commit_op: u64,
     ) -> Option<TransferPreflightStep> {
         let preflight = self.transfer_preflight.as_deref_mut()?;
         if preflight.nonce != nonce || preflight.view != current_view {
@@ -278,38 +496,38 @@ where
             self.transfer_preflight = None;
             return None;
         }
-        let Some(work) = preflight.work.as_ref() else {
-            if preflight.ready && preflight.ready_state_key == state_key {
-                return Some(TransferPreflightStep::Ready);
-            }
-            return None;
-        };
-        let Some(landed) = work.result.borrow_mut().take() else {
-            return Some(TransferPreflightStep::Running);
-        };
-        match landed {
-            Ok(incoming) => {
-                if let Some(existing) = preflight.validated.as_mut() {
-                    existing.merge(incoming);
-                } else {
-                    preflight.validated = Some(incoming);
+        if let Some(work) = preflight.work.as_ref() {
+            let Some(landed) = work.result.borrow_mut().take() else {
+                return Some(TransferPreflightStep::Running);
+            };
+            return match landed {
+                Ok(incoming) => {
+                    if let Some(existing) = preflight.validated.as_mut() {
+                        existing.merge(incoming);
+                    } else {
+                        preflight.validated = Some(incoming);
+                    }
+                    preflight.work = None;
+                    preflight.ready = false;
+                    drop(preflight.scope.take());
+                    None
                 }
-                preflight.work = None;
-                preflight.ready = false;
-                drop(preflight.scope.take());
-                None
-            }
-            Err(first_offset) => {
-                self.transfer_preflight = None;
-                Some(TransferPreflightStep::Refused(first_offset))
-            }
+                Err(first_offset) => {
+                    self.transfer_preflight = None;
+                    Some(TransferPreflightStep::Refused(first_offset))
+                }
+            };
         }
+        if !preflight.ready {
+            return None;
+        }
+        let expected_key = preflight.ready_state_key;
+        let last_remote_end = preflight.last_remote_end;
+        let current_key = self.remote_preflight_state_key(current_view, commit_op, last_remote_end);
+        (expected_key == current_key).then_some(TransferPreflightStep::Ready)
     }
 
-    fn transfer_needed_replacements(
-        &mut self,
-        commit_op: u64,
-    ) -> Option<(ObjectPrefix, Vec<SegmentRecord>)> {
+    fn transfer_needed_replacements(&self, commit_op: u64) -> Option<TransferReplacementPlan> {
         let session = self.transfer()?;
         let mut offsets_bytes: Option<&[u8]> = None;
         let mut chain_bytes: Option<&[u8]> = None;
@@ -337,12 +555,13 @@ where
         let chain = self
             .check_transferred_chain(chain_bytes, first_staged, offsets_wire.next_offset)
             .ok()?;
+        let last_remote_end = chain.remote.last().map(|record| record.end_offset);
         let replacements = self.remote_replacements_for(commit_op, &offsets_wire, &chain.remote);
-        if replacements.is_empty() {
-            self.transfer_preflight = None;
-            return None;
-        }
         let needed = replacements.iter().map(|&idx| chain.remote[idx]).collect();
-        Some((chain.chain.prefix, needed))
+        Some(TransferReplacementPlan {
+            prefix: chain.chain.prefix,
+            last_remote_end,
+            needed,
+        })
     }
 }
