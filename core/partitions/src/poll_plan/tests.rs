@@ -1061,9 +1061,9 @@ fn resident(fragments: PollFragments) -> PollReadResult {
         commit_offset: 0,
         tier: PollTier::Resident {
             truncated: false,
+            message_count: u32::try_from(fragments.len()).unwrap(),
             fragments,
             last_matching_offset: None,
-            message_count: 0,
         },
     }
     .execute_resident()

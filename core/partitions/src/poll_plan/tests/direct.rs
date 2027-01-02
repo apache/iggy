@@ -331,7 +331,11 @@ async fn given_two_clients_when_a_block_is_evicted_should_keep_independent_reply
         id
     );
 
+    poll_metrics::REPLY_TRUNCATIONS.set(0);
     let packed = admitted(poll(1), &ByteBudget::new((2 * QUARTER) as u64)).await;
+    assert_eq!(packed.message_count(), 1);
+    assert_eq!(poll_metrics::REPLY_TRUNCATIONS.get(), 0);
+    assert!(!packed.truncated());
     assert_ne!(packed.fragments[0].allocation_id(), id);
     assert_eq!(
         packed.fragments[0].as_slice(),
@@ -523,6 +527,8 @@ async fn direct_reply_keeps_room_for_another_reader_unless_one_message_needs_it(
     assert_eq!(reply.message_count(), 1);
     assert_eq!(reply.fragments[0].as_slice(), batch);
     assert!(budget.used() > REPLY_TARGET as u64);
+    assert_eq!(poll_metrics::REPLY_TRUNCATIONS.get(), 1);
+    assert!(!reply.truncated());
 }
 
 #[cfg(feature = "simulator")]

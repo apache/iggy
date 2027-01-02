@@ -155,10 +155,8 @@ impl PollReadResult {
         let mut encoded = self.encoded_bytes();
         if encoded > TARGET_BYTES {
             let limit = RECORD_BYTES + POLL_RESPONSE_HEADER_SIZE;
-            let (selection, limited) =
+            (self, _) =
                 self.limit_bytes(limit, TARGET_BYTES + POLL_RESPONSE_HEADER_SIZE, || false)?;
-            self = selection;
-            self.truncated |= limited;
             encoded = self.encoded_bytes();
         }
         // The writer prepends a private header even when every inline

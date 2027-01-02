@@ -510,6 +510,9 @@ impl PollReadResult {
     /// consumer in one reply. A sliced batch retains its original offset base
     /// and receives a new checksum.
     ///
+    /// The returned flag ends a deferred wait even on an exact fit.
+    /// Only omitted records mark the selection as [truncated](Self::truncated).
+    ///
     /// # Errors
     /// Returns `InvalidSizeBytes` when the first message does not fit in
     /// `max_bytes` and is not allowed past it, or `CannotReadMessage` if the
@@ -531,7 +534,7 @@ impl PollReadResult {
             return Ok((self, false));
         }
         let mut fragments = std::mem::take(&mut self.fragments).into_iter();
-        self.message_count = 0;
+        let original_count = std::mem::take(&mut self.message_count);
         self.last_matching_offset = None;
         let mut limited = false;
         while let Some(fragment) = fragments.next() {
@@ -598,6 +601,7 @@ impl PollReadResult {
                 break;
             }
         }
+        self.truncated |= self.message_count < original_count;
         Ok((self, limited))
     }
 
@@ -982,7 +986,8 @@ impl PollPlan {
                             matched + journal_count,
                         )
                     } else {
-                        truncated = limited || faulted || (remaining > 0 && resident_tail.limited);
+                        truncated = matched < query.count()
+                            && (limited || faulted || resident_tail.limited);
                         (fragments, last_matching_offset, matched)
                     }
                 }
