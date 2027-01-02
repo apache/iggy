@@ -236,7 +236,7 @@ async fn given_three_groups_when_the_donor_ticks_slower_should_claim_the_slot() 
     }
 }
 
-fn receiver(
+pub(super) fn receiver(
     bus: &Rc<IggyMessageBus>,
     slots: &partitions::TransferSlots,
     id: u16,

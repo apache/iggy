@@ -2184,9 +2184,14 @@ where
                     && partition.fatal().is_none()
                     && !self.is_tombstoned(&partition.namespace())
                     && partition.transfer().is_none()
-                    // A re-arm that its vote parks would hold the head of the
-                    // queue for its donor until the group reaches that vote.
+                    // A re-arm that its vote parks, or that waits for the view
+                    // its replica was elected in to start or fail, takes no
+                    // slot meanwhile. Queued, it would hold the head of the
+                    // queue for its donor, and keep other shards from a free
+                    // receive slot, until it fires.
                     && !partition.offer_predates_acked_view(partition.consensus().view())
+                    && (partition.requires_state_transfer()
+                        || !partition.consensus().is_primary_elect())
             })
             .and_then(|pending| {
                 let donor = if partition.requires_state_transfer() {

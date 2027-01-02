@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::transfer_rearm::arm_missing_voter;
+use super::transfer_rearm::{arm_missing_voter, receiver};
 use super::*;
 use crate::MetadataSubmit;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
@@ -589,6 +589,67 @@ async fn given_a_re_arm_parked_by_its_vote_when_the_group_stays_below_it_should_
         (probes.borrow().clone(), requests.get()),
         (vec![VOTE_VIEW; usize::try_from(RETRIES).unwrap()], 0),
         "(view of each probe to the primary, requests to a donor)"
+    );
+}
+
+/// A primary-elect holds its re-arm until its view starts or is lost, so the
+/// re-arm queues its shard for no receive slot. A queued shard that takes no
+/// slot keeps every other shard from one that frees.
+#[compio::test]
+async fn given_a_re_arm_of_a_primary_elect_when_a_receive_slot_frees_should_leave_it_to_another_shard()
+ {
+    /// Led by [`REPAIR_BACKUP`], the candidate.
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 1;
+    const OFFERED_OP: u64 = 1;
+    const CAP: usize = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let slots = partitions::TransferSlots::new(CAP);
+    let (other, _other_sender) = receiver(&bus, &slots, 0, 1);
+    let (electing, _electing_sender) = receiver(&bus, &slots, 1, 1);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, OFFERED_OP).await;
+    let partitions = electing.plane.partitions();
+    drop(partitions.remove(&namespace));
+    // Short of a commit it knows of, or the re-arm would stand down.
+    let mut candidate = repairing_backup(&bus, namespace, 0, OFFERED_OP);
+    candidate.set_repair(None);
+    candidate.transfer_rearm = Some(PendingTransferRearm {
+        peer: REPAIR_PRIMARY,
+        retry_at: 0,
+        priority: false,
+        slot_deferred: false,
+    });
+    partitions.insert(namespace, candidate);
+    let offer = DvcSuffix::new(vec![*prepares[0].header()], 0, 1);
+    electing
+        .on_message(MessageBag::DoViewChange(do_view_change_suffix(
+            namespace,
+            REPAIR_PRIMARY,
+            VOTE_VIEW,
+            REPAIR_VIEW,
+            OFFERED_OP,
+            &offer,
+        )))
+        .await;
+    let held = other.plane.partitions().try_transfer_slot(CAP).unwrap();
+    for _ in 0..2 {
+        assert!(electing.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    let candidate = partitions.get_by_ns(&namespace).unwrap();
+    assert_eq!(
+        (
+            candidate.consensus().is_primary_elect(),
+            candidate.transfer_rearm.is_some()
+        ),
+        (true, true),
+        "(primary-elect, re-arm kept)"
+    );
+
+    drop(held);
+
+    assert!(
+        other.plane.partitions().try_transfer_slot(CAP).is_some(),
+        "the re-arm of the primary-elect kept the free receive slot from the other shard"
     );
 }
 
