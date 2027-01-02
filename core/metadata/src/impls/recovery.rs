@@ -1362,18 +1362,27 @@ fn forget_adoption_past_cut(
 /// WAL rewrite leaves them under a certified view, which boot otherwise keeps
 /// whole, and the head above the commit point keeps the node out of the
 /// newer epoch.
+///
+/// The entry at the checkpoint op goes too once that op is above the cut, as
+/// the install removes it. Kept, it is the head of a log that disagrees with
+/// the group at that op. At the cut op itself it can be the committed cut.
 fn dead_entries_past_cut(
     recovered_state: Option<&VsrState>,
     snapshot: Option<&IggySnapshot>,
     journal: &PrepareJournal,
 ) -> Option<u64> {
     let epoch = recorded_epoch_past_cut(recovered_state, snapshot)?;
+    let snapshot_op = snapshot.map_or(0, IggySnapshot::sequence_number);
+    let above_cut = snapshot
+        .and_then(|snapshot| snapshot.snapshot().streams.as_ref())
+        .and_then(|streams| streams.cluster.metadata_cut_op(epoch))
+        .is_some_and(|cut_op| cut_op < snapshot_op);
     journal
-        .iter_headers_from(
-            snapshot
-                .map_or(0, IggySnapshot::sequence_number)
-                .saturating_add(1),
-        )
+        .iter_headers_from(if above_cut {
+            snapshot_op
+        } else {
+            snapshot_op.saturating_add(1)
+        })
         .into_iter()
         .find(|header| header.configuration_epoch <= epoch)
         .map(|header| header.op)

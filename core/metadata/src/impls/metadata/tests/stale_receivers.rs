@@ -1097,6 +1097,109 @@ async fn given_a_replaced_entry_at_the_snapshot_op_when_the_next_prepare_arrives
     );
 }
 
+/// An install past the cut stops after its superblock write and before its
+/// WAL rewrite, with the checkpoint above the cut op. Its WAL still holds an
+/// entry of the cut epoch at the checkpoint op, which no view of that epoch
+/// commits, and the group continues from the committed op there. Boot drops
+/// that entry too, and so does the storage preflight.
+#[compio::test]
+async fn given_an_install_above_the_cut_that_stopped_before_its_rewrite_when_booting_should_drop_the_entry_at_the_checkpoint()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let head = *journal
+        .header(usize::try_from(TRANSFER_RECEIVER_HEAD).unwrap())
+        .unwrap();
+    consensus.certify_view_log(head.op, head.checksum);
+    assert!(metadata.persist_superblock_if_needed(consensus).await);
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let epoch = consensus.configuration_epoch();
+    let mut snapshot = past_cut_snapshot(TRANSFER_FLOOR, epoch, &table);
+    let cluster = &mut snapshot.snapshot_mut().streams.as_mut().unwrap().cluster;
+    let target = cluster.metadata_configuration.clone().unwrap();
+    cluster.revision = TRANSFER_FLOOR;
+    cluster.metadata_transitions.insert(
+        1,
+        crate::stm::cluster::MetadataTransitionRecord {
+            operation_id: 1,
+            request_id: 1,
+            source: crate::stm::cluster::StoredConfiguration {
+                epoch,
+                members: vec![0, 1, 2, 3],
+                incarnations: Vec::new(),
+            },
+            target,
+            primary_node: 0,
+            staged_nodes: 0,
+            phase: consensus::BootstrapPhase::Confirmed {
+                cut_op: TRANSFER_FLOOR - 1,
+                target_view: 0,
+                confirm_op: TRANSFER_FLOOR,
+            },
+            created_at_us: 0,
+            updated_op: TRANSFER_FLOOR,
+        },
+    );
+    let wal_path = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join("journal.wal");
+
+    let failed = with_failed_wal_cut(
+        &wal_path,
+        metadata.install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        ),
+    )
+    .await;
+    assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
+    let inspected_image = crash_image(directory.path());
+    let image = crash_image(directory.path());
+    let inspection = inspect_recovery::<TestMux>(
+        inspected_image.path(),
+        TRANSFER_RECEIVER.into(),
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+    let recovered = recover::<TestMux>(
+        image.path(),
+        TRANSFER_RECEIVER,
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
+    assert!(
+        recovered
+            .journal
+            .last_op()
+            .is_none_or(|op| op < TRANSFER_FLOOR),
+        "{:?}",
+        recovered.journal.last_op()
+    );
+    assert!(
+        inspection
+            .last_journaled_op
+            .is_none_or(|op| op < TRANSFER_FLOOR),
+        "{:?}",
+        inspection.last_journaled_op
+    );
+}
+
 /// Flip the last byte of the body of the entry at `op` in the WAL under
 /// `data_dir`, so that it does not read back.
 fn damage_entry_body(data_dir: &Path, journal: &PrepareJournal, op: u64) {

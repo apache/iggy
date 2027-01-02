@@ -235,6 +235,24 @@ impl ClusterState {
             })
     }
 
+    /// The op of the cut out of configuration `epoch`, or of a later cut when
+    /// the history dropped that record, `None` when the state holds neither. A
+    /// later cut sits higher, so an op above the one returned is past the cut
+    /// out of `epoch` too.
+    #[must_use]
+    pub(crate) fn metadata_cut_op(&self, epoch: u64) -> Option<u64> {
+        self.metadata_transitions
+            .values()
+            .filter(|record| record.source.epoch >= epoch)
+            .filter_map(|record| match record.phase {
+                BootstrapPhase::Cut { cut_op, .. } | BootstrapPhase::Confirmed { cut_op, .. } => {
+                    Some(cut_op)
+                }
+                BootstrapPhase::Authorized | BootstrapPhase::Cancelled => None,
+            })
+            .min()
+    }
+
     /// Whether the next metadata voter change waits until a closed one is dropped.
     #[must_use]
     pub fn metadata_history_full(&self) -> bool {
