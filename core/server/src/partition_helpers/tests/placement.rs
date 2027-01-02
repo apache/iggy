@@ -433,8 +433,13 @@ fn given_a_committed_cut_when_an_incoming_copy_restarts_should_stage_only_if_eve
     }
 }
 
-#[compio::test]
-async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_staging_it() {
+async fn build_and_reload_incoming_copy(
+    reload_phase: MovePhase,
+) -> (
+    IggyPartitions<Rc<IggyMessageBus>>,
+    IggyNamespace,
+    Option<IggyPartition<Rc<IggyMessageBus>>>,
+) {
     let namespace = IggyNamespace::new(1, 1, 0);
     let metadata = moving_partition();
     let root = tempfile::tempdir().unwrap();
@@ -467,6 +472,7 @@ async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_stag
     .await
     .expect("incoming learner");
     assert!(built.consensus().is_learner());
+    assert!(!built.consensus().history_gone());
     drop(built);
 
     let (loaded, _) = load_partition_or_fence(
@@ -481,18 +487,40 @@ async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_stag
             cluster_id: CLUSTER,
             self_replica_id: INCOMING,
         },
-        moving(MovePhase::Cancelling),
+        moving(reload_phase),
         Rc::new(IggyMessageBus::new(0)),
         &partitions,
         None,
     )
     .await
     .unwrap();
+    (partitions, namespace, loaded)
+}
+
+#[compio::test]
+async fn given_a_cancelling_move_when_its_incoming_copy_reloads_should_keep_staging_it() {
+    let (partitions, namespace, loaded) =
+        build_and_reload_incoming_copy(MovePhase::Cancelling).await;
     assert!(
         !partitions.is_tombstoned(&namespace),
         "the cut can still win the race, so the copy must survive the cancel"
     );
     assert!(loaded.expect("reloaded copy").consensus().is_learner());
+}
+
+#[compio::test]
+async fn given_an_unbuilt_incoming_copy_when_reloading_under_partial_cut_committed_should_not_mark_history_gone()
+ {
+    let (_partitions, _namespace, loaded) = build_and_reload_incoming_copy(cut_committed()).await;
+    let reloaded = loaded.expect("reloaded incoming copy");
+    let consensus = reloaded.consensus();
+    assert!(!consensus.is_learner());
+    assert_eq!(consensus.configuration_epoch(), 1);
+    assert!(!consensus.holds_history_record());
+    assert!(
+        !consensus.history_gone(),
+        "an unbuilt incoming copy reloading under CutCommitted must not be marked Gone"
+    );
 }
 
 /// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.

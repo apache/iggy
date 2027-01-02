@@ -48,6 +48,7 @@ if [[ "$partition" != storage ]]; then
   revision_23=1b88e7db8b912c089a05e2ee7632ab8eccb13738
   # PR 5514 qualifies the restart from published edge.16/22 to edge.17/28.
   revision_28=8b65ad304f91b8b042f989be73288abc284fdd7e
+  revision_35="server-0.10.1-edge.20"
   revision_edge_11=3d9ba6185679b4a397f06766ff64a4f77d7d7459
   revision_edge_12=c697aabeccc6374d49b39c7afd02d7cac741fc27
   revision_edge_13=96cac3ac56f15bd6c19ac15a1f1b13e8e33f4a82
@@ -457,6 +458,7 @@ if [[ "$partition" != storage ]]; then
   build_historical 22 "$revision_edge_16" edge16
   build_historical 23 "$revision_23"
   build_historical 28 "$revision_28"
+  build_historical 35 "$revision_35"
 fi
 
 rm -rf -- "$scratch/history-target"
@@ -648,18 +650,18 @@ for edge in 4 11 12 13 14 15 16; do
     restart=$(catalog_test "EDGE_${edge}_RESTART_EVIDENCE")
     candidate_case "Edge.$edge to wire 23 edge.16 stopped restart" "$restart" ignored evidence
   fi
-  select_build NEW candidate
-  restart=$(catalog_test "EDGE_${edge}_CANDIDATE_RESTART_EVIDENCE")
+  select_build NEW 35
+  restart=$(catalog_test "EDGE_${edge}_TO_EDGE_20_RESTART_EVIDENCE")
   candidate_case "Edge.$edge to wire 35 edge.20 stopped restart" "$restart" ignored evidence
 done
 use_pair edge9 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
 use_pair edge10 23
 candidate_case 'Wire 23 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
-use_pair edge9 candidate
-candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
-use_pair edge10 candidate
-candidate_case 'Candidate preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
+use_pair edge9 35
+candidate_case 'Wire 35 preflight and restart of stopped server 0.10.1-edge.9 voters' "$stopped_voters" ignored evidence
+use_pair edge10 35
+candidate_case 'Wire 35 preflight and restart of stopped server 0.10.1-edge.10 voters' "$stopped_voters" ignored evidence
 select_build OLD edge16 22
 select_build NEW 28
 candidate_case 'Edge.16 wire 22 to edge.17 wire 28 stopped restart' "$(catalog_test EDGE_16_RESTART_EVIDENCE)" ignored evidence
@@ -679,4 +681,4 @@ if [[ $evidence_cases != 29 ]]; then
   echo "Incomplete upgrade evidence: $evidence_cases of 29 cases passed" >&2
   exit 1
 fi
-report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, published edge.16 restarting on wire 28, nine restarting on the candidate and separate release chains to wire 23 and the candidate).'
+report 'Upgrade evidence passed (29 exact test executions including ten stopped builds restarting on wire 23, published edge.16 restarting on wire 28, nine restarting on wire 35 and separate release chains to wire 23 and the candidate).'

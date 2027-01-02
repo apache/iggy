@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use strum::{EnumIter, IntoEnumIterator};
 
 mod cancellation;
+mod cut_proof;
 mod cut_report;
 mod epoch_entry;
 mod replacement;
@@ -97,6 +98,13 @@ enum Fault {
     WithheldBody,
     RackPair,
     RetainedDonor,
+}
+
+fn one_copy_replaced(source: &[u8], idle: &[u8]) -> Vec<u8> {
+    let mut target = source.to_vec();
+    *target.last_mut().expect("three source copies") = idle[0];
+    target.sort_unstable();
+    target
 }
 
 #[derive(Debug)]
