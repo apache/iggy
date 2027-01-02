@@ -219,7 +219,7 @@ export const deserializeTopicPermissions =
  */
 export const serializeTopicPermissions = (p: TopicPerms) => {
   return Buffer.concat([
-    uint32ToBuf(p.topicId),
+    uint32ToBuf(p.topicId, 'topicId'),
     uint8ToBuf(boolToByte(p.permissions.manage)),
     uint8ToBuf(boolToByte(p.permissions.read)),
     uint8ToBuf(boolToByte(p.permissions.pollMessages)),
@@ -281,7 +281,7 @@ export const deserializeStreamPermissions =
  */
 export const serializeStreamPermissions = (p: StreamPerms) => {
   const bStream = Buffer.concat([
-    uint32ToBuf(p.streamId),
+    uint32ToBuf(p.streamId, 'streamId'),
     uint8ToBuf(boolToByte(p.permissions.manageStream)),
     uint8ToBuf(boolToByte(p.permissions.readStream)),
     uint8ToBuf(boolToByte(p.permissions.manageTopics)),

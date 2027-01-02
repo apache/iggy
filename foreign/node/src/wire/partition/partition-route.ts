@@ -17,6 +17,7 @@
 
 import { DeserializeError } from '../error.utils.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
+import { writeUInt32LE } from '../number.utils.js';
 import type { PartitionContext } from '../vsr/header.js';
 
 export const PARTITION_ROUTE_SIZE = 25;
@@ -88,6 +89,6 @@ export const deserializePartitionEpochRoute = (data: Buffer): PartitionRoute => 
 
 export const serializePartitionRoute = (streamId: Id, topicId: Id, partitionId: number): Buffer => {
   const partition = Buffer.alloc(4);
-  partition.writeUInt32LE(partitionId);
+  writeUInt32LE(partition, partitionId, 0, 'partitionId');
   return Buffer.concat([serializeIdentifier(streamId), serializeIdentifier(topicId), partition]);
 };

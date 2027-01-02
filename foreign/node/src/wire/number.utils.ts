@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { MAX_U32 } from '../constant.js';
+
 /**
  * Converts a boolean value to a 1-byte Buffer.
  *
@@ -100,14 +102,47 @@ export const uint16ToBuf = (v: number) => {
 }
 
 /**
+ * Throws a `RangeError` if `v` is not a 32-bit unsigned integer.
+ *
+ * `Buffer.prototype.writeUInt32LE` writes `0` for `NaN` and truncates
+ * fractional numbers instead of throwing.
+ *
+ * @param v - Value to check (0 to 4,294,967,295)
+ * @param name - Field name included in the error message
+ * @returns The validated value
+ * @throws RangeError if `v` is not an integer between 0 and `MAX_U32`
+ */
+export const assertUInt32 = (v: number, name = 'value'): number => {
+  if (!Number.isInteger(v) || v < 0 || v > MAX_U32)
+    throw new RangeError(`${name} must be an integer between 0 and ${MAX_U32}`);
+  return v;
+};
+
+/**
+ * Validates and writes a 32-bit unsigned integer to `b` in little-endian byte order.
+ *
+ * @param b - Destination buffer
+ * @param v - Unsigned integer value (0 to 4,294,967,295)
+ * @param offset - Byte offset in `b` (default 0)
+ * @param name - Field name included in the error message
+ * @returns Offset immediately after the written 4 bytes
+ * @throws RangeError if `v` is not an integer between 0 and `MAX_U32`
+ */
+export const writeUInt32LE = (b: Buffer, v: number, offset = 0, name = 'value'): number => {
+  return b.writeUInt32LE(assertUInt32(v, name), offset);
+};
+
+/**
  * Converts a 32-bit unsigned integer to a 4-byte Buffer in little-endian format.
  *
  * @param v - Unsigned integer value (0 to 4,294,967,295)
+ * @param name - Field name included in the error message
  * @returns Buffer containing the value in little-endian byte order
+ * @throws RangeError if `v` is not an integer between 0 and `MAX_U32`
  */
-export const uint32ToBuf = (v: number) => {
+export const uint32ToBuf = (v: number, name = 'value') => {
   const b = Buffer.allocUnsafe(4);
-  b.writeUInt32LE(v);
+  writeUInt32LE(b, v, 0, name);
   return b;
 }
 

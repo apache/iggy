@@ -218,6 +218,8 @@ The client constructor accepts a few options:
 - **Errors**: the package exports `ResponseError`, `DeserializeError`, `ProtocolFrameError`, and `VsrEvictionError` for precise error handling.
   For example, `client.client.list()` returns `[]` for an empty list and rejects with `DeserializeError` if the reply ends partway through a client record.
 
+> Unreleased: The SDK checks unsigned 32-bit IDs, counts and raw command codes before sending them. Use integers from 0 through 4,294,967,295. For example, `client.client.get({ clientId: 1.9 })` and `client.client.get({ clientId: NaN })` now reject with `RangeError`. Individual fields can have narrower limits. For example, `client.partition.create()` accepts a partition count from 1 through 1,000.
+
 > Unreleased: `client.offset.get()` accepts an optional `signal` (`AbortSignal`) in the request object to cancel the lookup.
 
 ```javascript

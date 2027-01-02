@@ -36,7 +36,7 @@ export const serializePartitionParams = (
 
   const streamIdentifier = serializeIdentifier(streamId);
   const topicIdentifier = serializeIdentifier(topicId);
-  const b = uint32ToBuf(partitionCount);
+  const b = uint32ToBuf(partitionCount, 'partitionCount');
 
   return Buffer.concat([
     streamIdentifier,

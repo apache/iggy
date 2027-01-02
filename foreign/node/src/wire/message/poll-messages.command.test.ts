@@ -706,4 +706,13 @@ describe('deferred poll encoding', () => {
           error.errorCode === 3 && error.message.includes('message.reader'));
       assert.deepEqual(commands, []);
     });
+
+  for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+    it(`rejects invalid count ${invalid} in POLL_MESSAGES.serialize`, () => {
+      assert.throws(
+        () => POLL_MESSAGES.serialize({ ...golden, count: invalid }),
+        { name: 'RangeError', message: /count/ }
+      );
+    });
+  }
 });

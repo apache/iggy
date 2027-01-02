@@ -129,5 +129,15 @@ describe('Partitioning', () => {
         /cannot serialize messageKey/
       );
     });
+
+    for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+      it(`rejects invalid numeric message key ${invalid}`, () => {
+        assert.throws(() => serializeMessageKey(invalid), RangeError);
+      });
+
+      it(`rejects invalid partition ID ${invalid}`, () => {
+        assert.throws(() => serializePartitioning(Partitioning.PartitionId(invalid)), RangeError);
+      });
+    }
   });
 });

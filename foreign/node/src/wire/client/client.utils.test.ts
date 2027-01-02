@@ -143,4 +143,13 @@ describe('deserializeClientDetails', () => {
       assert.throws(() => deserializeClientDetails(record.subarray(0, length)), DeserializeError, `length ${length}`);
     }
   });
+
+  for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+    it(`rejects invalid clientId ${invalid} in GET_CLIENT.serialize`, () => {
+      assert.throws(
+        () => GET_CLIENT.serialize({ clientId: invalid }),
+        { name: 'RangeError', message: /clientId/ }
+      );
+    });
+  }
 });

@@ -22,6 +22,7 @@ import { wrapCommand } from '../command.utils.js';
 import { DeserializeError, responseError } from '../error.utils.js';
 import type { ResponseError } from '../error.utils.js';
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
+import { writeUInt32LE } from '../number.utils.js';
 import type { Consumer } from '../offset/offset.utils.js';
 import {
   EMPTY_PARTITION_CONTEXT, PARTITION_CONTEXT_SIZE, deserializePartitionContext, type PartitionContext
@@ -198,7 +199,7 @@ export const FETCH_MESSAGES = {
     out.writeBigUInt64LE(BigInt(maxWait) * US_PER_MS, pos + FETCH_MESSAGES_FIELD.wait);
     out.writeBigUInt64LE(BigInt(requestTimeout) * US_PER_MS, pos + FETCH_MESSAGES_FIELD.requestTimeout);
     out.writeUInt32LE(minCount, pos + FETCH_MESSAGES_FIELD.minCount);
-    out.writeUInt32LE(count, pos + FETCH_MESSAGES_FIELD.count);
+    writeUInt32LE(out, count, pos + FETCH_MESSAGES_FIELD.count, 'count');
     out.writeUInt32LE(maxBytes, pos + FETCH_MESSAGES_FIELD.maxBytes);
     out.writeUInt8(autocommit ? 1 : 0, pos + FETCH_MESSAGES_FIELD.autoCommit);
     out.writeUInt32LE(targets.length, pos + FETCH_MESSAGES_FIELD.targetsCount);
@@ -206,7 +207,7 @@ export const FETCH_MESSAGES = {
     for (let index = 0; index < targets.length; index += 1) {
       const { partitionId, pollingStrategy, context = EMPTY_PARTITION_CONTEXT } = targets[index];
       const targetPos = pos + index * FETCH_TARGET_SIZE;
-      out.writeUInt32LE(partitionId, targetPos + FETCH_TARGET_FIELD.partitionId);
+      writeUInt32LE(out, partitionId, targetPos + FETCH_TARGET_FIELD.partitionId, 'partitionId');
       out.writeUInt8(pollingStrategy.kind, targetPos + FETCH_TARGET_FIELD.kind);
       out.writeBigUInt64LE(pollingStrategy.value, targetPos + FETCH_TARGET_FIELD.value);
       // The server serves a partition only the bytes that it knows the

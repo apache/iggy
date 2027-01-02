@@ -19,6 +19,7 @@ import type { CommandResponse } from '../../client/client.type.js';
 import { deserializeClientDetails, type ClientDetails } from './client.utils.js';
 import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
+import { writeUInt32LE } from '../number.utils.js';
 
 export type GetClient = {
   clientId: number
@@ -30,7 +31,7 @@ export const GET_CLIENT = {
 
   serialize: ({ clientId }: GetClient): Buffer => {
     const b = Buffer.alloc(4);
-    b.writeUInt32LE(clientId);
+    writeUInt32LE(b, clientId, 0, 'clientId');
     return b;
   },
 

@@ -17,7 +17,14 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { u128LEBufToBigint, u128ToBuf } from "./number.utils.js";
+import { MAX_U32 } from "../constant.js";
+import {
+  assertUInt32,
+  u128LEBufToBigint,
+  u128ToBuf,
+  uint32ToBuf,
+  writeUInt32LE,
+} from "./number.utils.js";
 
 const MAX_U128 = (1n << 128n) - 1n;
 const hex = (v: bigint) => u128ToBuf(v).toString("hex");
@@ -76,4 +83,49 @@ describe("u128LEBufToBigint", () => {
     assert.deepEqual(input, before);
     assert.equal(u128LEBufToBigint(input), id);
   });
+});
+
+describe("uint32 validation helpers", () => {
+  const valid = [0, 1, 42, MAX_U32];
+  const invalid = [
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    -1,
+    0.5,
+    1.9,
+    2.5,
+    MAX_U32 + 1,
+  ];
+
+  it("accepts boundary and representative u32 values", () => {
+    for (const v of valid) {
+      assert.equal(assertUInt32(v, "field"), v);
+      const buf = Buffer.alloc(4);
+      assert.equal(writeUInt32LE(buf, v, 0, "field"), 4);
+      assert.equal(buf.readUInt32LE(0), v);
+      assert.equal(uint32ToBuf(v).readUInt32LE(0), v);
+    }
+  });
+
+  for (const v of invalid) {
+    it(`rejects ${v} with RangeError`, () => {
+      assert.throws(
+        () => assertUInt32(v, "field"),
+        { name: "RangeError", message: `field must be an integer between 0 and ${MAX_U32}` },
+      );
+      assert.throws(
+        () => writeUInt32LE(Buffer.alloc(4), v, 0, "field"),
+        { name: "RangeError", message: `field must be an integer between 0 and ${MAX_U32}` },
+      );
+      assert.throws(
+        () => uint32ToBuf(v),
+        { name: "RangeError", message: `value must be an integer between 0 and ${MAX_U32}` },
+      );
+      assert.throws(
+        () => uint32ToBuf(v, "field"),
+        { name: "RangeError", message: `field must be an integer between 0 and ${MAX_U32}` },
+      );
+    });
+  }
 });

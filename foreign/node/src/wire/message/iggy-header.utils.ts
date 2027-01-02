@@ -16,7 +16,7 @@
 // under the License.
 
 import { xxh3 } from "@node-rs/xxhash";
-import { u128LEBufToBigint } from "../number.utils.js";
+import { u128LEBufToBigint, writeUInt32LE } from "../number.utils.js";
 
 /**
  * Size of the batch header in bytes.
@@ -91,7 +91,7 @@ export const serializeBatchHeader = (header: BatchHeader): Buffer => {
   b.writeBigUInt64LE(header.originTimestamp, 24);
   b.writeBigUInt64LE(header.batchLength, 32);
   b.writeBigUInt64LE(header.batchChecksum, 40);
-  b.writeUInt32LE(header.messageCount, 48);
+  writeUInt32LE(b, header.messageCount, 48, 'messageCount');
   return b;
 };
 

@@ -347,4 +347,32 @@ describe('fetch encoding', () => {
     assert.deepEqual(sent.map(({ command, payload, options }) => [command, payload, options]),
       [[COMMAND_CODE.FetchMessages, FETCH_MESSAGES.serialize(golden), { signal }]]);
   });
+
+  it('keeps ResponseError 4009 for count -1 in FETCH_MESSAGES.serialize', () => {
+    assert.throws(
+      () => FETCH_MESSAGES.serialize({ ...golden, count: -1 }),
+      (error: unknown) => error instanceof ResponseError && error.errorCode === 4009
+    );
+  });
+
+  for (const invalid of [Number.NaN, 1.9, 2.5, 0x1_0000_0000]) {
+    it(`rejects invalid count ${invalid} in FETCH_MESSAGES.serialize`, () => {
+      assert.throws(
+        () => FETCH_MESSAGES.serialize({ ...golden, count: invalid }),
+        { name: 'RangeError', message: /count/ }
+      );
+    });
+  }
+
+  for (const invalid of [Number.NaN, 1.9, 2.5, -1, 0x1_0000_0000]) {
+    it(`rejects invalid target partitionId ${invalid} in FETCH_MESSAGES.serialize`, () => {
+      assert.throws(
+        () => FETCH_MESSAGES.serialize({
+          ...golden,
+          targets: [{ ...golden.targets[0], partitionId: invalid }]
+        }),
+        { name: 'RangeError', message: /partitionId/ }
+      );
+    });
+  }
 });

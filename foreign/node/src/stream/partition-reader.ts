@@ -21,6 +21,7 @@ import type { ClientProvider, RawClient, SessionChange } from '../client/client.
 import {
   FetchProgressUncertainError, FetchSessionChangedError, OperationUncertainError, subscribeSession
 } from '../client/client.operation.js';
+import { MAX_U32 } from '../constant.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
 import type { Id } from '../wire/identifier.utils.js';
@@ -548,6 +549,10 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
     if (group ? partitions.length > 0 : partitions.length === 0)
       throw responseError(0, INVALID_COMMAND, group
         ? 'a consumer group reads the partitions of its assignment' : 'a standalone reader needs partitions');
+    // A numeric id that the encoder refuses would end every read of the reader as a bad message.
+    for (const id of [request.streamId, request.topicId, request.consumer.id, ...partitions])
+      if (typeof id === 'number' && !(Number.isInteger(id) && id >= 0 && id <= MAX_U32))
+        throw responseError(0, INVALID_COMMAND, `a numeric identifier must be an integer of 0 to ${MAX_U32}, not ${id}`);
     if (request.start && (request.start as Partial<Continuation>).partitionId !== undefined)
       throw responseError(0, INVALID_COMMAND, 'a continuation belongs to one partition and cannot start a reader');
     for (const name of ['prefetchBytes', 'prefetchMessages'] as const) {

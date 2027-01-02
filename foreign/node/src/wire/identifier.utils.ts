@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import { writeUInt32LE } from './number.utils.js';
+
 /** Identifier kind for numeric IDs */
 const NUMERIC = 1;
 /** Identifier kind for string IDs */
@@ -80,6 +82,6 @@ const serializeNumericId = (id: number): Buffer => {
   const b = Buffer.alloc(1 + 1 + 4);
   b.writeUInt8(NUMERIC);
   b.writeUInt8(4, 1);
-  b.writeUInt32LE(id, 2);
+  writeUInt32LE(b, id, 2, 'id');
   return b;
 };
