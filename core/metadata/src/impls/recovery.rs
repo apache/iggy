@@ -1289,7 +1289,7 @@ fn dead_entries(
         .chain(dead_entries_past_cut(
             recovered_state.as_ref(),
             snapshot,
-            journal,
+            |op| journal.iter_headers_from(op),
         ))
         .min()
 }
@@ -1305,7 +1305,9 @@ async fn settle_past_cut(
     forget_adoption_past_cut(recovered_state, snapshot);
     drop_dead_source_entries(
         journal,
-        dead_entries_past_cut(recovered_state.as_ref(), snapshot, journal),
+        dead_entries_past_cut(recovered_state.as_ref(), snapshot, |op| {
+            journal.iter_headers_from(op)
+        }),
     )
     .await
 }
@@ -1366,10 +1368,13 @@ fn forget_adoption_past_cut(
 /// The entry at the checkpoint op goes too once that op is above the cut, as
 /// the install removes it. Kept, it is the head of a log that disagrees with
 /// the group at that op. At the cut op itself it can be the committed cut.
-fn dead_entries_past_cut(
+///
+/// `headers_from` returns the WAL headers from an op up, in op order.
+#[must_use]
+pub fn dead_entries_past_cut(
     recovered_state: Option<&VsrState>,
     snapshot: Option<&IggySnapshot>,
-    journal: &PrepareJournal,
+    headers_from: impl FnOnce(u64) -> Vec<PrepareHeader>,
 ) -> Option<u64> {
     let epoch = recorded_epoch_past_cut(recovered_state, snapshot)?;
     let snapshot_op = snapshot.map_or(0, IggySnapshot::sequence_number);
@@ -1377,15 +1382,14 @@ fn dead_entries_past_cut(
         .and_then(|snapshot| snapshot.snapshot().streams.as_ref())
         .and_then(|streams| streams.cluster.metadata_cut_op(epoch))
         .is_some_and(|cut_op| cut_op < snapshot_op);
-    journal
-        .iter_headers_from(if above_cut {
-            snapshot_op
-        } else {
-            snapshot_op.saturating_add(1)
-        })
-        .into_iter()
-        .find(|header| header.configuration_epoch <= epoch)
-        .map(|header| header.op)
+    headers_from(if above_cut {
+        snapshot_op
+    } else {
+        snapshot_op.saturating_add(1)
+    })
+    .into_iter()
+    .find(|header| header.configuration_epoch <= epoch)
+    .map(|header| header.op)
 }
 
 /// Truncate the WAL from `from`. For [`dead_source_entries`], this runs after

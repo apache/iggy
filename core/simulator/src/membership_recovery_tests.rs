@@ -446,15 +446,43 @@ fn given_a_voter_that_installed_past_the_cut_over_dead_entries_when_every_voter_
     checkpoint_past(&mut sim, &client, &[1, 2, LEARNER], cut);
 
     // The stale voter installs a checkpoint past the cut over its source
-    // entries, stores the target's record and cannot enter.
+    // entries, and the WAL rewrite of the install fails. It stops before a
+    // new transfer finishes the rewrite, so its boot drops them.
     sim.replica_restart(STALE);
+    sim.replicas[usize::from(STALE)]
+        .metadata_journal
+        .fail_next_truncate();
     drive_membership(&sim, STALE);
-    wait(&mut sim, |sim| {
+    wait(&mut sim, |sim| recorded_checkpoint(sim, STALE) > cut);
+    let checkpoint = recorded_checkpoint(&sim, STALE);
+    let target_epoch = epoch(&sim, 1);
+    let dead_past_cut = |sim: &Simulator| {
         sim.replicas[usize::from(STALE)]
             .metadata_journal
-            .snapshot_op()
-            > cut
-    });
+            .iter_headers_from(checkpoint)
+            .into_iter()
+            .find(|header| header.op > cut && header.configuration_epoch < target_epoch)
+            .map(|header| header.op)
+    };
+    assert!(
+        dead_past_cut(&sim).is_some(),
+        "the stale voter holds no source entry at or above its checkpoint {checkpoint} past \
+         the cut {cut}"
+    );
+    sim.replica_crash(STALE);
+    sim.replica_restart(STALE);
+    // The server opens the WAL with the checkpoint as its floor.
+    sim.stamp_metadata_snapshot(usize::from(STALE), checkpoint);
+    assert_eq!(
+        dead_past_cut(&sim),
+        None,
+        "the boot kept a source entry past the cut"
+    );
+    drive_membership(&sim, STALE);
+    // It restored the checkpoint of the target voters, and enters from their
+    // next one.
+    checkpoint_past(&mut sim, &client, &[1, 2, LEARNER], checkpoint);
+    wait(&mut sim, |sim| epoch(sim, STALE) == target_epoch);
     settle(&mut sim, 2_000);
 
     for node in 0..=LEARNER {
@@ -973,6 +1001,15 @@ fn commit_until(sim: &mut Simulator, client: &SimClient, leader: u8, op: u64) ->
         );
     }
     committed
+}
+
+/// The checkpoint op of the superblock record of `node`, 0 without one.
+fn recorded_checkpoint(sim: &Simulator, node: u8) -> u64 {
+    sim.replicas[usize::from(node)]
+        .superblock
+        .read_latest_sync()
+        .and_then(|record| consensus::VsrState::try_from(record.as_slice()).ok())
+        .map_or(0, |state| state.checkpoint_op)
 }
 
 fn applied(sim: &Simulator, node: u8) -> u64 {

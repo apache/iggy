@@ -40,7 +40,7 @@ use metadata::change_log::{ChangeLog, MetadataChangeLog};
 use metadata::impls::metadata::IggySnapshot;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::impls::recovery::{
-    remove_unlisted_segment_files_with_storage, verify_checkpoint_pairing,
+    dead_entries_past_cut, remove_unlisted_segment_files_with_storage, verify_checkpoint_pairing,
 };
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
@@ -725,6 +725,21 @@ pub fn interrupted_entry(
         checkpoint,
         &metadata_journal.iter_headers_from(checkpoint.0),
     )
+}
+
+/// Where the server boot truncates the WAL of a replica whose local checkpoint
+/// passed the cut out of the epoch that `recovered_state` records. `None` when
+/// the WAL stays whole.
+pub fn dead_entries_past_local_cut(
+    data_dir: Option<&std::path::Path>,
+    storage: &SimStorage,
+    metadata_journal: &SimJournal<MemStorage>,
+    recovered_state: Option<&VsrState>,
+) -> Option<u64> {
+    let (snapshot, _) = load_local_checkpoint(data_dir?, &storage.for_lifecycle())?;
+    dead_entries_past_cut(recovered_state, Some(&snapshot), |op| {
+        metadata_journal.iter_headers_from(op)
+    })
 }
 
 /// Open the metadata consensus of shard 0 in the role that its boot record and
