@@ -471,8 +471,21 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                     consensus.sequencer().set_sequence(previous);
                     consensus.set_last_prepare_checksum(header.parent);
                 }
-                if (replace || existing.is_none()) && journal.append(prepare).await.is_err() {
-                    return;
+                if replace || existing.is_none() {
+                    // As for a repaired prepare: no `Prepare` frame reaches a
+                    // node out of the epoch, so nothing else makes room at
+                    // the margin, and the append would refuse the slot.
+                    metadata.make_journal_room().await;
+                    if let Err(error) = journal.append(prepare).await {
+                        tracing::warn!(
+                            target: "shard",
+                            shard = self.id,
+                            op = header.op,
+                            %error,
+                            "failed to journal a prepare of the cut history"
+                        );
+                        return;
+                    }
                 }
             }
             if consensus.sequencer().current_sequence() <= header.op {
