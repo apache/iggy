@@ -455,6 +455,30 @@ fn given_create_topic_past_partitions_cap_when_apply_would_refuse_should_leave_i
     );
 }
 
+#[test]
+fn given_token_names_when_creating_a_token_should_reject_only_dot_segments() {
+    let metadata = metadata_plane();
+    let admit = |name| {
+        metadata.admit_personal_access_token(&pat_request(
+            1,
+            1,
+            Operation::CreatePersonalAccessToken,
+            &token_create(name).to_bytes(),
+        ))
+    };
+
+    for name in [".", ".."] {
+        let error = admit(name).unwrap_err();
+        assert_eq!(error, IggyError::InvalidPersonalAccessTokenName);
+        assert!(
+            is_admission_refusal(&error),
+            "an invalid name must not evict the session"
+        );
+    }
+    assert!(admit("a").is_ok());
+    assert!(admit("...").is_ok());
+}
+
 /// The cap is graded before the apply grades the name, so a create at the
 /// cap reports the cap even when its name is taken, as the legacy server
 /// did.
