@@ -100,7 +100,7 @@ impl PollCompletionLane {
             })
     }
 
-    pub(super) fn reply_budget(&self) -> Option<&ByteBudget> {
+    pub(crate) fn reply_budget(&self) -> Option<&ByteBudget> {
         self.state.reply_bytes.as_ref().map(|bytes| &bytes.total)
     }
 

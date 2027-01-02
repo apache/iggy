@@ -32,19 +32,23 @@ use iggy_binary_protocol::requests::messages::{
     FetchMessagesRequest, FetchMessagesTarget, PollMessagesRequest,
 };
 use iggy_binary_protocol::requests::streams::{CreateStreamRequest, GetStreamRequest};
+use iggy_binary_protocol::responses::messages::poll_messages::PollMessagesResponseHeader;
 use iggy_binary_protocol::responses::streams::GetStreamResponse;
 use iggy_binary_protocol::{
     AckLevel, HEADER_SIZE, WireConsumer, WireDecode, WireEncode, WireIdentifier, WireName,
     WireOptions, WirePollingStrategy,
 };
-use iggy_common::{DeferredPollOptions, FetchedSection};
+use iggy_common::{DeferredPollOptions, FetchedSection, MIN_TOPIC_SEGMENT_SIZE};
 use integration::harness::{TestBinary, TestHarness};
 use integration::iggy_harness;
+use server_common::disk_io::direct_test_supported;
 
+use crate::server::http_client::HttpClient;
 use crate::server::raw_tcp::{
     connect, non_replicated_header, partition_context, read_reply, register_root, request_header,
     write_frame,
 };
+use crate::server::tiered_storage_fs::settled_metric;
 
 /// The header validator requires a nonzero client id; the value is otherwise
 /// free since nothing here reconnects.
@@ -155,6 +159,96 @@ async fn given_a_pending_metadata_write_when_a_read_and_ping_follow_should_order
             request => panic!("unexpected reply {request}"),
         }
     }
+}
+
+#[iggy_harness(cluster_nodes = 1)]
+async fn given_a_sealed_segment_when_two_clients_poll_a_dense_hit_should_send_the_same_record(
+    harness: &mut TestHarness,
+) {
+    const PAYLOAD: usize = 128 * 1024;
+    if !compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(direct_test_supported(&harness.node(0).data_path()))
+    {
+        return;
+    }
+    let client = harness.tcp_root_client().await.unwrap();
+    let (stream, topic) = create_topic(&client, 1, Some(MIN_TOPIC_SEGMENT_SIZE.into())).await;
+    for value in 0..=MIN_TOPIC_SEGMENT_SIZE / PAYLOAD as u64 {
+        let mut messages = [IggyMessage::builder()
+            .payload(vec![u8::try_from(value).unwrap(); PAYLOAD].into())
+            .build()
+            .unwrap()];
+        client
+            .send_messages(
+                &stream,
+                &topic,
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await
+            .unwrap();
+    }
+    drop(client);
+    harness.stop_node(0).unwrap();
+    harness
+        .node_mut(0)
+        .add_env("IGGY_PARTITION_DISK_IO", "direct");
+    harness.restart_server().await.unwrap();
+    let client = harness.tcp_root_client().await.unwrap();
+    let context = partition_context(&client, &stream, &topic, 0).await;
+    let body = PollMessagesRequest {
+        strategy: WirePollingStrategy::offset(0),
+        auto_commit: false,
+        ..next_poll()
+    }
+    .to_bytes();
+    let mut first = None;
+    for id in [CLIENT_ID, CLIENT_ID + 1] {
+        let mut socket = connect(harness).await;
+        let session = register_root(&mut socket, id).await;
+        let mut header = non_replicated_header(id, session, READ_REQUEST, POLL_MESSAGES_CODE);
+        header.size = u32::try_from(HEADER_SIZE + body.len()).unwrap();
+        header.partition_incarnation = context.incarnation;
+        header.minimum_metadata_op = context.metadata_op;
+        write_frame(&mut socket, &header, &body).await;
+        let (head, bytes) = read_reply(&mut socket).await;
+        let reply = reply_header(&head);
+        assert_eq!(reply.status, 0);
+        assert_eq!(reply.client, id);
+        let (prefix, start) = PollMessagesResponseHeader::decode(&bytes).unwrap();
+        assert_eq!(prefix.partition_id, 0);
+        assert_eq!(prefix.messages_count, 1);
+        assert_eq!(prefix.context.incarnation, context.incarnation);
+        assert!(prefix.context.metadata_op >= context.metadata_op);
+        if let Some(previous) = &first {
+            assert!(
+                previous == &bytes[start..],
+                "cache hit changed the encoded batch"
+            );
+        } else {
+            first = Some(bytes[start..].to_vec());
+        }
+        let polled = PolledMessages::from_bytes(bytes.into(), &PollingStrategy::offset(0)).unwrap();
+        assert_eq!(polled.messages.len(), 1);
+        assert_eq!(polled.messages[0].header.offset, 0);
+        assert_eq!(polled.messages[0].payload.as_ref(), vec![0; PAYLOAD]);
+    }
+    let http = HttpClient::login_root(harness).await;
+    settled_metric(&http, "local_read_block_hits_total", |hits| hits > 0).await;
+    // Only the second poll can send a leased view. Any copy between
+    // cache lookup and the writer would lose the allocator's return handle.
+    let sent = settled_metric(&http, "poll_tcp_borrow_bytes_total", |bytes| bytes > 0).await;
+    assert_eq!(sent, first.unwrap().len() as u64);
+    settled_metric(&http, "poll_cache_borrow_bytes_total", |bytes| {
+        bytes >= sent
+    })
+    .await;
+    settled_metric(&http, "poll_reply_charged_bytes_total", |bytes| {
+        bytes > 2 * sent
+    })
+    .await;
+    settled_metric(&http, "local_read_leased_bytes", |bytes| bytes >= sent).await;
 }
 
 #[iggy_harness(cluster_nodes = 1)]
@@ -342,8 +436,11 @@ async fn given_a_committing_fetch_when_a_store_follows_on_its_second_target_shou
     );
 }
 
-async fn seed_poll_messages(harness: &mut TestHarness, partitions: u32) -> PartitionContext {
-    let client = harness.tcp_root_client().await.unwrap();
+async fn create_topic(
+    client: &IggyClient,
+    partitions: u32,
+    segment_size: Option<IggyByteSize>,
+) -> (Identifier, Identifier) {
     let stream = Identifier::named(STREAM).unwrap();
     let topic = Identifier::named(TOPIC).unwrap();
     client
@@ -356,6 +453,7 @@ async fn seed_poll_messages(harness: &mut TestHarness, partitions: u32) -> Parti
             TOPIC,
             &TopicCreateOptions {
                 partitions_count: Some(partitions),
+                segment_size,
                 messages_required_to_save: Some(1),
                 durability: Durability::Persisted,
                 ..Default::default()
@@ -363,6 +461,12 @@ async fn seed_poll_messages(harness: &mut TestHarness, partitions: u32) -> Parti
         )
         .await
         .unwrap();
+    (stream, topic)
+}
+
+async fn seed_poll_messages(harness: &mut TestHarness, partitions: u32) -> PartitionContext {
+    let client = harness.tcp_root_client().await.unwrap();
+    let (stream, topic) = create_topic(&client, partitions, None).await;
     let mut messages = (0..3)
         .map(|value| {
             IggyMessage::builder()

@@ -25,20 +25,24 @@
 #![expect(
     unsafe_code,
     reason = "this module is the unsafe buffer abstraction: a control block counts the views \
-              of one aligned allocation, and the last view frees it"
+              of one aligned allocation, and the last view releases it"
 )]
 
 use aligned_vec::{AVec, ConstAlign};
 use compio_buf::{IoBuf, IoBufMut, ReserveError, ReserveExactError, SetLen};
+use crossbeam::queue::ArrayQueue;
 use std::alloc::Layout;
-use std::mem::MaybeUninit;
+use std::mem::{self, MaybeUninit};
 use std::ops::{Bound, Deref, DerefMut, RangeBounds};
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Weak};
 
-use crate::disk_io::BytePermit;
+use crate::MESSAGE_ALIGN;
+use crate::disk_io::{BLOCK_SIZE, BytePermit};
+
+const _: () = assert!(MESSAGE_ALIGN == BLOCK_SIZE);
 
 /// Linux `IOV_MAX`: the most iovecs one vectored IO syscall accepts.
 ///
@@ -46,6 +50,61 @@ use crate::disk_io::BytePermit;
 /// the syscall fails: `EINVAL` from `writev(2)`/`pwritev(2)` (segment file
 /// writes), `EMSGSIZE` from `sendmsg(2)` (socket writes).
 pub const IOV_MAX: usize = 1024;
+
+type Idle<const ALIGN: usize> = ArrayQueue<Box<ControlBlock<ALIGN>>>;
+
+/// Recycles full local direct read blocks of one size on one shard.
+/// The read budget limits live blocks independently of the idle queue.
+/// A lease can outlive the shard or return from a different thread.
+#[derive(Debug)]
+pub struct MessageAllocator {
+    capacity: usize,
+    idle: Arc<Idle<BLOCK_SIZE>>,
+}
+
+impl MessageAllocator {
+    /// A zero capacity or idle limit disables recycling.
+    #[must_use]
+    pub fn new(capacity: usize, idle_limit: usize) -> Option<Self> {
+        (capacity != 0 && idle_limit != 0).then(|| Self {
+            capacity,
+            idle: Arc::new(ArrayQueue::new(idle_limit)),
+        })
+    }
+
+    /// Take an idle block without waiting or allocating.
+    #[must_use]
+    pub fn try_checkout(&self) -> Option<Owned> {
+        let mut slot = self.idle.pop()?;
+        slot.idle = Arc::downgrade(&self.idle);
+        let mut inner = mem::replace(&mut slot.storage, AVec::new(BLOCK_SIZE));
+        inner.clear();
+        Some(Owned {
+            inner,
+            capacity: self.capacity,
+            slot: Some(slot),
+        })
+    }
+
+    /// Call only after admission. An empty queue needs a new independent block.
+    #[must_use]
+    pub fn checkout(&self) -> Owned {
+        self.try_checkout().unwrap_or_else(|| {
+            let mut buffer = Owned::with_capacity(self.capacity);
+            buffer.slot = Some(Box::new(ControlBlock::new(Arc::downgrade(&self.idle))));
+            buffer
+        })
+    }
+
+    /// Sample live and idle payload bytes. Each live block owns one weak
+    /// handle, regardless of the number of views or charged replies.
+    /// A concurrent return can move between the two samples.
+    #[must_use]
+    pub fn payload_bytes(&self) -> (usize, usize) {
+        let size = whole_units::<BLOCK_SIZE>(self.capacity);
+        (Arc::weak_count(&self.idle) * size, self.idle.len() * size)
+    }
+}
 
 /// Uniquely owned bytes aligned to `ALIGN`.
 ///
@@ -67,6 +126,16 @@ pub const IOV_MAX: usize = 1024;
 pub struct Owned<const ALIGN: usize = 4096> {
     inner: AVec<u8, ConstAlign<ALIGN>>,
     capacity: usize,
+    slot: Option<Box<ControlBlock<ALIGN>>>,
+}
+
+impl<const ALIGN: usize> Drop for Owned<ALIGN> {
+    fn drop(&mut self) {
+        if let Some(mut slot) = self.slot.take() {
+            slot.storage = self.take_inner();
+            slot.release();
+        }
+    }
 }
 
 impl<const ALIGN: usize> From<AVec<u8, ConstAlign<ALIGN>>> for Owned<ALIGN> {
@@ -74,6 +143,7 @@ impl<const ALIGN: usize> From<AVec<u8, ConstAlign<ALIGN>>> for Owned<ALIGN> {
         Self {
             capacity: vec.capacity(),
             inner: vec,
+            slot: None,
         }
     }
 }
@@ -86,8 +156,11 @@ impl<const ALIGN: usize> Clone for Owned<ALIGN> {
 }
 
 impl<const ALIGN: usize> From<Owned<ALIGN>> for AVec<u8, ConstAlign<ALIGN>> {
-    fn from(value: Owned<ALIGN>) -> Self {
-        value.inner
+    fn from(mut value: Owned<ALIGN>) -> Self {
+        if value.slot.is_some() {
+            return Self::from_slice(ALIGN, value.as_slice());
+        }
+        value.take_inner()
     }
 }
 
@@ -111,7 +184,7 @@ impl<const ALIGN: usize> Prefix<ALIGN> {
     #[must_use]
     pub fn from_aligned_vec(vec: AVec<u8, ConstAlign<ALIGN>>) -> Self {
         Self {
-            inner: extent_from_aligned_vec(vec),
+            inner: Owned::from(vec).into_extent(),
         }
     }
 
@@ -145,7 +218,15 @@ impl<const ALIGN: usize> Prefix<ALIGN> {
     /// the prefix bytes go.
     #[must_use]
     pub fn can_coalesce_with(&self, tail: &Frozen<ALIGN>) -> bool {
-        can_coalesce_prefix_with_tail(&self.inner, tail)
+        let required = if self.inner.ctrlb == tail.inner.ctrlb {
+            2
+        } else {
+            1
+        };
+        // SAFETY: the tail holds a live reference. Its storage never moves.
+        let storage = unsafe { &tail.inner.ctrlb.as_ref().storage };
+        extent_ref_count(&tail.inner) == required
+            && storage.as_ptr().wrapping_add(self.inner.len) == tail.inner.ptr.as_ptr()
     }
 
     /// Merges the prefix back in front of `tail` into one frozen buffer in the
@@ -157,12 +238,24 @@ impl<const ALIGN: usize> Prefix<ALIGN> {
     /// Returns both parts unchanged when [`Self::can_coalesce_with`] is false.
     pub fn try_coalesce_with(
         self,
-        tail: Frozen<ALIGN>,
+        mut tail: Frozen<ALIGN>,
     ) -> Result<Frozen<ALIGN>, (Self, Frozen<ALIGN>)> {
-        match try_coalesce_prefix_with_tail(self.inner, tail) {
-            Ok(merged) => Ok(merged),
-            Err((prefix, tail)) => Err((Self { inner: prefix }, tail)),
+        if !self.can_coalesce_with(&tail) {
+            return Err((self, tail));
         }
+        let prefix = self.inner;
+        // SAFETY: the unique tail starts exactly prefix.len bytes from the
+        // base. A separate prefix owns disjoint storage. A shared prefix is
+        // already in place. Keep the tail's control block, lease and permit.
+        unsafe {
+            let base = tail.inner.ptr.sub(prefix.len);
+            if prefix.ctrlb != tail.inner.ctrlb {
+                base.copy_from_nonoverlapping(prefix.ptr, prefix.len);
+            }
+            tail.inner.ptr = base;
+        }
+        tail.inner.len += prefix.len;
+        Ok(tail)
     }
 }
 
@@ -184,6 +277,7 @@ impl<const ALIGN: usize> Owned<ALIGN> {
         Self {
             inner: AVec::with_capacity(ALIGN, whole_units::<ALIGN>(capacity)),
             capacity,
+            slot: None,
         }
     }
 
@@ -236,33 +330,29 @@ impl<const ALIGN: usize> Owned<ALIGN> {
     pub fn split_at(self, split_at: usize) -> (Prefix<ALIGN>, Frozen<ALIGN>) {
         assert!(split_at <= self.inner.len());
 
-        let (ptr, _, len, capacity) = self.inner.into_raw_parts();
-        let guard = AVecRawGuard::<ALIGN>::new(ptr, len, capacity);
-        let base: NonNull<u8> = unsafe { NonNull::new_unchecked(ptr) };
-        let tail = unsafe { NonNull::new_unchecked(ptr.add(split_at)) };
-        let ctrlb = ControlBlock::new(base, len, capacity);
-        // ControlBlock::new succeeded; the buffer is now owned by the
-        // control block. Skip the guard's destructor.
-        guard.defuse();
-        let _: usize = unsafe { ctrlb.as_ref().ref_count.fetch_add(1, Ordering::Relaxed) };
+        let mut inner = self.into_extent();
+        let tail = Frozen::from(inner.clone()).into_slice(split_at..);
+        inner.len = split_at;
+        (Prefix { inner }, tail)
+    }
 
-        let prefix = Prefix {
-            inner: Extent {
-                ptr: base,
-                len: split_at,
-                ctrlb,
-            },
-        };
-        let tail = Frozen {
-            inner: Extent {
-                ptr: tail,
-                len: len - split_at,
-                ctrlb,
-            },
-            permit: None,
-        };
+    fn take_inner(&mut self) -> AVec<u8, ConstAlign<ALIGN>> {
+        mem::replace(&mut self.inner, AVec::new(ALIGN))
+    }
 
-        (prefix, tail)
+    fn into_extent(mut self) -> Extent<ALIGN> {
+        let mut slot = self
+            .slot
+            .take()
+            .unwrap_or_else(|| Box::new(ControlBlock::new(Weak::new())));
+        slot.storage = self.take_inner();
+        slot.capacity = slot.storage.capacity();
+        *slot.ref_count.get_mut() = 1;
+        Extent {
+            ptr: NonNull::from(slot.storage.as_mut_slice()).cast(),
+            len: slot.storage.len(),
+            ctrlb: Box::into_non_null(slot),
+        }
     }
 
     /// Raise `capacity` to `len + additional` unless it already covers it.
@@ -292,7 +382,14 @@ impl<const ALIGN: usize> Owned<ALIGN> {
             Growth::Exact => required,
             Growth::Amortized => required.max(2 * self.inner.capacity()),
         };
-        self.inner.reserve_exact(whole_units::<ALIGN>(target) - len);
+        if self.slot.is_some() {
+            let mut grown = Self::with_capacity(target);
+            grown.inner.extend_from_slice(self.as_slice());
+            grown.capacity = self.capacity;
+            *self = grown;
+        } else {
+            self.inner.reserve_exact(whole_units::<ALIGN>(target) - len);
+        }
     }
 }
 
@@ -403,7 +500,7 @@ impl<const ALIGN: usize> DerefMut for Prefix<ALIGN> {
 /// A read-only view of a window of an aligned allocation.
 ///
 /// Clones and slices share the allocation through an atomic reference count,
-/// and the last view frees it.
+/// and the last view releases it to the allocator or frees it.
 #[derive(Clone)]
 pub struct Frozen<const ALIGN: usize> {
     inner: Extent<ALIGN>,
@@ -435,7 +532,7 @@ impl<const ALIGN: usize> From<Extent<ALIGN>> for Frozen<ALIGN> {
 
 impl<const ALIGN: usize> From<Owned<ALIGN>> for Frozen<ALIGN> {
     fn from(value: Owned<ALIGN>) -> Self {
-        Self::from(extent_from_aligned_vec(value.inner))
+        Self::from(value.into_extent())
     }
 }
 
@@ -452,11 +549,19 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
         self.permit.as_ref()
     }
 
+    /// A leased view keeps its original return handle even after shard shutdown.
+    #[must_use]
+    pub fn is_leased(&self) -> bool {
+        // SAFETY: the handle only changes after the last view drops.
+        let idle = unsafe { &self.inner.ctrlb.as_ref().idle };
+        !Weak::ptr_eq(idle, &Weak::new())
+    }
+
     /// Bytes pinned by this view, including its allocation's control block.
     #[must_use]
     pub const fn allocation_bytes(&self) -> usize {
         self.backing_capacity()
-            .saturating_add(size_of::<ControlBlock>())
+            .saturating_add(size_of::<ControlBlock<ALIGN>>())
     }
 
     /// Identity of the backing allocation, equal for every view that
@@ -496,7 +601,7 @@ impl<const ALIGN: usize> Frozen<ALIGN> {
             .ok()?
             .pad_to_align()
             .size()
-            .checked_add(size_of::<ControlBlock>())
+            .checked_add(size_of::<ControlBlock<ALIGN>>())
     }
 
     /// Splits the view into a prefix that copies the first `split_at` bytes
@@ -606,62 +711,29 @@ impl<const ALIGN: usize> IoBuf for Frozen<ALIGN> {
     }
 }
 
-#[repr(C, align(64))]
-pub(crate) struct ControlBlock {
-    pub(crate) ref_count: AtomicUsize,
-    base: NonNull<u8>,
-    len: usize,
+#[derive(Debug)]
+#[repr(align(64))]
+struct ControlBlock<const ALIGN: usize> {
+    ref_count: AtomicUsize,
+    storage: AVec<u8, ConstAlign<ALIGN>>,
     capacity: usize,
+    idle: Weak<Idle<ALIGN>>,
 }
 
-impl ControlBlock {
-    fn new(base: NonNull<u8>, len: usize, capacity: usize) -> NonNull<Self> {
-        let ctrl = Box::new(Self {
-            ref_count: AtomicUsize::new(1),
-            base,
-            len,
-            capacity,
-        });
-        Box::into_non_null(ctrl)
-    }
-}
-
-/// Drop-on-unwind guard for raw `AVec` parts. Plugs the leak window between
-/// `AVec::into_raw_parts` (surrenders the buffer) and `ControlBlock::new`
-/// (calls `Box::new`, can panic via `handle_alloc_error`). On unwind, `Drop`
-/// reconstitutes the `AVec`. Success paths must call [`AVecRawGuard::defuse`]
-/// before constructing the `Extent` (ownership transferred, no double-free).
-struct AVecRawGuard<const ALIGN: usize> {
-    ptr: *mut u8,
-    len: usize,
-    capacity: usize,
-}
-
-impl<const ALIGN: usize> AVecRawGuard<ALIGN> {
-    const fn new(ptr: *mut u8, len: usize, capacity: usize) -> Self {
-        Self { ptr, len, capacity }
+impl<const ALIGN: usize> ControlBlock<ALIGN> {
+    fn new(idle: Weak<Idle<ALIGN>>) -> Self {
+        Self {
+            ref_count: AtomicUsize::new(0),
+            storage: AVec::new(ALIGN),
+            capacity: 0,
+            idle,
+        }
     }
 
-    /// Ownership transferred to new `Extent`; skip destructor.
-    const fn defuse(self) {
-        std::mem::forget(self);
-    }
-}
-
-impl<const ALIGN: usize> Drop for AVecRawGuard<ALIGN> {
-    fn drop(&mut self) {
-        // SAFETY: `ptr/len/capacity` come from `AVec::into_raw_parts` of an
-        // `AVec<u8, ConstAlign<ALIGN>>` whose ownership the caller has just
-        // surrendered. While the guard is alive no other handle to the
-        // buffer exists, so reconstituting and dropping the `AVec` is the
-        // unique deallocation path.
-        unsafe {
-            drop(AVec::<u8, ConstAlign<ALIGN>>::from_raw_parts(
-                self.ptr,
-                ALIGN,
-                self.len,
-                self.capacity,
-            ));
+    fn release(mut self: Box<Self>) {
+        if let Some(idle) = mem::take(&mut self.idle).upgrade() {
+            // A full queue or a stopped shard frees both allocations.
+            drop(idle.push(self));
         }
     }
 }
@@ -669,7 +741,7 @@ impl<const ALIGN: usize> Drop for AVecRawGuard<ALIGN> {
 struct Extent<const ALIGN: usize> {
     pub(crate) ptr: NonNull<u8>,
     pub(crate) len: usize,
-    pub(crate) ctrlb: NonNull<ControlBlock>,
+    ctrlb: NonNull<ControlBlock<ALIGN>>,
 }
 
 impl<const ALIGN: usize> Drop for Extent<ALIGN> {
@@ -688,7 +760,7 @@ impl<const ALIGN: usize> Extent<ALIGN> {
     }
 
     pub(crate) fn copy_from_slice(src: &[u8]) -> Self {
-        extent_from_aligned_vec(Owned::<ALIGN>::copy_from_slice(src).inner)
+        Owned::<ALIGN>::copy_from_slice(src).into_extent()
     }
 }
 
@@ -714,171 +786,27 @@ fn whole_units<const ALIGN: usize>(bytes: usize) -> usize {
     bytes.checked_next_multiple_of(ALIGN).unwrap_or(usize::MAX)
 }
 
-fn extent_from_aligned_vec<const ALIGN: usize>(vec: AVec<u8, ConstAlign<ALIGN>>) -> Extent<ALIGN> {
-    let (ptr, _, len, capacity) = vec.into_raw_parts();
-    let guard = AVecRawGuard::<ALIGN>::new(ptr, len, capacity);
-    let data = unsafe { NonNull::new_unchecked(ptr) };
-    let ctrlb = ControlBlock::new(data, len, capacity);
-    guard.defuse();
-
-    Extent {
-        ptr: data,
-        len,
-        ctrlb,
-    }
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "an extent points into its allocation, at or after the base of its control block"
-)]
-fn extent_offset_from_base<const ALIGN: usize>(extent: &Extent<ALIGN>) -> usize {
-    // SAFETY: the extent points into the control block allocation while it is alive.
-    let offset = unsafe {
-        extent
-            .ptr
-            .as_ptr()
-            .offset_from(extent.ctrlb.as_ref().base.as_ptr())
-    };
-    usize::try_from(offset).expect("extent pointer must not point before control block base")
-}
-
 fn extent_ref_count<const ALIGN: usize>(extent: &Extent<ALIGN>) -> usize {
     unsafe { extent.ctrlb.as_ref().ref_count.load(Ordering::Acquire) }
 }
 
-/// Decrement refcount; on last reference, drop the box and free the `AVec`.
-///
 /// # Safety
 ///
-/// * `ctrlb`: live `ControlBlock`; caller owns one refcount share.
-/// * Caller must not use `ctrlb` after this call.
-/// * `ALIGN` must match the original `AVec<u8, ConstAlign<ALIGN>>` allocation.
-unsafe fn release_control_block_w_allocation<const ALIGN: usize>(ctrlb: NonNull<ControlBlock>) {
+/// The caller gives up one live reference and must not use it again.
+unsafe fn release_control_block_w_allocation<const ALIGN: usize>(
+    ctrlb: NonNull<ControlBlock<ALIGN>>,
+) {
+    // SAFETY: this extent owns a reference until the decrement.
     let old = unsafe { ctrlb.as_ref() }
         .ref_count
         .fetch_sub(1, Ordering::Release);
-    // Underflow = use-after-free. The `fetch_sub` has already wrapped by the
-    // time we observe `old == 0`, so detection is post-corruption, but
-    // aborting here still beats letting the wrapped count drive a
-    // double-free.
     assert!(old > 0, "control block refcount underflow");
-
-    if old != 1 {
-        return;
+    if old == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: all earlier releases precede the fence. No other view
+        // can access the box or its storage after the final decrement.
+        unsafe { Box::from_raw(ctrlb.as_ptr()) }.release();
     }
-
-    fence(Ordering::Acquire);
-
-    let ctrlb = unsafe { Box::from_raw(ctrlb.as_ptr()) };
-
-    let _: AVec<u8, ConstAlign<ALIGN>> = unsafe {
-        AVec::<u8, ConstAlign<ALIGN>>::from_raw_parts(
-            ctrlb.base.as_ptr(),
-            ALIGN,
-            ctrlb.len,
-            ctrlb.capacity,
-        )
-    };
-}
-
-/// Take ownership of a refcount==1 control block (consumes the heap box).
-/// Used by the merge path to recycle `(base, len, capacity)`.
-///
-/// # Safety
-///
-/// * `ctrlb`: live `ControlBlock` with refcount exactly 1 (asserted). Caller
-///   must guarantee no concurrent `clone` can race the load.
-/// * Caller must not use `ctrlb` after this call.
-unsafe fn reclaim_unique_control_block(ctrlb: NonNull<ControlBlock>) -> ControlBlock {
-    assert_eq!(
-        unsafe { ctrlb.as_ref() }.ref_count.load(Ordering::Acquire),
-        1
-    );
-    unsafe { *Box::from_raw(ctrlb.as_ptr()) }
-}
-
-/// Merge two extents into a single `Owned`. Succeeds when tail's ctrlb is the
-/// only reference (refcount == 2 shared-ctrlb, == 1 separate-ctrlb).
-///
-/// # Safety
-///
-/// * `prefix` + `tail` passed by value (consumed); no external clone may race.
-/// * Compatible allocations:
-///   - Shared ctrlb (from `Owned::split_at`): `prefix.ptr == tail.ctrlb.base`,
-///     `prefix.len + tail.len <= tail.ctrlb.len`.
-///   - Separate ctrlb: `prefix.len == extent_offset_from_base(tail)`, prefix
-///     fits within tail's allocation.
-/// * `ALIGN` matches both backing `AVec`s.
-unsafe fn try_merge_extents<const ALIGN: usize>(
-    prefix: Extent<ALIGN>,
-    tail: Extent<ALIGN>,
-) -> Result<Owned<ALIGN>, (Extent<ALIGN>, Extent<ALIGN>)> {
-    let split_at = prefix.len;
-    let tail_ctrlb = tail.ctrlb;
-    let prefix_ctrlb = prefix.ctrlb;
-    let ctrlb_eq = std::ptr::addr_eq(prefix_ctrlb.as_ptr(), tail_ctrlb.as_ptr());
-    let ref_count = unsafe { tail_ctrlb.as_ref().ref_count.load(Ordering::Acquire) };
-
-    let is_unique = if ctrlb_eq {
-        ref_count == 2
-    } else {
-        ref_count == 1
-    };
-    if !is_unique {
-        return Err((prefix, tail));
-    }
-
-    unsafe {
-        if !ctrlb_eq {
-            let dst_ctrlb = tail_ctrlb.as_ref();
-            let dst = slice::from_raw_parts_mut(dst_ctrlb.base.as_ptr(), split_at);
-            dst.copy_from_slice(prefix.as_slice());
-        }
-
-        drop(prefix);
-        std::mem::forget(tail);
-
-        let ctrlb = reclaim_unique_control_block(tail_ctrlb);
-        let inner = AVec::from_raw_parts(ctrlb.base.as_ptr(), ALIGN, ctrlb.len, ctrlb.capacity);
-        Ok(Owned::from(inner))
-    }
-}
-
-fn try_coalesce_prefix_with_tail<const ALIGN: usize>(
-    prefix: Extent<ALIGN>,
-    tail: Frozen<ALIGN>,
-) -> Result<Frozen<ALIGN>, (Extent<ALIGN>, Frozen<ALIGN>)> {
-    if !can_coalesce_prefix_with_tail(&prefix, &tail) {
-        return Err((prefix, tail));
-    }
-
-    let Frozen { inner, permit } = tail;
-    match unsafe { try_merge_extents(prefix, inner) } {
-        Ok(owned) => {
-            let mut merged = Frozen::from(owned);
-            merged.permit = permit;
-            Ok(merged)
-        }
-        Err((prefix, inner)) => Err((prefix, Frozen { inner, permit })),
-    }
-}
-
-fn can_coalesce_prefix_with_tail<const ALIGN: usize>(
-    prefix: &Extent<ALIGN>,
-    tail: &Frozen<ALIGN>,
-) -> bool {
-    let split_at = prefix.len;
-    let tail_ctrlb = tail.inner.ctrlb;
-    let prefix_ctrlb = prefix.ctrlb;
-    let ctrlb_eq = std::ptr::addr_eq(prefix_ctrlb.as_ptr(), tail_ctrlb.as_ptr());
-    let tail_ref_count = extent_ref_count(&tail.inner);
-
-    if ctrlb_eq {
-        return tail_ref_count == 2;
-    }
-
-    tail_ref_count == 1 && extent_offset_from_base(&tail.inner) == split_at
 }
 
 #[cfg(test)]
@@ -1173,7 +1101,7 @@ mod tests {
     // `prefix` and `tail` are passed to `try_coalesce_with` by value, so
     // the only refcount transition the calling thread does NOT cause is
     // `extra`'s drop. The two values the calling thread can observe in
-    // `can_coalesce_prefix_with_tail` are:
+    // `can_coalesce_with` are:
     //   - refcount = 3 → shared-ctrlb gate fails → Err((prefix, tail))
     //   - refcount = 2 → gate passes → merge fires → Ok(merged)
     // Both outcomes must be sound and produce the correct bytes; Miri's
@@ -1227,10 +1155,7 @@ mod tests {
 
     //  Drop-on-panic: destructors must clean up under unwinding
     //
-    // Miri's leak detector enforces this implicitly: any allocation not
-    // freed by the time the test exits fails the run. The companion case
-    // where `Box::new(ControlBlock)` panics between `into_raw_parts` and
-    // the new `Extent` is covered by the `AVecRawGuard` tests below.
+    // Miri's leak detector checks the allocations on unwind.
     #[test]
     fn drop_on_panic_with_active_iobuf_does_not_leak() {
         let result = std::panic::catch_unwind(|| {
@@ -1284,44 +1209,102 @@ mod tests {
         assert_eq!(merged.as_slice(), b"hello");
     }
 
-    //  AVecRawGuard: panic between into_raw_parts and ControlBlock::new
-    //
-    // The window between `AVec::into_raw_parts` (which surrenders the
-    // backing buffer's destructor) and `ControlBlock::new` (which calls
-    // `Box::new`, fallible under allocator pressure) used to leak the
-    // buffer if `Box::new` panicked. `AVecRawGuard` reconstitutes the
-    // `AVec` on unwind so the buffer is freed.
-    //
-    // We can't readily inject a panic into `Box::new` itself, so this
-    // exercises the guard primitive directly: a `panic!` while the guard
-    // is alive must release the buffer. Miri's leak detector enforces it.
-
     #[test]
-    fn avec_raw_guard_releases_buffer_on_unwind() {
-        let result = std::panic::catch_unwind(|| {
-            let mut v: AVec<u8, ConstAlign<A>> = AVec::new(A);
-            v.extend_from_slice(b"buffer that must be freed when the guard drops");
-            let (ptr, _, len, capacity) = v.into_raw_parts();
-            let _guard = AVecRawGuard::<A>::new(ptr, len, capacity);
-            panic!("simulated allocator failure inside ControlBlock::new");
-        });
-        assert!(result.is_err());
+    fn given_a_lease_when_the_last_view_drops_abroad_should_return_one_empty_slot() {
+        const REQUEST: usize = BLOCK_SIZE + 1;
+        let allocator = MessageAllocator::new(REQUEST, 2).unwrap();
+        let mut block = allocator.checkout();
+        let base = block.as_slice().as_ptr();
+        assert!(base.addr().is_multiple_of(BLOCK_SIZE));
+        assert_eq!(block.buf_capacity(), REQUEST);
+        block.extend_from_slice(b"payload");
+        let frozen = Frozen::from(block);
+        let id = frozen.allocation_id();
+        let view = Frozen::slice(&frozen, 1..);
+        assert!(view.is_leased());
+        assert_eq!(allocator.payload_bytes(), (2 * BLOCK_SIZE, 0));
+        drop(frozen);
+        assert!(allocator.try_checkout().is_none());
+        let other = allocator.checkout();
+        assert_ne!(other.as_slice().as_ptr(), base);
+        std::thread::spawn(move || {
+            assert_eq!(view.as_slice(), b"ayload");
+            drop(view);
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(allocator.payload_bytes(), (2 * BLOCK_SIZE, 2 * BLOCK_SIZE));
+        let mut recycled = allocator.try_checkout().unwrap();
+        assert!(allocator.try_checkout().is_none());
+        assert_eq!(recycled.as_slice().as_ptr(), base);
+        assert_eq!(recycled.as_slice(), b"");
+        assert_eq!(recycled.as_uninit().len(), REQUEST);
+        assert_eq!(Frozen::from(recycled).allocation_id(), id);
+        drop(allocator);
+        assert!(Frozen::from(other).is_leased());
     }
 
     #[test]
-    fn avec_raw_guard_defuse_skips_destructor() {
-        // Success path: `defuse` must skip the destructor so the buffer is
-        // not double-freed when the new owner (Extent / control block)
-        // releases it. Reconstitute the AVec manually after defusing and
-        // confirm the bytes are intact: proves the guard did NOT free.
-        let mut v: AVec<u8, ConstAlign<A>> = AVec::new(A);
-        v.extend_from_slice(b"contents");
-        let (ptr, _, len, capacity) = v.into_raw_parts();
-        let guard = AVecRawGuard::<A>::new(ptr, len, capacity);
-        guard.defuse();
-        // SAFETY: defuse forgot the guard, so the raw parts are still
-        // ours to reconstitute exactly once.
-        let v = unsafe { AVec::<u8, ConstAlign<A>>::from_raw_parts(ptr, A, len, capacity) };
-        assert_eq!(v.as_slice(), b"contents");
+    fn given_a_leased_tail_when_coalesced_should_keep_its_permit_and_window() {
+        let allocator = MessageAllocator::new(BLOCK_SIZE, 1).unwrap();
+        let mut block = allocator.checkout();
+        block.extend_from_slice(b"abcdefgh");
+        let budget = crate::disk_io::ByteBudget::new(1);
+        let mut frozen = Frozen::from(block);
+        frozen.hold_permit(Arc::new(budget.try_acquire(1).unwrap()));
+        let id = frozen.allocation_id();
+        let (mut prefix, tail) = frozen.into_slice(..6).split_at(3);
+        prefix.copy_from_slice(b"xyz");
+        let extra = tail.clone();
+        let (prefix, tail) = prefix.try_coalesce_with(tail).unwrap_err();
+        assert_eq!(tail.as_slice(), b"def");
+        drop(extra);
+        let merged = prefix.try_coalesce_with(tail).unwrap();
+        assert_eq!(merged.as_slice(), b"xyzdef");
+        assert_eq!(merged.allocation_id(), id);
+        assert_eq!(budget.used(), 1);
+        assert!(allocator.try_checkout().is_none());
+        drop(allocator);
+        drop(merged);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn given_a_leased_block_when_grown_or_extracted_should_detach_the_payload() {
+        let allocator = MessageAllocator::new(BLOCK_SIZE, 1).unwrap();
+        let mut leased = allocator.checkout();
+        leased.extend_from_slice(b"abc");
+        let base = leased.as_slice().as_ptr();
+        let copy = leased.clone();
+        assert_ne!(copy.as_slice().as_ptr(), base);
+        drop(copy);
+        assert!(allocator.try_checkout().is_none());
+        IoBufMut::reserve_exact(&mut leased, BLOCK_SIZE).unwrap();
+        assert_eq!(leased.as_slice(), b"abc");
+        assert_ne!(leased.as_slice().as_ptr(), base);
+        assert!(!Frozen::from(leased).is_leased());
+        let mut recycled = allocator.try_checkout().unwrap();
+        assert_eq!(recycled.as_slice().as_ptr(), base);
+        recycled.extend_from_slice(b"def");
+        let extracted: AVec<_, ConstAlign<BLOCK_SIZE>> = recycled.into();
+        assert_eq!(extracted.as_slice(), b"def");
+        assert_ne!(extracted.as_ptr(), base);
+        assert_eq!(allocator.try_checkout().unwrap().as_slice().as_ptr(), base);
+    }
+
+    #[test]
+    fn given_more_leases_than_idle_capacity_when_dropped_should_keep_only_the_limit() {
+        assert!(MessageAllocator::new(0, 1).is_none());
+        assert!(MessageAllocator::new(BLOCK_SIZE, 0).is_none());
+        let allocator = MessageAllocator::new(BLOCK_SIZE, 1).unwrap();
+        let first = allocator.checkout();
+        let second = Frozen::from(allocator.checkout());
+        let base = first.as_slice().as_ptr();
+        drop(first);
+        drop(second);
+        let recycled = allocator.try_checkout().unwrap();
+        assert_eq!(recycled.as_slice().as_ptr(), base);
+        assert!(allocator.try_checkout().is_none());
     }
 }

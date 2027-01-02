@@ -534,11 +534,6 @@ fn given_journaled_root_when_a_fresh_replica_needs_state_transfer_should_recover
 #[test]
 fn given_admission_mode_when_reply_is_originless_should_only_allow_consensus_mode() {
     const CLIENT: u128 = 7;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     for shell in [false, true] {
         let options = packet::PacketSimulatorOptions {
             node_count: 1,

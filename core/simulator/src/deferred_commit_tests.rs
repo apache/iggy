@@ -595,11 +595,6 @@ fn given_a_parked_committing_fetch_when_cancelled_should_answer_58_and_store_not
 /// Three replicas of one shard each with the dispatch shell on, one seeded
 /// partition, two clients logged in against root on the primary.
 fn cluster() -> (Simulator, SimClient, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let network = PacketSimulatorOptions {
         node_count: REPLICAS,
         client_count: 2,

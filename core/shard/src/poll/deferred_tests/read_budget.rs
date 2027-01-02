@@ -16,8 +16,9 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_MESSAGE_HEADER_SIZE};
 use server_common::disk_io::DiskIo;
-use server_common::poll::IMMEDIATE_REPLY_BYTES;
+use server_common::poll::{IMMEDIATE_REPLY_BYTES, metrics as poll_metrics};
 
 #[compio::test]
 async fn given_two_resident_batches_when_both_fit_the_wire_limit_should_return_both_in_either_mode()
@@ -36,6 +37,39 @@ async fn given_two_resident_batches_when_both_fit_the_wire_limit_should_return_b
         let replies = submit(&owner, poll).await;
         assert_eq!(offsets(&replies), [0, 1], "{mode:?}");
     }
+}
+
+#[compio::test]
+async fn given_a_deferred_http_poll_when_max_bytes_cuts_a_batch_should_count_only_admitted_prefixes()
+ {
+    const FIRST: &str = "first";
+    let mut owner = owner(&[FIRST, "second"]).await;
+    owner.poll_completions = PollCompletionLane::new(1, &owner.metrics, DiskIo::Direct);
+    let one_message =
+        POLL_RESPONSE_HEADER_SIZE + BATCH_HEADER_SIZE + BATCH_MESSAGE_HEADER_SIZE + FIRST.len();
+    let poll = |count| {
+        let mut poll = request(&owner, count, false, false);
+        poll.context.quota = PollQuotaIdentity::User(0);
+        poll.options.max_bytes = u32::try_from(one_message).unwrap();
+        poll
+    };
+    poll_metrics::REPLY_TRUNCATIONS.set(0);
+    assert_eq!(offsets(&submit(&owner, poll(1)).await), [0]);
+    assert_eq!(poll_metrics::REPLY_TRUNCATIONS.get(), 0);
+
+    let budget = owner.poll_completions.reply_budget().unwrap();
+    let occupied = budget.try_acquire(IMMEDIATE_REPLY_BYTES).unwrap();
+    assert!(matches!(
+        submit(&owner, poll(2)).await.try_recv(),
+        Ok(PartitionReadReply::Rejected(
+            IggyError::TransientNotAccepted
+        ))
+    ));
+    assert_eq!(poll_metrics::REPLY_TRUNCATIONS.get(), 0);
+    drop(occupied);
+
+    assert_eq!(offsets(&submit(&owner, poll(2)).await), [0]);
+    assert_eq!(poll_metrics::REPLY_TRUNCATIONS.get(), 1);
 }
 
 #[compio::test]

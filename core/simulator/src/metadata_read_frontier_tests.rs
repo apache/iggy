@@ -115,12 +115,6 @@ fn backup_behind_a_deleted_stream(
     stream_name: &str,
     client_id: u128,
 ) -> (Simulator, SimClient, u64) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let network_opts = packet::PacketSimulatorOptions {
         node_count: replica_count,
@@ -308,12 +302,6 @@ const SHARED_FRONTIER_ADVANCE: u64 = 7;
 /// peer must see an advance it did not make.
 #[test]
 fn given_a_peer_shard_when_shard_zero_advances_the_frontier_should_observe_it() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let network_opts = packet::PacketSimulatorOptions {
         node_count: replica_count,
@@ -362,11 +350,6 @@ fn given_a_peer_shard_when_shard_zero_advances_the_frontier_should_observe_it() 
 #[test]
 fn given_an_isolated_metadata_primary_when_partition_requests_exceed_the_bound_should_refuse_before_resolution()
  {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         3,
         1,
@@ -415,11 +398,6 @@ fn placed_partition_cluster(
     factor: u8,
     seed: u64,
 ) -> (Simulator, SimClient, IggyNamespace) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         usize::from(replicas),
         1,
@@ -1271,11 +1249,6 @@ fn poll_reply(
 #[test]
 fn given_an_empty_same_view_restart_when_a_partition_is_created_should_advance_metadata_before_serving_it()
  {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         3,
         1,

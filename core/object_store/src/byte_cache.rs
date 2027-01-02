@@ -99,12 +99,12 @@ pub enum Admission {
 
 /// What a read of the cache found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Lookup {
+pub enum Lookup<V = Bytes> {
     /// The bytes under the key.
-    Hit(Bytes),
+    Hit(V),
     /// Like [`Self::Hit`], and the first read of bytes that readahead put
     /// there: the reader goes on where readahead expected it.
-    AheadHit(Bytes),
+    AheadHit(V),
     /// The cache holds no bytes under the key, or only remembers it.
     Miss,
 }
@@ -112,8 +112,8 @@ pub enum Lookup {
 /// Bytes by key, with the most memory they may hold together, and the most
 /// that the entries of each owner `O` with a limit may hold.
 #[derive(Debug)]
-pub struct ByteCache<K, O = ()> {
-    entries: BTreeMap<K, Entry<O>>,
+pub struct ByteCache<K, O = (), V = Bytes> {
+    entries: BTreeMap<K, Entry<O, V>>,
     lines: [Line<K>; 5],
     /// The entries of each owner with a limit, by where they are. An owner
     /// without one has no row: its entries count against the budget alone.
@@ -144,7 +144,7 @@ struct Limited<K> {
     lines: [Line<K>; 5],
 }
 
-impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
+impl<K: Ord + Clone, O: Copy + Ord, V: Clone> ByteCache<K, O, V> {
     /// An empty cache whose buffers hold at most `budget` bytes together.
     #[must_use]
     pub const fn new(budget: usize) -> Self {
@@ -188,7 +188,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     }
 
     /// The bytes under `key`, counted as a read of them.
-    pub fn read(&mut self, key: &K) -> Lookup {
+    pub fn read(&mut self, key: &K) -> Lookup<V> {
         let Some(entry) = self.entries.get_mut(key) else {
             return Lookup::Miss;
         };
@@ -230,7 +230,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     /// The bytes under `key`, for a reader that read them already. Not a
     /// read of them.
     #[must_use]
-    pub fn peek(&self, key: &K) -> Option<Bytes> {
+    pub fn peek(&self, key: &K) -> Option<V> {
         self.entries.get(key).and_then(|entry| entry.bytes.clone())
     }
 
@@ -239,25 +239,18 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
     /// are not kept, and neither are held bytes past [`Self::held_limit`]
     /// nor bytes of readahead that find no room in its share and the small
     /// queue.
-    pub fn insert(&mut self, key: K, bytes: Bytes, held: usize, admission: Admission) {
+    pub fn insert(&mut self, key: K, bytes: V, held: usize, admission: Admission) {
         self.admit(key, bytes, held, admission, None);
     }
 
     /// [`Self::insert`] for `owner`. Bytes that do not fit the owner's limit
     /// are not kept, and an owner over its limit makes room among its own
     /// entries first. Held bytes belong to no owner.
-    pub fn insert_owned(
-        &mut self,
-        key: K,
-        bytes: Bytes,
-        held: usize,
-        admission: Admission,
-        owner: O,
-    ) {
+    pub fn insert_owned(&mut self, key: K, bytes: V, held: usize, admission: Admission, owner: O) {
         self.admit(key, bytes, held, admission, Some(owner));
     }
 
-    fn admit(&mut self, key: K, bytes: Bytes, held: usize, admission: Admission, owner: Option<O>) {
+    fn admit(&mut self, key: K, bytes: V, held: usize, admission: Admission, owner: Option<O>) {
         // The store's objects never change, so bytes the cache holds already
         // are these bytes.
         if self.holds(&key) || held > self.budget {
@@ -749,7 +742,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         self.link(key.clone(), entry);
     }
 
-    fn link(&mut self, key: K, mut entry: Entry<O>) {
+    fn link(&mut self, key: K, mut entry: Entry<O, V>) {
         self.entered += 1;
         entry.entered = self.entered;
         for lines in self.lines_of(entry.owner) {
@@ -758,7 +751,7 @@ impl<K: Ord + Clone, O: Copy + Ord> ByteCache<K, O> {
         if let Some(owner) = entry.owner {
             let _: bool = self.owned.entry(owner).or_default().insert(key.clone());
         }
-        let _: Option<Entry<O>> = self.entries.insert(key, entry);
+        let _: Option<Entry<O, V>> = self.entries.insert(key, entry);
     }
 
     fn unlink(&mut self, key: &K) {
@@ -816,9 +809,9 @@ enum Place {
 }
 
 #[derive(Debug)]
-struct Entry<O> {
+struct Entry<O, V> {
     /// `None` for a key the cache only remembers.
-    bytes: Option<Bytes>,
+    bytes: Option<V>,
     held: usize,
     place: Place,
     /// The position in its line.

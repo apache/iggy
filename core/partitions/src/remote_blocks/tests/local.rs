@@ -34,6 +34,7 @@ use crate::segment::Segment;
 
 const PAGE: u64 = BLOCK_SIZE as u64;
 const BUDGET: usize = 32 * BLOCK_SIZE;
+const MIB: u64 = 1024 * 1024;
 
 fn disk_settings(cache_bytes: usize) -> ReadCacheSettings {
     ReadCacheSettings {
@@ -67,6 +68,81 @@ async fn wait_for_ahead(cache: &ReadCache) {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn given_a_read_cache_when_sizing_idle_storage_should_fit_whole_blocks_in_128_mib() {
+    const CACHE: u64 = 64 * MIB;
+    const BLOCK: u64 = 256 * 1024;
+    assert_eq!(ReadCache::idle_blocks(0, CACHE), 0);
+    assert_eq!(ReadCache::idle_blocks(BLOCK, 0), 0);
+    assert_eq!(ReadCache::idle_blocks(BLOCK, BLOCK - 1), 0);
+    assert_eq!(ReadCache::idle_blocks(BLOCK + 1, CACHE), 0);
+    assert_eq!(ReadCache::idle_blocks(BLOCK, CACHE), 512);
+    assert_eq!(ReadCache::idle_blocks(BLOCK, 4 * CACHE), 512);
+    assert_eq!(ReadCache::idle_blocks(MIB, CACHE), 128);
+    assert_eq!(ReadCache::idle_blocks(3 * BLOCK, CACHE), 170);
+}
+
+#[test]
+fn given_a_full_idle_queue_when_an_extra_block_returns_should_keep_only_128_mib() {
+    const LIMIT: u64 = 128 * MIB;
+    let cache = ReadCache::new(ReadCacheSettings {
+        block_bytes: MIB,
+        ..settings(usize::try_from(64 * MIB).unwrap(), 0)
+    });
+    let allocator = cache.allocator.as_ref().unwrap();
+    let blocks: Vec<_> = (0..=LIMIT / MIB).map(|_| allocator.checkout()).collect();
+    drop(blocks);
+    let metrics = cache.take_metrics();
+    assert_eq!(metrics.local_leased_bytes, 0);
+    assert_eq!(metrics.local_idle_bytes, LIMIT);
+}
+
+#[compio::test]
+async fn given_a_vectored_fill_when_evicted_should_reuse_only_the_full_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    if !direct_test_supported(dir.path()).await {
+        return;
+    }
+    let path = dir.path().join("segment.log");
+    let bytes = object(2 * PAGE + 17);
+    fs::write(&path, &bytes).unwrap();
+    let cache = ReadCache::new(disk_settings(BUDGET));
+    let allocator = cache.allocator.as_ref().unwrap();
+    let segment = LocalSegment::new(LocalSegmentId::next(), bytes.len() as u64, true);
+    let file = open_file(&path, &cache, segment, &ReadPolicy::default()).await;
+    let read = file.read_range(0, bytes.len()).await.unwrap();
+    assert_eq!(read.as_slice(), bytes);
+    assert_eq!(cache.take_metrics().cached_bytes, 3 * PAGE);
+    assert_eq!(allocator.payload_bytes(), (2 * BLOCK_SIZE, 0));
+    let mut hit = CacheHit::AllowBorrow;
+    let stalled = file
+        .read_with_reservation(0, BLOCK_SIZE, None, None, 0, &mut hit)
+        .await
+        .unwrap();
+    let mut tail = CacheHit::AllowBorrow;
+    let short = file
+        .read_with_reservation(2 * PAGE, 17, None, None, 0, &mut tail)
+        .await
+        .unwrap();
+    assert!(matches!(hit, CacheHit::Borrowed));
+    assert!(matches!(tail, CacheHit::AllowBorrow));
+    assert_eq!(short.as_slice(), &bytes[2 * BLOCK_SIZE..]);
+    file.forget(0, bytes.len());
+    let metrics = cache.take_metrics();
+    assert_eq!(metrics.local_leased_bytes, PAGE);
+    assert_eq!(metrics.local_idle_bytes, PAGE);
+    let again = file.read_range(PAGE, BLOCK_SIZE).await.unwrap();
+    assert_eq!(again.as_slice(), &bytes[BLOCK_SIZE..2 * BLOCK_SIZE]);
+    assert_eq!(allocator.payload_bytes(), (2 * BLOCK_SIZE, 0));
+    assert_eq!(stalled.as_slice(), &bytes[..BLOCK_SIZE]);
+    let id = stalled.allocation_id();
+    drop(stalled);
+    assert_eq!(
+        Frozen::from(allocator.try_checkout().unwrap()).allocation_id(),
+        id
+    );
 }
 
 #[compio::test]

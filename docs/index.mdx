@@ -33,7 +33,7 @@ Every partition is an append-only log. Messages are **immutable** once written, 
 | Capability | Details |
 |-----------|---------|
 | **Transport** | TCP, QUIC, WebSocket (custom binary protocol), HTTP (REST) |
-| **Performance** | Thread-per-core + io_uring on Linux, binary message views, configurable memory pool with a default 4 GiB budget |
+| **Performance** | Thread-per-core + io_uring on Linux, binary message views, per-shard buffer reuse for experimental direct I/O on master |
 | **Security** | TLS on all transports, Argon2id hashing, AES-256-GCM-SIV encryption at rest, [granular permissions](/docs/server/security) with per-stream/per-topic permissions |
 | **Connectors** | [17 sink and 6 source plugins](/docs/connectors/introduction) including PostgreSQL, MongoDB, Elasticsearch, ClickHouse, Apache Iceberg, S3, with data transforms |
 | **AI Integration** | [MCP server](/docs/ai/mcp) with 40+ tools for LLM-driven message streaming management |

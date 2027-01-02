@@ -544,26 +544,6 @@ previous_keys = []
 # As an environment variable: IGGY_ENCRYPTION_RETIRED_KEK_FINGERPRINTS='["<fingerprint>"]'.
 retired_kek_fingerprints = []
 
-# Memory pool configuration
-[memory_pool]
-# Enables or disables the memory pool (boolean).
-# `true` enables the memory pool.
-# `false` disables the memory pool.
-enabled = true
-
-# Size of the memory pool (string).
-# Example: "512 MiB" or "1 GiB".
-# Buffers are allocated on demand; allocations beyond this budget use memory outside the pool.
-# Note: This number has to be multiplication of 4096 (default linux page size).
-# Minimum size is 512 MiB due to internal implementation details.
-size = "4 GiB"
-
-# Maximum number of buffers in each bucket (u32).
-# There are 28 buckets in the memory pool. Each bucket can hold up to this number of buffers
-# and holds different buffer sizes, from 4 KiB to 512 MiB.
-# Note: This number has to be a power of 2. Minimum value is 128 due to internal implementation details.
-bucket_capacity = 8192
-
 # Cluster configuration
 [cluster]
 # Enables or disables cluster mode (boolean).
@@ -1929,6 +1909,8 @@ handshake_grace = "10 s"
 # reservation: what a quiet partition leaves unused is there for the others. A
 # topic that sets none is bounded by this budget alone.
 # Direct mode also uses this cache for local segment reads without a backend.
+# With the cache enabled, each shard can keep up to 128 MiB of idle direct
+# read buffers plus bookkeeping outside this budget.
 #read_cache_size = "64 MiB"
 # The piece of a segment that the cache fetches and keeps. A smaller block
 # wastes less on a small or random read. A larger block means fewer entries

@@ -33,7 +33,7 @@ use crate::journal::{
 };
 use crate::placed_read::PlacedReadPlan;
 use crate::read_runtime::{CompioRuntime, ReadRuntime};
-use crate::remote_blocks::{LocalFile, LocalSegment, LocalSegmentId, NextSegment};
+use crate::remote_blocks::{CacheHit, LocalFile, LocalSegment, LocalSegmentId, NextSegment};
 use crate::remote_segments::{
     IndexFetch, IndexFetchFence, ReadPolicy, RemoteRange, RemoteSegments, RemoteStoreKind,
 };
@@ -48,7 +48,7 @@ use journal::durable_storage::{DurableStorage, OpenMode};
 use server_common::MESSAGE_ALIGN;
 use server_common::disk_io::{ByteBudget, BytePermit, DiskIo};
 use server_common::iobuf::Frozen;
-use server_common::poll::{IMMEDIATE_REPLY_BYTES, PollHistoryId};
+use server_common::poll::{IMMEDIATE_REPLY_BYTES, PollHistoryId, metrics as poll_metrics};
 use server_common::send_messages::{BatchIntegrity, COMMAND_HEADER_SIZE, frozen_batch_header};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -210,6 +210,7 @@ pub type SealedSegmentHandle = Rc<SealedSegmentReadState>;
 pub struct LocalReads {
     pub(crate) storage: WalStorage,
     pub(crate) disk_io: DiskIo,
+    pub(crate) encrypted: bool,
     #[cfg(feature = "simulator")]
     pub(crate) runtime: Option<Rc<dyn ReadRuntime>>,
 }
@@ -220,6 +221,7 @@ impl LocalReads {
         Self {
             storage: WalStorage::new(DiskIo::Direct),
             disk_io: DiskIo::Direct,
+            encrypted: false,
             #[cfg(feature = "simulator")]
             runtime: None,
         }
@@ -508,6 +510,9 @@ impl PollReadResult {
     /// consumer in one reply. A sliced batch retains its original offset base
     /// and receives a new checksum.
     ///
+    /// The returned flag ends a deferred wait even on an exact fit.
+    /// Only omitted records mark the selection as [truncated](Self::truncated).
+    ///
     /// # Errors
     /// Returns `InvalidSizeBytes` when the first message does not fit in
     /// `max_bytes` and is not allowed past it, or `CannotReadMessage` if the
@@ -529,7 +534,7 @@ impl PollReadResult {
             return Ok((self, false));
         }
         let mut fragments = std::mem::take(&mut self.fragments).into_iter();
-        self.message_count = 0;
+        let original_count = std::mem::take(&mut self.message_count);
         self.last_matching_offset = None;
         let mut limited = false;
         while let Some(fragment) = fragments.next() {
@@ -587,6 +592,7 @@ impl PollReadResult {
                 header.message_count = selected;
                 header.batch_length = (BATCH_HEADER_SIZE + end) as u64;
                 header.batch_checksum = header.checksum_for_blob(&body[..end]);
+                poll_metrics::HEADER_COPY_BYTES.update(|bytes| bytes + BATCH_HEADER_SIZE as u64);
                 self.fragments
                     .push(Fragment::whole(frozen_batch_header(&header)));
                 self.fragments.push(Fragment::whole(body.slice(..end)));
@@ -595,6 +601,7 @@ impl PollReadResult {
                 break;
             }
         }
+        self.truncated |= self.message_count < original_count;
         Ok((self, limited))
     }
 
@@ -979,7 +986,8 @@ impl PollPlan {
                             matched + journal_count,
                         )
                     } else {
-                        truncated = limited || faulted || (remaining > 0 && resident_tail.limited);
+                        truncated = matched < query.count()
+                            && (limited || faulted || resident_tail.limited);
                         (fragments, last_matching_offset, matched)
                     }
                 }
@@ -1168,6 +1176,7 @@ struct DiskWalk {
     retained_bytes: usize,
     /// Allocation reserved for a direct copy until its fragments are selected.
     prepaid: usize,
+    cache_hit: CacheHit,
     /// Set only after a match, so a limited walk always has a prefix to serve.
     limited: bool,
     /// Byte offset into the segment being walked; reset at each boundary.
@@ -1223,11 +1232,16 @@ impl DiskWalk {
         previous_match: (u32, Option<u64>),
         permit: Option<&mut BytePermit>,
     ) {
-        // Detached from the pump, so the ratio alone bounds the copy.
-        unpin_sparse_source(&mut self.fragments, first, chunk, usize::MAX);
+        // A cache slice pins the whole block. Allow one such chunk per
+        // walk so later reads never charge the same allocation twice.
+        let retained = if self.cache_hit == CacheHit::Borrowed {
+            self.cache_hit = CacheHit::Copy;
+            chunk.backing_capacity()
+        } else {
+            chunk.len()
+        };
+        unpin_sparse_source(&mut self.fragments, first, chunk, retained, usize::MAX);
         let added = &self.fragments[first..];
-        // Each read returns a fresh chunk. Only fragments of the same
-        // chunk can share storage, including a compacted sparse selection.
         let charge = charge_allocations(added)
             .saturating_add(added.len().saturating_mul(size_of::<crate::Fragment>() * 2));
         let prepaid = std::mem::take(&mut self.prepaid);
@@ -1266,6 +1280,7 @@ impl DiskWalk {
             selected_bytes: 0,
             retained_bytes: 0,
             prepaid: 0,
+            cache_hit: CacheHit::Copy,
             limited: false,
             #[cfg(feature = "poll-diagnostics")]
             requested_bytes: 0,
@@ -1364,6 +1379,9 @@ impl DiskReadPlan {
         };
         let index_source = first.read_state.remote_index.get();
         walk.max_selected_bytes = max_selected_bytes;
+        if permit.is_some() && !self.local.encrypted {
+            walk.cache_hit = CacheHit::AllowBorrow;
+        }
         // Set when an open/read retry exhausts. The walk breaks immediately so
         // later segments are never read into the result (which would leave a
         // gap at the faulted segment). Pre-fault matches are still served.
@@ -1555,6 +1573,7 @@ impl DiskReadPlan {
             requested_bytes = walk.requested_bytes,
             served_bytes = walk.fragments.iter().map(|fragment| fragment.len() as u64).sum::<u64>(),
             chunk_reads = walk.chunk_reads,
+            limited = walk.limited,
             requested_count = count,
             matched = walk.matched,
             "disk poll read accounting"
@@ -1676,15 +1695,15 @@ impl DiskReadPlan {
                 previous_match,
                 permit.as_deref_mut(),
             );
-            if walk.limited {
-                return SegmentWalk::Limited;
-            }
             if corrupt {
                 // A batch that does not match its own checksum. Fail closed like
                 // an IO fault: serving it hands a consumer data provably not what
                 // was written, and skipping ahead punches a silent gap.
                 bytes.forget(walk.position, len);
                 return SegmentWalk::Faulted(bytes.unreadable());
+            }
+            if walk.limited {
+                return SegmentWalk::Limited;
             }
             if walk.matched == 0 && self.first_batch_limit.is_some_and(|limit| needed > limit) {
                 return SegmentWalk::Faulted(DiskFault::FirstBatchOverLimit);
@@ -2245,14 +2264,6 @@ impl DiskReadPlan {
     }
 
     /// Read one chunk for a disk poll, retrying transient IO failures.
-    #[cfg_attr(
-        not(feature = "poll-diagnostics"),
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "The mutable reference is needed to update counters when poll diagnostics are \
-                      enabled"
-        )
-    )]
     async fn read_chunk_with_retry(
         &self,
         file: &LocalFile,
@@ -2271,10 +2282,18 @@ impl DiskReadPlan {
                 walk.chunk_reads += 1;
             }
             match file
-                .read_with_reservation(position, len, next, poll_offset, walk.prepaid)
+                .read_with_reservation(
+                    position,
+                    len,
+                    next,
+                    poll_offset,
+                    walk.prepaid,
+                    &mut walk.cache_hit,
+                )
                 .await
             {
                 Err(DiskFault::Retryable) if retries > 0 => {
+                    poll_metrics::LOCAL_READ_RETRIES.update(|count| count + 1);
                     retries -= 1;
                     self.local.runtime().sleep(DISK_POLL_RETRY_DELAY).await;
                 }
@@ -2319,10 +2338,9 @@ pub fn entry_names_batch(entry: &IggyIndex, chunk: &[u8]) -> bool {
     })
 }
 
-/// The widest chunk that `budget` bytes hold while the walk processes it: the
-/// read buffer itself, plus a sparse copy of its selection, which is made only
-/// below `1 / SPARSE_CHUNK_PIN_DIVISOR` of the chunk. The walk charges the
-/// fragment descriptors once it holds them.
+/// A fresh read needs room for the chunk plus a sparse copy of less than
+/// a quarter of it. A cache hit needs no read buffer and can copy up to
+/// the whole slice if it is sparse relative to the backing block.
 const fn chunk_read_room(budget: usize) -> usize {
     budget / (SPARSE_CHUNK_PIN_DIVISOR + 1) * SPARSE_CHUNK_PIN_DIVISOR
 }

@@ -871,11 +871,6 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
 /// A three-replica shell cluster on [`PARKED_SUBMITS_SEED`] with
 /// `client_count` clients.
 fn parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> Simulator {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let network_options = packet::PacketSimulatorOptions {
         node_count: 3,
         client_count,
@@ -1776,11 +1771,6 @@ fn given_healthy_metadata_traffic_when_no_gap_exists_should_not_arm_repair() {
     // TWO replicas, as in the partition twin: quorum spans both, so no op
     // can commit while the backup misses it, and every reordering-induced
     // gap blocks quorum until retransmit refills it.
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let replica_count: u8 = 2;
     let mut sim = Simulator::new(
         replica_count as usize,

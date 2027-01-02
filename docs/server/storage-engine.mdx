@@ -84,6 +84,16 @@ An offset poll can read recent committed batches from a **memory window** that s
 
 For older records, local segment reads share the shard's [read cache](/docs/server/topic-options#read-cache) with object store reads. The cache reads ahead for sequential polls up to the committed end. It skips caching the incomplete block at the end of the active segment because the next append can change it. Setting `read_cache_size` to zero disables caching and readahead for these reads. The memory window remains available.
 
+Each shard can retain up to 128 MiB of idle direct read buffers outside the cache budget, plus bookkeeping. At the default block size, that is 512 blocks of 256 KiB each. The server allocates buffers on demand and reuses them after the last reader releases them. A disabled cache keeps no idle blocks.
+
+An immediate poll of an unencrypted stream can share at most one cached block from a sealed local segment. The read must fit inside a single full block and be at most 260 KiB. If the selected bytes cover less than a quarter of the block, the server copies them instead. A reply that shares the block has its own header and pays for the entire block against its byte budget.
+
+The server normally plans reads of at least 64 KiB, so a 64 KiB block usually requires a read that starts on a block boundary. With the default 256 KiB block, at least 64 KiB must stay in the reply. With a 1 MiB block, only selections from 256 through 260 KiB can stay shared.
+
+Deferred polls and polls of encrypted streams copy the data. The Rust SDK's `poll_messages` uses the deferred path even with zero wait. The consumers in `iggy-bench` use deferred polls or fetches, so they do not exercise `poll_cache_borrow_bytes_total`. An immediate binary `PollMessages` request can exercise it.
+
+The cache keeps one entry per local block. If a poll still holds an evicted block, a later read of that block needs a second buffer. Both buffers count toward `local_read_leased_bytes` until the last reader releases the old one.
+
 Sequential local readers share the space for unread blocks, up to one eighth of the shard cache. As more readers become active on a shard, the server shortens their read-ahead windows to limit evictions. A poll can reuse a local read already submitted to disk. If read-ahead is still waiting for a file or memory, the poll can issue its own read immediately.
 
 ## On-disk batch format
@@ -182,19 +192,6 @@ With `validate_checksum = true` (the default), every batch read from local disk 
 Remote log reads always verify batch checksums. A damaged remote batch stops the walk with `TieredReadFailed` if there is no valid prefix to return. For an evicted segment of an ordinary tiered topic, a mismatch between a retained local index entry and the remote batch first returns `TransientNotAccepted` (58). The retry fetches or rebuilds the index. A fetched entry that still disagrees with the batch returns `CannotReadMessage`.
 
 Binary polls reuse the stored batch layout. A reply may slice a larger stored batch and rewrite its header, and at-rest encryption requires decryption before the reply. HTTP additionally serializes the result as JSON.
-
-## Memory pool
-
-Iggy includes a custom memory pool to reuse buffers on the hot path. The pool has **28 buckets** with buffer sizes from 4 KiB up to 512 MiB (non-uniform spacing, denser around common message sizes, with sizes above 2 MiB rounded to hugepage-friendly steps). Components request a buffer from the appropriate bucket and return it when done.
-
-```toml
-[memory_pool]
-enabled = true
-size = "4 GiB"            # Total pool size (minimum 512 MiB, multiple of the 4096-byte page size)
-bucket_capacity = 8192    # Buffers per bucket (power of 2, minimum 128)
-```
-
-Buffers are allocated lazily. A pool miss can allocate outside the pool, so message processing is not allocation-free. Internal components can pass ownership of existing buffers without copying their contents.
 
 ## Retention and cleanup
 

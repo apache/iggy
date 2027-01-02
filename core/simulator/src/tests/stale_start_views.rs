@@ -35,11 +35,6 @@ const LATE_DELIVERY_STEPS: usize = 200;
 /// `replicas` replicas with metadata only, on an ordered or the default
 /// network.
 fn metadata_cluster(replicas: u8, ordered: bool) -> (Simulator, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = packet::PacketSimulatorOptions {
         node_count: replicas,
         client_count: 1,

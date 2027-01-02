@@ -118,11 +118,6 @@ fn setup_restarted_follower(namespace: IggyNamespace) -> (Simulator, SimClient) 
     config.partition.evicted_ring_capacity = 1;
     config.partition.checkpoint_idle_delay = IggyDuration::new(Duration::from_millis(1_150));
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_file_backed_partitions(
         usize::from(REPLICAS),
         1,

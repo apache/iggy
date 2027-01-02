@@ -26,7 +26,7 @@ use super::http::{
     HttpConfig, HttpCorsConfig, HttpJwtConfig, HttpMetricsConfig, HttpOidcConfig, HttpTlsConfig,
 };
 use super::server::{
-    ConsumerGroupConfig, HeartbeatConfig, MemoryPoolConfig, MessagesMaintenanceConfig,
+    ConsumerGroupConfig, HeartbeatConfig, MessagesMaintenanceConfig,
     PersonalAccessTokenCleanerConfig, PersonalAccessTokenConfig, TelemetryConfig,
     TelemetryLogsConfig, TelemetryTracesConfig,
 };
@@ -313,25 +313,6 @@ impl Default for EncryptionConfig {
             key: SERVER_CONFIG.encryption.key.parse().unwrap(),
             previous_keys: Vec::new(),
             retired_kek_fingerprints: Vec::new(),
-        }
-    }
-}
-
-impl Default for MemoryPoolConfig {
-    #[expect(
-        clippy::unwrap_used,
-        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and every value in it parses"
-    )]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "SERVER_CONFIG embeds core/server/config.toml at build time, and its integers are small and non-negative"
-    )]
-    fn default() -> Self {
-        Self {
-            enabled: SERVER_CONFIG.memory_pool.enabled,
-            size: SERVER_CONFIG.memory_pool.size.parse().unwrap(),
-            bucket_capacity: SERVER_CONFIG.memory_pool.bucket_capacity as u32,
         }
     }
 }

@@ -422,6 +422,10 @@ its own release.
 
 ## Upgrades
 
+Remove `IGGY_MEMORY_POOL_*` and `IGGY_SYSTEM_MEMORY_POOL_*` from `server.env`
+and any injected environment before upgrading. The server rejects these
+settings even if the old pool was disabled. No replacement is needed.
+
 ### Moving from source chart 0.9.0 to a stable package
 
 Stable chart versions follow the server version. The server and Web UI default to `IfNotPresent` instead of `Always`, and the Web UI uses a stable tag instead of `edge`. Review your image overrides before upgrading.
@@ -486,9 +490,9 @@ Chart 0.8 moves the default image from `0.9.0-edge.6` to the `0.10.0` release.
 * **`IGGY_SYSTEM_*` variables in `server.env`.** `0.10.0` refuses to start on
   variables from the old config layout. Rename `IGGY_SYSTEM_PATH`,
   `IGGY_SYSTEM_RUNTIME_*`, `IGGY_SYSTEM_LOGGING_*`,
-  `IGGY_SYSTEM_ENCRYPTION_*`, `IGGY_SYSTEM_PARTITION_*`,
-  `IGGY_SYSTEM_SHARDING_*` and `IGGY_SYSTEM_MEMORY_POOL_*` by dropping
-  `SYSTEM_`, for example `IGGY_SYSTEM_SHARDING_CPU_ALLOCATION` to
+  `IGGY_SYSTEM_ENCRYPTION_*`, `IGGY_SYSTEM_PARTITION_*` and
+  `IGGY_SYSTEM_SHARDING_*` by dropping `SYSTEM_`, for example
+  `IGGY_SYSTEM_SHARDING_CPU_ALLOCATION` to
   `IGGY_SHARDING_CPU_ALLOCATION`. Remove any other `IGGY_SYSTEM_*`,
   `IGGY_STREAM_*`, `IGGY_TOPIC_*`, `IGGY_EXTRA_*` and `IGGY_PARTITION_PATH`
   variables. `IGGY_PARTITION_CONSUMER_OFFSET_ENFORCE_FSYNC` is replaced by the

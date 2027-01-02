@@ -2058,7 +2058,7 @@ fn unpin_sparse_source_bounds_chunk_retention() {
     fragments.push(Fragment::slice(chunk.clone(), 4096, 4096 + 300));
     let first = fragments[1].as_slice().to_vec();
     let second = fragments[2].as_slice().to_vec();
-    unpin_sparse_source(&mut fragments, 0, &chunk, usize::MAX);
+    unpin_sparse_source(&mut fragments, 0, &chunk, chunk.len(), usize::MAX);
     assert!(
         !fragments[1].borrows_from(&chunk) && !fragments[2].borrows_from(&chunk),
         "sparse slices must be copied out of the chunk"
@@ -2077,7 +2077,7 @@ fn unpin_sparse_source_bounds_chunk_retention() {
         0,
         chunk_len / SPARSE_CHUNK_PIN_DIVISOR,
     ));
-    unpin_sparse_source(&mut fragments, 0, &chunk, usize::MAX);
+    unpin_sparse_source(&mut fragments, 0, &chunk, chunk.len(), usize::MAX);
     assert!(
         fragments[0].borrows_from(&chunk),
         "dense slice keeps the zero-copy path"

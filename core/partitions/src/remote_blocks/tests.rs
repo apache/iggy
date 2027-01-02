@@ -1767,12 +1767,16 @@ async fn given_a_fresh_range_read_twice_through_a_cache_when_reading_should_ask_
 
     for range in ranges {
         let read = || remote.read_fresh(7, range.clone(), reader(), &PartitionReadSettings::SHARD);
+        let length = range.end - range.start;
+        poll_metrics::CACHE_COPY_BYTES.set(0);
         assert_eq!(read().await.as_deref(), Ok(&expected(range.clone())[..]));
+        assert_eq!(poll_metrics::CACHE_COPY_BYTES.get(), length);
         let _busy = cache.retained.acquire(4 * BLOCK_LEN).await;
         let cached = read()
             .now_or_never()
             .expect("a cached fresh range waited for a permit");
         assert_eq!(cached.as_deref(), Ok(&expected(range)[..]));
+        assert_eq!(poll_metrics::CACHE_COPY_BYTES.get(), 2 * length);
     }
 
     // Each block once, the last one cut where the object ends.

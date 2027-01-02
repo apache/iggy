@@ -33,7 +33,7 @@ Historical startup screenshot from server 0.5.0. See [configuration](/docs/serve
 - Available client SDK in multiple languages
 - **Works directly with binary data**, avoiding enforced schema and serialization/deserialization overhead
 - Custom **zero-copy (de)serialization**, which greatly improves the performance and reduces memory usage
-- **Custom memory pool** with 28 buckets (buffer sizes from 4 KiB to 512 MiB) for on-demand allocation, buffer reuse and sharing without copying buffer contents
+- **Per-shard buffer reuse** for experimental direct I/O on master, with shared message views for eligible polls
 - Configurable server features (e.g. caching and transport protocols), plus per-topic segment size, durability and flush thresholds
 - Server-side storage of **consumer offsets**
 - Multiple ways of polling the messages:

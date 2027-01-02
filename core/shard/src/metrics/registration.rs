@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ShardMetrics;
+use super::{POLL_COUNTERS, ShardMetrics};
 use prometheus_client::registry::Registry;
 
 impl ShardMetrics {
@@ -38,6 +38,7 @@ impl ShardMetrics {
         self.register_persistence(registry);
         self.register_journal_budget(registry);
         self.register_poll_window(registry);
+        self.register_poll_buffers(registry);
         self.register_checkpoints(registry);
         self.deferred_polls.register(registry);
         self.link_pulls.register(registry);
@@ -734,6 +735,27 @@ impl ShardMetrics {
             "how long the oldest proof row of a committed batch has waited for a stored fresh \
              object to carry it",
             self.fresh_proof_lag_seconds.clone(),
+        );
+    }
+
+    fn register_poll_buffers(&self, registry: &mut Registry) {
+        for (&(name, help, _), counter) in POLL_COUNTERS.iter().zip(&self.poll_counters) {
+            registry.register(name, help, counter.clone());
+        }
+        registry.register(
+            "local_read_leased_bytes",
+            "payload bytes in live direct read slots, counted once across all views",
+            self.local_read_leased_bytes.clone(),
+        );
+        registry.register(
+            "local_read_idle_bytes",
+            "payload bytes in reusable direct read slots outside the cache budget",
+            self.local_read_idle_bytes.clone(),
+        );
+        registry.register(
+            "poll_reply_bytes_in_flight",
+            "bytes reserved in direct I/O mode for immediate polls and deferred HTTP replies until the last write",
+            self.poll_reply_bytes_in_flight.clone(),
         );
     }
 

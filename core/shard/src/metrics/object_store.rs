@@ -17,7 +17,7 @@
 
 use super::{
     FetchRecord, GeoLinkStateLabel, GeoPeerLabel, GeoPeerReasonLabel, GeoPeerRequestLabel,
-    ShardMetrics, TierStoreCounters,
+    POLL_COUNTERS, ShardMetrics, TierStoreCounters,
 };
 use crate::geo_commits::CommitAnswer;
 use crate::peer_links::LinkState;
@@ -171,6 +171,18 @@ impl ShardMetrics {
         self.pump_tick_duration.observe(duration.as_secs_f64());
     }
 
+    pub(crate) fn record_poll_buffers(&self, reserved: u64) {
+        let _: i64 = self
+            .poll_reply_bytes_in_flight
+            .set(i64::try_from(reserved).unwrap_or(i64::MAX));
+        for (&(_, _, local), counter) in POLL_COUNTERS.iter().zip(&self.poll_counters) {
+            let delta = local.take();
+            if delta != 0 {
+                let _: u64 = counter.inc_by(delta);
+            }
+        }
+    }
+
     /// What the read cache of the shard did since the last take, see
     /// [`partitions::ReadCache::take_metrics`].
     pub fn record_remote_reads(&self, reads: &partitions::RemoteReadMetrics) {
@@ -213,6 +225,12 @@ impl ShardMetrics {
         let _: i64 = self
             .read_cache_block_bytes_in_flight
             .set(i64::try_from(reads.block_bytes_in_flight).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .local_read_leased_bytes
+            .set(i64::try_from(reads.local_leased_bytes).unwrap_or(i64::MAX));
+        let _: i64 = self
+            .local_read_idle_bytes
+            .set(i64::try_from(reads.local_idle_bytes).unwrap_or(i64::MAX));
         let _: u64 = self.remote_read_block_hits_total.inc_by(reads.block_hits);
         let _: u64 = self
             .remote_read_block_misses_total

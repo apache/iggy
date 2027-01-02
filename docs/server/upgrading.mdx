@@ -391,6 +391,8 @@ A coordinated restart takes longer than replacing the binaries. You need a backu
 
 **Upgrade all geo peer clusters in the same maintenance window** so origins and shadows stay on compatible wire and object formats. Before upgrading a tiered cluster, verify that the S3 or GCS endpoint and any proxy in front of it return HTTP 206 with a matching `Content-Range` for partial GET requests on objects larger than 64 KiB. An endpoint that ignores `Range` and returns HTTP 200 fails ranged segment reads.
 
+Before running storage preflight or restarting with a build that reuses direct read buffers, remove the entire `[memory_pool]` table from each replica's configuration and unset all `IGGY_MEMORY_POOL_*` variables. These builds refuse to start with the old settings, even if the pool was disabled or the node uses buffered I/O. There is no replacement setting. See [Relocated configuration keys](/docs/server/configuration#relocated-configuration-keys) for older `[system]` configurations.
+
 ### Manual coordinated restart
 
 Use this procedure whenever no qualified supervisor catalog route exists or when the cluster has configured geo peers (which `iggy-upgrade` refuses).
@@ -434,7 +436,7 @@ Rehearsal remaps every member to private loopback endpoints, writes logs inside 
 
 A cluster that grew or shrank can restart together. After a promotion, rehearsal restarts every original and joined disk. After a replacement, it restarts only the surviving disks.
 
-For a historical target without per-partition preflight, keep the current `iggy-server` executable beside `iggy-upgrade`. The current executable checks the stopped disks independently of the historical target. The supervisor refuses incomplete reports.
+For a historical target without per-partition preflight, keep the current `iggy-server` executable beside `iggy-upgrade`. The current executable checks the stopped disks independently of the historical target. The supervisor omits the retired memory pool settings only from this independent check. The historical server still uses its original configuration. The supervisor refuses incomplete reports.
 
 Both builds must log `server::boot` at `INFO` or more verbosely to expose the replica wire revision. Check `RUST_LOG`, `IGGY_LOGGING_LEVEL` and `logging.level` in that order. Resolve substitutions in environment files before starting.
 

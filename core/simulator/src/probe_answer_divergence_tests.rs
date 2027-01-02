@@ -36,12 +36,6 @@ fn given_a_probe_adopted_view_when_the_head_diverges_should_not_commit_the_stale
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let seed = 144;

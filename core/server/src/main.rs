@@ -113,11 +113,8 @@ fn run() -> Result<(), Box<ServerError>> {
         }
     })?;
 
-    // Bootstrap on a temporary runtime: load config, prepare the data
-    // directory, init the memory pool. Then drop the runtime and spawn the
-    // per-shard runtimes - each shard thread builds its OWN
-    // `compio::runtime::Runtime` via `create_shard_executor`, pinned to
-    // its CPU.
+    // Drop the bootstrap runtime before each shard builds its own runtime
+    // on its assigned CPU.
     let mut resolver = None;
     let bootstrap_result: Result<(ServerConfig, Option<JoinRecord>), ServerError> =
         bootstrap_runtime.block_on(async {
@@ -131,9 +128,6 @@ fn run() -> Result<(), Box<ServerError>> {
             if let Some(record) = &admission {
                 record.restore_formation(&mut config)?;
             }
-            let memory_pool_settings = server_common::MemoryPoolSettings::from(&config.memory_pool);
-            server_common::MemoryPool::init_pool(&memory_pool_settings);
-
             Ok((config, admission))
         });
     let (config, admission) = bootstrap_result?;

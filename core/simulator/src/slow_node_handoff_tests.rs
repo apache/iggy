@@ -318,11 +318,6 @@ impl Run {
 /// A cluster of [`REPLICAS`] with `shards` shards each and clients
 /// `1..=clients`.
 fn simulator(clients: u8, shards: u16) -> Simulator {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     Simulator::with_shards(
         usize::from(REPLICAS),
         shards,

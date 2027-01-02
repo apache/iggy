@@ -692,6 +692,7 @@ mod tests {
     use iggy_binary_protocol::{Operation, WireDecode};
     use iggy_common::Aes256GcmEncryptor;
     use server_common::disk_io::ByteBudget;
+    use server_common::iobuf::MessageAllocator;
     use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE, frozen_batch_header};
 
     fn pat_request_header() -> RoutedRequestHeader {
@@ -899,6 +900,56 @@ mod tests {
         assert_eq!(header.op, 7);
         assert_eq!(header.commit, POLL_COMMIT);
         assert_eq!(polled_count(reply.as_slice()), 3);
+    }
+
+    #[test]
+    fn given_two_clients_when_replies_share_a_block_should_keep_private_headers_until_write() {
+        let record = stored_batch_record(None);
+        let allocator = MessageAllocator::new(MESSAGE_ALIGN, 1).unwrap();
+        let mut block = allocator.checkout();
+        block.extend_from_slice(&record);
+        let cached = Frozen::from(block);
+        let budget = ByteBudget::new((2 * MESSAGE_ALIGN) as u64);
+        let reply = |client| {
+            let mut request = poll_request_header();
+            request.client = client;
+            let mut payload = cached.clone();
+            payload.hold_permit(Arc::new(budget.try_acquire(MESSAGE_ALIGN).unwrap()));
+            build_polled_messages_reply(
+                &request,
+                POLL_COMMIT,
+                POLL_PARTITION_ID,
+                POLL_CURRENT_OFFSET,
+                PartitionContext::default(),
+                PollRecords {
+                    fragments: PollFragments::from_iter([Fragment::whole(payload)]),
+                    empty_permit: None,
+                },
+                None,
+            )
+            .unwrap()
+            .into_fragments()
+        };
+        let first = reply(1);
+        let second = reply(2);
+        assert_ne!(first[0].as_slice(), second[0].as_slice());
+        assert!(!first[0].shares_allocation(&second[0]));
+        assert!(first[1].shares_allocation(&cached));
+        assert!(second[1].shares_allocation(&cached));
+        assert!(cached.permit().is_none());
+        drop((cached, first));
+        assert_eq!(budget.used(), MESSAGE_ALIGN as u64);
+        let last = second[1].slice(..1);
+        let id = last.allocation_id();
+        drop(second);
+        assert!(allocator.try_checkout().is_none());
+        assert_eq!(budget.used(), MESSAGE_ALIGN as u64);
+        drop(last);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(
+            Frozen::from(allocator.try_checkout().unwrap()).allocation_id(),
+            id
+        );
     }
 
     #[test]

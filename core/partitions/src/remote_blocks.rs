@@ -54,7 +54,8 @@ use iggy_object_store::{
     AHEAD_SHARE, Admission, ByteCache, Lookup, ObjectPrefix, ObjectRange, SegmentKey, SegmentObject,
 };
 use server_common::disk_io::{BLOCK_SIZE, ByteBudget, BytePermit};
-use server_common::iobuf::{Frozen, Owned};
+use server_common::iobuf::{Frozen, MessageAllocator, Owned};
+use server_common::poll::metrics as poll_metrics;
 use server_common::sharding::IggyNamespace;
 use tracing::{error, info};
 
@@ -221,6 +222,10 @@ pub struct RemoteReadMetrics {
     pub local_demand_bytes_in_flight: u64,
     /// Aligned buffers for local readahead in progress.
     pub local_ahead_bytes_in_flight: u64,
+    /// Full local read buffers, including any held past eviction.
+    pub local_leased_bytes: u64,
+    /// Reusable payload outside the cache budget.
+    pub local_idle_bytes: u64,
     /// Reservations for index rebuilds and reads holding cached or newly fetched blocks.
     pub block_bytes_in_flight: u64,
     /// Blocks that reads took from the cache.
@@ -278,7 +283,8 @@ impl ReadGate for OwnStoreGate {
 
 /// One shard's read cache shared across local files and all its stores.
 pub struct ReadCache {
-    cache: RefCell<ByteCache<CacheKey, ReadOwner>>,
+    cache: RefCell<ByteCache<CacheKey, ReadOwner, Block>>,
+    allocator: Option<MessageAllocator>,
     // A hit can outlive eviction while its poll waits for a miss. Reserve
     // the whole read before holding any block across a wait.
     retained: ByteBudget,
@@ -344,6 +350,7 @@ impl ReadCache {
         let block_bytes = settings.block_bytes.max(1);
         Rc::new(Self {
             cache: RefCell::new(ByteCache::new(budget).with_local_keys(CacheKey::is_local)),
+            allocator: Self::allocator(block_bytes, settings.cache_bytes),
             retained: ByteBudget::new(demand_fetch_bytes),
             demand: ByteBudget::new(demand_fetch_bytes),
             speculative: ByteBudget::new(settings.read_ahead_fetch_bytes),
@@ -394,6 +401,10 @@ impl ReadCache {
     /// What the cache did since the last take, and the bytes it holds.
     #[must_use]
     pub fn take_metrics(&self) -> RemoteReadMetrics {
+        let (leased, idle) = self
+            .allocator
+            .as_ref()
+            .map_or((0, 0), MessageAllocator::payload_bytes);
         let mut cache = self.cache.borrow_mut();
         let (local_block_evictions, remote_block_evictions, unread_ahead_evictions) =
             cache.take_evictions();
@@ -403,6 +414,8 @@ impl ReadCache {
             unread_ahead_evictions,
             local_demand_bytes_in_flight: self.demand.used(),
             local_ahead_bytes_in_flight: self.speculative.used(),
+            local_leased_bytes: leased as u64,
+            local_idle_bytes: idle as u64,
             block_bytes_in_flight: self.retained.used(),
             cached_bytes: cache.held() as u64,
             held_bytes: cache.held_apart() as u64,
@@ -574,7 +587,7 @@ impl ReadCache {
         let Some((bytes, taken)) = held_within(bytes, cache.held_limit()) else {
             return;
         };
-        cache.insert(key, bytes, taken, Admission::Held);
+        cache.insert(key, Block::Remote(bytes), taken, Admission::Held);
         let mut held = self.held.borrow_mut();
         // Uploads end in any order, so the objects the cache let go of are
         // not the ones with the lowest ids.
@@ -625,7 +638,7 @@ impl ReadCache {
         range: &Range<u64>,
         poll_offset: Option<u64>,
         reading: &Reading,
-        mut found: impl FnMut(u64, Option<Bytes>),
+        mut found: impl FnMut(u64, Option<Block>),
     ) -> u64 {
         let mut readers = self.readers.borrow_mut();
         let (follows, partition_round) =
@@ -728,7 +741,7 @@ impl ReadCache {
         &self,
         object: ObjectId,
         missing: &mut Vec<(usize, u64)>,
-        found: &mut [Option<Bytes>],
+        found: &mut [Option<Block>],
     ) {
         let mut counted = self.counted.get();
         let mut cache = self.cache.borrow_mut();
@@ -791,7 +804,7 @@ impl ReadCache {
         reading: &Reading,
         object: ObjectId,
         fetched: &Fetched,
-        blocks: &[Bytes],
+        blocks: &[Block],
     ) {
         if !reading.left_shard() {
             let owner = reading.owner;
@@ -809,10 +822,9 @@ impl ReadCache {
                 // that this GET was for is its first.
                 if kind == FetchKind::Ahead || matches!(cache.read(&key), Lookup::Miss) {
                     let _: bool = carried.remove(&key);
-                    let held = if key.is_local() {
-                        bytes.len().next_multiple_of(BLOCK_SIZE)
-                    } else {
-                        bytes.len()
+                    let held = match bytes {
+                        Block::Local(block) => block.backing_capacity(),
+                        Block::Remote(bytes) => bytes.len(),
                     };
                     // A queued run can split around newer demand reads. Keep
                     // its keys registered until the last subrange completes.
@@ -1002,11 +1014,11 @@ impl RemoteBlocks {
         let object_key = || key_of(source);
         self.cache.cached(
             reading,
-            object,
-            BlockSource::Remote(self, &object_key),
+            (object, BlockSource::Remote(self, &object_key)),
             range,
             next,
             poll_offset,
+            &mut CacheHit::Copy,
         )
     }
 
@@ -1082,7 +1094,7 @@ impl RemoteBlocks {
         let mut counted = self.cache.counted.get();
         counted.block_hits += 1;
         self.cache.counted.set(counted);
-        Some(object)
+        object.into_remote()
     }
 
     /// `range` of the fresh object `object_id`, which `key_of` names, in
@@ -1101,10 +1113,14 @@ impl RemoteBlocks {
         if reading.left_shard() {
             return Err(DiskFault::Retryable);
         }
-        if let Some(hit) = self
-            .cache
-            .cached(&reading, object, source, &range, None, None)
-        {
+        if let Some(hit) = self.cache.cached(
+            &reading,
+            (object, source),
+            &range,
+            None,
+            None,
+            &mut CacheHit::Copy,
+        ) {
             return Ok(Bytes::from_owner(hit));
         }
         let held = self
@@ -1122,14 +1138,16 @@ impl RemoteBlocks {
         let owner = self.admit().ok()?;
         let object = self.fresh(owner, object_id);
         let cache = self.cache.cache.borrow();
-        if let Some(whole) = cache.peek(&CacheKey::Whole(object)) {
+        if let Some(Block::Remote(whole)) = cache.peek(&CacheKey::Whole(object)) {
             return slice_of(&whole, 0, range).map(|bytes| vec![bytes]);
         }
         let block_bytes = self.cache.block_bytes;
         let pieces = object
             .blocks_of(range, block_bytes)?
             .map(|index| {
-                let block = cache.peek(&CacheKey::Block { object, index })?;
+                let block = cache
+                    .peek(&CacheKey::Block { object, index })?
+                    .into_remote()?;
                 let part = piece(&block, index * block_bytes, range)?;
                 Some(block.slice_ref(part))
             })
@@ -1232,7 +1250,7 @@ impl RemoteBlocks {
             let _: bool = self.cache.carried.borrow_mut().insert(key);
             self.cache.cache.borrow_mut().insert_owned(
                 key,
-                copy.freeze(),
+                Block::Remote(copy.freeze()),
                 block.len(),
                 Admission::Ahead,
                 owner,
@@ -1248,7 +1266,7 @@ impl RemoteBlocks {
             let _: bool = carried.insert(index_key);
             cache.insert_owned(
                 index_key,
-                Bytes::copy_from_slice(index_bytes),
+                Block::Remote(Bytes::copy_from_slice(index_bytes)),
                 index_bytes.len(),
                 Admission::Ahead,
                 owner,
@@ -1316,7 +1334,7 @@ impl RemoteBlocks {
             counted.block_misses += 1;
         }
         self.cache.counted.set(counted);
-        if let Some(bytes) = found {
+        if let Some(Block::Remote(bytes)) = found {
             return Ok(bytes);
         }
         let joined = self.cache.fetching.borrow().get(&whole).cloned();
@@ -1334,7 +1352,11 @@ impl RemoteBlocks {
                 .pop()
                 .ok_or(DiskFault::Retryable)?,
         };
-        fetch.await.map_err(|_| DiskFault::Retryable)?
+        fetch
+            .await
+            .map_err(|_| DiskFault::Retryable)??
+            .into_remote()
+            .ok_or(DiskFault::Unreadable)
     }
 }
 
@@ -1368,24 +1390,61 @@ impl BlockSource<'_> {
     }
 }
 
+/// The caller requests `Copy` or offers `AllowBorrow` for an eligible read.
+/// The cache sets `Borrowed` only when it returns a shared slice. The caller
+/// must then reset to `Copy` and charge the full backing block or copy out
+/// the selected bytes before releasing the slice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CacheHit {
+    Copy,
+    AllowBorrow,
+    Borrowed,
+}
+
+#[derive(Clone, Debug)]
+enum Block {
+    Local(Frozen<BLOCK_SIZE>),
+    Remote(Bytes),
+}
+
+impl Block {
+    fn into_remote(self) -> Option<Bytes> {
+        match self {
+            Self::Remote(bytes) => Some(bytes),
+            Self::Local(_) => None,
+        }
+    }
+}
+
+impl std::ops::Deref for Block {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Local(block) => block,
+            Self::Remote(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Default)]
 struct HeldBlocks {
     first: u64,
-    blocks: Vec<Bytes>,
+    blocks: Vec<Block>,
     permit: Option<BytePermit>,
 }
 
 impl ReadCache {
-    /// Copy a complete hit before any wait can evict a block. Partial hits
+    /// Serve a complete hit before any wait can evict a block. Partial hits
     /// have to wait for a reservation before taking references to the bytes.
     fn cached(
         self: &Rc<Self>,
         reading: &Reading,
-        object: ObjectId,
-        source: BlockSource<'_>,
+        (object, source): (ObjectId, BlockSource<'_>),
         range: &Range<u64>,
         next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
+        hit: &mut CacheHit,
     ) -> Option<Frozen<4096>> {
         let indices = object.blocks_of(range, self.block_bytes)?;
         {
@@ -1399,6 +1458,26 @@ impl ReadCache {
         }
         let last = *indices.end();
         let len = usize::try_from(range.end - range.start).ok()?;
+        if *hit == CacheHit::AllowBorrow
+            && *indices.start() == last
+            && object.end.is_some_and(|end| last < end / self.block_bytes)
+        {
+            let mut found = None;
+            let window = self.look_up(object, indices, range, poll_offset, reading, |_, block| {
+                found = block;
+            });
+            let Block::Local(block) = found? else {
+                return None;
+            };
+            let start = usize::try_from(range.start % self.block_bytes).ok()?;
+            if block.len() as u64 != self.block_bytes {
+                return None;
+            }
+            self.read_ahead(reading, (object, source), last, window, next, poll_offset);
+            poll_metrics::CACHE_BORROW_BYTES.update(|total| total + len as u64);
+            *hit = CacheHit::Borrowed;
+            return Some(block.into_slice(start..start + len));
+        }
         let mut bytes = Owned::with_capacity(len);
         let window = self.look_up(
             object,
@@ -1419,6 +1498,7 @@ impl ReadCache {
             return None;
         }
         self.read_ahead(reading, (object, source), last, window, next, poll_offset);
+        poll_metrics::CACHE_COPY_BYTES.update(|total| total + len as u64);
         Some(Frozen::from(bytes))
     }
 
@@ -1512,7 +1592,7 @@ impl ReadCache {
         (object, source): (ObjectId, BlockSource<'_>),
         runtime: &dyn ReadRuntime,
         joined: Vec<JoinedAhead>,
-        found: &mut [Option<Bytes>],
+        found: &mut [Option<Block>],
     ) -> Result<Vec<(usize, BlockFetch)>, DiskFault> {
         let mut again = Vec::new();
         let mut ahead: FuturesUnordered<_> = joined
@@ -2096,11 +2176,11 @@ impl Fetched {
     }
 }
 
-type RunOutcome = Result<Vec<Bytes>, DiskFault>;
-type BlockFetch = Shared<oneshot::Receiver<Result<Bytes, DiskFault>>>;
-type BlockSender = oneshot::Sender<Result<Bytes, DiskFault>>;
+type RunOutcome = Result<Vec<Block>, DiskFault>;
+type BlockFetch = Shared<oneshot::Receiver<Result<Block, DiskFault>>>;
+type BlockSender = oneshot::Sender<Result<Block, DiskFault>>;
 
-fn deliver(senders: &mut impl Iterator<Item = BlockSender>, blocks: Vec<Bytes>) {
+fn deliver(senders: &mut impl Iterator<Item = BlockSender>, blocks: Vec<Block>) {
     for (block, done) in blocks.into_iter().zip(senders) {
         let _: Option<()> = done.send(Ok(block)).ok();
     }
@@ -2266,14 +2346,14 @@ impl Flight {
             }
         };
         let bytes = self.checked(key, &range, fetched)?;
-        let blocks: Vec<Bytes> = match &self.fetched {
+        let blocks: Vec<Block> = match &self.fetched {
             // One allocation for each block, so evicting a block frees its
             // bytes.
             Fetched::Blocks(_) => bytes
                 .chunks(usize::try_from(block_bytes).unwrap_or(usize::MAX))
-                .map(Bytes::copy_from_slice)
+                .map(|block| Block::Remote(Bytes::copy_from_slice(block)))
                 .collect(),
-            Fetched::Whole { .. } => vec![Bytes::copy_from_slice(&bytes)],
+            Fetched::Whole { .. } => vec![Block::Remote(Bytes::copy_from_slice(&bytes))],
         };
         self.cache.keep(
             self.kind,
@@ -2478,7 +2558,7 @@ impl Readers {
 /// `range` of an object out of its adjacent blocks of `block_bytes` in
 /// `found`, the first of which is block `first`.
 async fn assemble(
-    found: &[Bytes],
+    found: &[Block],
     first: u64,
     block_bytes: u64,
     range: &Range<u64>,
@@ -2493,6 +2573,7 @@ async fn assemble(
     if owned.as_slice().len() != len {
         return Err(DiskFault::Tiered);
     }
+    poll_metrics::CACHE_COPY_BYTES.update(|total| total + len as u64);
     Ok(Frozen::from(owned))
 }
 
@@ -2500,7 +2581,7 @@ async fn assemble(
 /// `found`, the first of which is block `first`. Do not pin a cache block
 /// after its read releases the reservation.
 fn assemble_bytes(
-    found: &[Bytes],
+    found: &[Block],
     first: u64,
     block_bytes: u64,
     range: &Range<u64>,
@@ -2513,6 +2594,7 @@ fn assemble_bytes(
     if bytes.len() != len {
         return Err(DiskFault::Tiered);
     }
+    poll_metrics::CACHE_COPY_BYTES.update(|total| total + len as u64);
     Ok(bytes.freeze())
 }
 

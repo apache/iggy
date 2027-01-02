@@ -337,11 +337,6 @@ pub fn sized_cluster(
 }
 
 fn cluster_network(seed: u64, replica_count: u8) -> PacketSimulatorOptions {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     PacketSimulatorOptions {
         node_count: replica_count,
         client_count: 1,
@@ -1834,11 +1829,6 @@ fn given_healthy_pipelined_traffic_when_no_gap_exists_should_not_arm_repair() {
     // first chain hop while the last replica loses it for good, which is the
     // very fault the sibling tests inject -- it would then be repaired here,
     // correctly, and this assertion would fire on a healthy driver.
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let replica_count: u8 = 2;
     let mut sim = Simulator::new(
         replica_count as usize,

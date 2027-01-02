@@ -779,11 +779,6 @@ fn placed_off_metadata_primary(
     nodes: u8,
     choose: &impl Fn(&[u8], &[u8]) -> Vec<u8>,
 ) -> Moving {
-    MemoryPool::init_pool(&MemoryPoolSettings {
-        enabled: false,
-        size: IggyByteSize::default(),
-        bucket_capacity: 1,
-    });
     let client = SimClient::new(1);
     let mut sim = Simulator::new(
         usize::from(nodes),

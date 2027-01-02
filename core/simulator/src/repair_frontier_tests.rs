@@ -79,12 +79,6 @@ fn metadata_journal_checksums(sim: &Simulator, replica: u8) -> BTreeMap<u64, u12
 
 #[test]
 fn given_repair_below_the_head_when_backfilling_should_not_rewind_the_parent() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {

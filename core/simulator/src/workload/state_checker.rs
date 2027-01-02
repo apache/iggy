@@ -995,11 +995,6 @@ mod tests {
 
     /// A three-replica cluster with six committed metadata ops behind it.
     fn cluster_with_committed_ops() -> Simulator {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let client_id: u128 = 1;
         let mut sim = Simulator::new(
             3,
@@ -1361,11 +1356,6 @@ mod tests {
         const ELECTION_STEPS: usize = 4_000;
         const REJOIN_STEPS: usize = 8_000;
 
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let root = tempfile::tempdir().expect("temp dir for the simulator's snapshots");
         let client_id: u128 = 1;
         let (mut sim, client) = small_journal_cluster(root.path(), client_id, JOURNAL_SLOTS);

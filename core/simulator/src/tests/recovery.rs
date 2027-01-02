@@ -25,12 +25,6 @@ use consensus::StateTransferStage;
 /// heartbeat timeout and elect a new primary via view change.
 #[test]
 fn view_change_after_primary_crash() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 5;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -119,12 +113,6 @@ fn view_change_after_primary_crash() {
 /// creation-view handoff, not the production placement selector.
 #[test]
 fn given_a_chosen_creation_view_when_a_group_materialises_should_seed_that_view() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -454,12 +442,6 @@ fn given_initialized_groups_when_all_partition_files_are_lost_should_remain_nonv
 /// before the superblock, a rebuilt consensus starting at view 0.
 #[test]
 fn given_advanced_view_when_metadata_replica_restarts_should_recover_view_from_superblock() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 5;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -575,12 +557,6 @@ fn given_superblock_write_fails_when_primary_crashes_should_withhold_the_new_vie
     // reintroducing split-brain on its restart. Positive control:
     // `given_advanced_view_when_metadata_replica_restarts_...`, same crash with
     // healthy superblocks.
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -656,12 +632,6 @@ fn given_superblock_write_fails_when_primary_crashes_should_withhold_the_new_vie
 /// and workload) produces an identical reply-header sequence.
 #[test]
 fn workload_replay_is_deterministic() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let h1 = workload_hash_for_seed(0xDEAD_BEEF);
     let h2 = workload_hash_for_seed(0xDEAD_BEEF);
     assert_eq!(
@@ -731,12 +701,6 @@ fn quiesce_stream_entity_oracle_matches_leader() {
         oracle,
     };
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -796,12 +760,6 @@ fn quiesce_partition_offsets_converge_under_crashes() {
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 5;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -869,12 +827,6 @@ fn packet_loss_resends_and_drains() {
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let seed = 0x105_5A1A;
