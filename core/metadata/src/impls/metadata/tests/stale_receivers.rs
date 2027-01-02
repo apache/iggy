@@ -600,6 +600,96 @@ async fn given_a_voter_without_a_superblock_record_when_it_boots_from_a_past_cut
     );
 }
 
+/// The history dropped the record of the cut out of the recorded epoch, and
+/// the cut out of the next epoch landed at the checkpoint op. That op is
+/// above the dropped cut, so boot drops the entry of the recorded epoch there
+/// too.
+#[compio::test]
+async fn given_a_pruned_cut_record_when_a_later_cut_lands_at_the_checkpoint_op_should_drop_the_entry_there()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    let head = *journal
+        .header(usize::try_from(TRANSFER_RECEIVER_HEAD).unwrap())
+        .unwrap();
+    consensus.certify_view_log(head.op, head.checksum);
+    assert!(metadata.persist_superblock_if_needed(consensus).await);
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let epoch = consensus.configuration_epoch();
+    let mut snapshot = past_cut_snapshot(TRANSFER_FLOOR, epoch, &table);
+    let cluster = &mut snapshot.snapshot_mut().streams.as_mut().unwrap().cluster;
+    let source = cluster.metadata_configuration.clone().unwrap();
+    let target = crate::stm::cluster::StoredConfiguration {
+        epoch: source.epoch + 1,
+        members: vec![0, 1, 3],
+        incarnations: [0x10_u128, 0x11, 0x13]
+            .into_iter()
+            .map(iggy_common::StorageIncarnation::from)
+            .collect(),
+    };
+    let target_view = consensus::target_view_after(0, &target.members, 0).unwrap();
+    cluster.revision = TRANSFER_FLOOR;
+    cluster.metadata_transitions.insert(
+        2,
+        crate::stm::cluster::MetadataTransitionRecord {
+            operation_id: 2,
+            request_id: 2,
+            source,
+            target,
+            primary_node: 0,
+            staged_nodes: crate::stm::cluster::node_mask(&[3]),
+            phase: consensus::BootstrapPhase::Cut {
+                cut_op: TRANSFER_FLOOR,
+                cut_view: 0,
+                target_view,
+            },
+            created_at_us: 0,
+            updated_op: TRANSFER_FLOOR,
+        },
+    );
+    let wal_path = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join("journal.wal");
+
+    let failed = with_failed_wal_cut(
+        &wal_path,
+        metadata.install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        ),
+    )
+    .await;
+    assert!(matches!(failed, Err(SnapshotError::Io(_))), "{failed:?}");
+    let image = crash_image(directory.path());
+    let recovered = recover::<TestMux>(
+        image.path(),
+        TRANSFER_RECEIVER,
+        DEFAULT_SLOT_COUNT,
+        CLIENTS_TABLE_MAX,
+        |_| {},
+        ChangeLogCapacities::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(recovered.snapshot_checkpoint.0, TRANSFER_FLOOR);
+    assert!(
+        recovered
+            .journal
+            .last_op()
+            .is_none_or(|op| op < TRANSFER_FLOOR),
+        "{:?}",
+        recovered.journal.last_op()
+    );
+}
+
 /// A damaged entry above the checkpoint refuses the rewrite that drops the
 /// replaced entries below it, and only the commit walk after the install can
 /// repair it. The install keeps the replaced entries for the next drain.

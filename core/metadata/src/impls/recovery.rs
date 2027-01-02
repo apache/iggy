@@ -1374,6 +1374,8 @@ pub fn forget_adoption_past_cut(
 /// The entry at the checkpoint op goes too once that op is above the cut, as
 /// the install removes it. Kept, it is the head of a log that disagrees with
 /// the group at that op. At the cut op itself it can be the committed cut.
+/// The history can have dropped the record of that cut, and then a later
+/// configuration or a later cut puts the checkpoint op above it.
 ///
 /// `headers_from` returns the WAL headers from an op up, in op order.
 #[must_use]
@@ -1386,8 +1388,7 @@ pub fn dead_entries_past_cut(
     let snapshot_op = snapshot.map_or(0, IggySnapshot::sequence_number);
     let above_cut = snapshot
         .and_then(|snapshot| snapshot.snapshot().streams.as_ref())
-        .and_then(|streams| streams.cluster.metadata_cut_op(epoch))
-        .is_some_and(|cut_op| cut_op < snapshot_op);
+        .is_some_and(|streams| streams.cluster.metadata_cut_below(epoch, snapshot_op));
     headers_from(if above_cut {
         snapshot_op
     } else {
