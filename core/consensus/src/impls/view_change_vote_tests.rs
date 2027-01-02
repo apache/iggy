@@ -607,6 +607,34 @@ fn given_a_replica_that_voted_in_a_higher_view_when_a_start_view_change_pulls_it
     );
 }
 
+/// A candidate that a peer's `DoViewChange` pulls into its view counts its
+/// own vote in the merge without sending it. That vote fences its acks in
+/// every lower view, as a sent one does.
+#[test]
+fn given_a_peer_do_view_change_when_the_candidate_counts_its_own_vote_should_fence_acks_below_its_view()
+ {
+    let consensus = replica(CANDIDATE);
+    let message = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
+        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+            header.command = Command::DoViewChange;
+            header.cluster = 1;
+            header.replica = BACKUP;
+            header.view = NEXT_VIEW;
+            header.group = METADATA_GROUP;
+            header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.size = u32::try_from(size_of::<DoViewChangeHeader>()).unwrap();
+        });
+
+    let _ = consensus.handle_do_view_change(PLANE, message.header(), &[]);
+
+    assert_eq!(consensus.view(), NEXT_VIEW);
+    assert!(
+        consensus.acks_fenced_in(VIEW),
+        "replica {CANDIDATE} counted its vote in view {NEXT_VIEW}, yet may still acknowledge in \
+         view {VIEW}"
+    );
+}
+
 /// With 4 replicas f = (4 - 1) / 2 is 1, but a view-change quorum is 3. A
 /// `DoViewChange` pulls every replica into its view, so one vote beside a
 /// replica that entered the view alone must not send one.

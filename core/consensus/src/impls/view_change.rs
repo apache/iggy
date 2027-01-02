@@ -385,9 +385,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // commit_max clamped to op: see `handle_start_view_change`.
         let commit = self.commit_max.get().min(current_op);
 
-        // If we haven't sent our own DVC yet, record it
+        // If we haven't sent our own DVC yet, record it. The merge counts it
+        // like a sent one, so it fences acks below this view the same way.
         if !self.sent_own_do_view_change.get() {
             self.sent_own_do_view_change.set(true);
+            self.vote_view
+                .set(self.vote_view.get().max(self.view.get()));
 
             let own_dvc = StoredDvc {
                 replica: self.replica.get(),
