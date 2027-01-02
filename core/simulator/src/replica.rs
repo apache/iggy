@@ -647,7 +647,15 @@ fn recover_metadata(
         !solo || chain_break_op.is_none(),
         "solo metadata recovery refuses a disconnected WAL"
     );
-    let restored_op = metadata_journal.and_then(|journal| journal.last_op());
+    // As the server boot: a WAL that ends at the floor or below it, also one
+    // that a durable install emptied, resumes its head there.
+    let floor = metadata_journal.map_or(checkpoint_seq, |journal| {
+        journal.snapshot_op().max(checkpoint_seq)
+    });
+    let restored_op = metadata_journal
+        .and_then(|journal| journal.last_op())
+        .filter(|op| *op > floor)
+        .or_else(|| (floor > 0).then_some(floor));
     RecoveredMetadata {
         history,
         local_checkpoint,

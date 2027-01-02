@@ -320,6 +320,83 @@ fn given_an_install_whose_wal_cut_failed_when_the_receiver_restarts_should_catch
     cluster.assert_create_with_two_voters_down();
 }
 
+/// A backup that never gets a metadata prepare falls behind the checkpoints
+/// of the others and installs one of them. Its WAL ends below the snapshot
+/// op, so the durable install removes every entry, and the backup restarts
+/// before the tail above the snapshot reaches it. The restart must resume
+/// its head and commit point at the checkpoint, as the server boot does, not
+/// at the empty WAL.
+#[test]
+fn given_an_install_that_emptied_the_wal_when_the_receiver_restarts_should_resume_at_the_checkpoint()
+ {
+    const PRIMARY: u8 = 0;
+    const DONOR: u8 = 1;
+    const LAGGING: u8 = 2;
+    fn hide_prepares(packet: &Packet) -> bool {
+        metadata_prepare(packet).is_some()
+    }
+
+    let (mut sim, client, _directory) = ordered_checkpointing_sim(3, 0x5EED_1671);
+    let mut sequence = 0;
+    create_while(
+        &mut sim,
+        &client,
+        PRIMARY,
+        "warm",
+        &mut sequence,
+        LAGGING,
+        |sim| metadata_commit(sim, LAGGING) < 3,
+    );
+    assert_eq!(checkpoint_op(&sim, LAGGING), 0);
+    for peer in [PRIMARY, DONOR] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(LAGGING)) =
+            Some(hide_prepares);
+    }
+    create_while(
+        &mut sim,
+        &client,
+        PRIMARY,
+        "past",
+        &mut sequence,
+        LAGGING,
+        |sim| checkpoint_op(sim, LAGGING) == 0,
+    );
+    let checkpoint = checkpoint_op(&sim, LAGGING);
+    let journal = &sim.replicas[usize::from(LAGGING)].metadata_journal;
+    assert!(
+        journal.last_op().is_none(),
+        "the install kept the WAL through op {:?} under its checkpoint {checkpoint}",
+        journal.last_op()
+    );
+
+    sim.replica_crash(LAGGING);
+    sim.replica_restart(LAGGING);
+
+    let consensus = sim
+        .metadata_consensus(usize::from(LAGGING))
+        .expect("the restarted backup runs metadata consensus");
+    assert_eq!(
+        (
+            consensus.commit_min(),
+            consensus.sequencer().current_sequence()
+        ),
+        (checkpoint, checkpoint)
+    );
+    for peer in [PRIMARY, DONOR] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(LAGGING)) = None;
+    }
+    let head = metadata_commit(&sim, PRIMARY);
+    assert!(
+        step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
+            metadata_commit(sim, LAGGING) >= head
+        }),
+        "the backup stayed at op {} below {head}",
+        metadata_commit(&sim, LAGGING)
+    );
+}
+
 /// The cluster of the replaced-entry tests, five replicas up to the moment
 /// when [`RECEIVER`] can fetch the majority's checkpoint.
 struct ReplacedEntry {
