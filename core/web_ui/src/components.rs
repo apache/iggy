@@ -26,6 +26,7 @@ use crate::metrics::history::{History, NodeKey, Window};
 use crate::metrics::poll::Poll;
 use crate::models::UserInfoDetails;
 use crate::settings::UiSettings;
+use crate::sso::SingleSignOn;
 use crate::{LOGO_ON_DARK, LOGO_ON_LIGHT, Route};
 
 pub fn use_session() -> Signal<Option<Session>> {
@@ -53,6 +54,10 @@ impl CurrentUser {
 /// metrics off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetricsPath(pub Signal<Option<String>>);
+
+/// The single sign-on that the runtime config offers, `None` without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsoOffer(pub Signal<Option<SingleSignOn>>);
 
 /// What the metrics page keeps while the user is on another page. The layout
 /// holds it, so signing out drops what this account could read.

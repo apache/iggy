@@ -27,8 +27,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use iggy_binary_protocol::codes::{
     CANCEL_DEFERRED_REQUEST_CODE, DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE,
-    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, LEAVE_CONSUMER_GROUP_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::requests::messages::FetchMessagesRequest;
 use iggy_binary_protocol::{PartitionContext, WireDecode, WirePollingStrategy};
@@ -1471,6 +1471,46 @@ async fn given_zero_drain_when_processing_the_last_message_should_not_trigger_an
     consumer.shutdown().await.unwrap();
     assert_eq!(counted_offset(&state), None);
     assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_stalled_group_store_when_dropping_should_reserve_time_to_leave() {
+    let (client, cluster) = connect_to_three_replicas().await;
+    answer_lookups(&cluster);
+    cluster.script(
+        &endpoint(0),
+        GET_CONSUMER_GROUP_CODE,
+        repeat_n(existing_consumer_group(), 64),
+    );
+    cluster.script(
+        &endpoint(0),
+        SYNC_CONSUMER_GROUP_CODE,
+        repeat_n(assignment(1, vec![POLLED_PARTITION]), 64),
+    );
+    let owner = PartitionContext {
+        owner_generation: 1,
+        ..CAPTURED
+    };
+    cluster.install_owner(owner);
+    let mut section = served(POLLED_PARTITION, &[0], 1);
+    section.0.context = owner;
+    script_primary(
+        &cluster,
+        FETCH_MESSAGES_CODE,
+        [fetch_of(&[section]), Answer::Silence],
+    );
+    let mut consumer = builder_on(client, group())
+        .polling_strategy(PollingStrategy::first())
+        .poll_options(auto_options(auto(CommitAfter::Delivery)))
+        .build();
+    consumer.init().await.unwrap();
+    assert_eq!(next_message(&mut consumer).await.message.header.offset, 0);
+    cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    consumer.flush_counted_and_leave(deadline).await;
+    assert!(Instant::now() <= deadline);
+    assert_eq!(cluster.count(STORE_CONSUMER_OFFSET_CODE), 1);
+    assert_eq!(cluster.count(LEAVE_CONSUMER_GROUP_CODE), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -198,7 +198,7 @@ Use this mode for a **new cluster on Kubernetes 1.32 or newer** with IPv4 Pod ne
 
 One release starts all voters in parallel. Choose `server.statefulSet.voters` once, from 1 to 32. The default is three. Each Pod takes its replica ID from the [Pod index label](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#pod-index-label). A missing index fails startup.
 
-[Get the server chart](#get-the-server-examples) and [create the shared Secret](#create-the-shared-secret) first. The example references `iggy-cluster-secrets` for both root credentials and replica authentication. The chart fixes one connection per peer so that voters with different shard counts agree. Omit that variable from `server.env`. Use per-member Deployments for a different link count.
+[Get the server chart](#get-the-server-examples) and [create the shared Secret](#create-the-shared-secret) first. The example references `iggy-cluster-secrets` for both root credentials and replica authentication. The chart fixes one connection per peer so that voters with different shard counts agree. Omit that variable from `server.env`. Use per-member Deployments for a different link count, or for settings that need a config file, such as [`http.oidc.required_claims`](/docs/server/single-sign-on#helm).
 
 For a single-node kind test, save the following as `stateful-image.yaml`.
 
@@ -591,6 +591,10 @@ Follow the [revision 32 backup and storage preflight procedure](/docs/server/upg
 ## Upgrade a cluster to replica wire revision 35
 
 [Revision 35](/docs/server/upgrading#upgrade-from-replica-wire-revision-34-to-35) refuses replica links from revisions 17 through 34. Verify that the target image reports server `0.10.1-edge.20` and replica wire revision `35` with `iggy-server --build-identity`. With the revision 35 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup.
+
+## Upgrade a cluster to replica wire revision 36
+
+[Revision 36](/docs/server/upgrading#upgrade-from-replica-wire-revision-35-to-36) refuses replica links from revisions 17 through 35. Verify that the target image reports server `0.10.1-edge.20` and replica wire revision `36` with `iggy-server --build-identity`. With the revision 36 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup.
 
 ## Kafka gateway
 

@@ -48,7 +48,7 @@ iggy -t "$IGGY_TOKEN" stream list
 
 An automatic cleaner removes expired tokens at a configurable interval. A token stops working at its expiry, before the cleaner removes it. Deleting a token, or the cleaner removing it, ends the sessions opened with it and refuses the access tokens exchanged from it. Other tokens and sessions of the same user keep working. An access token exchanged from a personal access token never outlives it, and a refresh keeps that limit. A token created later under the same name is a new token.
 
-Broker API commands require an authenticated session or bearer credential, except for ping, HTTP `/ready` and the login/refresh flows that establish or prove a credential. The Prometheus `/metrics` scrape requires a JWT or personal access token. HTTP CORS preflight responses and embedded `/ui` static assets are public. The UI's broker API calls still require authentication.
+Broker API commands require an authenticated session or bearer credential, except for ping, HTTP `/ready` and the login/refresh flows that establish or prove a credential. The Prometheus `/metrics` scrape requires a JWT or personal access token. HTTP CORS preflight responses, embedded `/ui` static assets and, with [single sign-on](/docs/server/single-sign-on) enabled, the `/auth` sign-in routes are public. The UI's broker API calls still require authentication.
 
 ## Authorization
 
@@ -190,11 +190,13 @@ Further keys (`valid_issuers`, `valid_audiences`, `not_before`, `use_base64_secr
 
 For clusters, configure an identical secret on every node (prefer the `IGGY_HTTP_JWT_ENCODING_SECRET`/`IGGY_HTTP_JWT_DECODING_SECRET` environment variables over on-disk config), or enable `cluster.auth` so the JWT key derives from the cluster's shared PSK.
 
-**Refresh tokens**: `POST /users/refresh-token` refreshes a valid access token issued by this server. The caller sends the token in the request body and receives the same identity shape as login. A trusted external issuer controls its own tokens and their renewal.
+**Refresh tokens**: `POST /users/refresh-token` refreshes a valid access token issued by this server. The caller sends the token in the request body and receives the same identity shape as login. A trusted external issuer controls its own tokens and their renewal. The route also refuses an access token from a [single sign-on](/docs/server/single-sign-on).
 
 **Federated issuers**: the opt-in `[[http.jwt.trusted_issuers]]` list accepts tokens minted by external identity providers for application-to-application flows. Each entry names an `issuer`, `audience`, and `jwks_url`. Signatures are verified against the issuer's JWKS (fetches are rate-limited), and every token from that issuer is remapped onto the configured non-root `username`.
 
 With no entries configured, the listener accepts only self-issued tokens. See [Configuration](/docs/server/configuration) for the key reference.
+
+**Single sign-on**: on master (edge builds), the opt-in `[http.oidc]` section signs users in to the embedded Web UI through an OpenID Connect provider. Each person maps to their own existing Iggy user. The access token that it issues cannot be refreshed. See [Single sign-on](/docs/server/single-sign-on).
 
 ## Cluster security
 

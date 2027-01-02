@@ -22,7 +22,9 @@ use super::server::{
     TelemetryConfig, TelemetryLogsConfig, TelemetryTracesConfig,
 };
 use super::{
-    http::{HttpConfig, HttpCorsConfig, HttpJwtConfig, HttpMetricsConfig, HttpTlsConfig},
+    http::{
+        HttpConfig, HttpCorsConfig, HttpJwtConfig, HttpMetricsConfig, HttpOidcConfig, HttpTlsConfig,
+    },
     system::{EncryptionConfig, LoggingConfig},
 };
 use std::fmt::{Debug, Display, Formatter};
@@ -31,13 +33,14 @@ impl Display for HttpConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ enabled: {}, address: {}, max_request_size: {}, web_ui: {}, cors: {}, jwt: {}, metrics: {}, tls: {} }}",
+            "{{ enabled: {}, address: {}, max_request_size: {}, web_ui: {}, cors: {}, jwt: {}, oidc: {}, metrics: {}, tls: {} }}",
             self.enabled,
             self.address,
             self.max_request_size,
             self.web_ui,
             self.cors,
             self.jwt,
+            self.oidc,
             self.metrics,
             self.tls
         )
@@ -66,6 +69,22 @@ impl Display for HttpJwtConfig {
             f,
             "{{ algorithm: {}, audience: {}, access_token_expiry: {}, use_base64_secret: {} }}",
             self.algorithm, self.audience, self.access_token_expiry, self.use_base64_secret
+        )
+    }
+}
+
+impl Display for HttpOidcConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{{ enabled: {}, issuer: {}, client_id: {}, public_url: {}, scopes: {:?}, username_claim: {}, required_claims: {:?} }}",
+            self.enabled,
+            self.issuer,
+            self.client_id,
+            self.public_url,
+            self.scopes,
+            self.username_claim,
+            self.required_claims
         )
     }
 }

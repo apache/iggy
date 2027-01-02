@@ -18,10 +18,10 @@
 //! Shard-0 HTTP/REST listener. This root binds the listener and assembles the
 //! router; the rest is split across submodules: the `state` bridge and axum
 //! `State`, the bearer `extractor`, the `jwt` issuer and its `jwks` resolver,
-//! the route `handlers`, the `node_metrics` route, the `reads` gates, the
-//! `submit` write paths, `wire` request mapping, partition-write `admission`,
-//! committed-reply `reply` decoding, the rejection `error` types, and
-//! per-credential `session` state.
+//! the `oidc` single sign-on of the web UI, the route `handlers`, the
+//! `node_metrics` route, the `reads` gates, the `submit` write paths, `wire`
+//! request mapping, partition-write `admission`, committed-reply `reply`
+//! decoding, the rejection `error` types, and per-credential `session` state.
 
 mod admission;
 mod error;
@@ -33,6 +33,7 @@ mod jwks;
 mod jwt;
 mod metrics;
 mod node_metrics;
+mod oidc;
 mod peer;
 mod reads;
 mod relay_proof;
@@ -54,13 +55,13 @@ use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::connect_info::Connected;
 use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Version, header::CONNECTION};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
+use axum::{Extension, Router};
 use compio::net::{TcpListener, TcpStream};
 use configs::cluster::{ClusterConfig, http_forwarding_key_material};
 use configs::http::{HttpConfig, HttpCorsConfig};
@@ -91,6 +92,7 @@ use crate::http::handlers::{
     update_user,
 };
 use crate::http::jwt::JwtManager;
+use crate::http::oidc::login::OidcLogin;
 use crate::http::session::RegistrationBarrier;
 use crate::http::state::{ForwardState, HttpInner, HttpState, insert_view_header};
 use crate::server_error::ServerError;
@@ -103,6 +105,7 @@ use crate::shell::ServerShard;
 pub struct PreparedHttp {
     addr: SocketAddr,
     jwt: JwtManager,
+    oidc: Option<Arc<OidcLogin>>,
     forward: ForwardState,
     cors: Option<CorsLayer>,
     metrics_endpoint: Option<String>,
@@ -125,9 +128,10 @@ pub struct BoundHttp {
 /// # Errors
 ///
 /// Returns [`ServerError`] if the JWT manager cannot be built from
-/// `http_config.jwt`, the `[http.cors]` config is invalid, the `[http.tls]`
-/// forwarding credentials cannot be loaded, or the `[http.metrics]` endpoint
-/// is not a route path.
+/// `http_config.jwt`, `[http.oidc]` cannot be served by this build or host,
+/// the `[http.cors]` config is invalid, the `[http.tls]` forwarding
+/// credentials cannot be loaded, or the `[http.metrics]` endpoint is not a
+/// free route path.
 pub fn prepare(
     addr: SocketAddr,
     http_config: &HttpConfig,
@@ -140,6 +144,7 @@ pub fn prepare(
         (cluster.enabled && cluster.auth.enabled && !cluster.auth.shared_secret.is_empty())
             .then_some(cluster.auth.shared_secret.as_str());
     let jwt = JwtManager::build(&http_config.jwt, cluster_psk)?;
+    let oidc = OidcLogin::build(http_config)?.map(Arc::new);
     // Forwarding needs a bearer every node can verify; without key material it
     // degrades to off (metadata followers and partition backups answer the
     // transient 503) instead of failing the boot, so keyless clusters still
@@ -163,11 +168,13 @@ pub fn prepare(
         .then(|| configure_cors(&http_config.cors))
         .transpose()?;
     // Same early-fail rule for the scrape path: axum panics on a route
-    // without a leading '/', so reject it as a config error instead.
-    let metrics_endpoint = metrics::validated_endpoint(&http_config.metrics)?;
+    // without a leading '/' and on a second handler for the same route, so
+    // reject both as a config error instead.
+    let metrics_endpoint = metrics::validated_endpoint(&http_config.metrics, oidc.is_some())?;
     Ok(PreparedHttp {
         addr,
         jwt,
+        oidc,
         forward,
         cors,
         metrics_endpoint,
@@ -243,6 +250,7 @@ pub fn start(
         prepared:
             PreparedHttp {
                 jwt,
+                oidc,
                 forward,
                 cors,
                 metrics_endpoint,
@@ -254,6 +262,7 @@ pub fn start(
         session_liveness,
         shard: Rc::clone(shard),
         jwt,
+        oidc,
         server_config: shared_config,
         sessions: RefCell::new(HashMap::new()),
         registrations: RegistrationBarrier::default(),
@@ -374,6 +383,12 @@ impl cyper_axum::Listener for CappedListener {
 
 const PING_PATH: &str = "/ping";
 const READY_PATH: &str = "/ready";
+const OIDC_LOGIN_PATH: &str = "/auth/login";
+const OIDC_CALLBACK_PATH: &str = "/auth/callback";
+const OIDC_SESSION_PATH: &str = "/auth/session";
+/// The page of the web UI that collects the token of a single sign-on.
+const UI_SSO_PATH: &str = "/ui/auth/sso";
+const UI_SIGN_IN_PATH: &str = "/ui/auth/sign-in";
 
 /// The metrics of one node of the cluster, relayed when another node gets the
 /// request ([`forward::relay_node_metrics`]).
@@ -411,6 +426,9 @@ const NODE_METRICS_PATH: &str = "/cluster/nodes/{replica_id}/metrics";
 /// the auth-only scrape route among the local routes (a scrape must describe
 /// the serving node, never a forwarded primary), mounts the route that names
 /// the node to scrape, and switches on the request-counting layer.
+///
+/// The single sign-on routes, mounted only when `[http.oidc]` is enabled, are
+/// local too: every step works on any node.
 fn router(
     state: HttpState,
     max_request_size: usize,
@@ -426,17 +444,26 @@ fn router(
     let http_requests = metrics_endpoint
         .is_some()
         .then(|| state.metrics.request_counter());
+    let oidc = state.oidc.clone();
+    let has_oidc_redirects = oidc.is_some();
     let router = Router::new()
         .merge(forwardable_routes(state.clone()))
         .merge(partition_routes(state.clone()))
         .merge(local_routes())
         .merge(metrics_routes(metrics_endpoint))
+        .merge(oidc_routes(oidc.clone()))
         .with_state(state)
         .layer(DefaultBodyLimit::max(max_request_size))
         .layer(from_fn(move |request: Request, next: Next| {
             let view_source = view_source.clone();
-            // Public probes must not expose the metadata view or applied op.
-            let suppress_view = matches!(request.uri().path(), PING_PATH | READY_PATH);
+            // Public probes must not expose the metadata view or applied op,
+            // and neither must the public redirects of a single sign-on. Without
+            // one, their paths are free for the metrics endpoint.
+            let suppress_view = match request.uri().path() {
+                PING_PATH | READY_PATH => true,
+                OIDC_LOGIN_PATH | OIDC_CALLBACK_PATH => has_oidc_redirects,
+                _ => false,
+            };
             async move {
                 let response = next.run(request).await;
                 if suppress_view {
@@ -466,7 +493,24 @@ fn router(
     // `with_state` above, which would otherwise stay boxed handlers that
     // axum rebuilds per request. Identity on already-finalized routes, so
     // both the plain and the TLS serve paths share the finalized form.
-    merge_web_ui(router, web_ui, metrics_endpoint).with_state(())
+    merge_web_ui(router, web_ui, metrics_endpoint, oidc.as_deref()).with_state(())
+}
+
+/// The single sign-on of the web UI, or no route when it is off. The browser
+/// navigates to the first two routes, and the UI calls the third.
+#[expect(
+    clippy::option_if_let_else,
+    reason = "tests/openapi_routes.rs reads a merged router only as a `match` or a chain on `Router::new()`"
+)]
+fn oidc_routes(oidc: Option<Arc<OidcLogin>>) -> Router<HttpState> {
+    match oidc {
+        Some(oidc) => Router::new()
+            .route(OIDC_LOGIN_PATH, get(oidc::start_login))
+            .route(OIDC_CALLBACK_PATH, get(oidc::finish_login))
+            .route(OIDC_SESSION_PATH, post(oidc::take_session))
+            .layer(Extension(oidc)),
+        None => Router::new(),
+    }
 }
 
 /// The routes that never need a primary: health, the login and refresh flows,
@@ -724,11 +768,16 @@ fn merge_web_ui(
         expect(unused_variables, reason = "only the embedded UI reads it")
     )]
     metrics_endpoint: Option<&str>,
+    #[cfg_attr(
+        not(feature = "iggy-web"),
+        expect(unused_variables, reason = "only the embedded UI reads it")
+    )]
+    oidc: Option<&OidcLogin>,
 ) -> Router {
     #[cfg(feature = "iggy-web")]
     let router = if web_ui {
         info!("Web UI enabled at /ui");
-        router.merge(web::router(metrics_endpoint))
+        router.merge(web::router(metrics_endpoint, oidc))
     } else {
         router
     };

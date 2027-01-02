@@ -93,7 +93,9 @@ fn given_a_delayed_learner_report_when_the_cut_commits_should_wait_for_the_appli
         Some(cut - 1)
     );
     assert_eq!(
-        moving.with_copy(primary, |copy| copy.learner_staged(learner, 0)),
+        moving.with_copy(primary, |copy| {
+            copy.learner_staged(learner, 0, partitions::handover::TARGET_READY_LAG_MAX)
+        }),
         Some(false),
         "sending the cut cannot acknowledge it"
     );
@@ -583,13 +585,6 @@ fn finish_move(moving: &mut Moving, operation: u64, cut_op: u64, case: &str) {
     }
     moving.settle(Fault::None);
     moving.check(Fault::None, cut_op, moving.record(operation).target.epoch);
-}
-
-fn one_copy_replaced(source: &[u8], idle: &[u8]) -> Vec<u8> {
-    let mut target = source.to_vec();
-    *target.last_mut().expect("three source copies") = idle[0];
-    target.sort_unstable();
-    target
 }
 
 /// Make every source copy gate the move on the store, and make that check

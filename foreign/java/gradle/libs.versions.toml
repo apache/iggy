@@ -17,10 +17,10 @@
 
 [versions]
 # Flink
-flink = "2.3.1"
+flink = "2.4.0"
 
 # Pinot
-pinot = "1.6.0"
+pinot = "1.6.1"
 
 # Jackson
 jackson = "3.3.1"
@@ -33,11 +33,11 @@ commons-lang3 = "3.22.0"
 hash4j = "0.31.0"
 
 # HTTP Client
-httpclient5 = "5.6.6"
+httpclient5 = "5.7"
 
 # Logging
 slf4j = "2.0.20"
-logback = "1.6.8"
+logback = "1.6.10"
 
 # Testing
 junit = "6.1.3"

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+using System.Diagnostics;
 using System.Threading.Channels;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
@@ -114,8 +115,9 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
     /// <summary>
     ///     Disposes the background processor, signals stop, waits up to
     ///     <see cref="IggyPublisherConfig.BackgroundDisposalTimeout" /> for graceful completion, cancels ongoing
-    ///     operations and waits briefly again so an in-flight unknown outcome is still published before clearing event
-    ///     subscriptions, and releases any queued units still holding pooled buffers.
+    ///     operations and waits briefly again so an in-flight unknown outcome is still published, and releases any
+    ///     queued units still holding pooled buffers. It always waits until the handlers processed the queued events
+    ///     before clearing event subscriptions, and drops the events left when the limit of both waits ends.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
@@ -136,6 +138,7 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
         SignalConnectionStateChanged();
 
         var backgroundTaskTimedOut = false;
+        var postCancelWait = PostCancelWaitTimeout;
         if (backgroundTask != null)
         {
             LogWaitingForBackgroundTask();
@@ -161,6 +164,7 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
 
             if (backgroundTaskTimedOut)
             {
+                var canceledAt = Stopwatch.GetTimestamp();
                 try
                 {
                     await backgroundTask.WaitAsync(PostCancelWaitTimeout);
@@ -174,6 +178,8 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
                     LogBackgroundProcessorError(e);
                     backgroundTaskTimedOut = false;
                 }
+
+                postCancelWait -= Stopwatch.GetElapsedTime(canceledAt);
             }
         }
         else
@@ -187,6 +193,18 @@ internal sealed partial class BackgroundMessageProcessor : IAsyncDisposable
         if (!backgroundTaskTimedOut)
         {
             _cancellationTokenSource.Dispose();
+        }
+
+        // Publish only queues an event, and Clear drops every event that its handler did not take yet. A handler that
+        // hangs, or one that disposes the publisher, never lets the queue drain, so the wait needs a bound.
+        try
+        {
+            await Task.WhenAll(_backgroundErrorAggregator.DrainAsync(), _messageBatchErrorAggregator.DrainAsync())
+                .WaitAsync(postCancelWait > TimeSpan.Zero ? postCancelWait : TimeSpan.Zero);
+        }
+        catch (TimeoutException)
+        {
+            LogEventDrainTimeout();
         }
 
         _backgroundErrorAggregator.Clear();

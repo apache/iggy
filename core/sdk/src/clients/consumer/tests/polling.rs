@@ -945,6 +945,7 @@ async fn given_a_commit_policy_or_a_fixed_start_when_consuming_callbacks_should_
 async fn given_an_uninitialized_consumer_when_polled_should_fail_each_poll_and_warn_once() {
     let mut consumer = builder_for(standalone()).build();
     let recorder = LevelReports::warnings();
+    crate::test_logs::keep_callsites_recordable();
     let _subscriber = tracing::subscriber::set_default(recorder.clone());
 
     let first = consumer.next().await;
@@ -1310,6 +1311,7 @@ async fn consume_three_messages(
     consumer.init().await.unwrap();
     let (handler, receiver) = RecordMessages::until(OFFSETS[2]);
     let recorder = LevelReports::warnings();
+    crate::test_logs::keep_callsites_recordable();
     let _subscriber = tracing::subscriber::set_default(recorder.clone());
 
     let outcome = timeout(TEST_BUDGET, consumer.consume_messages(&handler, receiver)).await;

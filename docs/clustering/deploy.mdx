@@ -272,6 +272,8 @@ For rolling restart checks, quorum requirements and recovery of a refused copy, 
 
 `--lost-voter` cannot lower the quorum required by the committed configuration. In a two-voter group both disks must be available. Recover a quorum of authoritative histories before resuming writes. If that is impossible, preserve all disks and establish a separate recovery point with the old writers fenced.
 
+Retiring a lost voter also cannot recover a moved partition whose committed cut no live target node holds. That partition keeps refusing requests indefinitely, and only restoring a target disk that holds the cut brings it back.
+
 A restarted voter rejoins only after every other voter of its groups answered it. If one voter is lost for good while another restarts, the restarted one waits for the lost one and logs `Node 1 waits for nodes [2]`. Restart the waiting voter with the ID of the lost one:
 
 ```bash

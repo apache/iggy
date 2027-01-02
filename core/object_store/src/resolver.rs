@@ -21,9 +21,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::channel::oneshot;
+use futures::future::Shared;
 use futures::stream::{self, Stream};
 use http::Uri;
 
@@ -36,14 +39,26 @@ const LOOKUP_THREAD: &str = "iggy-dns-lookup";
 /// Resolves host names for a `cyper` client on a shard.
 ///
 /// A shard never blocks on a lookup: each one runs on a thread of its own,
-/// and the shard awaits the answer. An answer is reused for 30 seconds, so
-/// most requests start without a lookup. An address literal needs no lookup.
+/// and the shard awaits the answer. Requests that need the same host meanwhile
+/// wait for the same lookup, and one that gives up does not end it for the
+/// others. An answer is reused for 30 seconds, so most requests start without a
+/// lookup. An address literal needs no lookup.
 ///
 /// Give each client its own resolver with
 /// `cyper::ClientBuilder::custom_resolver`.
 #[derive(Debug, Default)]
 pub struct ShardResolver {
-    cache: RefCell<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    /// The latest lookup of each host, whether it still runs or not.
+    lookups: RefCell<HashMap<String, Lookup>>,
+}
+
+/// Gives every clone the same answer once the thread has it.
+type Lookup = Shared<oneshot::Receiver<Answer>>;
+
+#[derive(Debug, Clone)]
+struct Answer {
+    found_at: Instant,
+    addresses: Result<Vec<IpAddr>, Arc<io::Error>>,
 }
 
 impl cyper::resolve::Resolve for ShardResolver {
@@ -57,60 +72,86 @@ impl cyper::resolve::Resolve for ShardResolver {
         if let Ok(address) = host.parse::<IpAddr>() {
             return Ok(stream::iter(vec![address]));
         }
-        if let Some((resolved_at, addresses)) = self.cache.borrow().get(host)
-            && resolved_at.elapsed() < CACHE_TTL
-        {
-            return Ok(stream::iter(addresses.clone()));
-        }
-        let addresses = lookup(host.to_owned()).await?;
-        let _: Option<(Instant, Vec<IpAddr>)> = self
-            .cache
-            .borrow_mut()
-            .insert(host.to_owned(), (Instant::now(), addresses.clone()));
-        Ok(stream::iter(addresses))
+        let answer = self
+            .lookup(host)?
+            .await
+            .map_err(|_| io::Error::other("the lookup thread stopped without an answer"))?;
+        answer
+            .addresses
+            .map(stream::iter)
+            .map_err(|error| io::Error::new(error.kind(), error))
     }
 }
 
-/// The addresses of `host`, from the system resolver on a thread of its own.
-async fn lookup(host: String) -> io::Result<Vec<IpAddr>> {
+impl ShardResolver {
+    /// The latest lookup of `host` while it runs or its answer can be reused,
+    /// or a new one.
+    fn lookup(&self, host: &str) -> io::Result<Lookup> {
+        let mut lookups = self.lookups.borrow_mut();
+        if let Some(latest) = lookups.get(host)
+            && latest
+                .clone()
+                .now_or_never()
+                .is_none_or(|answer| answer.is_ok_and(|answer| answer.is_reusable()))
+        {
+            return Ok(latest.clone());
+        }
+        let lookup = start_lookup(host.to_owned())?;
+        let _: Option<Lookup> = lookups.insert(host.to_owned(), lookup.clone());
+        Ok(lookup)
+    }
+}
+
+impl Answer {
+    fn is_reusable(&self) -> bool {
+        self.addresses.is_ok() && self.found_at.elapsed() < CACHE_TTL
+    }
+}
+
+/// Look up the addresses of `host` with the system resolver, on a thread of its
+/// own.
+fn start_lookup(host: String) -> io::Result<Lookup> {
     let (sender, receiver) = oneshot::channel();
     // The thread ends on its own once the lookup returns, so nothing joins it.
     drop(
         std::thread::Builder::new()
             .name(LOOKUP_THREAD.to_owned())
             .spawn(move || {
-                let addresses = (host.as_str(), 0).to_socket_addrs().map(|addresses| {
-                    let mut found: Vec<IpAddr> = Vec::new();
-                    for address in addresses {
-                        if !found.contains(&address.ip()) {
-                            found.push(address.ip());
-                        }
-                    }
-                    found
-                });
-                let addresses = addresses.and_then(|found| {
-                    if found.is_empty() {
-                        Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("{host} resolves to no address"),
-                        ))
-                    } else {
-                        Ok(found)
-                    }
-                });
+                let addresses = system_lookup(&host).map_err(Arc::new);
                 // A receiver that is gone stopped waiting for the answer.
-                let _: Option<()> = sender.send(addresses).ok();
+                let _: Option<()> = sender
+                    .send(Answer {
+                        found_at: Instant::now(),
+                        addresses,
+                    })
+                    .ok();
             })?,
     );
-    receiver
-        .await
-        .map_err(|_| io::Error::other("the lookup thread stopped without an answer"))?
+    Ok(receiver.shared())
+}
+
+fn system_lookup(host: &str) -> io::Result<Vec<IpAddr>> {
+    let mut found: Vec<IpAddr> = Vec::new();
+    for address in (host, 0).to_socket_addrs()? {
+        if !found.contains(&address.ip()) {
+            found.push(address.ip());
+        }
+    }
+    if found.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{host} resolves to no address"),
+        ));
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use cyper::resolve::Resolve;
-    use futures::StreamExt;
+    use futures::{StreamExt, poll};
 
     use super::*;
 
@@ -118,6 +159,13 @@ mod tests {
         let uri: Uri = uri.parse().unwrap();
         crate::contract::shard_runtime()
             .block_on(async { Ok(resolver.resolve(&uri).await?.collect::<Vec<_>>().await) })
+    }
+
+    fn remember(resolver: &ShardResolver, host: &str, answer: oneshot::Receiver<Answer>) {
+        let _: Option<Lookup> = resolver
+            .lookups
+            .borrow_mut()
+            .insert(host.to_owned(), answer.shared());
     }
 
     #[test]
@@ -129,7 +177,7 @@ mod tests {
 
         assert_eq!(v4, ["127.0.0.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(v6, ["::1".parse::<IpAddr>().unwrap()]);
-        assert!(resolver.cache.borrow().is_empty());
+        assert!(resolver.lookups.borrow().is_empty());
     }
 
     /// The shard runtime of the tests has no blocking pool, so a lookup that
@@ -141,17 +189,64 @@ mod tests {
         let addresses = resolved(&resolver, "http://localhost:4566/").unwrap();
 
         assert!(addresses.iter().all(IpAddr::is_loopback), "{addresses:?}");
-        assert!(resolver.cache.borrow().contains_key("localhost"));
+        let first = resolver.lookups.borrow()["localhost"].clone();
         assert_eq!(resolved(&resolver, "http://localhost/").unwrap(), addresses);
+        assert!(resolver.lookup("localhost").unwrap().ptr_eq(&first));
     }
 
     #[test]
-    fn given_unknown_host_when_resolving_should_fail_and_cache_nothing() {
+    fn given_unknown_host_when_resolving_should_fail_and_look_it_up_again() {
         let resolver = ShardResolver::default();
 
         let result = resolved(&resolver, "http://iggy-no-such-host.invalid/");
 
         assert!(result.is_err());
-        assert!(resolver.cache.borrow().is_empty());
+        let failed = resolver.lookups.borrow()["iggy-no-such-host.invalid"].clone();
+        let next = resolver.lookup("iggy-no-such-host.invalid").unwrap();
+        assert!(!next.ptr_eq(&failed));
+    }
+
+    #[test]
+    fn given_running_lookup_when_one_request_gives_up_should_answer_the_others() {
+        let resolver = ShardResolver::default();
+        let (sender, receiver) = oneshot::channel();
+        remember(&resolver, "idp.invalid", receiver);
+        let uri: Uri = "http://idp.invalid/".parse().unwrap();
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+
+        crate::contract::shard_runtime().block_on(async {
+            let mut waiting = pin!(resolver.resolve(&uri));
+            assert!(poll!(waiting.as_mut()).is_pending());
+            {
+                let mut gives_up = pin!(resolver.resolve(&uri));
+                assert!(poll!(gives_up.as_mut()).is_pending());
+            }
+            sender
+                .send(Answer {
+                    found_at: Instant::now(),
+                    addresses: Ok(vec![address]),
+                })
+                .unwrap();
+            // A lookup of its own would fail, because the name is reserved.
+            let addresses: Vec<IpAddr> = waiting.await.unwrap().collect().await;
+            assert_eq!(addresses, [address]);
+        });
+    }
+
+    #[test]
+    fn given_old_answer_when_resolving_should_look_the_host_up_again() {
+        let resolver = ShardResolver::default();
+        let (sender, receiver) = oneshot::channel();
+        sender
+            .send(Answer {
+                found_at: Instant::now().checked_sub(CACHE_TTL).unwrap(),
+                addresses: Ok(vec!["192.0.2.1".parse().unwrap()]),
+            })
+            .unwrap();
+        remember(&resolver, "localhost", receiver);
+
+        let addresses = resolved(&resolver, "http://localhost/").unwrap();
+
+        assert!(addresses.iter().all(IpAddr::is_loopback), "{addresses:?}");
     }
 }

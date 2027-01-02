@@ -44,12 +44,13 @@ mod models;
 mod pages;
 mod permissions;
 mod settings;
+mod sso;
 mod storage;
 
 use dioxus::prelude::*;
 
 use crate::auth::Session;
-use crate::components::{MetricsPath, RefreshTick};
+use crate::components::{MetricsPath, RefreshTick, SsoOffer};
 use crate::config::{ConfigError, RuntimeConfig};
 pub(crate) use crate::route::Route;
 use crate::settings::UiSettings;
@@ -87,15 +88,18 @@ mod route {
 
     use crate::pages::{
         Changes, DashboardLayout, MessageOrder, Messages, Metrics, NotFound, Overview, SignIn,
-        SignOut, StreamPage, Streams, TopicPage, Users, WebUiSettings,
+        SignOut, SsoSignIn, StreamPage, Streams, TopicPage, Users, WebUiSettings,
     };
+    use crate::sso::SsoError;
 
     #[derive(Debug, Clone, PartialEq, Eq, Routable)]
     #[rustfmt::skip]
     pub enum Route {
-        #[redirect("/", || Route::SignIn {})]
-        #[route("/auth/sign-in")]
-        SignIn {},
+        #[redirect("/", || Route::SignIn { error: None })]
+        #[route("/auth/sign-in?:error")]
+        SignIn { error: Option<SsoError> },
+        #[route("/auth/sso?:attempt")]
+        SsoSignIn { attempt: String },
         #[route("/auth/logout")]
         SignOut {},
         #[layout(DashboardLayout)]
@@ -138,10 +142,12 @@ fn App() -> Element {
     let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
     use_hook(move || settings::follow_other_tabs(settings));
     let MetricsPath(mut metrics_path) = use_context_provider(|| MetricsPath(Signal::new(None)));
+    let SsoOffer(mut sso_offer) = use_context_provider(|| SsoOffer(Signal::new(None)));
     // Nothing calls the API until the base URL is known.
     let mut configured = use_resource(move || async move {
         let config = RuntimeConfig::load().await?;
         metrics_path.set(config.metrics_path().map(str::to_owned));
+        sso_offer.set(config.single_sign_on().cloned());
         api::set_api_base_url(config.api_url());
         Ok::<(), ConfigError>(())
     });
@@ -171,6 +177,7 @@ mod tests {
     use super::*;
 
     use crate::pages::MessageOrder;
+    use crate::sso::SsoError;
 
     const MESSAGES: &str = "/dashboard/streams/1/topics/2/partitions/3/messages";
 
@@ -222,6 +229,34 @@ mod tests {
         for direction in [MessageOrder::NewestFirst, MessageOrder::OldestFirst] {
             let route = messages(Some(5), direction);
             assert_eq!(route.to_string().parse::<Route>().ok(), Some(route));
+        }
+    }
+
+    #[test]
+    fn given_redirects_of_a_single_sign_on_when_routing_should_reach_their_pages() {
+        // Without an ID the server finds no session, and the page says so.
+        for (link, attempt) in [("/auth/sso?attempt=a1", "a1"), ("/auth/sso", "")] {
+            assert_eq!(
+                link.parse::<Route>().ok(),
+                Some(Route::SsoSignIn {
+                    attempt: attempt.to_owned()
+                }),
+                "{link}"
+            );
+        }
+        for (link, error) in [
+            ("/auth/sign-in", None),
+            (
+                "/auth/sign-in?error=user_not_allowed",
+                Some(SsoError::UserNotAllowed),
+            ),
+            ("/auth/sign-in?error=other", Some(SsoError::Unknown)),
+        ] {
+            assert_eq!(
+                link.parse::<Route>().ok(),
+                Some(Route::SignIn { error }),
+                "{link}"
+            );
         }
     }
 

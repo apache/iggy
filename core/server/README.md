@@ -143,6 +143,8 @@ Revision 34 branches from revision 33. It records which cluster wrote the peer m
 
 Revision 35 branches from revision 34. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 34 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35).
 
+Revision 36 ties learner readiness to the active partition move. The learner echoes the move ID and nonce from the source primary's probe and withdraws its report if it loses readiness. Revision 35 and 36 replicas cannot connect to each other. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -207,7 +209,7 @@ partition routes and refresh on `NotPrimary` (89); use their matching releases.
 
 Settings are read from [config.toml](config.toml), resolved relative to the working directory. Set `IGGY_CONFIG_PATH` to load a different file.
 
-Any single value can be overridden with an `IGGY_`-prefixed environment variable that mirrors the TOML path:
+Any single value except `http.oidc.required_claims` can be overridden with an `IGGY_`-prefixed environment variable that mirrors the TOML path:
 
 ```sh
 IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_HTTP_ENABLED=false cargo run --bin iggy-server
@@ -1882,7 +1884,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 35 when connecting to peers. Upgrading from revision 17 through 22 requires a coordinated restart of all voters and learners. To move from a development build on revisions 23 through 34, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 36 when connecting to peers. To upgrade from revisions 17 through 35, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36) for all voters and learners.
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1897,6 +1899,8 @@ A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cl
 Those clusters and clusters on revisions 23 through 33 can also reuse them in a coordinated restart to revision 34. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32, 33 or 34.
 
 Those clusters and clusters on revisions 23 through 34 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
+
+Revision 36 keeps the storage formats of revision 35. Clusters that can reuse their directories on revision 35 can also reuse them on revision 36 after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a manual coordinated restart.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 

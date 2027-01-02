@@ -160,7 +160,7 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout runs server 0.10.1-edge.20 on replica wire revision 35 with client protocol 0.12.8 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrading from an earlier development build requires a [manual coordinated restart](docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35).
+This checkout runs server 0.10.1-edge.20 on replica wire revision 36 with client protocol 0.12.8 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrading from an earlier development build requires a [manual coordinated restart](docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36).
 Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk.
 Partition checkpoints that carry the link generation of a peer's position, such as the state transfer of a partition that holds one, use format 18.
 
@@ -389,7 +389,7 @@ For configuration options and detailed help:
 
 `cargo run --bin iggy-server -- --help`
 
-You can also use environment variables to override any configuration setting:
+You can also use environment variables to override any configuration setting except `http.oidc.required_claims`:
 
 - Override TCP address
    `IGGY_TCP_ADDRESS=127.0.0.1:8090 cargo run --bin iggy-server`

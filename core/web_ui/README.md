@@ -51,7 +51,9 @@ when the build set it. A missing file means the serving origin too. Any
 other failure stops start-up and shows the error with a Retry button. A
 test keeps the committed file empty. `metrics_enabled` and `metrics_path`
 tell the Metrics page what `[http.metrics]` says, and a file without them
-means the server's defaults. `iggy-server` answers `/ui/config.json` from its
+means the server's defaults. `oidc` names the provider and the login address of a
+single sign-on, and a file without it means that the sign-in page offers none. `iggy-server`
+answers `/ui/config.json` from its
 own settings instead of the file. The server's default CORS settings
 allow any origin, so the dev server on another port can reach it.
 

@@ -47,7 +47,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 #[cfg(all(feature = "ipc", target_os = "linux"))]
 use tokio::sync::Notify;
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
@@ -70,9 +70,12 @@ const LINK_WRITE_QUEUE: usize = 32;
 const MAX_PENDING_PER_LINK: usize = 256;
 /// A peer that stops reading cannot hold up a shutdown for longer than this.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Socket stream buffer sizes for pipelined batch writes and large fetch replies.
+/// Socket stream buffer sizes: keep writes at 8 KiB so larger frames bypass
+/// copying and go out via vectored writes, and read headers and small replies
+/// through a reusable 16 KiB buffer while streaming large reply bodies directly
+/// into an exact-sized `BytesMut`.
 const TCP_WRITE_BUFFER_SIZE: usize = 8 * 1024;
-const TCP_READ_BUFFER_SIZE: usize = 64 * 1024;
+const TCP_READ_CHUNK_SIZE: usize = 16 * 1024;
 const WEBSOCKET_CLOSE_REASON: &str = "Client requested shutdown";
 
 type Waiter = oneshot::Sender<Result<Reply, IggyError>>;
@@ -253,12 +256,7 @@ impl MuxLink {
                     shared,
                 )
             },
-            |shared| {
-                read_tcp(
-                    BufReader::with_capacity(TCP_READ_BUFFER_SIZE, reader),
-                    shared,
-                )
-            },
+            |shared| read_tcp(reader, shared),
         )
     }
 
@@ -908,8 +906,9 @@ async fn write_tcp<W: AsyncWrite + Unpin>(
 }
 
 async fn read_tcp<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<MuxShared>) {
+    let mut buf = BytesMut::with_capacity(TCP_READ_CHUNK_SIZE);
     let reason = loop {
-        match read_tcp_reply(&mut reader, &shared).await {
+        match read_tcp_reply(&mut reader, &mut buf, &shared).await {
             Ok(Some(reply)) => {
                 if let Err(reason) = shared.dispatch(reply) {
                     break reason;
@@ -929,29 +928,59 @@ async fn read_tcp<R: AsyncRead + Unpin>(mut reader: R, shared: Arc<MuxShared>) {
 
 async fn read_tcp_reply<R: AsyncRead + Unpin>(
     reader: &mut R,
+    buf: &mut BytesMut,
     shared: &MuxShared,
 ) -> io::Result<Option<Reply>> {
-    let mut header = [0; HEADER_SIZE];
-    let _: usize = reader.read_exact(&mut header).await?;
+    while buf.len() < HEADER_SIZE {
+        if buf.capacity() < HEADER_SIZE {
+            buf.reserve(TCP_READ_CHUNK_SIZE - buf.len());
+        }
+        if reader.read_buf(buf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    let header = *buf
+        .first_chunk::<HEADER_SIZE>()
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    buf.advance(HEADER_SIZE);
     let (size, read) = shared
         .frame_size(&header)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
     let body_len = size - HEADER_SIZE;
+    let buffered = buf.len().min(body_len);
     if !read {
-        let copied = tokio::io::copy(
-            &mut (&mut *reader).take(body_len as u64),
-            &mut tokio::io::sink(),
-        )
-        .await?;
-        if copied != body_len as u64 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        buf.advance(buffered);
+        let remaining = body_len - buffered;
+        if remaining > 0 {
+            let copied = tokio::io::copy(
+                &mut (&mut *reader).take(remaining as u64),
+                &mut tokio::io::sink(),
+            )
+            .await?;
+            if copied != remaining as u64 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
         }
         return Ok(None);
     }
+    if body_len <= TCP_READ_CHUNK_SIZE {
+        buf.reserve(body_len.saturating_sub(buf.len()));
+        while buf.len() < body_len {
+            if reader.read_buf(buf).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        let body = Bytes::copy_from_slice(&buf[..body_len]);
+        buf.advance(body_len);
+        return Ok(Some(Reply { header, body }));
+    }
+    // Stream large frames directly into an exact-sized buffer so the reusable
+    // chunk buffer stays small and a trailing small reply cannot pin this allocation.
     let mut body = BytesMut::with_capacity(body_len);
-    // The limit stops a read at the end of the frame, even when the buffer
-    // got more capacity than it asked for.
-    let mut frame_rest = (&mut *reader).take(body_len as u64);
+    body.extend_from_slice(&buf[..buffered]);
+    buf.advance(buffered);
+    let missing = body_len - buffered;
+    let mut frame_rest = (&mut *reader).take(missing as u64);
     while body.len() < body_len {
         if frame_rest.read_buf(&mut body).await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -1341,7 +1370,7 @@ mod tests {
                             let frames = paused.await.unwrap();
                             write_tcp(BufWriter::new(writer), frames, shared).await;
                         },
-                        |shared| read_tcp(BufReader::new(reader), shared),
+                        |shared| read_tcp(reader, shared),
                     ),
                     Peer::Tcp(server),
                 )
@@ -1977,6 +2006,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_buffered_tcp_replies_when_reading_should_isolate_each_body_from_the_chunk() {
+        let (link, _peer) = tcp_link();
+        let (pending, _received) = oneshot::channel();
+        let _entry = link.shared.wait_for(1, pending, None, false).unwrap();
+        for size in [
+            HEADER_SIZE + 1,
+            TCP_READ_CHUNK_SIZE,
+            TCP_READ_CHUNK_SIZE + 1,
+        ] {
+            let body = vec![42; size];
+            let next = reply(1, b"next");
+            let mut buf = BytesMut::with_capacity(2 * TCP_READ_CHUNK_SIZE);
+            buf.extend_from_slice(&reply(1, &body));
+            buf.extend_from_slice(&next);
+            let allocation = buf.as_ptr().addr()..buf.as_ptr().addr() + buf.capacity();
+
+            let first = read_tcp_reply(&mut tokio::io::empty(), &mut buf, &link.shared)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(first.body, body);
+            assert_eq!(buf.as_ref(), next);
+            assert!(!allocation.contains(&first.body.as_ptr().addr()));
+        }
+    }
+
+    #[tokio::test]
+    async fn given_isolated_small_replies_when_reading_should_reuse_the_chunk() {
+        let (link, _peer) = tcp_link();
+        let (pending, _received) = oneshot::channel();
+        let _entry = link.shared.wait_for(1, pending, None, false).unwrap();
+        let mut buf = BytesMut::with_capacity(TCP_READ_CHUNK_SIZE);
+        let start = buf.as_ptr();
+        let frame = reply(1, b"small");
+        let mut retained = Vec::new();
+        for _ in 0..3 {
+            let item = read_tcp_reply(&mut frame.as_slice(), &mut buf, &link.shared)
+                .await
+                .unwrap()
+                .unwrap();
+            retained.push(item.body);
+        }
+        assert!(buf.as_ptr().addr() >= start.addr());
+        assert!(buf.as_ptr().addr() < start.addr() + TCP_READ_CHUNK_SIZE);
+        assert!(retained.iter().all(|body| body.as_ref() == b"small"));
+    }
+
+    #[tokio::test]
     async fn given_reply_limits_when_requests_share_a_link_should_bound_only_the_matching_reply() {
         const BODY_LIMIT: usize = 40;
         let (link, _peer) = tcp_link();
@@ -1992,12 +2070,15 @@ mod tests {
         frames.extend_from_slice(&reply(2, &body));
         let mut reader = frames.as_slice();
 
-        let orphan = read_tcp_reply(&mut reader, &link.shared).await.unwrap();
+        let mut buf = BytesMut::new();
+        let orphan = read_tcp_reply(&mut reader, &mut buf, &link.shared)
+            .await
+            .unwrap();
         assert!(
             orphan.is_none(),
             "a cancelled reply is drained without retaining or dispatching its body"
         );
-        let ordinary = read_tcp_reply(&mut reader, &link.shared)
+        let ordinary = read_tcp_reply(&mut reader, &mut buf, &link.shared)
             .await
             .unwrap()
             .unwrap();
@@ -2005,7 +2086,8 @@ mod tests {
 
         let oversized = reply(1, &body);
         let mut header_only = &oversized[..HEADER_SIZE];
-        let error = read_tcp_reply(&mut header_only, &link.shared)
+        let mut header_buf = BytesMut::new();
+        let error = read_tcp_reply(&mut header_only, &mut header_buf, &link.shared)
             .await
             .unwrap_err();
         assert_eq!(

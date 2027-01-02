@@ -59,7 +59,8 @@ pub enum TransferCancel {
     NotCurrent,
     /// The link to the target went down.
     TargetDown,
-    /// The partition drains for a replica move, or the cut of one is open.
+    /// The partition drains for a replica move, holds an open cut, or awaits
+    /// confirmation of its target epoch without an open cut.
     MoveDrain,
     /// The I/O work of the partition failed.
     IoFailure,
@@ -386,7 +387,7 @@ where
 
     /// Why the partition refuses the transfer of `request` now, `None` while
     /// it can start.
-    fn primary_transfer_refusal(
+    pub(crate) fn primary_transfer_refusal(
         &self,
         request: &crate::PreparedPrimaryTransfer,
     ) -> Option<TransferCancel> {
@@ -429,6 +430,7 @@ where
             || self
                 .handover()
                 .is_some_and(|handover| handover.open_cut().is_some())
+            || self.awaiting_epoch_confirmation()
         {
             return Some(TransferCancel::MoveDrain);
         }
@@ -959,7 +961,7 @@ where
             // marker stays for the proof that finds them again.
             let unproven_drop = self
                 .unproven_drop_from
-                .is_some_and(|marked| from_op <= marked);
+                .is_some_and(|marked| from_op <= marked.get());
             if unproven_drop {
                 self.unproven_drop_from = None;
             }
