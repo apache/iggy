@@ -51,7 +51,7 @@ pub const PREALLOCATE_SEGMENTS: &str = "preallocate_segments";
 /// [`super::MAX_REPLICATION_FACTOR`] and the cluster's node count.
 pub const REPLICATION_FACTOR: &str = "replication_factor";
 /// Age roll: `Uint64` micros or a humantime string (`1h`), create-only.
-/// At least [`super::MIN_SEGMENT_MAX_AGE`], or `never`; refused together
+/// At least [`super::MIN_SEGMENT_MAX_AGE`], or `never_expire`; refused together
 /// with [`PREALLOCATE_SEGMENTS`].
 pub const SEGMENT_MAX_AGE: &str = "segment_max_age";
 /// Move sealed segments to the object store. An update only turns it on.

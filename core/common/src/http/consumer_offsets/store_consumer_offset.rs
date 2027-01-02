@@ -25,7 +25,7 @@ pub struct StoreConsumerOffset {
     /// The consumer whose offset to store.
     #[serde(flatten)]
     pub consumer: Consumer,
-    /// The partition of the offset, partition 0 when absent.
+    /// The partition of the offset. The server refuses a request without it.
     pub partition_id: Option<u32>,
     /// The offset to store.
     pub offset: u64,

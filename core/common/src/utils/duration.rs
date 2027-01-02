@@ -256,7 +256,7 @@ impl Visitor<'_> for IggyDurationVisitor {
     type Value = IggyDuration;
 
     fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
-        formatter.write_str("a duration in seconds")
+        formatter.write_str("a duration in microseconds")
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>

@@ -398,7 +398,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
             format!(
                 "Start a new segment once a batch is stamped this long after the active \
                  segment's first batch, in microseconds or a humantime string (e.g. 1h); at \
-                 least {} minutes, or never. Bounds how long a slow partition's active segment \
+                 least {} minutes, or never_expire. Bounds how long a slow partition's active segment \
                  stays unsealed, so retention and tiering reach it. A fully idle partition \
                  stays open. Refused together with preallocate_segments",
                 MIN_SEGMENT_MAX_AGE / 60_000_000
@@ -436,7 +436,7 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         description: || {
             "How long a tiered topic keeps an uploaded segment on local disk, and a geo topic \
              in geo or geo_tiered a segment its long-term segments hold, in microseconds or a \
-             humantime string (e.g. 6h), or never. A value above a finite message_expiry is \
+             humantime string (e.g. 6h), or never_expire. A value above a finite message_expiry is \
              refused, and the default yields to a shorter message_expiry. No effect without \
              tiered_storage on a normal or a geo_link topic"
                 .to_owned()
@@ -536,9 +536,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         visibility: OptionVisibility::Public,
         critical: false,
         description: || {
-            "The shortest time between two uploads of the positions that the offsets its \
-             consumer groups store themselves wait for, in microseconds or a humantime \
-             string, up to 1 s. 0 or disabled answers such a store at its local commit. \
+            "The shortest time between two uploads of the positions that offset stores wait \
+             for, in microseconds or a humantime string, up to 1 s. 0 or disabled answers a \
+             store at its local commit, and a geo_link topic always does. \
              Overrides [geo] consumer_offset_upload_interval. Only on a geo topic, where an \
              update can change it but not reset it. Unset, each node applies its server \
              setting of the same name"
@@ -679,7 +679,8 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         visibility: OptionVisibility::ReadOnly,
         critical: false,
         description: || {
-            "The geo origin of a shadow stream: the datacenter whose geo topics it serves,              read-only. Absent on every other stream"
+            "The geo origin of a shadow stream: the datacenter whose geo topics it serves, \
+             read-only. Absent on every other stream"
                 .to_owned()
         },
     },

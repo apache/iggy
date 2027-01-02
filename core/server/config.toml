@@ -39,12 +39,12 @@ interval = "1 m"
 # Determines if the HTTP server is active.
 # `true` enables the server, allowing it to handle HTTP requests.
 # `false` disables the server, preventing it from handling HTTP requests.
-# In cluster mode, followers forward control-plane requests (streams, topics,
-# users, ...) to the current primary when a cluster-wide JWT key exists (see
-# http.jwt / cluster.auth below).
-# TODO: forwarding does not cover the partition-plane APIs yet - message
-# produce and consumer-offset writes are never forwarded and must reach the
-# partition's primary node directly (message polls read locally on any node).
+# In cluster mode, when a cluster-wide JWT key exists (see http.jwt /
+# cluster.auth below), a node forwards control-plane writes (streams, topics,
+# users, ...) to the metadata primary, and message and consumer-offset requests
+# to the partition's primary. It answers control-plane reads from its own state,
+# which can lag the primary, unless the request sets `consistency=linearizable`
+# on a route that supports it.
 enabled = true
 
 # Specifies the network address and port for the HTTP server.
@@ -2089,13 +2089,21 @@ handshake_grace = "10 s"
 # How often a node publishes changed consumer positions for geo and shadow partitions. After failover, auto_commit can replay the last publish interval plus the peer's poll interval. A full table at either end can block publication or adoption for longer. A crowded partition can also wait for missing peer views up to positions_resume_timeout. A geo topic can override this interval.
 #positions_publish_interval = "1 s"
 # The shortest time between two stores of positions for the offsets that
-# consumer groups store themselves (StoreConsumerOffset). Such a store is
-# answered only once this node's bucket holds its position, so a group that
-# fails over reads none of it again. A store that finds no put running is
-# stored at once, and the stores that arrive during a put or within the
-# interval share the next one. Each put rewrites the node's whole object of
-# the log. "disabled" answers them at the local commit and leaves them to
-# positions_publish_interval. Up to 1 s.
+# consumers and groups store themselves (StoreConsumerOffset). With a positive
+# interval, a store with a Quorum ack, on a topic that publishes its positions
+# through the bucket, is answered only once this node's bucket holds its
+# position. A store with NoAck, or on a geo_link topic, does not wait for the
+# bucket.
+# A store that waits and finds no put running is stored at once, and the
+# stores that arrive during a put or within the interval share the next one.
+# One put can therefore answer several stores of the same consumer and
+# partition, and it holds only the latest of their offsets, so a peer cannot
+# adopt the earlier ones from it. Before a consumer resumes in another
+# datacenter, wait until that datacenter has adopted the latest stored offset. A
+# consumer that resumes sooner can read messages again.
+# Each put rewrites the node's whole object of the log. "disabled" answers
+# every store at the local commit and leaves it to positions_publish_interval.
+# Up to 1 s.
 # A geo topic can set its own with the topic option of the same name.
 #consumer_offset_upload_interval = "50 ms"
 # How often a node lists the consumer group positions that each peer stores,

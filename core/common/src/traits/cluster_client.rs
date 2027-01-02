@@ -86,8 +86,15 @@ pub trait ClusterClient {
         &self,
         admission: &AdmitClusterNode,
     ) -> Result<ClusterMutation, IggyError>;
-    /// Cancel a pending admission and revoke its grant, or stop a placement
-    /// operation from starting more moves. Moves already started run to completion.
+    /// Request the cancellation of a cluster operation: a pending admission,
+    /// whose grant is revoked, a placement operation, which starts no more moves
+    /// while the moves it started run to completion, an open maintenance window,
+    /// which closes, a partition move or a metadata voter change that has not cut
+    /// over, or a release activation whose dispatch is not authorised yet.
+    ///
+    /// The server refuses to cancel a move that holds copies retained from an
+    /// earlier move. A move can also still cut over after the server accepts its
+    /// cancellation, so follow the operation until its state is final.
     #[expect(
         deprecated,
         reason = "forward to existing ClusterClient implementations"

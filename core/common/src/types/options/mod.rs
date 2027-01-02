@@ -942,9 +942,8 @@ pub struct GeoTopicDurations {
     /// start. One object carries the sends of every partition a shard leads,
     /// so a send also goes with an earlier upload.
     pub fresh_upload_interval: Option<IggyDuration>,
-    /// The shortest time between two uploads of the positions that the
-    /// offsets consumer groups store themselves wait for. Zero answers such a
-    /// store at its local commit.
+    /// The shortest time between two uploads of the positions that
+    /// offset stores wait for. Zero answers a store at its local commit.
     pub consumer_offset_upload_interval: Option<IggyDuration>,
     /// How often a node uploads the changed positions of the topic's groups.
     pub positions_publish_interval: Option<IggyDuration>,

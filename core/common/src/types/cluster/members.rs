@@ -67,8 +67,8 @@ pub struct ClusterMember {
     pub intent: ClusterMemberIntent,
     /// The membership the metadata group committed for the node.
     pub committed_role: ClusterCommittedRole,
-    /// The disk bound to the slot, zero for a static slot that no disk is
-    /// bound to yet.
+    /// The disk bound to the slot, zero for a static slot or an admitted
+    /// node that no disk is bound to yet.
     pub storage_incarnation: StorageIncarnation,
     /// What the observer saw of the node.
     pub observation: MemberObservation,
