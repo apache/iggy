@@ -1344,10 +1344,11 @@ mod tests {
         );
     }
 
-    /// A state transfer keeps the receiver's residents below the floor it installs,
-    /// and one of them can be a prepare its view lost: here the op an isolated
-    /// primary journaled before it crashed. The snapshot superseded it, so it is not
-    /// the receiver's committed history.
+    /// A state transfer whose superblock write fails keeps the receiver's residents
+    /// below the floor it installs until a later checkpoint drains them, and one of
+    /// them can be a prepare its view lost: here the op an isolated primary
+    /// journaled before it crashed. The snapshot superseded it, so it is not the
+    /// receiver's committed history.
     #[test]
     fn given_a_transfer_over_a_lost_prepare_when_checked_every_step_should_not_compare_the_superseded_resident()
      {
@@ -1416,9 +1417,31 @@ mod tests {
         }
 
         sim.replica_restart(OLD_PRIMARY);
-        run(&mut sim, &mut checker, REJOIN_STEPS);
+        let rejoining = usize::from(OLD_PRIMARY);
+        assert!(
+            (0..REJOIN_STEPS).any(|_| {
+                run(&mut sim, &mut checker, 1);
+                sim.metadata_consensus(rejoining).is_some_and(|consensus| {
+                    consensus.state_transfer_stage() == StateTransferStage::Fetching
+                })
+            }),
+            "the old primary never fetched a snapshot"
+        );
+        // With the checkpoint paired, the install would drop every entry below it.
+        sim.replicas[rejoining].superblock.set_fail_writes();
+        assert!(
+            (0..REJOIN_STEPS).any(|_| {
+                run(&mut sim, &mut checker, 1);
+                sim.transfer_history
+                    .metadata_counts(OLD_PRIMARY)
+                    .nonempty_completions
+                    > 0
+            }),
+            "the state transfer of the old primary never completed"
+        );
+        run(&mut sim, &mut checker, STEPS_PER_SEND);
 
-        let rejoined = &sim.replicas[usize::from(OLD_PRIMARY)];
+        let rejoined = &sim.replicas[rejoining];
         assert!(
             rejoined.metadata_journal.snapshot_op() > lost_op,
             "the old primary rejoined without a state transfer over op {lost_op}, so no \
@@ -1430,6 +1453,8 @@ mod tests {
             "the lost prepare is gone from the old primary's WAL, so nothing superseded \
              was left to compare"
         );
+        sim.replicas[rejoining].superblock.clear_fail_writes();
+        run(&mut sim, &mut checker, REJOIN_STEPS);
         let canonical = checker
             .commits
             .get(&lost_op)
@@ -1471,6 +1496,7 @@ mod tests {
                 node_count: 3,
                 client_count: 1,
                 seed: SEED,
+                ordered: true,
                 ..PacketSimulatorOptions::default()
             },
             false,
