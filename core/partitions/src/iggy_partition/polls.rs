@@ -327,6 +327,7 @@ where
             || self.refuses_prepares()
             || self.handover_drain.is_some()
             || self.open_cut().is_some()
+            || self.awaiting_epoch_confirmation()
         {
             return Err(IggyError::TransientNotAccepted);
         }

@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
@@ -147,6 +148,9 @@ func TestLogoutUser_DetachedUncommitted40RebindsAndResendsLogout(t *testing.T) {
 	assert.False(t, sessionBound(client))
 }
 
+// The clock of the bubble moves only while every goroutine waits, so the
+// deadline passes in a pause. A deadline that passes while a retry waits for
+// its answer leaves the outcome of the logout unknown.
 func TestLogoutUser_RefusalBeforeCommitKeepsSignIn(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -157,24 +161,21 @@ func TestLogoutUser_RefusalBeforeCommitKeepsSignIn(t *testing.T) {
 		{name: "free_space_reserve_reached", status: uint32(ierror.FreeSpaceReserveReachedCode), want: ierror.ErrFreeSpaceReserveReached},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var server *testListener
-			answer := singleNodeHandler(t, func() string { return server.address() })
-			server = listenVSR(t, nil, func(conn, index int, read request) []byte {
-				if read.operation() == vsr.OperationLogout {
-					return statusReplyFrame(read.operation(), tc.status, nil)
-				}
-				return answer(conn, index, read)
+			synctest.Test(t, func(t *testing.T) {
+				client, peer := newPipeClient(t)
+				server := serve(peer, func(_ int, read request) []byte {
+					if read.operation() == vsr.OperationLogout {
+						return statusReplyFrame(read.operation(), tc.status, nil)
+					}
+					return replyFrame(read.operation(), nil)
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+				defer cancel()
+				require.ErrorIs(t, client.LogoutUser(ctx), tc.want)
+				require.Greater(t, len(requestsFor(server.recorded(), vsr.OperationLogout)), 1, "the logout is retried before its deadline")
+				require.True(t, sessionBound(client), "uncommitted refusal must keep the sign-in")
+				require.NoError(t, client.Ping(t.Context()))
 			})
-			client := newDialingClient(t, server.address(), WithAutoLogin(NewUsernamePasswordCredentials("iggy", "iggy")))
-			ctx, cancel := context.WithTimeout(t.Context(), managedLinkTestBudget)
-			defer cancel()
-			require.NoError(t, client.Connect(ctx))
-			logoutCtx, cancelLogout := context.WithTimeout(ctx, 120*time.Millisecond)
-			defer cancelLogout()
-			err := client.LogoutUser(logoutCtx)
-			require.ErrorIs(t, err, tc.want)
-			require.True(t, sessionBound(client), "uncommitted refusal must keep the sign-in")
-			require.NoError(t, client.Ping(ctx))
 		})
 	}
 }

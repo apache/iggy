@@ -324,7 +324,7 @@ async fn given_a_dispatcher_when_the_proof_breaks_should_defer_the_drop_to_the_l
         partition.log.journal().inner.holds_op(1),
         "the lane, not the proof, truncates a mounted partition"
     );
-    assert_eq!(partition.unproven_drop_from, Some(1));
+    assert_eq!(partition.unproven_drop_from, NonZeroU64::new(1));
     assert!(partition.refuses_prepares());
     partition.apply_repaired_prepare(canonical.clone()).await;
     partition.apply_repaired_prepare(anchor.clone()).await;
@@ -444,7 +444,7 @@ async fn given_busy_history_when_an_anchor_breaks_the_window_should_not_append_i
 async fn given_a_pending_unproven_drop_when_a_repair_frame_arrives_should_not_journal_it() {
     let mut partition = test_partition();
     partition.set_repair(Some(armed_session(3, 0)));
-    partition.unproven_drop_from = Some(1);
+    partition.unproven_drop_from = NonZeroU64::new(1);
     assert!(!partition.refuses_prepares());
 
     partition
@@ -801,7 +801,7 @@ async fn given_a_held_unproven_entry_when_a_proven_frame_differs_should_drop_it_
     partition.apply_repaired_prepare(canonical.clone()).await;
     assert_eq!(
         partition.unproven_drop_from,
-        Some(1),
+        NonZeroU64::new(1),
         "the held entry that the view's frame contradicts stayed"
     );
 
