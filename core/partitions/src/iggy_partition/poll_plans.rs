@@ -203,8 +203,10 @@ where
                     PollingKind::Offset => args.value,
                     PollingKind::First => 0,
                     // A reader resolves Last to the first returned offset.
-                    // A short reply must keep the start of the requested run.
-                    PollingKind::Last => commit_offset.saturating_sub(u64::from(args.count) - 1),
+                    // Count retained messages instead of subtracting offsets,
+                    // so a gap does not shorten the requested suffix. A short
+                    // reply still keeps the start of the requested run.
+                    PollingKind::Last => self.last_poll_start_offset(args.count, commit_offset),
                     PollingKind::Next => self
                         .get_consumer_offset(consumer)
                         .map_or(0, |offset| offset + 1),
@@ -272,6 +274,80 @@ where
             context,
             tier,
         }
+    }
+
+    /// First retained offset of the last `count` readable messages at or below
+    /// `ceiling`. Segment ranges are contiguous, so counting retained ranges
+    /// avoids turning a gap in the offset space into missing messages.
+    pub(crate) fn last_poll_start_offset(&self, count: u32, ceiling: u64) -> u64 {
+        let floor = self.first_readable_offset();
+        if count == 0 || floor > ceiling {
+            return ceiling.saturating_add(1);
+        }
+        let long_term = if self.keeps_long_term_log() {
+            self.long_term_segments()
+        } else {
+            &[]
+        };
+        let local_floor = long_term.last().map_or(floor, |segment| {
+            floor.max(segment.end_offset.saturating_add(1))
+        });
+        let segments = self.log.segments();
+        let segment_cutoff = segments.partition_point(|segment| segment.start_offset <= ceiling);
+        let long_term_cutoff = long_term.partition_point(|segment| segment.start_offset <= ceiling);
+        let mut persisted = segments[..segment_cutoff]
+            .iter()
+            .rev()
+            .filter(|segment| segment.size.as_bytes_u64() > 0)
+            .take_while(|segment| segment.end_offset >= local_floor)
+            .map(|segment| (segment.start_offset.max(local_floor), segment.end_offset))
+            .chain(
+                long_term[..long_term_cutoff]
+                    .iter()
+                    .rev()
+                    .map(|segment| (segment.start_offset, segment.end_offset)),
+            )
+            .peekable();
+        let journal = &self.log.journal().inner;
+        let mut resident = journal.resident_message_ranges(ceiling).peekable();
+        let mut window = journal
+            .window_message_range()
+            .filter(|(start, _)| *start <= ceiling);
+
+        let mut remaining = u64::from(count);
+        let mut uncounted_end = ceiling;
+        loop {
+            let persisted_end = persisted.peek().map(|&(_, end)| end);
+            let resident_end = resident.peek().map(|&(_, end)| end);
+            let window_end = window.map(|(_, end)| end);
+            let range = if resident_end >= persisted_end && resident_end >= window_end {
+                resident.next()
+            } else if persisted_end >= window_end {
+                persisted.next()
+            } else {
+                window.take()
+            };
+            let Some((start, end)) = range else {
+                break;
+            };
+            let start = start.max(floor);
+            // The ranges are ordered by end offset. Keep only the part
+            // below the ranges already counted, even if two tiers overlap.
+            let end = end.min(uncounted_end);
+            if start > end {
+                continue;
+            }
+            let available = (end - start).saturating_add(1);
+            if remaining <= available {
+                return end - (remaining - 1);
+            }
+            remaining -= available;
+            if start == floor {
+                break;
+            }
+            uncounted_end = start - 1;
+        }
+        floor
     }
 
     fn resident_poll_tier(&self, query: MessageLookup, byte_budget: usize) -> Option<PollTier> {

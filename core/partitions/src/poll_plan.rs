@@ -40,6 +40,7 @@ use crate::remote_segments::{
 use crate::{Fragment, PollFragments, PollingConsumer, WalFile, WalStorage};
 use futures::future::Either;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, BatchRef};
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE;
 use iggy_binary_protocol::{WireError, batch};
 use iggy_common::{ConsumerKind, IggyError};
@@ -49,7 +50,10 @@ use server_common::MESSAGE_ALIGN;
 use server_common::disk_io::{ByteBudget, BytePermit, DiskIo};
 use server_common::iobuf::Frozen;
 use server_common::poll::{IMMEDIATE_REPLY_BYTES, PollHistoryId};
-use server_common::send_messages::{BatchIntegrity, COMMAND_HEADER_SIZE, frozen_batch_header};
+use server_common::send_messages::{
+    BatchIntegrity, COMMAND_HEADER_SIZE, decode_prepare_slice, decode_prepare_slice_trusted,
+    frozen_batch_header,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::Path;
@@ -707,23 +711,31 @@ impl ResidentTailSnapshot {
         Some(selection)
     }
 
-    /// Offset query to continue a disk match into the resident tail, or `None`
-    /// when the tail cannot contiguously extend it. The snapshot is
-    /// point-in-time, so the gate (`continuation_offset <= last + 1`) is race-free:
-    /// a commit after the snapshot cannot have evicted the run. Without it,
-    /// splicing the next resident op over an evicted run silently skips offsets.
+    /// Continue a disk match only when the snapshot still holds its next
+    /// offset, or the first resident batch proves the offset lies in a gap.
     fn straddle_continuation(
         &self,
         last_offset: u64,
         remaining: u32,
         ceiling: u64,
     ) -> Option<MessageLookup> {
-        (remaining > 0
-            && self
-                .continuation_offset
-                .is_some_and(|oldest| oldest <= last_offset + 1))
-        .then_some(MessageLookup::Offset {
-            offset: last_offset + 1,
+        let next = last_offset.checked_add(1)?;
+        let oldest = self.continuation_offset?;
+        if remaining == 0 || next.max(oldest) > ceiling {
+            return None;
+        }
+        if oldest > next {
+            let first = self.entries.first()?.as_slice();
+            let batch = decode_prepare_slice_trusted(first).ok()?;
+            if batch.header.base_offset != oldest
+                || batch.header.linked.and_then(LinkedStart::gap_start) != Some(next)
+                || decode_prepare_slice(first).is_err()
+            {
+                return None;
+            }
+        }
+        Some(MessageLookup::Offset {
+            offset: next,
             count: remaining,
             ceiling,
         })

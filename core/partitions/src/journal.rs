@@ -2263,6 +2263,37 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.resident_message_snapshot(None).0
     }
 
+    /// Inclusive ranges for resident batches in descending offset order.
+    /// The index lives in an `UnsafeCell`, so keep the next bound by value
+    /// and borrow the index only for each synchronous step.
+    pub(crate) fn resident_message_ranges(
+        &self,
+        ceiling: u64,
+    ) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut upper = Some(ceiling);
+        std::iter::from_fn(move || {
+            let offset_to_op = unsafe { &*self.offset_to_op.get() };
+            let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
+            let inner = unsafe { &*self.inner.get() };
+            for (&base, op) in offset_to_op.range(..=upper?).rev() {
+                upper = base.checked_sub(1);
+                let Some(&storage_offset) = op_to_storage_offset.get(op) else {
+                    continue;
+                };
+                let end = inner.storage.read_at_sync_with(storage_offset, |entry| {
+                    let batch = decode_prepare_batch_trusted(entry.as_slice()).ok()?;
+                    let count = u64::from(batch.header.message_count).checked_sub(1)?;
+                    Some(base.saturating_add(count))
+                });
+                if let Some(Some(end)) = end {
+                    return Some((base, end));
+                }
+            }
+            upper = None;
+            None
+        })
+    }
+
     pub(crate) fn resident_message_snapshot(
         &self,
         poll: Option<(MessageLookup, usize)>,

@@ -218,6 +218,13 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             .or_else(|| self.oldest_resident_offset())
     }
 
+    pub(crate) fn window_message_range(&self) -> Option<(u64, u64)> {
+        let window = self.poll_window.borrow();
+        let window = window.as_deref()?;
+        let (_, last) = window.offsets.last_key_value()?;
+        Some((window.floor()?, last.next_offset - 1))
+    }
+
     /// Only a located batch can delimit the disk walk. An installed checkpoint
     /// can carry an unlocated prepare, which is still good for an inline read.
     pub(crate) fn window_position(&self) -> Option<BodyPosition> {
