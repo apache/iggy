@@ -509,6 +509,103 @@ fn given_a_voter_that_installed_past_the_cut_over_dead_entries_when_every_voter_
     );
 }
 
+/// A backup adopted the `StartView` of a later view of epoch 0 and missed
+/// the cut into epoch 1. It installs a checkpoint of the target past the
+/// cut, while its superblock writes fail, so the snapshot reaches its file
+/// and the record keeps the adoption. Its WAL holds no entry past the cut.
+/// The restart must forget that view, as the server boot does, or it
+/// resumes a view of the epoch that its checkpoint cut.
+#[test]
+fn given_a_backup_that_adopted_a_view_when_it_restarts_after_a_past_cut_install_should_forget_the_view()
+ {
+    const STALE: u8 = 2;
+    const LEARNER: u8 = 3;
+    const TARGET: [u8; 3] = [0, 1, LEARNER];
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client, _writers) =
+        checkpointing_voters_with_writers(24_671, directory.path(), 0);
+    start_learner(&mut sim, &client, LEARNER);
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("warm"),
+    );
+
+    // Node 1 leads view 1 without node 0, and the stale voter adopts it.
+    sim.replica_crash(0);
+    wait(&mut sim, |sim| {
+        normal_primary(sim, 1) && adopted_view(sim, STALE).is_some()
+    });
+    sim.replica_restart(0);
+    drive_membership(&sim, 0);
+    // A restart waits for the probe answer of every voter.
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(0)
+            .is_some_and(|group| group.is_normal() && !group.is_primary())
+    });
+    split(&mut sim, &[STALE], &TARGET, false);
+    let promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: 1,
+        }),
+    );
+    let cut = wait_for_applied_cut(&mut sim, 1, promotion);
+    wait(&mut sim, |sim| {
+        TARGET.iter().all(|node| epoch(sim, *node) == 1)
+    });
+    sim.set_metadata_journal_slots(80);
+    checkpoint_past(&mut sim, &client, &TARGET, cut);
+    assert!(adopted_view(&sim, STALE).is_some());
+
+    split(&mut sim, &[STALE], &TARGET, true);
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(STALE))
+            .is_some_and(|group| {
+                group.state_transfer_stage() == consensus::StateTransferStage::Fetching
+            })
+    });
+    sim.replicas[usize::from(STALE)]
+        .superblock
+        .set_fail_writes();
+    // The install forgets the view once its snapshot reached the file.
+    wait(&mut sim, |sim| adopted_view(sim, STALE).is_none());
+    sim.replica_crash(STALE);
+    let record = sim.replicas[usize::from(STALE)]
+        .superblock
+        .read_latest_sync()
+        .and_then(|record| consensus::VsrState::try_from(record.as_slice()).ok())
+        .expect("the superblock record of the stale voter");
+    assert!(record.adopted_view.is_some());
+    assert_eq!(
+        record.configuration_epoch(),
+        consensus::ConfigurationEpoch::STATIC
+    );
+    sim.replicas[usize::from(STALE)]
+        .superblock
+        .clear_fail_writes();
+
+    sim.replica_restart(STALE);
+
+    assert_eq!(adopted_view(&sim, STALE), None);
+    drive_membership(&sim, STALE);
+    let floor = TARGET
+        .iter()
+        .map(|node| {
+            sim.replicas[usize::from(*node)]
+                .metadata_journal
+                .snapshot_op()
+        })
+        .max()
+        .expect("target voters");
+    checkpoint_past(&mut sim, &client, &TARGET, floor);
+    wait(&mut sim, |sim| epoch(sim, STALE) == 1);
+}
+
 #[test]
 fn given_a_source_voter_that_led_a_later_view_when_it_installs_from_the_target_should_not_commit_its_dead_entries()
  {
@@ -1001,6 +1098,12 @@ fn commit_until(sim: &mut Simulator, client: &SimClient, leader: u8, op: u64) ->
         );
     }
     committed
+}
+
+/// The view and head of the `StartView` that `node` adopted.
+fn adopted_view(sim: &Simulator, node: u8) -> Option<(u32, u64)> {
+    sim.metadata_consensus(usize::from(node))
+        .and_then(VsrConsensus::adopted_view_head)
 }
 
 /// The checkpoint op of the superblock record of `node`, 0 without one.

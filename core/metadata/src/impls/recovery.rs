@@ -1333,12 +1333,13 @@ fn recorded_epoch_past_cut(
 }
 
 /// Forget the `StartView` that the record kept when the restored snapshot
-/// passed the cut out of the recorded epoch, for [`recover`] and
-/// [`inspect_recovery`]. An install past the cut that stopped after its
-/// snapshot rename and before its superblock write leaves it, and resuming
-/// it would raise the head back to a log that no view of that epoch commits,
-/// even with no WAL entry above the snapshot.
-fn forget_adoption_past_cut(
+/// passed the cut out of the recorded epoch.
+///
+/// [`recover`] and [`inspect_recovery`] run it at boot. An install past the
+/// cut that stopped after its snapshot rename and before its superblock write
+/// leaves it, and resuming it would raise the head back to a log that no view
+/// of that epoch commits, even with no WAL entry above the snapshot.
+pub fn forget_adoption_past_cut(
     recovered_state: &mut Option<VsrState>,
     snapshot: Option<&IggySnapshot>,
 ) {

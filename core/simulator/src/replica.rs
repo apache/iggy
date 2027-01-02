@@ -40,7 +40,8 @@ use metadata::change_log::{ChangeLog, MetadataChangeLog};
 use metadata::impls::metadata::IggySnapshot;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::impls::recovery::{
-    dead_entries_past_cut, remove_unlisted_segment_files_with_storage, verify_checkpoint_pairing,
+    dead_entries_past_cut, forget_adoption_past_cut, remove_unlisted_segment_files_with_storage,
+    verify_checkpoint_pairing,
 };
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
@@ -727,17 +728,19 @@ pub fn interrupted_entry(
     )
 }
 
-/// Where the server boot truncates the WAL of a replica whose local checkpoint
-/// passed the cut out of the epoch that `recovered_state` records. `None` when
-/// the WAL stays whole.
-pub fn dead_entries_past_local_cut(
+/// Forget the adopted view in `recovered_state`, and return where the server
+/// boot truncates the WAL, of a replica whose local checkpoint passed the cut
+/// out of the epoch that `recovered_state` records. `None` when the WAL stays
+/// whole.
+pub fn settle_past_local_cut(
     data_dir: Option<&std::path::Path>,
     storage: &SimStorage,
     metadata_journal: &SimJournal<MemStorage>,
-    recovered_state: Option<&VsrState>,
+    recovered_state: &mut Option<VsrState>,
 ) -> Option<u64> {
     let (snapshot, _) = load_local_checkpoint(data_dir?, &storage.for_lifecycle())?;
-    dead_entries_past_cut(recovered_state, Some(&snapshot), |op| {
+    forget_adoption_past_cut(recovered_state, Some(&snapshot));
+    dead_entries_past_cut(recovered_state.as_ref(), Some(&snapshot), |op| {
         metadata_journal.iter_headers_from(op)
     })
 }

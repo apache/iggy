@@ -2158,19 +2158,20 @@ impl Simulator {
         Some(entered)
     }
 
-    /// Drop the WAL entries of the recorded epoch past the cut that the local
-    /// checkpoint passed, as the server boot does.
+    /// Forget the adopted view and drop the WAL entries of the recorded epoch
+    /// past the cut that the local checkpoint passed, as the server boot does,
+    /// also when no entry lies past it.
     ///
     /// # Panics
     /// If the in-memory journal refuses the truncation.
-    fn drop_dead_entries_past_cut(
+    fn settle_past_cut(
         &self,
         replica_index: u8,
         metadata_journal: &SimJournal<MemStorage>,
-        recovered_state: Option<&VsrState>,
+        recovered_state: &mut Option<VsrState>,
     ) {
         let replica = &self.replicas[usize::from(replica_index)];
-        if let Some(from) = replica::dead_entries_past_local_cut(
+        if let Some(from) = replica::settle_past_local_cut(
             replica.data_dir.as_deref(),
             &replica.metadata_storage,
             metadata_journal,
@@ -2207,7 +2208,7 @@ impl Simulator {
         let recovered_state = superblock
             .read_latest_sync()
             .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
-        let recovered_state = self
+        let mut recovered_state = self
             .finish_interrupted_entry(
                 replica_index,
                 superblock,
@@ -2215,7 +2216,7 @@ impl Simulator {
                 recovered_state.as_ref(),
             )
             .or(recovered_state);
-        self.drop_dead_entries_past_cut(replica_index, metadata_journal, recovered_state.as_ref());
+        self.settle_past_cut(replica_index, metadata_journal, &mut recovered_state);
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
