@@ -444,6 +444,7 @@ pub(in crate::http) async fn resolve_credential(
                 user_id,
                 credential,
                 cluster_uid,
+                sso: _,
             } => {
                 if state.lags_behind(user_id, &credential, cluster_uid)? {
                     return Err(AuthError::SessionNotAccepted);

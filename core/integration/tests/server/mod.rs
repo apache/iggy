@@ -208,6 +208,9 @@ mod delete_segments;
 // cursor ends must serve the data written past it.
 mod delete_segments_crash_recovery;
 mod external_auth;
+// Single sign-on of the web UI: a whole sign-in, every check that can refuse one,
+// and the steps spread over the nodes of a cluster.
+mod oidc;
 pub mod scenarios;
 // Stream and topic lists return exactly the entries the caller may read.
 mod scoped_lists;

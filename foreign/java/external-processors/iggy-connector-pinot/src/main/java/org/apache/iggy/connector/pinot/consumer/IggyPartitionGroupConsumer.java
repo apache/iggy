@@ -194,9 +194,11 @@ public class IggyPartitionGroupConsumer implements PartitionGroupConsumer {
                     partitionId,
                     polledMessages.currentOffset());
 
-            // Update current offset only if we got messages
-            if (!polledMessages.messages().isEmpty() && polledMessages.currentOffset() != null) {
-                currentOffset = polledMessages.currentOffset().longValue() + 1;
+            // The partition may have committed more messages than this batch returned.
+            List<Message> messages = polledMessages.messages();
+            if (!messages.isEmpty()) {
+                Message last = messages.get(messages.size() - 1);
+                currentOffset = last.header().offset().longValue() + 1;
             }
 
             return polledMessages;

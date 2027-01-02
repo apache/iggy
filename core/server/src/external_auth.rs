@@ -39,6 +39,7 @@ use futures::StreamExt;
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::dispatch::login_error::LoginRegisterError;
 
@@ -108,11 +109,7 @@ pub fn log_callout_refusal(
     credential_type: ExternalAuthCredentialType,
     transport_client_id: Option<u128>,
 ) {
-    let throttle = refusal.throttle();
-    let mut state = throttle.get();
-    let due = state.record(Instant::now(), REFUSAL_WARN_INTERVAL);
-    throttle.set(state);
-    if let Some(suppressed) = due {
+    if let Some(suppressed) = warn_due(refusal.throttle()) {
         tracing::warn!(
             transport_client_id,
             credential_type = %credential_type,
@@ -130,18 +127,34 @@ pub fn log_callout_refusal(
     }
 }
 
+/// Whether a warning behind `throttle` is due on this thread, at most one per
+/// [`REFUSAL_WARN_INTERVAL`]: `Some` holds how many were left out since the
+/// last one. For warnings that a client can cause without credentials.
+pub fn warn_due(throttle: &'static LocalKey<Cell<WarnThrottle>>) -> Option<u64> {
+    let mut state = throttle.get();
+    let due = state.due();
+    throttle.set(state);
+    due
+}
+
+/// Limits how often one kind of warning is logged, see [`warn_due`].
 #[derive(Debug, Clone, Copy)]
-struct WarnThrottle {
+pub struct WarnThrottle {
     last_warned_at: Option<Instant>,
     suppressed: u64,
 }
 
 impl WarnThrottle {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             last_warned_at: None,
             suppressed: 0,
         }
+    }
+
+    /// [`warn_due`] for a throttle that the caller keeps itself.
+    pub fn due(&mut self) -> Option<u64> {
+        self.record(Instant::now(), REFUSAL_WARN_INTERVAL)
     }
 
     fn record(&mut self, now: Instant, interval: Duration) -> Option<u64> {
@@ -213,13 +226,19 @@ fn build_http_client() -> Result<cyper::Client, String> {
         .map_err(|e| format!("failed to build HTTP client (missing CA roots?): {e}"))
 }
 
-fn get_http_client() -> Result<cyper::Client, ExternalAuthError> {
+/// This thread's HTTP client for calls to an identity service. It follows no
+/// redirects, so a credential never reaches a host that is not configured.
+///
+/// # Errors
+///
+/// Returns why the client cannot be built, such as missing CA roots.
+pub fn get_http_client() -> Result<cyper::Client, String> {
     HTTP_CLIENT.with(|cell| {
         let mut slot = cell.borrow_mut();
         if let Some(client) = slot.as_ref() {
             return Ok(client.clone());
         }
-        let client = build_http_client().map_err(ExternalAuthError::HttpError)?;
+        let client = build_http_client()?;
         let cloned = client.clone();
         *slot = Some(client);
         Ok(cloned)
@@ -465,7 +484,7 @@ pub async fn callout_external_auth(
     request: ExternalAuthRequest<'_>,
     _slot: CalloutGuard,
 ) -> Result<ValidatedDecision, ExternalAuthError> {
-    let client = get_http_client()?;
+    let client = get_http_client().map_err(ExternalAuthError::HttpError)?;
     let timeout = config.timeout.get_duration();
 
     let body = serde_json::to_vec(&request)
@@ -496,30 +515,7 @@ pub async fn callout_external_auth(
             });
         }
 
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES as u64)
-        {
-            return Err(ExternalAuthError::BadResponse(
-                "response body too large".to_owned(),
-            ));
-        }
-
-        // Stream the body with a running cap so a length-less response cannot
-        // OOM the server. Matches the forward.rs pattern.
-        let mut buf = Vec::with_capacity(256);
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|e| ExternalAuthError::HttpError(format!("body read: {e}")))?;
-            if buf.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
-                return Err(ExternalAuthError::BadResponse(
-                    "response body too large".to_owned(),
-                ));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(buf)
+        Ok(read_capped_body(response).await?)
     };
     let bytes = compio::time::timeout(timeout, round_trip)
         .await
@@ -529,6 +525,51 @@ pub async fn callout_external_auth(
         .map_err(|e| ExternalAuthError::BadResponse(format!("invalid JSON: {e}")))?;
 
     validate_decision(decision)
+}
+
+/// Why [`read_capped_body`] returned no body.
+#[derive(Debug, Error)]
+pub enum BodyReadError {
+    #[error("response body too large")]
+    TooLarge,
+    #[error("body read: {0}")]
+    Failed(#[from] cyper::Error),
+}
+
+impl From<BodyReadError> for ExternalAuthError {
+    fn from(error: BodyReadError) -> Self {
+        match error {
+            BodyReadError::TooLarge => Self::BadResponse(error.to_string()),
+            BodyReadError::Failed(_) => Self::HttpError(error.to_string()),
+        }
+    }
+}
+
+/// Read a response body of at most [`MAX_RESPONSE_BODY_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`BodyReadError`] for a longer body or a failed read.
+pub async fn read_capped_body(response: cyper::Response) -> Result<Vec<u8>, BodyReadError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BODY_BYTES as u64)
+    {
+        return Err(BodyReadError::TooLarge);
+    }
+
+    // Stream the body with a running cap so a length-less response cannot
+    // OOM the server. Matches the forward.rs pattern.
+    let mut buf = Vec::with_capacity(256);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if buf.len() + chunk.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(BodyReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Validate that a pre-provisioned user is eligible for external login:
@@ -561,7 +602,7 @@ impl std::fmt::Display for AccountRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotFound => "user not found",
-            Self::Root => "root account cannot be used for external auth",
+            Self::Root => "root account cannot sign in through an external service",
             Self::Inactive => "user account is inactive",
             Self::CredentialChanged => "account credentials changed during external verification",
             Self::CriticalOptions => "user has unrecognized critical options",
@@ -582,7 +623,7 @@ pub fn resolve_username(
 ) -> Result<(u32, CredentialProof), AccountRejection> {
     validate_provisioned_account(users.user_by_name(username), started_at_op).inspect_err(
         |reason| {
-            tracing::warn!(username, %reason, "ext-auth account rejected");
+            tracing::warn!(username, %reason, "externally verified account rejected");
         },
     )
 }

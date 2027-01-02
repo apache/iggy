@@ -33,7 +33,6 @@ import java.util.Optional;
 
 class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
 
-    private static final String DEFAULT_PARTITION_ID = "1";
     private static final String CONSUMER_KIND = "consumer_kind";
     private final InternalHttpClient httpClient;
 
@@ -75,8 +74,7 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
                 path(streamId, topicId),
                 new BasicNameValuePair("consumer_id", consumer.id().toString()),
                 new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
-                new BasicNameValuePair(
-                        "partition_id", partitionId.map(Object::toString).orElse(DEFAULT_PARTITION_ID)));
+                partitionQuery(partitionId));
         return httpClient.executeWithOptionalResponse(request, ConsumerOffsetInfo.class);
     }
 
@@ -102,10 +100,14 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         var request = httpClient.prepareDeleteRequest(
                 path(streamId, topicId) + "/" + PathSegment.encode(consumer.id(), "Consumer id"),
                 new BasicNameValuePair(CONSUMER_KIND, kind(consumer)),
-                partitionId
-                        .map(id -> new BasicNameValuePair("partition_id", id.toString()))
-                        .orElse(null));
+                partitionQuery(partitionId));
         httpClient.executeUnrepeatable(request, InternalHttpClient.WriteRetry.ON_429_OR_503);
+    }
+
+    private static BasicNameValuePair partitionQuery(Optional<Long> partitionId) {
+        return partitionId
+                .map(id -> new BasicNameValuePair("partition_id", id.toString()))
+                .orElse(null);
     }
 
     private void store(StreamId streamId, TopicId topicId, StoreConsumerOffset command) {

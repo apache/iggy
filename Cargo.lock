@@ -10211,6 +10211,7 @@ dependencies = [
  "async_zip",
  "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "blake3",
  "bytemuck",
  "bytes",
@@ -10273,6 +10274,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "vergen-git2",
 ]

@@ -115,6 +115,8 @@ type config struct {
 	// silenceTimeout is how long a link that the heartbeat pings may hear
 	// nothing from its peer before the heartbeat closes it.
 	silenceTimeout time.Duration
+	// partitioner picks the partition of a send with iggcon.Custom partitioning.
+	partitioner iggcon.PartitionerFunc
 }
 
 func defaultTcpClientConfig() config {
@@ -295,6 +297,13 @@ func WithClientRack(rack string) Option {
 		opts.config.clientRack = rack
 		opts.config.clientRackSet = true
 	}
+}
+
+// WithPartitioner sets the function that picks the partition of each
+// SendMessages call with iggcon.Custom partitioning. See iggcon.PartitionerFunc
+// for what the function receives and must return.
+func WithPartitioner(partitioner iggcon.PartitionerFunc) Option {
+	return func(opts *Options) { opts.config.partitioner = partitioner }
 }
 
 func NewIggyTcpClient(logger *slog.Logger, options ...Option) *IggyTcpClient {
