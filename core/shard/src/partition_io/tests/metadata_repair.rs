@@ -21,6 +21,7 @@ use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use metadata::change_log::ChangeLogCapacities;
 use metadata::impls::METADATA_DIR;
 use metadata::impls::recovery::{METADATA_JOURNAL_FILE, ReplicaIdentity, recover};
+use std::io::{Seek, SeekFrom, Write};
 
 #[compio::test]
 async fn given_an_adopted_head_without_its_body_when_repairing_the_cut_should_prove_it_before_replay()
@@ -305,6 +306,54 @@ async fn given_a_superseded_view_when_cut_history_settles_it_should_forget_the_v
     };
     let state = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
     assert!(state.adopted_view.is_none());
+}
+
+/// As above, but the truncation that removes the head of the lost view fails
+/// once, since an entry that it keeps does not read back. The superblock must
+/// forget the view before that truncation, or a restart after it resumes the
+/// view over a log without its head and waits for a body that no quorum
+/// stored. The next round lands the history and settles the proof.
+#[compio::test]
+async fn given_a_superseded_view_when_its_truncation_fails_should_forget_the_view_durably_first() {
+    const PEER: u8 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _inbox, committed) = Box::pin(superseded_view_backup(directory.path())).await;
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    let wal_path = directory.path().join(METADATA_JOURNAL_FILE);
+    let intact = std::fs::read(&wal_path).unwrap();
+    let first_size = u64::from(metadata.journal.as_ref().unwrap().header(1).unwrap().size);
+    let mut wal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap();
+    wal.seek(SeekFrom::Start(first_size - 1)).unwrap();
+    wal.write_all(&[0xAA]).unwrap();
+    wal.sync_all().unwrap();
+
+    let next = requested_cut_ops(&owner, PEER);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 3);
+    let reply = cut_reply(PEER, nonce, &committed[2]);
+
+    owner.install_metadata_cut_history(&reply, PEER).await;
+
+    assert_eq!(group.commit_min(), 2);
+    let SuperblockContents::Present(bytes) =
+        PingPongSuperblock::inspect(directory.path()).await.unwrap()
+    else {
+        panic!("the forgotten view reaches the superblock");
+    };
+    let state = consensus::VsrState::try_from(bytes.as_slice()).unwrap();
+    assert!(state.adopted_view.is_none());
+    std::fs::write(&wal_path, intact).unwrap();
+
+    owner.install_metadata_cut_history(&reply, PEER).await;
+
+    assert_eq!(group.commit_min(), 3);
+    assert!(!group.view_log_unproven());
+    assert_eq!(metadata.journal.as_ref().unwrap().last_op(), Some(3));
 }
 
 /// A view change drops the parked copy of the lost view's log and keeps it
