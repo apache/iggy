@@ -31,6 +31,7 @@ use crate::prepare_repair::PreparesRequest;
 use crate::{commit_batch, next_repair_peer};
 
 use crate::shards_table::ShardsTable;
+use crate::view_changes::offer_predates_view_or_vote;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
     Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, StateTransferStage,
@@ -1662,9 +1663,16 @@ where
             // the re-arm down, and a view lost lets it run as a backup.
             let electing =
                 partition.consensus().is_primary_elect() && !partition.requires_state_transfer();
+            // An empty vote leaves the view of this replica below the vote,
+            // and a late StartView can start a view below it. The primary
+            // of that view could serve only an offer that this replica
+            // refuses, at the cost of a build on the donor, so the re-arm
+            // waits until this replica adopts a view at or above the vote.
+            let fenced = offer_predates_view_or_vote(partition, partition.consensus().view());
             let rearm_peer = match partition.transfer_rearm {
                 Some(pending)
-                    if (pending.retry_at > self.ticks() || electing) && !journal_recovered =>
+                    if (pending.retry_at > self.ticks() || electing || fenced)
+                        && !journal_recovered =>
                 {
                     None
                 }

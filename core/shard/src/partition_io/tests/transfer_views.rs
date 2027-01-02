@@ -346,6 +346,80 @@ async fn given_an_empty_vote_when_an_offer_of_an_older_view_arrives_should_refus
     );
 }
 
+/// A re-arm after an empty vote could only reach the primary of the view
+/// that the vote fenced, and its offer is refused after a build on that
+/// primary. The re-arm waits instead, also once a late probe reply starts
+/// that view, and the adoption of the view that the replica voted for makes
+/// it due.
+#[compio::test]
+async fn given_an_empty_vote_when_a_re_arm_is_due_should_wait_for_the_view_it_voted_for() {
+    /// Led by [`REPAIR_NEXT_PEER`].
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 2;
+    const FENCED_TICKS: u32 = 3;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, LAGGING_COMMIT_MAX).await;
+    let head = *prepares.last().unwrap().header();
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut backup = waiting_backup(&bus, namespace, REPAIR_PRIMARY);
+    backup.set_runtime_options(TopicRuntimeOptions {
+        durability: Durability::Replicated,
+        ..TopicRuntimeOptions::default()
+    });
+    backup.transfer_rearm.as_mut().unwrap().retry_at = 0;
+    partitions.insert(namespace, backup);
+    cast_empty_vote(&owner, namespace, VOTE_VIEW).await;
+    let armed_peer = || {
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .map(|session| session.peer)
+    };
+
+    for view in [REPAIR_VIEW, VOTE_VIEW] {
+        owner
+            .on_start_view(start_view_suffix(
+                namespace,
+                view,
+                LAGGING_COMMIT_MAX,
+                LAGGING_COMMIT_MAX,
+                &[head],
+            ))
+            .await;
+        assert_eq!(
+            partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .consensus()
+                .log_view(),
+            view
+        );
+        if view == REPAIR_VIEW {
+            for _ in 0..FENCED_TICKS {
+                assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            }
+            assert_eq!(
+                (
+                    armed_peer(),
+                    partitions
+                        .get_by_ns(&namespace)
+                        .unwrap()
+                        .transfer_rearm
+                        .is_some(),
+                ),
+                (None, true),
+                "(pull armed, re-arm kept) in the view that the vote fenced"
+            );
+        } else {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            assert_eq!(armed_peer(), Some(REPAIR_NEXT_PEER));
+        }
+    }
+}
+
 /// Makes the copy of `namespace` in [`REPAIR_VIEW`] a recovering replica
 /// whose log may lack acknowledged ops, and has it answer a view change to
 /// `view` with an empty vote.
