@@ -166,6 +166,11 @@ where
             return;
         };
 
+        // An install that stopped between its superblock write and its WAL cut
+        // keeps the entry that its checkpoint replaced at the snapshot op, and
+        // an append behind it breaks the chain that a boot reads.
+        let _: bool = self.drop_replaced_floor_entry(consensus, &header).await;
+
         // Verify hash chain integrity BEFORE checkpoint. `checkpoint_if_needed`
         // can drain WAL entries, making previous_header return None.
         if let Some(previous) = journal.handle().previous_header(&header) {

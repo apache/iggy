@@ -1022,6 +1022,81 @@ async fn given_an_adopted_view_when_an_install_that_drops_nothing_fails_its_supe
     );
 }
 
+/// An install stopped between its superblock write and its WAL cut, so the
+/// entry that its checkpoint replaced stays at the snapshot op. The primary
+/// of the next view sends the prepare above it, which chains to the
+/// committed op there. The backup must not journal it behind the replaced
+/// entry, or a later boot finds a WAL whose chain breaks at that op.
+#[compio::test]
+async fn given_a_replaced_entry_at_the_snapshot_op_when_the_next_prepare_arrives_should_drop_the_entry()
+ {
+    const FLOOR: u64 = 2;
+    const NEXT: u64 = FLOOR + 1;
+    let directories: [_; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let old_primary = replica(directories[0].path(), 0).await;
+    let mut receiver = replica(directories[1].path(), RECEIVER).await;
+    let mut committed = Vec::new();
+    for (request, name) in [(1, "s1"), (2, "s2"), (3, "s3")] {
+        let prepare = old_primary
+            .prepare_request(create_stream_request(CLIENT, request, name))
+            .expect("CreateStream is client-allowed");
+        old_primary
+            .consensus
+            .as_ref()
+            .unwrap()
+            .pipeline_message(PlaneKind::Metadata, &prepare);
+        committed.push(prepare);
+    }
+    let replaced = committed[1]
+        .clone()
+        .transmute_header(|header, slot: &mut PrepareHeader| {
+            *slot = PrepareHeader {
+                timestamp: header.timestamp + 1,
+                ..header
+            };
+            slot.checksum = slot.identity_checksum();
+        });
+    let replaced_checksum = replaced.header().checksum;
+    let next = committed[2]
+        .clone()
+        .transmute_header(|header, slot: &mut PrepareHeader| {
+            *slot = PrepareHeader {
+                view: DONOR_VIEW,
+                ..header
+            };
+            slot.checksum = slot.identity_checksum();
+        });
+    let journal = receiver.journal.as_ref().unwrap().handle();
+    journal.append(committed[0].clone()).await.unwrap();
+    journal.append(replaced).await.unwrap();
+    journal.set_snapshot_op(FLOOR);
+    receiver.consensus.as_mut().unwrap().set_view(DONOR_VIEW);
+    let consensus = receiver.consensus.as_ref().unwrap();
+    consensus.set_log_view(DONOR_VIEW);
+    consensus.advance_commit_max(FLOOR);
+    consensus.set_commit_floor(FLOOR);
+    consensus.sequencer().set_sequence(FLOOR);
+    consensus.set_last_prepare_checksum(committed[1].header().checksum);
+    consensus.certify_view_log(1, committed[0].header().checksum);
+    assert_ne!(replaced_checksum, next.header().parent);
+
+    receiver.on_replicate(next.clone()).await;
+
+    assert_eq!(
+        journal
+            .header(usize::try_from(NEXT).unwrap())
+            .map(|held| held.checksum),
+        Some(next.header().checksum),
+        "the prepare above the snapshot op was not journaled"
+    );
+    assert!(
+        journal
+            .header(usize::try_from(FLOOR).unwrap())
+            .is_none_or(|held| held.checksum == next.header().parent),
+        "the replaced entry stayed under the prepare that does not chain to it"
+    );
+}
+
 /// Flip the last byte of the body of the entry at `op` in the WAL under
 /// `data_dir`, so that it does not read back.
 fn damage_entry_body(data_dir: &Path, journal: &PrepareJournal, op: u64) {
