@@ -19,12 +19,19 @@
 
 package org.apache.iggy.connector.pinot.consumer;
 
+import org.apache.iggy.message.Message;
+import org.apache.iggy.message.MessageHeader;
+import org.apache.iggy.message.MessageId;
+import org.apache.iggy.message.PolledMessages;
+import org.apache.iggy.partition.PartitionContext;
 import org.apache.pinot.spi.stream.StreamMessage;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,6 +60,31 @@ class IggyMessageBatchTest {
         assertThat(message.getValue()).isEqualTo(payload);
         assertThat(message.getLength()).isEqualTo(payload.length);
         assertThat(message.getMetadata().getOffset()).isEqualTo(offset);
+    }
+
+    @Test
+    void preservesServerAppendTimeInMillisAcrossReads() {
+        byte[] payload = "queued".getBytes(StandardCharsets.UTF_8);
+        var header = new MessageHeader(
+                BigInteger.ZERO,
+                MessageId.serverGenerated(),
+                BigInteger.TEN,
+                BigInteger.valueOf(1_700_000_000_123_999L),
+                BigInteger.valueOf(1_699_999_000_000_000L),
+                0L,
+                (long) payload.length,
+                BigInteger.ZERO);
+        var message = new Message(header, payload, Map.of());
+        var polled = new PolledMessages(0L, BigInteger.TEN, 1L, List.of(message), PartitionContext.EMPTY);
+
+        var batch = IggyPartitionGroupConsumer.convertToMessageBatch(polled);
+        var first = batch.getStreamMessage(0);
+        assertThat(first.getMetadata().getRecordIngestionTimeMs()).isEqualTo(1_700_000_000_123L);
+        assertThat(batch.getStreamMessage(0).getMetadata().getRecordIngestionTimeMs())
+                .isEqualTo(1_700_000_000_123L);
+        assertThat(first.getValue()).isEqualTo(payload);
+        assertThat(first.getMetadata().getOffset()).isEqualTo(new IggyStreamPartitionMsgOffset(10L));
+        assertThat(first.getMetadata().getNextOffset()).isEqualTo(new IggyStreamPartitionMsgOffset(11L));
     }
 
     @Test

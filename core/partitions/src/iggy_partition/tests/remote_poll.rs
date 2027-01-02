@@ -1311,7 +1311,7 @@ async fn given_an_index_entry_that_names_a_later_batch_when_polling_should_refus
         (wrong_offset, PollingStrategy::offset(0)),
         (
             wrong_timestamp,
-            PollingStrategy::timestamp(IggyTimestamp::from(0)),
+            PollingStrategy::timestamp(IggyTimestamp::from(first.base_timestamp)),
         ),
     ];
     for (entry, strategy) in polls {
