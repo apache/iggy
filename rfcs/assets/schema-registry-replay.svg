@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="302" viewBox="0 0 900 302" role="img" aria-labelledby="title description">
+  <title id="title">Replay across a change of subject in one partition</title>
+  <desc id="description">At offsets 0 to 2 the writer id is 42 under orders-value. After rebinding, offsets 3 to 5 carry 81 under purchases-value. An authorized reader follows the stored ids in offset order and can still fetch both writers and their pinned imports.</desc>
+  <style>
+    text { font: 17px Arial, sans-serif; text-anchor: middle; fill: #33485c }
+    .id { font: bold 19px monospace }
+    .old .id, .old .subject { fill: #893004 }
+    .new .id, .new .subject { fill: #06665d }
+    .subject { font: bold 19px monospace }
+    .cursor { opacity: 0 }
+    @media (prefers-reduced-motion: no-preference) {
+      .cursor { animation: read 7s ease-in-out 3 }
+      .old .schema { animation: first 7s ease-in-out 3 }
+      .new .schema { animation: second 7s ease-in-out 3 }
+    }
+    @keyframes read {
+      0%, 70%, 100% { opacity: 0 }
+      2%, 67% { opacity: 1 }
+      0%, 9% { transform: translateX(0) }
+      12%, 20% { transform: translateX(130px) }
+      23%, 32% { transform: translateX(260px) }
+      36%, 44% { transform: translateX(430px) }
+      47%, 55% { transform: translateX(560px) }
+      58%, 70%, 100% { transform: translateX(690px) }
+    }
+    @keyframes first {
+      0%, 34%, 70%, 100% { fill: white }
+      3%, 32% { fill: #ffebd4 }
+    }
+    @keyframes second {
+      0%, 33%, 70%, 100% { fill: white }
+      36%, 67% { fill: #dff5f0 }
+    }
+  </style>
+  <rect width="900" height="302" rx="16" fill="#f6f9fc"/>
+  <text x="235" y="36">Before the change</text>
+  <text x="665" y="36">After the change</text>
+  <path d="M450 54V274" stroke="#8699ad" stroke-width="2" stroke-dasharray="5 5"/>
+  <text x="450" y="36" style="font-weight:bold">Rebind</text>
+
+  <g class="old">
+    <g fill="#ffebd4" stroke="#ce7027">
+      <rect x="49" y="61" width="112" height="72" rx="8"/>
+      <rect x="179" y="61" width="112" height="72" rx="8"/>
+      <rect x="309" y="61" width="112" height="72" rx="8"/>
+    </g>
+    <text x="105" y="88">Offset 0</text>
+    <text x="235" y="88">Offset 1</text>
+    <text x="365" y="88">Offset 2</text>
+    <text class="id" x="105" y="116">id 42</text>
+    <text class="id" x="235" y="116">id 42</text>
+    <text class="id" x="365" y="116">id 42</text>
+    <path d="M49 193v8h372v-8 M235 201v14" fill="none" stroke="#b85510" stroke-width="2"/>
+    <rect class="schema" x="49" y="215" width="372" height="70" rx="10" fill="white" stroke="#ce7027"/>
+    <text class="subject" x="235" y="243">orders-value</text>
+    <text x="235" y="269">Writer 42 and its pinned imports</text>
+  </g>
+  <g class="new">
+    <g fill="#dff5f0" stroke="#399486">
+      <rect x="479" y="61" width="112" height="72" rx="8"/>
+      <rect x="609" y="61" width="112" height="72" rx="8"/>
+      <rect x="739" y="61" width="112" height="72" rx="8"/>
+    </g>
+    <text x="535" y="88">Offset 3</text>
+    <text x="665" y="88">Offset 4</text>
+    <text x="795" y="88">Offset 5</text>
+    <text class="id" x="535" y="116">id 81</text>
+    <text class="id" x="665" y="116">id 81</text>
+    <text class="id" x="795" y="116">id 81</text>
+    <path d="M479 193v8h372v-8 M665 201v14" fill="none" stroke="#16776a" stroke-width="2"/>
+    <rect class="schema" x="479" y="215" width="372" height="70" rx="10" fill="white" stroke="#399486"/>
+    <text class="subject" x="665" y="243">purchases-value</text>
+    <text x="665" y="269">Writer 81 and its pinned imports</text>
+  </g>
+
+  <path d="M49 167H850" stroke="#233f54" stroke-width="2"/>
+  <path d="M851 167l-12 -6v12z" fill="#233f54"/>
+  <rect x="328" y="149" width="244" height="36" rx="18" fill="#f6f9fc"/>
+  <text x="450" y="173" style="font-weight:bold">Replay in offset order</text>
+  <rect class="cursor" x="44" y="56" width="122" height="82" rx="12" stroke="#122f46" stroke-width="3.5" fill="none"/>
+</svg>

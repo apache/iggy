@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="362" viewBox="0 0 900 362" role="img" aria-labelledby="title desc">
+  <title id="title">Idempotent Kafka retry after binding a topic</title>
+  <desc id="desc">A one-byte value commits at offset 17, but the reply is lost. After binding, the gateway cannot parse a schema prefix on the retry. The primary recognizes the retained duplicate and returns 17 without appending again.</desc>
+  <style>
+    text { font:17px Arial,sans-serif; fill:#33485c; text-anchor:middle }
+    .title { font-size:19px; font-weight:bold; fill:#112e46 }
+    .packet { opacity:0; fill:#b44509; stroke:white; stroke-width:2 }
+    .reply { fill:#08665f }
+    @media (prefers-reduced-motion: no-preference) {
+      .send { animation: across 7s ease-in-out 3 }
+      .lost { animation: drop 7s ease-in-out 1.15s 3 }
+      .change { animation: bind 7s ease-in-out 1.8s 3 }
+      .retry { animation: across 7s ease-in-out 2.6s 3 }
+      .reply { animation: back 7s ease-in-out 3.75s 3 }
+    }
+    @keyframes across {
+      0%, 16%, 100% { opacity:0 }
+      1%, 15% { opacity:1 }
+      0% { transform:translateX(0) }
+      7%, 9% { transform:translateX(340px) }
+      16%, 100% { transform:translateX(680px) }
+    }
+    @keyframes drop {
+      0%, 9%, 100% { opacity:0 }
+      1%, 7% { opacity:1 }
+      0% { transform:translateX(0) }
+      9%, 100% { transform:translateX(-185px) }
+    }
+    @keyframes bind {
+      0%, 11%, 100% { fill:#e4eef7 }
+      6% { fill:#a8cbe1 }
+    }
+    @keyframes back {
+      0%, 16%, 100% { opacity:0 }
+      1%, 15% { opacity:1 }
+      0% { transform:translateX(680px) }
+      7%, 9% { transform:translateX(340px) }
+      16%, 100% { transform:translateX(0) }
+    }
+  </style>
+  <rect width="900" height="362" rx="16" fill="#f5f8fb"/>
+  <g fill="white" stroke="#adbfce">
+    <rect x="15" y="14" width="190" height="44" rx="10"/>
+    <rect x="355" y="14" width="190" height="44" rx="10"/>
+    <rect x="695" y="14" width="190" height="44" rx="10"/>
+  </g>
+  <text class="title" x="110" y="43">Producer</text>
+  <text class="title" x="450" y="43">Kafka gateway</text>
+  <text class="title" x="790" y="43">Partition primary</text>
+  <path d="M110 58V338 M450 58V338 M790 58V338" stroke="#91a6b8" stroke-width="2" stroke-dasharray="5 5"/>
+  <path d="M110 100H790 M110 256H790" stroke="#b85510" stroke-width="2"/>
+  <path d="M450 100l-11 -6v12z M790 100l-11 -6v12z M450 256l-11 -6v12z M790 256l-11 -6v12z" fill="#ae480c"/>
+  <text x="280" y="88">Send one byte</text>
+  <text x="620" y="88">Commit at offset 17</text>
+  <path d="M790 140H603" stroke="#a03745" stroke-width="2" stroke-dasharray="5 4"/>
+  <path d="M594 132l16 16 M610 132l-16 16" stroke="#a03745" stroke-width="3"/>
+  <text x="522" y="146" style="fill:#972d3c;font-weight:bold">Reply lost</text>
+  <rect class="change" x="44" y="166" width="812" height="40" rx="9" fill="#e4eef7"/>
+  <text x="450" y="192" style="font-weight:bold">The owner binds the topic. New non-null values require a schema prefix.</text>
+  <text x="280" y="244">Retry the same sequence</text>
+  <text x="620" y="244">Check without appending</text>
+  <path d="M790 313H110" stroke="#16776a" stroke-width="2.5"/>
+  <path d="M450 313l11 -6v12z M110 313l11 -6v12z" fill="#16776a"/>
+  <text x="620" y="300">Retained duplicate at offset 17</text>
+  <text x="280" y="300" style="font-weight:bold;fill:#08665f">Return offset 17</text>
+  <circle class="packet send" cx="110" cy="100" r="8"/>
+  <circle class="packet lost" cx="790" cy="140" r="8"/>
+  <circle class="packet retry" cx="110" cy="256" r="8"/>
+  <circle class="packet reply" cx="110" cy="313" r="8"/>
+</svg>

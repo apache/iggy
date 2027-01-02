@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 948 322" width="948" height="322" role="img" aria-labelledby="flow-title flow-desc">
+  <title id="flow-title">Batch admission on a bound topic</title>
+  <desc id="flow-desc">One batch carries ids 42, 81 and 42. A local miss for 81 requires confirmation. Confirmed absence rejects all three messages. A timeout calls for retry. If all ids belong to the subject, check payloads when enabled and append only if all checks pass.</desc>
+  <style>
+    text { font: 16px Arial,sans-serif; text-anchor:middle; fill:#3b5368 }
+    .name { font-size:19px; font-weight:700; fill:#112e46 }
+    .edge { stroke:#8297aa; stroke-width:2; fill:none; marker-end:url(#head) }
+    .label { font-size:15px; font-weight:600; fill:#415a70 }
+    .box { fill:white; stroke:#adbfce; stroke-width:1.5 }
+    .chip { fill:#ffebd4; stroke:#d27834 }
+    .num { font: bold 17px monospace; fill:#893004 }
+    #append .box { fill:#dff5f0; stroke:#399486 }
+    #retry .box { fill:#fff4d9; stroke:#c29432 }
+    #reject .box { fill:#ffebeb; stroke:#ce7478 }
+    #append .name { fill:#08665f }
+    #reject .name { fill:#972d3c }
+    #retry .name { fill:#795112 }
+    .visited .box { stroke:#173e5a; stroke-width:3 }
+    .selected { stroke:#ae480c; stroke-width:3.5; marker-end:url(#active) }
+    .moving { opacity:0; fill:#b44509; stroke:#fff; stroke-width:2 }
+    @media (prefers-reduced-motion: no-preference) {
+      .example .moving { animation: batch 7s linear 3 }
+      .example #reject .box { animation: stop 7s ease-out 3 }
+    }
+    @keyframes batch {
+      0%, 16%, 20%, 39%, 44%, 64% { opacity:0 }
+      2%, 13%, 22%, 36%, 47%, 61% { opacity:1 }
+      0% { transform:translate(182px,85px) }
+      16% { transform:translate(252px,85px) }
+      20% { transform:translate(342px,130px) }
+      39% { transform:translate(342px,214px) }
+      44% { transform:translate(432px,258px) }
+      64%, 70%, 100% { transform:translate(536px,258px) }
+    }
+    @keyframes stop {
+      0%, 61%, 70%, 100% { fill:#ffebeb }
+      65% { fill:#f5b9ba }
+    }
+  </style>
+  <defs>
+    <marker id="head" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#617d91"/></marker>
+    <marker id="active" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto"><path d="M0 0L5 2.5L0 5Z" fill="#ae480c"/></marker>
+  </defs>
+  <rect width="948" height="322" rx="16" fill="#f5f8fb"/>
+  <g class="example">
+    <path id="send" class="edge selected" d="M182 85H248"/>
+    <path id="hit" class="edge" d="M432 85H532"/>
+    <path id="pass" class="edge" d="M718 85H778"/>
+    <path id="miss" class="edge selected" d="M342 130V210"/>
+    <path id="found" class="edge" d="M432 235H475V111H532"/>
+    <path id="absent" class="edge selected" d="M432 258H532"/>
+    <path id="wait" class="edge" d="M252 258H186"/>
+    <path id="fail" class="edge" d="M627 130V210"/>
+    <text class="label" x="481" y="68">All match</text>
+    <text class="label" x="750" y="68">OK</text>
+    <text class="label" x="309" y="177">Miss</text>
+    <text class="label" x="510" y="177">Found</text>
+    <text class="label" x="498" y="286">Absent</text>
+    <text class="label" x="217" y="244">Timeout</text>
+    <text class="label" x="679" y="177">Invalid</text>
+    <g id="batch" class="visited">
+      <rect class="box" x="20" y="40" width="162" height="90" rx="12"/>
+      <text class="name" x="101" y="72">Batch of 3</text>
+      <rect class="chip" x="36" y="84" width="38" height="31" rx="6"/>
+      <rect class="chip" x="82" y="84" width="38" height="31" rx="6"/>
+      <rect class="chip" x="128" y="84" width="38" height="31" rx="6"/>
+      <text class="num" x="55" y="105">42</text>
+      <text class="num" id="middle" x="101" y="105">81</text>
+      <text class="num" x="147" y="105">42</text>
+    </g>
+    <g id="ids" class="visited">
+      <rect class="box" x="252" y="40" width="180" height="90" rx="12"/>
+      <text class="name" x="342" y="78">Check ids</text>
+      <text x="342" y="104">Local subject view</text>
+    </g>
+    <g id="payload">
+      <rect class="box" x="536" y="40" width="182" height="90" rx="12"/>
+      <text class="name" x="627" y="78">Check payloads</text>
+      <text id="mode" x="627" y="104">Only if enabled</text>
+    </g>
+    <g id="append">
+      <rect class="box" x="782" y="40" width="146" height="90" rx="12"/>
+      <text class="name" x="855" y="78">Append</text>
+      <text x="855" y="104">All 3 messages</text>
+    </g>
+    <g id="confirm" class="visited">
+      <rect class="box" x="252" y="214" width="180" height="88" rx="12"/>
+      <text class="name" x="342" y="251">Confirm miss</text>
+      <text x="342" y="277">Refresh and recheck</text>
+    </g>
+    <g id="retry">
+      <rect class="box" x="20" y="214" width="162" height="88" rx="12"/>
+      <text class="name" x="101" y="251">Retry later</text>
+      <text x="101" y="277">Same sequence</text>
+    </g>
+    <g id="reject" class="visited">
+      <rect class="box" x="536" y="214" width="182" height="88" rx="12"/>
+      <text class="name" x="627" y="251">Reject batch</text>
+      <text x="627" y="277">No offsets used</text>
+    </g>
+    <g class="moving">
+      <rect x="-16" y="-10" width="32" height="20" rx="6"/>
+      <path d="M-7 -4v8 M0 -4v8 M7 -4v8" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>

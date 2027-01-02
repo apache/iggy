@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="285" viewBox="0 0 900 285" role="img" aria-labelledby="title desc">
+  <title id="title">Kafka to Iggy conversion for a Protobuf value</title>
+  <desc id="desc">For a bound topic the gateway removes the magic byte and writes id 57 in little-endian order in the Iggy header. The zero message index and encoded Protobuf message stay together in the payload. Fetch reverses the conversion.</desc>
+  <style>
+    text { text-anchor:middle; font:17px Arial,sans-serif; fill:#33485c }
+    .heading { font-size:19px; font-weight:bold; fill:#112e46 }
+    .bytes { font:bold 18px monospace; fill:#893004 }
+    .kept { font-weight:bold; fill:#08665f }
+    .token { opacity:0 }
+    @media (prefers-reduced-motion: no-preference) {
+      .id { animation: convert 7s ease-in-out 3 }
+      .data { animation: copy 7s ease-in-out 3 }
+    }
+    @keyframes convert {
+      0%, 70%, 100% { opacity:0; transform:translate(0,0) }
+      9%, 20%, 50%, 61% { opacity:1 }
+      29%, 41% { opacity:0 }
+      29%, 41% { transform:translate(-147px,126px) }
+    }
+    @keyframes copy {
+      0%, 70%, 100% { opacity:0; transform:translateY(0) }
+      9%, 20%, 50%, 61% { opacity:1 }
+      29%, 41% { opacity:0 }
+      29%, 41% { transform:translateY(126px) }
+    }
+  </style>
+  <rect width="900" height="285" fill="#f5f8fb" rx="16"/>
+  <text class="heading" x="79" y="84">Kafka value</text>
+  <text class="heading" x="79" y="210">Iggy frame</text>
+  <text x="201" y="34">Magic</text>
+  <text x="382" y="34">Id 57 · big-endian</text>
+  <text x="589" y="34">Index</text>
+  <text x="759" y="34">Protobuf</text>
+  <rect x="150" y="51" width="102" height="54" rx="9" fill="white" stroke="#adbfce"/>
+  <text x="201" y="84" style="font:bold 18px monospace">00</text>
+  <rect x="262" y="51" width="240" height="54" rx="9" fill="#ffebd4" stroke="#ce7027"/>
+  <text class="bytes" x="382" y="84">00 00 00 39</text>
+  <rect x="150" y="177" width="171" height="54" rx="9" fill="#ffebd4" stroke="#ce7027"/>
+  <text class="bytes" x="235" y="210">39 00 00 00</text>
+  <rect x="331" y="177" width="171" height="54" rx="9" fill="white" stroke="#adbfce"/>
+  <text x="416" y="210" style="font:bold 18px monospace">00 00 00 00</text>
+  <text x="235" y="262">Id 57 · little-endian</text>
+  <text x="416" y="262">Reserved</text>
+  <path d="M382 108L235 174" fill="none" stroke="#b85510" stroke-width="2"/>
+  <path d="M235 174l8 -10 5 10z M382 108l-8 10 -5 -10z" fill="#b85510"/>
+  <text class="bytes" x="435" y="147">id 57</text>
+  <g fill="#dff5f0" stroke="#57a399">
+    <rect x="540" y="51" width="340" height="54" rx="9"/>
+    <rect x="540" y="177" width="340" height="54" rx="9"/>
+    <path d="M638 51v54 M638 177v54 M710 109v64" stroke-width="2"/>
+  </g>
+  <path d="M710 108l-6 11h12z M710 174l-6 -11h12z" fill="#16776a"/>
+  <g class="kept">
+    <text class="kept" x="589" y="84">00</text>
+    <text class="kept" x="759" y="84">Encoded message</text>
+    <text class="kept" x="589" y="210">00</text>
+    <text class="kept" x="759" y="210">Encoded message</text>
+    <text class="kept" x="710" y="262">Payload unchanged</text>
+  </g>
+  <g class="token id">
+    <rect x="348" y="61" width="68" height="34" rx="8" fill="#a64007"/>
+    <text x="382" y="84" style="font-weight:bold;fill:white">id 57</text>
+  </g>
+  <g class="token data">
+    <rect x="657" y="61" width="106" height="34" rx="8" fill="#08665f"/>
+    <text x="710" y="84" style="font-weight:bold;fill:white">Payload</text>
+  </g>
+</svg>

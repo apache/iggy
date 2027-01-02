@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="263" viewBox="0 0 900 263" role="img" aria-labelledby="title desc">
+  <title id="title">Backward compatibility for an Avro order</title>
+  <desc id="desc">The version 2 reader supplies its USD default for a version 1 order without currency. It keeps the explicit EUR value from a version 2 order. The stored messages do not change.</desc>
+  <style>
+    text { text-anchor:middle; font:17px Arial,sans-serif; fill:#33485c }
+    .title { font-weight:bold; font-size:19px; fill:#112e46 }
+    .id { font:bold 17px monospace; fill:#893004 }
+    .value { font:bold 19px monospace; fill:#08665f }
+    .packet { opacity:0; fill:#b44509; stroke:white; stroke-width:2 }
+    @media (prefers-reduced-motion: no-preference) {
+      .first .packet { animation: read 7s ease-in-out 3 }
+      .second .packet { animation: read 7s ease-in-out 2.4s 3 }
+      .first .result { animation: resolve 7s ease-out 3 }
+      .second .result { animation: resolve 7s ease-out 2.4s 3 }
+    }
+    @keyframes read {
+      0%, 10%, 14%, 25%, 100% { opacity:0 }
+      2%, 8%, 16%, 23% { opacity:1 }
+      0% { transform:translateX(0) }
+      10% { transform:translateX(90px) }
+      14% { transform:translateX(320px) }
+      25%, 100% { transform:translateX(408px) }
+    }
+    @keyframes resolve {
+      0%, 22%, 33%, 100% { fill:white }
+      26%, 31% { fill:#bceadd }
+    }
+  </style>
+  <rect width="900" height="263" rx="16" fill="#f5f8fb"/>
+  <text class="title" x="135" y="33">Stored order</text>
+  <text class="title" x="450" y="33">Avro reader</text>
+  <text class="title" x="765" y="33">Decoded currency</text>
+  <path d="M250 95H650 M250 199H650" stroke="#b85510" stroke-width="2"/>
+  <path d="M339 95l-11 -6v12z M339 199l-11 -6v12z M650 95l-11 -6v12z M650 199l-11 -6v12z" fill="#ae480c"/>
+  <rect x="340" y="52" width="220" height="190" rx="12" fill="#dff5f0" stroke="#57a399"/>
+  <text class="title" x="450" y="112">Order v2</text>
+  <text x="450" y="145">Default for currency</text>
+  <text class="value" x="450" y="175">USD</text>
+  <g class="first">
+    <rect x="20" y="52" width="230" height="86" rx="12" fill="#ffebd4" stroke="#ce7027"/>
+    <text class="id" x="135" y="88">v1 · id 42</text>
+    <text x="135" y="115">No currency field</text>
+    <rect class="result" x="650" y="52" width="230" height="86" rx="12" fill="white" stroke="#57a399"/>
+    <text class="value" x="765" y="88">USD</text>
+    <text x="765" y="115">From reader default</text>
+    <rect class="packet" x="234" y="84" width="24" height="22" rx="6"/>
+  </g>
+  <g class="second">
+    <rect x="20" y="156" width="230" height="86" rx="12" fill="#ffebd4" stroke="#ce7027"/>
+    <text class="id" x="135" y="192">v2 · id 43</text>
+    <text x="135" y="219">Currency set to EUR</text>
+    <rect class="result" x="650" y="156" width="230" height="86" rx="12" fill="white" stroke="#57a399"/>
+    <text class="value" x="765" y="192">EUR</text>
+    <text x="765" y="219">From stored order</text>
+    <rect class="packet" x="234" y="188" width="24" height="22" rx="6"/>
+  </g>
+</svg>

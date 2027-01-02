@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="290" viewBox="0 0 900 290" role="img" aria-labelledby="title desc">
+  <title id="title">Retention of a soft-deleted writer and its imports after rebinding</title>
+  <desc id="desc">In this example a backup outlives the last message using writer 57. The writer and its pinned version 3 of payments-types remain protected. Backup expiry permits a fresh deletion check, never automatic removal.</desc>
+  <style>
+    text { font:17px Arial,sans-serif; fill:#33485c; text-anchor:middle }
+    .heading { font-weight:bold; fill:#112e46 }
+    .row { font-weight:bold; text-anchor:start }
+    .cursor { opacity:0 }
+    @media (prefers-reduced-motion: no-preference) {
+      .cursor { animation: time 7s linear 3 }
+      .check { animation: check 7s ease-in-out 3 }
+    }
+    @keyframes time {
+      0%, 70%, 100% { opacity:0 }
+      3%, 64% { opacity:1 }
+      0% { transform:translateX(0) }
+      22%, 27% { transform:translateX(216px) }
+      50%, 57% { transform:translateX(440px) }
+      70%, 100% { transform:translateX(655px) }
+    }
+    @keyframes check {
+      0%, 50%, 70%, 100% { fill:white }
+      56%, 66% { fill:#ffebd4 }
+    }
+  </style>
+  <rect width="900" height="290" rx="16" fill="#f5f8fb"/>
+  <text x="312" y="34" class="heading">After rebinding</text>
+  <text x="534" y="34" class="heading">Last old order expires</text>
+  <text x="763" y="34" class="heading">Backup expires</text>
+  <path d="M203 53H870" stroke="#71889b" stroke-width="2"/>
+  <path d="M876 53l-12 -6v12z" fill="#617d91"/>
+  <path d="M203 53V257 M421 53V257 M646 53V257" stroke="#91a6b8" stroke-width="2" stroke-dasharray="5 5"/>
+  <text class="row" x="22" y="106">Partition log</text>
+  <text class="row" x="22" y="171">Backup</text>
+  <text class="row" x="22" y="236">Registry</text>
+  <rect x="208" y="77" width="208" height="46" rx="9" fill="#ffebd4" stroke="#ce7027"/>
+  <text x="312" y="106" style="fill:#893004">Orders with id 57</text>
+  <rect x="208" y="142" width="433" height="46" rx="9" fill="#e4eef7" stroke="#87a9c2"/>
+  <text x="425" y="171">A backup still references writer 57</text>
+  <rect x="208" y="207" width="433" height="46" rx="9" fill="#dff5f0" stroke="#57a399"/>
+  <text x="425" y="236" style="font-weight:bold;fill:#08665f">Protect writer 57 and payments-types v3</text>
+  <rect class="check" x="657" y="207" width="220" height="46" rx="9" fill="white" stroke="#adbfce"/>
+  <text x="767" y="236" class="heading">Recheck deletion</text>
+  <g class="cursor" fill="#112e46">
+    <path d="M205 48V259" stroke="#112e46" stroke-width="2.5"/>
+    <path d="M205 61l-7 -14h14z"/>
+  </g>
+</svg>
