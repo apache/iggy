@@ -247,6 +247,18 @@ impl IggyIndexReader {
         Ok(Some((entry, successor_offset)))
     }
 
+    /// On-file counterpart of [`IggyIndexCache::timestamp_poll_start`].
+    pub(crate) async fn timestamp_poll_start(
+        &self,
+        entry_count: u64,
+        timestamp: u64,
+    ) -> Result<Option<IggyIndex>, IggyError> {
+        match timestamp.checked_sub(1) {
+            Some(before) => self.timestamp_lower_bound(entry_count, before).await,
+            None => Ok(None),
+        }
+    }
+
     /// Last entry with `timestamp` at or below the target; `None` semantics
     /// match [`Self::offset_lower_bound`].
     ///
@@ -383,6 +395,29 @@ mod tests {
         assert!(below_range.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timestamp_poll_starts_before_equal_entries_in_both_index_paths() {
+        // The first cached entry may already be past unindexed batches with the same stamp.
+        let bytes: Vec<u8> = [
+            IggyIndex::new(1, 0, 100),
+            IggyIndex::new(2, 10, 200),
+            IggyIndex::new(4, 10, 400),
+        ]
+        .iter()
+        .flat_map(IggyIndexCache::serialize)
+        .collect();
+        let reader = IggyIndexReader::from_bytes("test.index", bytes.into());
+        futures::executor::block_on(async {
+            let count = reader.entry_count().await.unwrap();
+            let cache = reader.load_all().await.unwrap();
+            for (stamp, offset) in [(0, None), (1, Some(1)), (10, Some(1)), (11, Some(4))] {
+                assert_eq!(cache.timestamp_poll_start(stamp).map(|e| e.offset), offset);
+                let from_reader = reader.timestamp_poll_start(count, stamp).await.unwrap();
+                assert_eq!(from_reader.map(|e| e.offset), offset);
+            }
+        });
     }
 
     #[compio::test]
