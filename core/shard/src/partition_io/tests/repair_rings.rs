@@ -493,6 +493,7 @@ async fn given_a_prefix_read_that_does_not_land_by_its_bound_when_it_lands_shoul
         nonce: NONCE,
         peer: REPAIR_PRIMARY,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![
             TransferArtifact::Pending(ArtifactProgress {
                 entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, &segment),
@@ -632,6 +633,7 @@ async fn given_a_landed_prefix_read_when_its_turn_resumes_the_pull_should_keep_t
         nonce: 1,
         peer: REPAIR_PRIMARY,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
             entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, b"segment"),
             buf: Vec::new(),
@@ -920,6 +922,7 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
                 nonce: TRANSFER_NONCE,
                 peer: REPAIR_PRIMARY,
                 commit_op: 0,
+                offer_view: 0,
                 artifacts: Vec::new(),
                 target_accepted: false,
                 hash_seals: false,
@@ -1291,6 +1294,39 @@ async fn given_scheduled_re_arm_when_stall_rounds_run_every_tick_should_arm_tran
     );
 }
 
+/// A repair moves to the primary once its peer serves a prepare that the
+/// view log does not vouch for. The floor that the replaced peer compacted
+/// to says nothing about the primary, and kept, it would turn the repair
+/// into a state transfer.
+#[compio::test]
+async fn given_a_repair_floor_of_another_peer_when_the_repair_moves_to_the_primary_should_drop_the_floor()
+ {
+    const FLOOR: u64 = LAGGING_COMMIT_MIN + 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut backup = repairing_replica(
+        &bus,
+        namespace,
+        (REPAIR_BACKUP, 3),
+        REPAIR_NEXT_PEER,
+        LAGGING_COMMIT_MIN,
+        LAGGING_COMMIT_MAX,
+    );
+    let session = backup.repair_mut().unwrap();
+    session.floor = Some(FLOOR);
+    session.floor_pulled_from = FLOOR + 1;
+
+    owner.retarget_partition_repair(&mut backup).await;
+
+    let session = backup.repair().unwrap();
+    assert_eq!(
+        (session.peer, session.floor, session.floor_pulled_from),
+        (REPAIR_PRIMARY, None, 0),
+        "(peer, floor, floor pulled from)"
+    );
+}
+
 const SCANNING_INCARNATION: u64 = 7;
 
 const SCANNING_NONCE: u128 = 7;
@@ -1379,6 +1415,7 @@ fn scanning_receiver() -> ScanningReceiver {
         nonce: SCANNING_NONCE,
         peer: REPAIR_PRIMARY,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![
             TransferArtifact::Pending(ArtifactProgress {
                 entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, &segment),

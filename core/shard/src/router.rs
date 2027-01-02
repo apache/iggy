@@ -1970,7 +1970,7 @@ where
                 .remove_truncated_segments(up_to_offset, link_hold.as_ref())
                 .await;
             if removal.invalidates_transfer {
-                self.drop_partition_transfer_state(namespace, partition);
+                self.drop_removed_segment_state(namespace, partition);
             }
             if removal.segments > 0 {
                 tracing::debug!(

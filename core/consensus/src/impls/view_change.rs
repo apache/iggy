@@ -385,9 +385,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // commit_max clamped to op: see `handle_start_view_change`.
         let commit = self.commit_max.get().min(current_op);
 
-        // If we haven't sent our own DVC yet, record it
+        // If we haven't sent our own DVC yet, record it. The merge counts it
+        // like a sent one, so it fences acks below this view the same way.
         if !self.sent_own_do_view_change.get() {
             self.sent_own_do_view_change.set(true);
+            self.vote_view
+                .set(self.vote_view.get().max(self.view.get()));
 
             let own_dvc = StoredDvc {
                 replica: self.replica.get(),
@@ -1124,11 +1127,28 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// view than the log's can drop it: within one view the primary's log only
     /// grows, so a `StartView` of the log's own view below a known commit is
     /// a late one.
+    ///
+    /// A replica that waits for a transfer counts only its commit point as
+    /// held, as the install replaces its log. A copy that lost its files never
+    /// held the ops its sequencer names: that is the head of a view it adopted
+    /// without them. A lagging backup can hold journaled ops above a gap, and
+    /// this rule lets the view drop them. The drop is safe: they sit above the
+    /// commit point, so nothing applied them, and the merge of the view already
+    /// chose its log without them. Refusing the view would not bring them back,
+    /// only keep this replica out of the group.
     fn may_adopt_below_known_commit(&self, msg_view: u32, msg_op: u64) -> bool {
+        let held_head = if matches!(
+            self.state_transfer_stage(),
+            StateTransferStage::AwaitingTarget | StateTransferStage::Fetching
+        ) {
+            self.commit_min()
+        } else {
+            self.sequencer.current_sequence()
+        };
         msg_view > self.log_view.get()
             && !self.recovered_log_complete.get()
             && msg_op >= self.commit_min()
-            && msg_op >= self.commit_max().min(self.sequencer.current_sequence())
+            && msg_op >= self.commit_max().min(held_head)
     }
 
     /// Adopt the view of a `StartView` whose evidence passed: install its log,

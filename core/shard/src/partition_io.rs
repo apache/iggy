@@ -661,12 +661,16 @@ where
             }
             self.stage_wanted_upload(token.identity.namespace, partition);
             self.stage_long_term_change(token.identity.namespace, partition);
-            // Cleanup retries touch only files that no current offer names.
-            if matches!(
-                token.identity.continuation,
-                partitions::PartitionIoContinuation::Retention
-                    | partitions::PartitionIoContinuation::Eviction
-            ) {
+            // A retention removal keeps the served offers, so a cleanup retry
+            // can unlink a file that one of them still names. The bytes that a
+            // requester already pulled from it stay valid: it checks each
+            // artifact against the manifest checksum before it stages it. A
+            // chunk read of the unlinked file fails and restarts that pull. An
+            // eviction drops the offers, so its retries touch only files that
+            // no current offer names.
+            if token.identity.continuation == partitions::PartitionIoContinuation::Retention {
+                self.drop_removed_segment_state(token.identity.namespace, partition);
+            } else if token.identity.continuation == partitions::PartitionIoContinuation::Eviction {
                 self.drop_partition_transfer_state(token.identity.namespace, partition);
             }
             partition.retains_io_reservation(token.identity)
@@ -867,10 +871,11 @@ where
         self.partition_io.pop_ready(namespace, incarnation);
         match partition.capture_io(plan, self.plane.partitions().config()) {
             Ok(Some(captured)) => {
-                if matches!(
+                if plan.continuation == partitions::PartitionIoContinuation::Retention {
+                    self.drop_removed_segment_state(namespace, partition);
+                } else if matches!(
                     plan.continuation,
-                    partitions::PartitionIoContinuation::Retention
-                        | partitions::PartitionIoContinuation::Eviction
+                    partitions::PartitionIoContinuation::Eviction
                         | partitions::PartitionIoContinuation::Install
                 ) {
                     self.drop_partition_transfer_state(namespace, partition);

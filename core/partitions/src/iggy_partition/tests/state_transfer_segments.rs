@@ -651,6 +651,7 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
         nonce: 1,
         peer: 1,
         commit_op: 0,
+        offer_view: 0,
         artifacts: manifest
             .iter()
             .map(|&entry| {

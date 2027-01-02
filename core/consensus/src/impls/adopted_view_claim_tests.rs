@@ -519,6 +519,33 @@ fn given_a_backup_that_knows_a_lost_commit_when_the_view_starts_below_it_should_
     );
 }
 
+/// A copy that lost its files took its head from a view it adopted without
+/// the ops, and waits for a transfer. A later view that ends below that head
+/// drops nothing the copy holds, so the copy adopts it.
+#[test]
+fn given_a_copy_that_waits_for_a_transfer_when_the_view_starts_below_its_adopted_head_should_adopt_the_view()
+ {
+    const ADOPTED_HEAD: u64 = 1;
+    let plane = PlaneKind::Partitions;
+    let copy = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, ADOPTED_HEAD, 0);
+    copy.set_recovered_log_complete(false);
+    copy.advance_commit_max(ADOPTED_HEAD);
+    copy.begin_state_transfer_await();
+    copy.enter_view_change(
+        plane,
+        ADOPTED_VIEW,
+        ViewChangeReason::ReceivedStartViewChange,
+    );
+
+    copy.handle_start_view(plane, empty_partition_view().header(), &[]);
+    assert_eq!(
+        copy.status(),
+        Status::Normal,
+        "the copy refused the only live view for op {ADOPTED_HEAD}, which it never held"
+    );
+    assert_eq!(copy.commit_max(), 0);
+}
+
 /// A late `StartView` of the log's own view can end below a commit that came
 /// later in that view. It names no lost op, so it must not lower the commit
 /// point, even while the log is unproven.

@@ -596,8 +596,9 @@ where
     /// at network round-trip rate. Reset only by
     /// [`Self::note_transfer_installed`]; drives the re-arm backoff.
     transfer_failures: u32,
-    /// Transient peer refusals and local rejections of stale offers since
-    /// the last install. Drives warnings and retry priority.
+    /// Transient peer refusals, local rejections of stale offers and pulls
+    /// restarted on a swapped offer since the last install. Drives warnings
+    /// and retry priority.
     transfer_refusals: u32,
     /// The last transfer arm found this node unable to read its object store,
     /// so it did not request. Kept so each wait logs once.

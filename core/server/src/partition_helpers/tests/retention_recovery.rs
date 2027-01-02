@@ -706,6 +706,7 @@ async fn install_learner_offer(
         nonce: 1,
         peer: 0,
         commit_op: offer.commit_op,
+        offer_view: 0,
         artifacts: Vec::new(),
         target_accepted: true,
         hash_seals: offer.chain.is_some(),

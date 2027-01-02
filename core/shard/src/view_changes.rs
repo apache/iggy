@@ -25,8 +25,8 @@ use super::{
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
-    Consensus, PartitionsHandle, PlaneKind, Sequencer, StartViewRefusal, VsrAction, VsrConsensus,
-    is_empty_vote,
+    Consensus, PartitionsHandle, PlaneKind, Sequencer, StartViewRefusal, StateTransferStage,
+    VsrAction, VsrConsensus, is_empty_vote,
 };
 use iggy_binary_protocol::{
     Command, DoViewChangeHeader, PrepareHeader, StartViewChangeHeader, StartViewHeader,
@@ -100,6 +100,7 @@ where
         }
         refresh_partition_dvc_suffix(partition);
         let consensus = partition.consensus();
+        let electing = !consensus.is_primary_elect();
         let actions = consensus.handle_start_view_change(PlaneKind::Partitions, &header);
         let (local_actions, wire_actions) = split_local_actions(actions);
         // Locals go to the partition dispatcher ONLY: `RebuildPipeline`
@@ -107,6 +108,9 @@ where
         // and `CommitJournal` is a no-op in both.
         dispatch_partition_journal_actions(consensus, partition, &local_actions).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire_actions).await;
+        if electing {
+            end_transfer_on_election(self.id, partition);
+        }
     }
 
     pub(super) async fn on_do_view_change(&self, msg: Message<DoViewChangeHeader>)
@@ -193,6 +197,7 @@ where
         refresh_partition_dvc_suffix(partition);
         let consensus = partition.consensus();
         self.park_unregistered_vote(consensus, &msg);
+        let electing = !consensus.is_primary_elect();
         let actions = consensus.handle_do_view_change(PlaneKind::Partitions, &header, suffix_body);
         let (local_actions, wire_actions) = split_local_actions(actions);
         // Locals go to the partition dispatcher ONLY: `RebuildPipeline`
@@ -200,6 +205,9 @@ where
         // and `CommitJournal` is a no-op in both.
         dispatch_partition_journal_actions(consensus, partition, &local_actions).await;
         dispatch_partition_wire_actions::<B, _, MJ, _>(consensus, partition, wire_actions).await;
+        if electing {
+            end_transfer_on_election(self.id, partition);
+        }
         // Outside the gate: the persist fences the SEND, not the local commit
         // walk (state a crash forgets is state no peer ever saw). Same
         // transfer gate as the metadata arm: no walk while transferring.
@@ -437,6 +445,8 @@ where
             return;
         }
         let adopted = !actions.is_empty();
+        // Ahead of the proof below, which returns while a re-arm waits.
+        self.wake_transfer_rearm(partition, prior_log_view, header.replica);
         let transferring = partition.consensus().is_transferring();
         // Consumed only by an adoption that fences, so a transfer that aborts still
         // leaves the recovered suffix to the next one.
@@ -553,6 +563,112 @@ where
         let _: bool = self.maybe_request_partition_repair(partition, peer).await;
         partition.notify_io();
     }
+
+    /// Point a scheduled transfer re-arm at `primary` and make it due now once
+    /// the replica adopted a view newer than `prior_log_view`, first dropping
+    /// an accepted pull that an older view served.
+    ///
+    /// The backoff charged the failures of an older view's primary. The failure
+    /// count stays, so a local fault such as a full disk backs off again after one
+    /// attempt per view. A repeated `StartView` of the same view keeps the wait.
+    fn wake_transfer_rearm(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        prior_log_view: u32,
+        primary: u8,
+    ) {
+        if partition.consensus().log_view() <= prior_log_view {
+            return;
+        }
+        let _: bool = drop_transfer_of_older_view(self.id, partition, primary);
+        let now = self.ticks();
+        if let Some(rearm) = &mut partition.transfer_rearm {
+            if rearm.peer != primary {
+                rearm.peer = primary;
+                rearm.priority = false;
+            }
+            rearm.retry_at = rearm.retry_at.min(now);
+        }
+    }
+}
+
+/// Close the transfer session of a replica that the vote just made
+/// primary-elect.
+///
+/// Only a settled primary serves a transfer, so the session cannot land before
+/// the view starts, and while it is open every repaired prepare is dropped,
+/// including the ones this view needs. An install already running finishes. A
+/// copy without its files keeps the session: it has no log to repair.
+fn end_transfer_on_election<B, SB>(shard: u16, partition: &mut IggyPartition<B, SB>)
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    let stage = consensus.state_transfer_stage();
+    if !consensus.is_primary_elect()
+        || partition.requires_state_transfer()
+        || stage == StateTransferStage::Installing
+        || (partition.transfer().is_none() && stage == StateTransferStage::Idle)
+    {
+        return;
+    }
+    tracing::info!(
+        target: "shard",
+        shard,
+        namespace_raw = consensus.group(),
+        view = consensus.view(),
+        "elected while a partition state transfer was open; repairing the view's log instead"
+    );
+    // The probe-exhausted election fallback clears the stage in consensus,
+    // which cannot reach the session, so the stage may already be idle.
+    if stage != StateTransferStage::Idle {
+        consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    }
+    partition.set_transfer(None);
+}
+
+/// Drop an accepted pull whose offer a view older than one this replica
+/// adopted or voted in served, and pull again from `primary`, the primary of
+/// this replica's view. Returns whether it dropped the pull.
+///
+/// The check runs on adoption and again before the install: a replica that
+/// voted for a newer view has not adopted it when a slow local write lets its
+/// complete pull install. An empty vote raises no view at all, and a late
+/// answer to the view probe can then start the older view. The staged
+/// segments stay for the reuse scan of the next pull. See
+/// [`IggyPartition::offer_predates_acked_view`] for the rule.
+pub fn drop_transfer_of_older_view<B, SB>(
+    shard: u16,
+    partition: &mut IggyPartition<B, SB>,
+    primary: u8,
+) -> bool
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let Some((offer_view, commit_op)) = partition
+        .transfer()
+        .filter(|session| session.target_accepted)
+        .map(|session| (session.offer_view, session.commit_op))
+        .filter(|&(offer_view, _)| partition.offer_predates_acked_view(offer_view))
+    else {
+        return false;
+    };
+    let view = partition.consensus().view();
+    tracing::info!(
+        target: "shard",
+        shard,
+        namespace_raw = partition.consensus().group(),
+        offer_view,
+        view,
+        commit_op,
+        peer = primary,
+        "the accepted partition offer predates a view this replica adopted or voted in; pulling \
+         again from its primary"
+    );
+    partition.schedule_transfer_rearm(primary, 0);
+    true
 }
 
 /// Whether a normal primary that heard its quorum refuses the vote of `voter`

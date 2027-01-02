@@ -58,7 +58,8 @@ use crate::types::OFFSETS_DIR;
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::Truncated;
 use consensus::{
-    ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
+    ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifact, StateArtifactHasher,
+    state_artifact_checksum,
 };
 use futures::TryStreamExt;
 use iggy_binary_protocol::linked::LinkedStart;
@@ -214,6 +215,9 @@ pub struct PartitionTransferSession {
     /// Not a decode-budget generation: this plane keeps no such budget (see the
     /// struct doc), it counts consecutive failures on the partition instead.
     pub commit_op: u64,
+    /// The view that the accepted descriptor stamps, whose primary built the
+    /// offer. A later view can discard ops that the offer holds.
+    pub offer_view: u32,
     /// One slot per offered artifact, in manifest order. A slot moves from
     /// `Pending` to `Staged` when its segment payload is validated and
     /// spilled (freeing the buffer); the single enum makes a
@@ -243,6 +247,30 @@ pub struct PartitionTransferSession {
 }
 
 impl PartitionTransferSession {
+    /// Whether every byte of the accepted offer arrived, so the pull waits
+    /// only for its install.
+    #[must_use]
+    pub fn holds_every_artifact(&self) -> bool {
+        self.target_accepted
+            && self
+                .artifacts
+                .iter()
+                .all(consensus::ChunkProgress::complete)
+    }
+
+    /// Whether `entries`, the manifest of a repeated offer, names other bytes
+    /// than the accepted one for an artifact this session has not staged. A
+    /// chunk request names only a position in the manifest.
+    #[must_use]
+    pub fn pulls_other_artifacts(&self, entries: &[StateArtifact]) -> bool {
+        entries.len() != self.artifacts.len()
+            || self.artifacts.iter().zip(entries).any(|(artifact, entry)| {
+                artifact
+                    .pending()
+                    .is_some_and(|progress| progress.entry != *entry)
+            })
+    }
+
     /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
     #[must_use]
     pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
@@ -3338,6 +3366,16 @@ impl SegmentLoadError {
             std::io::ErrorKind::PermissionDenied => Self::LocalFault(source),
             _ => Self::Stale(source),
         }
+    }
+
+    /// The partition removed the segment: stale, as an unlink that a read
+    /// meets.
+    #[must_use]
+    pub fn removed() -> Self {
+        Self::Stale(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the partition removed the segment",
+        ))
     }
 
     /// Whether the requester should retry without charging a failure.

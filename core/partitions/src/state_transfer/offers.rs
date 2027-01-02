@@ -1173,6 +1173,26 @@ where
         }
     }
 
+    /// Whether the segment at `start_offset` still holds its bytes in a
+    /// local `.log`, as an offer of it needs. A removal of leading segments
+    /// or a move to the object store ends that.
+    #[must_use]
+    pub fn holds_segment_log(&self, start_offset: u64) -> bool {
+        let segments = self.log.segments();
+        // Local expiry unlinks the front log before its directory sync, and
+        // the front stays listed until the whole cleanup is accepted.
+        if self.local_expiry_pending()
+            && segments
+                .first()
+                .is_some_and(|front| front.start_offset == start_offset)
+        {
+            return false;
+        }
+        segments
+            .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+            .is_ok_and(|index| segments[index].location != SegmentLocation::Remote)
+    }
+
     /// Release the cached offer once no requester holds one (the shard's
     /// offer-expiry sweep), and the plan and the store check of a build in
     /// progress with it: they name segments that retention may be about to

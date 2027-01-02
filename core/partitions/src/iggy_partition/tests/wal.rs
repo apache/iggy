@@ -762,6 +762,7 @@ fn receiver_reading_prefix(
         nonce: 1,
         peer: 0,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![crate::state_transfer::TransferArtifact::Pending(
             consensus::ArtifactProgress {
                 entry: artifact,
@@ -854,6 +855,7 @@ fn fetching_with_a_landed_prefix_read() -> IggyPartition<RecordingBus> {
         nonce: 1,
         peer: 0,
         commit_op: 0,
+        offer_view: 0,
         artifacts: vec![crate::state_transfer::TransferArtifact::Pending(
             consensus::ArtifactProgress {
                 entry: consensus::StateArtifact::for_bytes(

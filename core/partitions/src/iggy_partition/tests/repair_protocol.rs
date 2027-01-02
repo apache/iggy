@@ -1491,6 +1491,7 @@ async fn given_session_remint_when_attempts_burned_should_survive_on_partition()
             nonce: u128::from(round),
             peer: 0,
             commit_op: 0,
+            offer_view: 0,
             artifacts: Vec::new(),
             target_accepted: false,
             hash_seals: false,

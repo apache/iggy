@@ -1498,14 +1498,27 @@ where
             let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
                 return ControlFlow::Break(());
             };
+            // A complete pull installs once the local history writes land,
+            // and one superblock write may take far longer than the retries.
+            let install_waits = partition.history_is_busy();
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
+                let local_work = session.scan.is_some()
+                    || session.spill.is_some()
+                    || matches!(session.seed, Some(PrefixSeed::Reading { .. }));
+                // A manifest holds up to 65,536 artifacts, so a pull checks
+                // whether it holds them all only when its stall clock is due
+                // and no local work holds it anyway.
+                let clock_due = session.idle_ticks >= sweep.repair_retry_ticks;
+                let install_waits =
+                    install_waits && !local_work && clock_due && session.holds_every_artifact();
                 // A nonce-preserving retry renews the same pinned offer
-                // while this node validates or syncs its local files.
+                // while this node validates or syncs its local files. A
+                // complete pull needs no offer, and a donor whose offer
+                // expired would take a slot to build another. Its probe
+                // replies keep the repair tail that the donor holds for it.
                 if session.target_accepted
-                    && (session.scan.is_some()
-                        || session.spill.is_some()
-                        || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
+                    && local_work
                     && session
                         .idle_ticks
                         .is_multiple_of(sweep.repair_retry_ticks.max(1))
@@ -1537,6 +1550,12 @@ where
                     } else if session.idle_ticks >= sweep.local_work_ticks_max && read.stop() {
                         prefix_read_expired = true;
                     }
+                    return None;
+                }
+                if install_waits {
+                    // The clock starts again, so the wait burns no retry of
+                    // the peer and the next check is a full interval away.
+                    session.idle_ticks = 0;
                     return None;
                 }
                 if session.idle_ticks < sweep.repair_retry_ticks {
@@ -1641,15 +1660,47 @@ where
             return;
         }
         let partitions = self.plane.partitions();
-        let rearm_peer = {
+        let (rearm_peer, journal_recovered, probe_vote) = {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 return;
             };
             let journal_recovered = partition.transfer_rearm.is_some()
                 && !(partition.requires_state_transfer() || partition.needs_append_restage())
                 && partition.holds_known_commits();
-            match partition.transfer_rearm {
-                Some(pending) if pending.retry_at > self.ticks() && !journal_recovered => None,
+            // Only a settled primary serves, and the session would drop the
+            // repaired prepares that the view needs. The view starting stands
+            // the re-arm down, and a view lost lets it run as a backup.
+            let electing =
+                partition.consensus().is_primary_elect() && !partition.requires_state_transfer();
+            // An empty vote leaves the view of this replica below the vote,
+            // and a late StartView can start a view below it. The primary
+            // of that view could serve only an offer that this replica
+            // refuses, at the cost of a build on the donor, so the re-arm
+            // waits until this replica adopts a view at or above the vote.
+            let fenced = partition.offer_predates_acked_view(partition.consensus().view());
+            // The group can stay below the vote for good, when no quorum
+            // joined the view change this replica voted in, and the commits
+            // of its primary keep this replica from voting to leave. A probe
+            // that names the vote makes that primary lead the group up to
+            // it, once per retry interval while the re-arm waits.
+            let now = self.ticks();
+            let probe_vote = fenced
+                && !journal_recovered
+                && partition.consensus().status() == Status::Normal
+                && partition.transfer_rearm.as_mut().is_some_and(|pending| {
+                    let due = pending.retry_at <= now;
+                    if due {
+                        pending.retry_at = now + u64::from(self.repair_retry_ticks.get().max(1));
+                    }
+                    due
+                });
+            let rearm_peer = match partition.transfer_rearm {
+                Some(pending)
+                    if (pending.retry_at > self.ticks() || electing || fenced)
+                        && !journal_recovered =>
+                {
+                    None
+                }
                 Some(_)
                     if !journal_recovered
                         && partitions
@@ -1666,8 +1717,21 @@ where
                     retry.then_some(pending.peer)
                 }
                 None => None,
-            }
+            };
+            (rearm_peer, journal_recovered, probe_vote)
         };
+        if probe_vote && let Some(partition) = partitions.get_mut_by_ns(&namespace) {
+            let consensus = partition.consensus();
+            let probe = [VsrAction::SendRequestStartView {
+                view: consensus.probe_view(),
+                group: consensus.group(),
+            }];
+            dispatch_vsr_actions::<B, _, MJ>(consensus, None, &probe).await;
+        }
+        if journal_recovered {
+            self.prove_view_log_after_transfer(namespace).await;
+            return;
+        }
         if let Some(peer) = rearm_peer {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 return;
@@ -1686,6 +1750,35 @@ where
             }
             self.arm_partition_transfer(partition, peer).await;
         }
+    }
+
+    /// Prove the view log of a partition whose transfer ended without an
+    /// install and whose journal then caught up from the live stream.
+    ///
+    /// A view adopted while the transfer ran skipped the proof, as the install
+    /// would have replaced the log. Nothing else runs it once the re-arm is
+    /// gone: the commit walk and the acknowledgements wait for the proof, and
+    /// the commit point that would trigger it cannot move without them when
+    /// this replica completes the quorum.
+    async fn prove_view_log_after_transfer(&self, namespace: IggyNamespace) {
+        let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
+            return;
+        };
+        let consensus = partition.consensus();
+        if !consensus.view_log_unproven() {
+            return;
+        }
+        let primary = consensus.primary_index(consensus.view());
+        tracing::info!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = namespace.inner(),
+            peer = primary,
+            "partition caught up after its transfer ended without an install; proving the view log"
+        );
+        let _: bool = self
+            .maybe_request_partition_repair(partition, primary)
+            .await;
     }
 }
 

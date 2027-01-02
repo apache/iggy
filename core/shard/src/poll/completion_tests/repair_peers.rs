@@ -234,8 +234,10 @@ async fn given_a_served_offer_when_the_metadata_tick_runs_should_leave_its_age()
         crate::ServedStateTransfer {
             nonce: 0,
             offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            view: 0,
             idle_ticks: 0,
             fully_served: false,
+            pulled: true,
         },
     );
 

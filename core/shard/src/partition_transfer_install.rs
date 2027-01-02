@@ -29,6 +29,7 @@ use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
 #[cfg(feature = "simulator")]
 use crate::transfer_history::InstallResult;
+use crate::view_changes::drop_transfer_of_older_view;
 use consensus::{
     ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
     StateTransferStage,
@@ -39,7 +40,9 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::{IggyPartition, PartitionsConfig};
 
-use partitions::state_transfer::{SpillError, SpilledSegment, StagedSegmentMeta, TransferArtifact};
+use partitions::state_transfer::{
+    PartitionTransferSession, SpillError, SpilledSegment, StagedSegmentMeta, TransferArtifact,
+};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
 
@@ -71,13 +74,8 @@ where
         }
         let partitions = self.plane.partitions();
         let namespace = IggyNamespace::from_raw(partition.consensus().group());
-        if partition.transfer_reads_store()
-            && !self
-                .plane
-                .metadata()
-                .applied_frontier()
-                .tiered_storage_ready()
-        {
+        let applied_frontier = self.plane.metadata().applied_frontier();
+        if partition.transfer_reads_store() && !applied_frontier.tiered_storage_ready() {
             if partition.note_transfer_waits_for_store(true) {
                 tracing::warn!(
                     target: "shard",
@@ -153,6 +151,7 @@ where
             nonce,
             peer,
             commit_op: 0,
+            offer_view: 0,
             artifacts: Vec::new(),
             target_accepted: false,
             hash_seals: false,
@@ -480,14 +479,17 @@ where
             return;
         };
         let (nonce, to_op) = (iggy_common::random_id::get_uuid(), replaced.fetch_to_op);
-        // A session of its own: what the replaced peer served, and how long it
-        // took, says nothing about the primary.
+        // A session of its own: what the replaced peer served, how long it
+        // took and the floor it compacted to say nothing about the primary. A
+        // floor kept from that peer would turn the repair into a transfer.
         partition.set_repair(Some(partitions::RepairSession {
             peer: primary,
             nonce,
             from_op,
             requested_from: Some(from_op),
             idle_ticks: 0,
+            floor: None,
+            floor_pulled_from: 0,
             ..replaced
         }));
         tracing::warn!(
@@ -647,8 +649,21 @@ where
         if !session_matches {
             return;
         }
+        // A pull that holds every byte waits only for its install and asks
+        // its donor for nothing meanwhile, so a descriptor that still arrives
+        // is a late answer to an earlier renewal. A refusal or a rebuilt
+        // offer would throw the pull away, though the install checks each
+        // artifact against the accepted manifest. A pull whose offer an older
+        // view served is dropped on adoption or before its install.
+        if partition
+            .transfer()
+            .is_some_and(PartitionTransferSession::holds_every_artifact)
+        {
+            return;
+        }
         if partition.history_is_busy() {
-            partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
+            self.defer_partition_transfer_target(partition, msg, &header)
+                .await;
             return;
         }
         // Offers only: a refusal is sent by whoever was asked, primary or not,
@@ -662,6 +677,20 @@ where
             self.on_partition_transfer_refused(partition, &header).await;
             return;
         }
+        if partition
+            .transfer()
+            .is_some_and(|session| session.target_accepted)
+        {
+            // A crossed stall-retry descriptor: first-wins already served the
+            // same offer, and re-accepting would discard in-flight progress
+            // and re-run the staging scan for nothing. Ahead of the freshness
+            // check: a repeat stamps the donor's progress now, which can trail
+            // what a newer primary told this node, and the offer it repeats
+            // passed that check when it was accepted.
+            self.on_repeated_partition_offer(partition, msg, &header)
+                .await;
+            return;
+        }
         if self
             .refuse_untrusted_partition_offer(partition, &header)
             .await
@@ -671,15 +700,6 @@ where
         let Some(entries) = self.decoded_partition_manifest(msg, &header) else {
             return;
         };
-        if partition
-            .transfer()
-            .is_some_and(|session| session.target_accepted)
-        {
-            // A crossed stall-retry descriptor: first-wins already served the
-            // same offer, and re-accepting would discard in-flight progress
-            // and re-run the staging scan for nothing.
-            return;
-        }
         let scan = partition.begin_reuse_scan(&entries);
         let Some(session) = partition.transfer_mut() else {
             return;
@@ -689,6 +709,7 @@ where
             .iter()
             .any(|entry| entry.kind == consensus::artifact_kind::SEGMENT_CHAIN);
         session.commit_op = header.commit_op;
+        session.offer_view = header.view;
         session.scan = Some(scan);
         // No reservation here: the manifest's total is bounded only by
         // `PARTITION_TRANSFER_TOTAL_LEN_MAX` (1 TiB), so reserving every
@@ -720,6 +741,73 @@ where
             consensus.set_state_transfer_stage(consensus::StateTransferStage::Fetching);
         }
         self.on_partition_transfer_progress(header.group).await;
+    }
+
+    /// Holds a descriptor until the partition's history writes land. The pull
+    /// keeps asking for chunks meanwhile, and a donor that swapped the
+    /// accepted offer serves them from its new one, so a repeat of that offer
+    /// restarts the pull at once. A repeat is settled here either way: held,
+    /// it would take the place of a refusal from the same donor in the same
+    /// view that waits already.
+    async fn defer_partition_transfer_target(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        msg: &Message<StateTransferTargetHeader>,
+        header: &StateTransferTargetHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        if header.available == 1
+            && partition
+                .transfer()
+                .is_some_and(|session| session.target_accepted)
+        {
+            partition
+                .consensus()
+                .observe_primary(header.view, header.replica);
+            self.on_repeated_partition_offer(partition, msg, header)
+                .await;
+            return;
+        }
+        partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
+    }
+
+    /// A repeat of the offer that the session accepted. A donor that lost
+    /// that offer, to a restart or a removal of its segments, builds another
+    /// under the same nonce, and a chunk request names only a position in the
+    /// manifest. Pulling on would mix the bytes of both offers and charge the
+    /// donor for the failed checksum, so a repeat that names other artifacts
+    /// restarts the pull from the same donor without a charge.
+    async fn on_repeated_partition_offer(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        msg: &Message<StateTransferTargetHeader>,
+        header: &StateTransferTargetHeader,
+    ) where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        let swapped = self
+            .decoded_partition_manifest(msg, header)
+            .is_some_and(|entries| {
+                partition
+                    .transfer()
+                    .is_some_and(|session| session.pulls_other_artifacts(&entries))
+            });
+        if !swapped {
+            return;
+        }
+        tracing::info!(
+            target: "shard",
+            shard = self.id,
+            namespace_raw = header.group,
+            peer = header.replica,
+            "the donor repeated an accepted partition offer with other artifacts; \
+             restarting the pull"
+        );
+        self.rearm_partition_transfer_after_refusal(partition, header.replica, false)
+            .await;
     }
 
     /// The peer refused the descriptor: schedule a re-arm. A transient refusal
@@ -770,8 +858,9 @@ where
     }
 
     /// Refuse an offer whose `commit_op` exceeds the sender's own commit
-    /// frontier, or that comes from a replica behind this one, and schedule
-    /// the re-arm. Returns `true` when it refused the offer.
+    /// frontier, that comes from a replica behind this one, or that the
+    /// install would refuse for its view, and schedule the re-arm. Returns
+    /// `true` when it refused the offer.
     async fn refuse_untrusted_partition_offer(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -832,6 +921,23 @@ where
             );
             // ALWAYS rotate: this refusal is evidence about the peer, not about
             // its timing, so re-asking it is the one thing that cannot help.
+            self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
+                .await;
+            return true;
+        }
+        // The install would refuse it after the whole pull, so the reuse scan
+        // and the download never start.
+        if partition.offer_predates_acked_view(header.view) {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                peer = header.replica,
+                serving_view = header.view,
+                local_view,
+                "refusing a partition transfer offer that a view older than one this replica \
+                 voted in served"
+            );
             self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
                 .await;
             return true;
@@ -1064,6 +1170,9 @@ where
 
         if partition.history_is_busy() {
             partition.notify_io();
+            return;
+        }
+        if drop_transfer_of_older_view(self.id, partition, transfer_peer_of_view(partition)) {
             return;
         }
 
@@ -1631,5 +1740,23 @@ where
             seeded,
             work,
         });
+    }
+}
+
+/// Where a pull that an older view served starts again: the primary of this
+/// replica's view, or the donor of the pull when this replica is that
+/// primary's candidate, as it asks no transfer of itself. An adoption moves
+/// the re-arm to the primary that starts the view.
+fn transfer_peer_of_view<B, SB>(partition: &IggyPartition<B, SB>) -> u8
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    let primary = consensus.primary_index(consensus.view());
+    if primary == consensus.replica() {
+        partition.transfer().map_or(primary, |session| session.peer)
+    } else {
+        primary
     }
 }

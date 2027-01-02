@@ -58,6 +58,8 @@ VSR uses three main flows:
 
 A replica that sent a `DoViewChange` for a view acknowledges nothing in a lower view, even if that view change never completed. Such a replica flags its heartbeat replies, and the primary does not count a flagged reply toward its heartbeat quorum. It steps down once the replicas that can acknowledge fall short of a write quorum, and the next view change lifts the restriction.
 
+The `RequestStartView` probes of such a replica name the view of its vote, and a settled primary of a lower view answers one by starting a view change up to that view. A partition copy that waits for a state transfer installs nothing that a view below its vote served, unless the topic sets both durability options to `persisted`. While it waits in such a view, it sends this probe at most once per `repair_retry_interval`, so the group moves to a view where the copy can take its transfer. See [voter restart and quorum requirements](/docs/server/upgrading#release-compatibility).
+
 Three replicas tolerate one unavailable replica, and a voter still recovering after a restart counts as unavailable. Five tolerate two.
 
 Larger groups use a capped replication quorum and a growing view-change quorum, so the usual `2f + 1` rule does not apply to every group size. See [Cluster durability](/docs/clustering/durability#what-an-acknowledgement-means) for the quorum rules. Use **at least three replicas** for one-node fault tolerance. A two-node cluster is useful for development, but it **cannot make progress** after either node fails.

@@ -23,6 +23,7 @@ use iggy_binary_protocol::{
     AckLevel, KIND_CONSUMER, KIND_CONSUMER_GROUP, KIND_EXTERNAL_GROUP, RequestStateTransferHeader,
     StateChunkHeader, StateTransferTargetHeader,
 };
+use iggy_common::{IggyExpiry, IggyTimestamp};
 use partitions::{PreparedPrimaryTransfer, PrimaryTransferOrigin};
 
 use super::*;
@@ -395,12 +396,19 @@ fn send_during_fetch(
 const STAGING_BYTES: u64 = 4 * 1024 * 1024;
 
 fn blocked_pull() -> (Simulator, IggyNamespace, Acknowledged) {
+    let (sim, namespace, sent, _) = blocked_pull_with_client(false);
+    (sim, namespace, sent)
+}
+
+/// `ordered` keeps the send order on every link from the start, as TCP does.
+fn blocked_pull_with_client(ordered: bool) -> (Simulator, IggyNamespace, Acknowledged, SimClient) {
     // The first log needs two chunks, leaving a network boundary inside the file.
     const LOG_BYTES: usize = 320 * 1024;
     let namespace = IggyNamespace::new(1, 1, 0);
-    let (mut sim, client) = file_cluster(
-        0x5EED_0240,
-        CLUSTER_REPLICAS,
+    let mut network = cluster_network(0x5EED_0240, CLUSTER_REPLICAS);
+    network.ordered = ordered;
+    let (mut sim, client) = file_cluster_on(
+        network,
         namespace,
         false,
         FileBackedConfig {
@@ -426,11 +434,25 @@ fn blocked_pull() -> (Simulator, IggyNamespace, Acknowledged) {
     ));
     lose_copy_with_transfers_blocked(&mut sim, namespace);
     assert_history_fenced(&mut sim, namespace);
-    (sim, namespace, sent)
+    (sim, namespace, sent, client)
 }
 
 fn start_pull() -> (Simulator, IggyNamespace, Acknowledged, TransferRecord) {
-    let (mut sim, namespace, sent) = blocked_pull();
+    let (sim, namespace, sent, accepted, _) = start_pull_with_client(false);
+    (sim, namespace, sent, accepted)
+}
+
+/// `ordered` as in [`blocked_pull_with_client`].
+fn start_pull_with_client(
+    ordered: bool,
+) -> (
+    Simulator,
+    IggyNamespace,
+    Acknowledged,
+    TransferRecord,
+    SimClient,
+) {
+    let (mut sim, namespace, sent, client) = blocked_pull_with_client(ordered);
     sim.network.heal();
     assert!(
         step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
@@ -457,7 +479,7 @@ fn start_pull() -> (Simulator, IggyNamespace, Acknowledged, TransferRecord) {
         reserve.free_bytes() < reserve.reserve_bytes() + STAGING_BYTES,
         "no staging space reserved"
     );
-    (sim, namespace, sent, accepted)
+    (sim, namespace, sent, accepted, client)
 }
 
 fn assert_replacement_install(
@@ -737,4 +759,510 @@ fn given_a_spill_waiting_for_sync_when_the_view_changes_should_drop_the_stale_co
     let installed = assert_replacement_install(&mut sim, namespace, sent, &old);
     assert!(installed.view > old.view);
     assert_eq!(installed.donor, NEW_PRIMARY);
+}
+
+#[test]
+fn given_a_complete_pull_when_a_slow_superblock_write_holds_the_install_should_keep_the_session() {
+    const NEW_PRIMARY: u8 = 1;
+    // Past the stall budget of a session, one retry interval for each of
+    // its retries and one more.
+    const SLOW_WRITE_TICKS: u32 =
+        (consensus::STATE_TRANSFER_MAX_STALL_RETRIES + 3) * partitions::REPAIR_RETRY_TICKS;
+    // Keeps the chunks in flight until the receiver records the new view.
+    const CHUNK_DELAY: u64 = 40;
+    let (mut sim, namespace, sent, old, _) = start_pull_with_client(true);
+    *sim.network
+        .link_extra_delay(ProcessId::Replica(old.donor), ProcessId::Replica(LAGGING)) = CHUNK_DELAY;
+    set_superblock_write_delay(&sim, namespace, CONSENSUS_TICK_INTERVAL * SLOW_WRITE_TICKS);
+    grant_primary(&sim, namespace, NEW_PRIMARY);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            let receiver = partition_copy(sim, LAGGING, namespace);
+            receiver.consensus().view() > old.view && receiver.view_persist_pending()
+        }),
+        "the receiver never began to record the new view"
+    );
+    // Only the write that records the new view is slow.
+    set_superblock_write_delay(&sim, namespace, Duration::ZERO);
+    *sim.network
+        .link_extra_delay(ProcessId::Replica(old.donor), ProcessId::Replica(LAGGING)) = 0;
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_copy(sim, LAGGING, namespace)
+                .transfer()
+                .is_some_and(|session| session.artifacts.iter().all(ChunkProgress::complete))
+        }),
+        "the pull never completed, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    let receiver = partition_copy(&sim, LAGGING, namespace);
+    assert!(
+        receiver.view_persist_pending(),
+        "the pull completed after the write"
+    );
+    assert_eq!(receiver.transfer().unwrap().nonce, old.session);
+
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.transfer_history
+                .partition_counts(namespace, LAGGING)
+                .nonempty_completions
+                > 0
+        }),
+        "no install, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    let sessions = sim.transfer_history.partition(namespace, LAGGING);
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|session| session.install == Some(InstallResult::Installed))
+            .map(|session| session.session),
+        Some(old.session),
+        "the receiver threw away its complete pull, sessions {sessions:?}"
+    );
+    assert_eq!(
+        sim.transfer_history.partition_counts(namespace, LAGGING),
+        TransferCounts {
+            nonempty_completions: 1,
+            ..TransferCounts::default()
+        }
+    );
+    assert_receiver_messages(&mut sim, namespace, &[sent]);
+}
+
+fn set_superblock_write_delay(sim: &Simulator, namespace: IggyNamespace, delay: Duration) {
+    sim.replicas[usize::from(LAGGING)]
+        .partition_superblocks
+        .borrow()
+        .get(&namespace)
+        .expect("the receiver holds a superblock of the partition")
+        .1
+        .set_write_delay(sim.executor.timer(), delay);
+}
+
+#[test]
+fn given_an_accepted_offer_when_its_donor_renews_it_behind_the_new_primary_should_keep_the_pull() {
+    const NEW_PRIMARY: u8 = 1;
+    // The prepares and commits of the new primary reach the old one this many
+    // ticks late, past the commit heartbeat, so the receiver hears of each
+    // commit first.
+    const LINK_DELAY: u64 = 60;
+    const SENDS: usize = 6;
+    let (mut sim, namespace, sent, old, client) = start_pull_with_client(true);
+    sim.storage_faults(LAGGING)
+        .pause_next(StorageOperation::FileSync, StoragePhase::BeforeCompletion);
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        sim.storage_faults(LAGGING).is_paused()
+    }));
+    let active = partition_copy(&sim, LAGGING, namespace).transfer().unwrap();
+    assert!(
+        active.nonce == old.session && active.spill.is_some(),
+        "the hold missed the spill"
+    );
+    grant_primary(&sim, namespace, NEW_PRIMARY);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(NEW_PRIMARY), namespace)
+                .is_some_and(|state| {
+                    state.is_primary && state.status == Status::Normal && state.view > old.view
+                })
+        }),
+        "the new primary never took over"
+    );
+    *sim.network.link_extra_delay(
+        ProcessId::Replica(NEW_PRIMARY),
+        ProcessId::Replica(old.donor),
+    ) = LINK_DELAY;
+    let mut expected = vec![sent];
+    for _ in 0..SENDS {
+        expected.push(send_one(
+            &mut sim,
+            &client,
+            namespace,
+            Bytes::from_static(b"during-the-pull"),
+            None,
+        ));
+        let session = partition_copy(&sim, LAGGING, namespace).transfer();
+        assert_eq!(
+            session.map(|session| session.nonce),
+            Some(old.session),
+            "the receiver dropped its accepted pull, sessions {:?}",
+            sim.transfer_history.partition(namespace, LAGGING)
+        );
+    }
+    assert!(sim.storage_faults(LAGGING).is_paused());
+    sim.storage_faults(LAGGING).resume();
+    *sim.network.link_extra_delay(
+        ProcessId::Replica(NEW_PRIMARY),
+        ProcessId::Replica(old.donor),
+    ) = 0;
+    let installed = wait_for_install(&mut sim, namespace);
+    assert_eq!(installed.session, old.session);
+    assert_eq!(
+        sim.transfer_history.partition(namespace, LAGGING).len(),
+        1,
+        "the receiver opened another session"
+    );
+    let head = expected.last().unwrap().op;
+    assert!(step_until_committed(
+        &mut sim,
+        LAGGING,
+        namespace,
+        head,
+        SETUP_TOTAL_STEPS
+    ));
+    assert_receiver_messages(&mut sim, namespace, &expected);
+}
+
+#[test]
+fn given_a_held_spill_when_the_donor_removes_its_oldest_segment_should_not_pull_another_offer() {
+    let mut pull = held_spill_of_two_segments(CLUSTER_REPLICAS);
+    let (sim, namespace, donor) = (&mut pull.sim, pull.namespace, pull.donor);
+    let segments = partition_copy(sim, donor, namespace).log.segments().len();
+    assert!(segments > 1, "the donor holds no sealed segment to remove");
+    assert!(
+        sim.replicas[usize::from(donor)]
+            .partition_shard(namespace)
+            .request_clean_partition(
+                namespace,
+                IggyTimestamp::from(0),
+                IggyExpiry::NeverExpire,
+                Some(0)
+            )
+    );
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_copy(sim, donor, namespace).log.segments().len() < segments
+        }),
+        "the donor kept its oldest segment"
+    );
+    renew_and_resume(sim);
+    let installed = wait_for_install(sim, namespace);
+    assert_eq!(
+        (installed.session, installed.donor),
+        (pull.nonce, donor),
+        "the receiver lost the pull it accepted, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    assert_receiver_messages(sim, namespace, &pull.expected);
+}
+
+#[test]
+fn given_a_held_spill_when_the_donor_restarts_and_leads_again_should_restart_the_pull_without_a_charge()
+ {
+    restart_donor_during_a_held_spill(Duration::ZERO);
+}
+
+/// The receiver records the view that the restarted donor leads with a slow
+/// superblock write, and the swapped offer arrives while that write holds the
+/// receiver's history. A pull that waited for the write would ask for its
+/// next chunk meanwhile and get it from the swapped offer.
+#[test]
+fn given_a_held_spill_when_the_donor_swaps_the_offer_during_a_slow_view_write_should_restart_the_pull_without_a_charge()
+ {
+    const SLOW_WRITE_TICKS: u32 = 4 * partitions::REPAIR_RETRY_TICKS;
+    restart_donor_during_a_held_spill(CONSENSUS_TICK_INTERVAL * SLOW_WRITE_TICKS);
+}
+
+/// The donor restarts while the receiver syncs the first segment of its
+/// pull, leads again and answers the renewal with a new offer under the same
+/// nonce. `view_write_delay` holds the receiver's write of that view.
+fn restart_donor_during_a_held_spill(view_write_delay: Duration) {
+    // Five, so the others keep a quorum while the donor recovers.
+    const REPLICAS: u8 = 5;
+    const OTHER: u8 = 1;
+    let mut pull = held_spill_of_two_segments(REPLICAS);
+    let (sim, namespace, donor) = (&mut pull.sim, pull.namespace, pull.donor);
+    // The receiver's renewals reach the restarted donor once it leads again.
+    let renewals = Command::RequestStateTransfer | Command::RequestStateChunk;
+    *sim.network
+        .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(donor)) -= renewals;
+    sim.replica_crash(donor);
+    sim.replica_restart(donor);
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(OTHER), namespace)
+                .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+                && partition_fresh(sim, donor)
+        }),
+        "the restarted donor never rejoined behind a new primary"
+    );
+    // The tail and the offsets table that the donor offers next outgrow the
+    // accepted ones.
+    pull.expected.push(send_one(
+        sim,
+        &pull.client,
+        namespace,
+        Bytes::from_static(b"later"),
+        None,
+    ));
+    for consumer in 1..=64 {
+        let request = pull.client.store_consumer_offset(
+            namespace,
+            KIND_CONSUMER,
+            consumer,
+            1,
+            AckLevel::Quorum,
+        );
+        let reply = tests::submit_and_wait_for_reply(sim, CLIENT_ID, OTHER, request);
+        assert_eq!(reply.header().status, 0, "the offset store must commit");
+    }
+    set_superblock_write_delay(sim, namespace, view_write_delay);
+    grant_primary(sim, namespace, donor);
+    assert!(
+        step_until_true(sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.partition_consensus_state(usize::from(donor), namespace)
+                .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+                && (view_write_delay.is_zero()
+                    || partition_copy(sim, LAGGING, namespace).view_persist_pending())
+        }),
+        "the restarted donor never led again"
+    );
+    set_superblock_write_delay(sim, namespace, Duration::ZERO);
+    *sim.network
+        .link_filter_mut(ProcessId::Replica(LAGGING), ProcessId::Replica(donor)) |= renewals;
+    renew_and_resume(sim);
+    let installed = wait_for_install(sim, namespace);
+    let sessions = sim.transfer_history.partition(namespace, LAGGING);
+    assert_ne!(installed.session, pull.nonce, "the accepted offer is gone");
+    // A charged failure moves the next session to another peer.
+    assert!(
+        sessions.iter().all(|session| session.donor == donor),
+        "the receiver charged the donor for an offer it never accepted, sessions {sessions:?}"
+    );
+    assert_receiver_messages(sim, namespace, &pull.expected);
+}
+
+/// The receiver of a pull with two segments syncs the first one, which
+/// waits until [`renew_and_resume`].
+struct HeldSpill {
+    sim: Simulator,
+    client: SimClient,
+    namespace: IggyNamespace,
+    expected: Vec<Acknowledged>,
+    nonce: u128,
+    donor: u8,
+}
+
+fn held_spill_of_two_segments(replicas: u8) -> HeldSpill {
+    const SEGMENT_BYTES: usize = 320 * 1024;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let mut network = cluster_network(0x5EED_0241, replicas);
+    network.ordered = true;
+    let (mut sim, client) = file_cluster_on(
+        network,
+        namespace,
+        false,
+        FileBackedConfig {
+            messages_required_to_save: 1,
+            segment_size: IggyByteSize::from(SEGMENT_BYTES as u64),
+            ..FileBackedConfig::default()
+        },
+    );
+    let mut expected = Vec::new();
+    for payload in [
+        Bytes::from(vec![b'a'; SEGMENT_BYTES / 2]),
+        Bytes::from(vec![b'b'; SEGMENT_BYTES / 2]),
+        Bytes::from_static(b"active-tail"),
+    ] {
+        expected.push(send_one(&mut sim, &client, namespace, payload, None));
+    }
+    let head = expected.last().unwrap().op;
+    assert!(step_until_committed(
+        &mut sim,
+        1,
+        namespace,
+        head,
+        SETUP_TOTAL_STEPS
+    ));
+    lose_copy_with_transfers_blocked(&mut sim, namespace);
+    assert_history_fenced(&mut sim, namespace);
+    sim.storage_faults(LAGGING)
+        .pause_next(StorageOperation::FileSync, StoragePhase::BeforeCompletion);
+    sim.network.heal();
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.storage_faults(LAGGING).is_paused()
+        }),
+        "the receiver never synced a segment, sessions {:?}",
+        sim.transfer_history.partition(namespace, LAGGING)
+    );
+    let session = partition_copy(&sim, LAGGING, namespace).transfer().unwrap();
+    assert!(
+        session.target_accepted && session.spill.is_some(),
+        "the hold missed the spill"
+    );
+    let (nonce, donor) = (session.nonce, session.peer);
+    HeldSpill {
+        sim,
+        client,
+        namespace,
+        expected,
+        nonce,
+        donor,
+    }
+}
+
+/// Steps past a retry interval, so the receiver renews its offer while the
+/// segment syncs, then lets the sync land.
+fn renew_and_resume(sim: &mut Simulator) {
+    for _ in 0..2 * partitions::REPAIR_RETRY_TICKS {
+        sim.step();
+    }
+    assert!(sim.storage_faults(LAGGING).is_paused());
+    sim.storage_faults(LAGGING).resume();
+}
+
+/// The candidate of a view must get every op that a vote for that view marks
+/// as present.
+///
+/// Replica 2 loses power and with it ops 4 to 7, consumer offsets that
+/// replicas 0 and 1 then checkpoint. It returns fenced into view 0, takes op 8
+/// above its gap and asks for a state transfer. Replicas 0 and 1 lose power
+/// before op 8 is on their disks. Every vote of the next view is untrusted,
+/// and replica 2 offers op 8 in its own. Ordered links, as TCP delivers, and
+/// one tick is 10 ms.
+#[test]
+fn given_a_fenced_copy_that_offers_an_op_in_its_vote_when_the_candidate_repairs_should_send_it() {
+    /// From the restart of replica 2 to the send that only it keeps: after it
+    /// returns to view 0 and before its transfer request.
+    const RESTART_TO_SEND_TICKS: usize = 104;
+    const SETTLE_TICKS: usize = 2_500;
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (mut sim, client) = replicated_checkpointing_cluster(0x5EED_1632, namespace);
+    for index in 0..3 {
+        send_one(
+            &mut sim,
+            &client,
+            namespace,
+            Bytes::from(format!("synced-{index}")),
+            None,
+        );
+    }
+    step_ticks(&mut sim, 20);
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
+    for consumer in 0..4 {
+        let request =
+            client.store_consumer_offset(namespace, KIND_CONSUMER, consumer, 0, AckLevel::Quorum);
+        let reply = tests::submit_and_wait_for_reply(&mut sim, CLIENT_ID, 0, request);
+        assert_eq!(
+            reply.header().status,
+            0,
+            "consumer offset {consumer} must commit"
+        );
+    }
+    step_ticks(&mut sim, 90);
+    sim.replica_crash(LAGGING);
+    step_ticks(&mut sim, 80);
+    sim.replica_restart(LAGGING);
+    step_ticks(&mut sim, RESTART_TO_SEND_TICKS);
+    let acked = send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"kept-by-one"),
+        None,
+    );
+    assert!(
+        sim.partition_journaled_header(usize::from(LAGGING), namespace, acked.op)
+            .is_some(),
+        "replica 2 never took op {} above its gap",
+        acked.op
+    );
+
+    for holder in [0, 1] {
+        sim.replica_crash(holder);
+    }
+    step_ticks(&mut sim, 20);
+    sim.replica_restart(0);
+    step_ticks(&mut sim, 60);
+    sim.replica_restart(1);
+    step_ticks(&mut sim, SETTLE_TICKS);
+    let primary = (0..CLUSTER_REPLICAS).find(|&replica| {
+        sim.partition_consensus_state(usize::from(replica), namespace)
+            .is_some_and(|state| state.is_primary && state.status == Status::Normal)
+    });
+    let Some(primary) = primary else {
+        panic!(
+            "no replica leads the partition: {:?}",
+            (0..CLUSTER_REPLICAS)
+                .map(|replica| group_state(&sim, replica, namespace))
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(
+        payload_at(&mut sim, primary, namespace, acked.offset).as_deref(),
+        Some(acked.payload.as_ref())
+    );
+    send_one(
+        &mut sim,
+        &client,
+        namespace,
+        Bytes::from_static(b"after-the-view"),
+        None,
+    );
+}
+
+/// Three replicas on ordered links with one file-backed `replicated`
+/// partition, one evicted ring entry and a checkpoint after one idle second.
+fn replicated_checkpointing_cluster(seed: u64, namespace: IggyNamespace) -> (Simulator, SimClient) {
+    let mut config = FileBackedConfig {
+        messages_required_to_save: 1,
+        ..FileBackedConfig::default()
+    };
+    config.partition.evicted_ring_capacity = 1;
+    config.partition.checkpoint_idle_delay = IggyDuration::new(Duration::from_secs(1));
+    let mut options = cluster_network(seed, CLUSTER_REPLICAS);
+    options.ordered = true;
+    let mut sim = Simulator::with_file_backed_partitions(
+        usize::from(CLUSTER_REPLICAS),
+        1,
+        std::iter::once(CLIENT_ID),
+        options,
+        false,
+        config,
+    );
+    sim.set_partition_durability(namespace, iggy_common::Durability::Replicated);
+    sim.init_partition(namespace);
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            (0..CLUSTER_REPLICAS)
+                .all(|replica| sim.offsets(usize::from(replica), namespace).is_some())
+        }),
+        "not every replica opened its partition"
+    );
+    let client = SimClient::new(CLIENT_ID);
+    sim.register_client_with_primary(&client);
+    (sim, client)
+}
+
+/// The payload of the message at `offset` that `replica` serves.
+fn payload_at(
+    sim: &mut Simulator,
+    replica: u8,
+    namespace: IggyNamespace,
+    offset: u64,
+) -> Option<Bytes> {
+    let args = PollingArgs::new(PollingStrategy::offset(offset), 1, false);
+    let poll = sim.poll_messages(
+        usize::from(replica),
+        namespace,
+        PollingConsumer::Consumer(0, 0),
+        &args,
+    );
+    let fragments = tests::complete_now(sim, poll).expect("the replica serves the poll");
+    let batch = decode_batch_slice(fragments.first()?.as_slice()).ok()?;
+    batch
+        .iter()
+        .next()
+        .map(|message| Bytes::copy_from_slice(message.payload))
+}
+
+fn step_ticks(sim: &mut Simulator, ticks: usize) {
+    for _ in 0..ticks {
+        sim.step();
+    }
 }

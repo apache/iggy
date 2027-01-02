@@ -132,7 +132,7 @@ Bit 2 marks a copy with no initialization record on a disk known to predate the 
 
 Each unmarked placeholder can hide an acknowledger. Among marked placeholders the merge counts all bit 3 senders, or one bit 2 sender if no bit 3 sender reported. The total must stay below the replication quorum when the merge needs every voter.
 
-`incarnation` carries the sender's per-boot incarnation, and a receiver counts a vote only from the incarnation it registered for the sender. RequestStartView probes for the current view after recovery.
+`incarnation` carries the sender's per-boot incarnation, and a receiver counts a vote only from the incarnation it registered for the sender. RequestStartView probes for the current view after recovery, and from a partition copy whose transfer waits for a view at or above its vote. A probe names the sender's view, or a higher view that it voted in. A settled primary answers a probe that names a newer view by starting a view change up to it, not with its StartView.
 
 Partition incarnation fields fence an old partition history. Consumer ownership generations separately fence old group members. PrimaryRebalance moves a partition primary under metadata coordination. PrepareProgress lets a slow replica report received, held and committed progress while it catches up.
 

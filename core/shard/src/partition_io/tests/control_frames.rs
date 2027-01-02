@@ -741,15 +741,17 @@ async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_onl
             crate::ServedStateTransfer {
                 nonce: NONCE,
                 offer: crate::ServedOffer::Partition(Rc::new(offer)),
+                view: 0,
                 idle_ticks: 0,
                 fully_served: false,
+                pulled: true,
             },
         );
         owner
             .on_message(request_transfer_chunk(
                 namespace,
                 NONCE,
-                offset as u64,
+                (0, offset as u64),
                 CHUNK_LEN,
             ))
             .await;
@@ -825,7 +827,12 @@ async fn given_a_partial_retention_unlink_when_cleanup_retries_should_serve_the_
         Some(MessageBag::StateTransferTarget(target)) if target.header().available == 1
     ));
     let request_chunk = |nonce, offset| {
-        request_transfer_chunk(namespace, nonce, offset, u32::try_from(chunk_len).unwrap())
+        request_transfer_chunk(
+            namespace,
+            nonce,
+            (0, offset),
+            u32::try_from(chunk_len).unwrap(),
+        )
     };
 
     std::fs::remove_file(&retired_index).unwrap();
@@ -841,6 +848,7 @@ async fn given_a_partial_retention_unlink_when_cleanup_retries_should_serve_the_
         .await;
     let token = queued_retention(&owner).await;
     owner.on_message(request_chunk(OLD_NONCE, 0)).await;
+    owner.settle_served_reads().await;
     assert!(matches!(
         replies.borrow_mut().pop(),
         Some(MessageBag::StateTransferTarget(target))
@@ -899,6 +907,259 @@ async fn given_a_partial_retention_unlink_when_cleanup_retries_should_serve_the_
     }
 }
 
+/// Retention removes the oldest segment of an offer that a requester pulls.
+/// The offer stays, so the requester goes on with the segments that remain
+/// under the nonce it holds, and only a chunk of the removed segment sends
+/// it back for a new offer.
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_served_offer_when_retention_removes_its_oldest_segment_should_serve_the_rest_under_its_nonce()
+ {
+    const NONCE: u128 = 1;
+    const RETIRED_ARTIFACT: u32 = 0;
+    const LIVE_ARTIFACT: u32 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&replies);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if matches!(
+            message.header().command,
+            Command::StateTransferTarget | Command::StateChunk
+        ) {
+            recorded
+                .borrow_mut()
+                .push(MessageBag::try_from(message).unwrap());
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let chunk_len = owner.state_chunk_len_max();
+    let (retired_log, _) =
+        commit_retention_segments(&owner, namespace, directory.path(), chunk_len * 2).await;
+    let live_bytes = std::fs::read(directory.path().join("00000000000000000001.log")).unwrap();
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target)) if target.header().available == 1
+    ));
+
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .remove_sealed_segments_up_to(0)
+        .await;
+    owner.accept_partition_io_completion(queued_retention(&owner).await);
+    assert!(!retired_log.exists());
+    let chunk_len_u32 = u32::try_from(chunk_len).unwrap();
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (LIVE_ARTIFACT, 0),
+            chunk_len_u32,
+        ))
+        .await;
+    owner.settle_served_reads().await;
+    let reply = replies.borrow_mut().pop();
+    let Some(MessageBag::StateChunk(chunk)) = reply else {
+        panic!(
+            "expected a chunk of the live segment, got {:?}",
+            reply.map(|reply| reply.command())
+        );
+    };
+    assert_eq!(
+        (chunk.header().nonce, chunk.body()),
+        (NONCE, &live_bytes[..chunk_len])
+    );
+
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (RETIRED_ARTIFACT, 0),
+            chunk_len_u32,
+        ))
+        .await;
+    owner.settle_served_reads().await;
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target))
+            if target.header().unavailable_transient == 1 && target.header().nonce == NONCE
+    ));
+}
+
+/// A chunk read of the oldest segment of an offer lands with its bytes, and
+/// retention removes that segment before the serve takes them. The bytes of
+/// the removed segment must neither serve nor fill the cache that later
+/// chunks of the offer read first, so the requester starts again.
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_chunk_read_in_flight_when_retention_removes_its_segment_should_not_serve_it() {
+    const NONCE: u128 = 1;
+    const RETIRED_ARTIFACT: u32 = 0;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&replies);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if matches!(
+            message.header().command,
+            Command::StateTransferTarget | Command::StateChunk
+        ) {
+            recorded
+                .borrow_mut()
+                .push(MessageBag::try_from(message).unwrap());
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let chunk_len = owner.state_chunk_len_max();
+    let (retired_log, _) =
+        commit_retention_segments(&owner, namespace, directory.path(), chunk_len * 2).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target)) if target.header().available == 1
+    ));
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (RETIRED_ARTIFACT, 0),
+            u32::try_from(chunk_len).unwrap(),
+        ))
+        .await;
+    owner.served_reads.landed().await;
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .remove_sealed_segments_up_to(0)
+        .await;
+    owner.accept_partition_io_completion(queued_retention(&owner).await);
+    assert!(!retired_log.exists());
+    owner.serve_landed_read().await;
+
+    assert!(matches!(
+        replies.borrow_mut().pop(),
+        Some(MessageBag::StateTransferTarget(target))
+            if target.header().unavailable_transient == 1 && target.header().nonce == NONCE
+    ));
+    assert!(
+        !owner
+            .state_transfer_offers
+            .borrow()
+            .contains_key(&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+    );
+}
+
+/// A chunk of a segment that retention removed evicts the offer, and the
+/// requester starts again under a new nonce. Nothing else releases the
+/// repair-tail lease of the evicted nonce when that request gets no slot, and
+/// the progress replies of the requester renew it, so the eviction releases it.
+#[cfg(unix)]
+#[compio::test]
+async fn given_a_served_offer_when_a_chunk_of_a_removed_segment_evicts_it_should_release_its_lease()
+{
+    const NONCE: u128 = 1;
+    const RETIRED_ARTIFACT: u32 = 0;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 8 * 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let chunk_len = owner.state_chunk_len_max();
+    commit_retention_segments(&owner, namespace, directory.path(), chunk_len * 2).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    let leased = || {
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .touch_transfer_tail(
+                TransferPeer::Member(TRANSFER_REQUESTER),
+                NONCE,
+                owner.ticks(),
+            )
+    };
+    assert!(leased(), "the request leases the repair tail");
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .remove_sealed_segments_up_to(0)
+        .await;
+    owner.accept_partition_io_completion(queued_retention(&owner).await);
+
+    owner
+        .on_message(request_transfer_chunk(
+            namespace,
+            NONCE,
+            (RETIRED_ARTIFACT, 0),
+            u32::try_from(chunk_len).unwrap(),
+        ))
+        .await;
+    owner.settle_served_reads().await;
+
+    assert_eq!(
+        *targets.borrow(),
+        [
+            (namespace.inner(), NONCE, OFFERED),
+            (namespace.inner(), NONCE, REFUSED)
+        ]
+    );
+    assert!(
+        !owner
+            .state_transfer_offers
+            .borrow()
+            .contains_key(&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+    );
+    assert!(!leased(), "the evicted nonce still leases the repair tail");
+}
+
 /// Commit two sealed segments, the second big enough for multiple chunks.
 #[cfg(unix)]
 async fn commit_retention_segments(
@@ -942,7 +1203,7 @@ async fn queued_retention(owner: &IoTestShard) -> super::super::PartitionIoToken
 fn request_transfer_chunk(
     namespace: IggyNamespace,
     nonce: u128,
-    offset: u64,
+    (artifact, offset): (u32, u64),
     len: u32,
 ) -> MessageBag {
     MessageBag::RequestStateChunk(
@@ -955,6 +1216,7 @@ fn request_transfer_chunk(
                 header.replica = TRANSFER_REQUESTER;
                 header.partition_incarnation = SERVED_INCARNATION;
                 header.nonce = nonce;
+                header.artifact = artifact;
                 header.offset = offset;
                 header.len = len;
                 header.seal();
@@ -1002,8 +1264,10 @@ async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_
         crate::ServedStateTransfer {
             nonce: NONCE,
             offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            view: 0,
             idle_ticks: 0,
             fully_served: false,
+            pulled: true,
         }
     };
     let offer_key = (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER));
@@ -1561,6 +1825,7 @@ async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_ses
                     nonce: NONCE,
                     peer: REPAIR_PRIMARY,
                     commit_op: 0,
+                    offer_view: 0,
                     artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
                         entry: StateArtifact::for_bytes(
                             artifact_kind::CONSUMER_OFFSETS,
@@ -2057,5 +2322,295 @@ async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_rel
             Some(OPS),
         ),
         "(answer to the request and to its repeat, lease after each, oldest op held for repair)"
+    );
+}
+
+/// A build that fails for good, such as one of a copy without a partition
+/// directory, abandons the request. Nothing pulls after its refusal, so the
+/// lease that the request took goes with its build slot, or it would keep
+/// later writes in repair memory until it expires.
+#[compio::test]
+async fn given_a_transfer_request_when_its_offer_build_fails_for_good_should_release_its_lease() {
+    const NONCE: u128 = 1;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    let requester = TransferPeer::Member(TRANSFER_REQUESTER);
+    assert!(
+        !partition.touch_transfer_tail(requester, NONCE, owner.ticks()),
+        "without repair memory every lease check answers true"
+    );
+
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+
+    assert_eq!(
+        (
+            targets.borrow().clone(),
+            owner
+                .partition_offer_builds
+                .borrow()
+                .contains_key(&namespace.inner()),
+            partition.touch_transfer_tail(requester, NONCE, owner.ticks()),
+        ),
+        (vec![(namespace.inner(), NONCE, (0, 0))], false, false),
+        "(answer to the request, build slot held, lease held)"
+    );
+}
+
+/// A requester that asks again under a new nonce before it pulled a chunk
+/// drops its offer, and a refusal of the new request then leaves the group
+/// without a served offer. The expiry sweep releases an offer cache and a
+/// repair-tail lease only for an entry that ages out, so the refusal must
+/// release both, or the lease keeps later writes in repair memory.
+#[compio::test]
+async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_is_refused_should_release_its_cache_and_lease()
+ {
+    const FIRST_NONCE: u128 = 1;
+    const NEXT_NONCE: u128 = 2;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.set_served_segment_cache_bytes_max(crate::PARTITION_ARTIFACT_LEN_DEFAULT);
+    assert_eq!(owner.partition_transfer_admission_cap(), 1);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let [served, waiting] = [0, 1].map(|partition_id| IggyNamespace::new(0, 0, partition_id));
+    let directory = tempfile::tempdir().unwrap();
+    serve_to_requester(&owner, &bus, served);
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    commit_acked_write(&owner, served, 1).await;
+    owner
+        .on_message(request_state_transfer(
+            served,
+            FIRST_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+    let offer = owner
+        .state_transfer_offers
+        .borrow()
+        .get(&(served.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+        .map(|entry| match &entry.offer {
+            crate::ServedOffer::Partition(offer) => Rc::clone(offer),
+            crate::ServedOffer::Metadata(_) => panic!("a partition offer was served"),
+        })
+        .expect("the first request is served");
+    assert_eq!(
+        Rc::strong_count(&offer),
+        3,
+        "the served entry and the partition's offer cache hold the offer"
+    );
+    let leased = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&served)
+            .unwrap()
+            .touch_transfer_tail(
+                TransferPeer::Member(TRANSFER_REQUESTER),
+                FIRST_NONCE,
+                owner.ticks(),
+            )
+    };
+    assert!(leased(), "the first request leases the repair tail");
+    // Another group waits for the one slot, so the next request is refused.
+    owner
+        .partition_transfer_waiters
+        .borrow_mut()
+        .push((waiting.inner(), 0));
+
+    owner
+        .on_message(request_state_transfer(
+            served,
+            NEXT_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+
+    assert_eq!(
+        *targets.borrow(),
+        [
+            (served.inner(), FIRST_NONCE, OFFERED),
+            (served.inner(), NEXT_NONCE, REFUSED)
+        ]
+    );
+    assert_eq!(
+        Rc::strong_count(&offer),
+        1,
+        "the partition still caches the offer that nothing serves"
+    );
+    assert!(
+        !leased(),
+        "the discarded nonce still leases the repair tail"
+    );
+}
+
+#[compio::test]
+async fn given_an_unpulled_offer_when_a_request_under_a_new_nonce_waits_out_a_view_change_should_release_its_lease()
+ {
+    const FIRST_NONCE: u128 = 1;
+    const NEXT_NONCE: u128 = 2;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let _targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let served = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    serve_to_requester(&owner, &bus, served);
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    commit_acked_write(&owner, served, 1).await;
+    owner
+        .on_message(request_state_transfer(
+            served,
+            FIRST_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    partition.defer_view_transition(view_control_message(
+        served,
+        Command::StartViewChange,
+        1,
+        TRANSFER_REQUESTER,
+    ));
+    assert!(!partition.serves_state_transfer());
+    let leased = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&served)
+            .unwrap()
+            .touch_transfer_tail(
+                TransferPeer::Member(TRANSFER_REQUESTER),
+                FIRST_NONCE,
+                owner.ticks(),
+            )
+    };
+    assert!(leased(), "the first request leases the repair tail");
+
+    owner
+        .on_message(request_state_transfer(
+            served,
+            NEXT_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+
+    assert!(
+        owner
+            .state_transfer_offers
+            .borrow()
+            .get(&(served.inner(), TransferPeer::Member(TRANSFER_REQUESTER)))
+            .is_none(),
+        "the request under the new nonce discards the unpulled offer"
+    );
+    assert!(
+        !leased(),
+        "the discarded nonce still leases the repair tail"
+    );
+}
+
+#[compio::test]
+async fn given_a_lost_offer_descriptor_when_the_donor_answers_the_retry_in_a_later_view_should_stamp_the_first_view()
+ {
+    const NONCE: u128 = 1;
+    // A primary that hears its quorum refuses a lone vote for the next view.
+    const NEXT_VIEW: u32 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let views = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&views);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if message.header().command == Command::StateTransferTarget {
+            let target = Message::<StateTransferTargetHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            recorded
+                .borrow_mut()
+                .push((target.header().available, target.header().view));
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let served = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    serve_to_requester(&owner, &bus, served);
+    let partition = owner.plane.partitions().get_mut_by_ns(&served).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    commit_acked_write(&owner, served, 1).await;
+    owner
+        .on_message(request_state_transfer(served, NONCE, SERVED_INCARNATION))
+        .await;
+    let vote = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = served.inner();
+            header.partition_incarnation = SERVED_INCARNATION;
+            header.replica = TRANSFER_REQUESTER;
+            header.view = NEXT_VIEW;
+            header.seal();
+        });
+    owner.on_message(MessageBag::StartViewChange(vote)).await;
+    let view = || {
+        owner
+            .plane
+            .partitions()
+            .get_by_ns(&served)
+            .unwrap()
+            .consensus()
+            .view()
+    };
+    assert_eq!(view(), NEXT_VIEW);
+
+    // The requester lost the first descriptor and asks again under its nonce.
+    owner
+        .on_message(request_state_transfer(served, NONCE, SERVED_INCARNATION))
+        .await;
+
+    assert_eq!(
+        *views.borrow(),
+        [(1, 0), (1, 0)],
+        "(available, view) per descriptor: a repeat of the offer stamps the view that built it"
     );
 }

@@ -101,6 +101,7 @@ where
         nonce: LAGGING_NONCE,
         peer,
         commit_op: 0,
+        offer_view: 0,
         artifacts: Vec::new(),
         target_accepted: false,
         hash_seals: false,

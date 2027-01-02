@@ -32,7 +32,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::WalStorage;
-use partitions::state_transfer::{PartitionStateTransferOffer, TransferPeer};
+use partitions::state_transfer::{PartitionStateTransferOffer, SegmentLoadError, TransferPeer};
 use partitions::{IggyPartition, PartitionsConfig};
 use server_common::sharding::{IggyNamespace, PartitionLocation};
 use server_common::{Message, MessageBag};
@@ -44,6 +44,10 @@ enum ChunkAttempt {
     Load {
         log_path: String,
         entry: consensus::StateArtifact,
+    },
+    /// The offer names a segment that the partition no longer holds.
+    Removed {
+        log_path: String,
     },
 }
 
@@ -166,6 +170,33 @@ where
             None => waiters.push((namespace, 0)),
         }
         false
+    }
+
+    /// Forget the offer of `group` that `requester` holds, when it asks again
+    /// under another `nonce` before it pulled a chunk of it, and return the
+    /// nonce of that offer. Such an offer holds no payload. A requester that
+    /// cannot stage its copy, for lack of disk space, asks again every retry
+    /// interval, and counted as a holder its offer would keep the slot from
+    /// every group queued for one.
+    pub(super) fn drop_unpulled_partition_offer(
+        &self,
+        group: u64,
+        requester: TransferPeer,
+        nonce: u128,
+    ) -> Option<u128> {
+        let mut offers = self.state_transfer_offers.borrow_mut();
+        let discarded = offers
+            .get(&(group, requester))
+            .filter(|served| {
+                served.nonce != nonce
+                    && !served.pulled
+                    && matches!(served.offer, ServedOffer::Partition(_))
+            })
+            .map(|served| served.nonce);
+        if discarded.is_some() {
+            let _: Option<ServedStateTransfer> = offers.remove(&(group, requester));
+        }
+        discarded
     }
 
     /// Serve one partition `RequestStateTransfer`: build (or re-serve) this
@@ -292,11 +323,8 @@ where
                 served.idle_ticks = 0;
                 Some(Rc::clone(offer))
             });
-        let serves_transfer = partition.serves_state_transfer();
-        let admitted =
-            cached.is_some() || !serves_transfer || self.admit_partition_transfer(header.group);
-        let tail_available = !serves_transfer
-            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
+        let (admitted, tail_available) =
+            self.admit_partition_transfer_request(partition, &header, requester, cached.is_some());
 
         // One resolve, one send: the three outcomes differ only in the
         // descriptor they produce, and duplicating the send made it possible for
@@ -349,6 +377,35 @@ where
             partition, &header, requester, cluster, self_id, &offer,
         )
         .await;
+    }
+
+    /// Admit the request of `requester` and lease the repair tail for its
+    /// offer, and return whether it was admitted and the tail leased. The
+    /// unpulled offer of another nonce goes first, so it holds no slot. Its
+    /// lease pins a tail that no pull follows now, so that lease goes too. A
+    /// request that is refused, or waits out a view change, takes no lease
+    /// that would replace it.
+    fn admit_partition_transfer_request(
+        &self,
+        partition: &IggyPartition<B, SB>,
+        header: &RequestStateTransferHeader,
+        requester: TransferPeer,
+        cached: bool,
+    ) -> (bool, bool)
+    where
+        B: MessageBus,
+    {
+        let discarded = self.drop_unpulled_partition_offer(header.group, requester, header.nonce);
+        let serves_transfer = partition.serves_state_transfer();
+        let admitted = cached || !serves_transfer || self.admit_partition_transfer(header.group);
+        let leased = !serves_transfer
+            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
+        // A lease under the new nonce already replaced the discarded one, and
+        // the release then matches no nonce.
+        if let Some(discarded) = discarded {
+            partition.release_transfer_tail(requester, discarded);
+        }
+        (admitted, leased)
     }
 
     /// Build a fresh offer of the partition and cache it for the chunk pulls
@@ -406,8 +463,10 @@ where
                         ServedStateTransfer {
                             nonce: header.nonce,
                             offer: ServedOffer::Partition(Rc::clone(&offer)),
+                            view: partition.consensus().view(),
                             idle_ticks: 0,
                             fully_served: false,
+                            pulled: false,
                         },
                     );
                 Some(offer)
@@ -444,12 +503,15 @@ where
                 // The slot survives ONLY a round the build resumes from (a
                 // pending flush or a spent hash budget); every other
                 // refusal abandons the build and must not keep the group
-                // admitted.
+                // admitted. Nothing pulls after such a refusal either, so the
+                // lease of the request goes too, or it would keep later
+                // writes in repair memory until it expires.
                 if !reason.resumable() {
                     let _: Option<u32> = self
                         .partition_offer_builds
                         .borrow_mut()
                         .remove(&header.group);
+                    partition.release_transfer_tail(requester, header.nonce);
                 }
                 let transient = reason.transient();
                 #[cfg(feature = "simulator")]
@@ -482,6 +544,10 @@ where
     /// Answer `requester` with a descriptor that carries no offer, only the
     /// progress of this replica. A `transient` refusal does not charge the
     /// failure count of the requester.
+    ///
+    /// The offer cache goes too once no served offer and no build holds the
+    /// group. The expiry sweep releases it only for an entry that ages out,
+    /// and a request under a new nonce can remove the last entry first.
     async fn refuse_partition_transfer_request(
         &self,
         partition: &IggyPartition<B, SB>,
@@ -493,6 +559,19 @@ where
     ) where
         B: MessageBus,
     {
+        let served = self
+            .state_transfer_offers
+            .borrow()
+            .keys()
+            .any(|(group, _)| *group == header.group);
+        if !served
+            && !self
+                .partition_offer_builds
+                .borrow()
+                .contains_key(&header.group)
+        {
+            partition.clear_state_transfer_offer_cache();
+        }
         let (view, commit_max) = serving_progress(partition);
         let _: bool = self
             .send_state_transfer_target(
@@ -532,6 +611,14 @@ where
         // `commit_max` below the descriptor's own `commit_op` -- which only
         // makes the receiver's gate refuse, and refusals feed a backoff.
         let (view, commit_max) = serving_progress(partition);
+        // The descriptor that first went out under the nonce can be lost, and
+        // this replica can be in a later view when the requester asks again.
+        let view = self
+            .state_transfer_offers
+            .borrow()
+            .get(&(header.group, requester))
+            .filter(|served| served.nonce == header.nonce)
+            .map_or(view, |served| served.view);
         let offered = self
             .send_state_transfer_target(
                 TransferTargetReply {
@@ -647,8 +734,9 @@ where
                 chunk_len_max,
                 loaded_chunk.as_deref(),
             );
-            match attempt {
+            let (log_path, reason) = match attempt {
                 ChunkAttempt::Reply(reply) => break reply,
+                ChunkAttempt::Removed { log_path } => (log_path, SegmentLoadError::removed()),
                 ChunkAttempt::Load { log_path, entry } => {
                     // A whole-segment read can outlive the requester's retry
                     // budget. Cache only artifacts that fit one chunk; the
@@ -679,7 +767,7 @@ where
                         );
                         return;
                     };
-                    let reason = match load {
+                    match load {
                         Ok(bytes) => {
                             if cache_whole {
                                 self.served_segment_cache.borrow_mut().insert(
@@ -693,14 +781,13 @@ where
                             }
                             continue;
                         }
-                        Err(reason) => reason,
-                    };
-                    let transient = self.evict_partition_chunk_offer(
-                        partition, &header, requester, &log_path, &reason,
-                    );
-                    break Some(ChunkReply::Unavailable { transient });
+                        Err(reason) => (log_path, reason),
+                    }
                 }
-            }
+            };
+            let transient =
+                self.evict_partition_chunk_offer(partition, &header, requester, &log_path, &reason);
+            break Some(ChunkReply::Unavailable { transient });
         };
         self.send_partition_chunk_reply(partition, &header, requester, &serving, reply)
             .await;
@@ -750,6 +837,15 @@ where
                 if header.offset >= source.entry.len || header.len == 0 {
                     return ChunkAttempt::Reply(None);
                 }
+                // A removal can run while a detached read does. The pass
+                // that gets its bytes checks here first, so a removed
+                // segment neither serves nor fills the cache that later
+                // chunks of the offer read first.
+                if !partition.holds_segment_log(source.entry.frontier) {
+                    return ChunkAttempt::Removed {
+                        log_path: source.log_path.clone(),
+                    };
+                }
                 match self
                     .served_segment_cache
                     .borrow_mut()
@@ -796,6 +892,7 @@ where
             );
         }
         served.idle_ticks = 0;
+        served.pulled = true;
         let total_size = size_of::<StateChunkHeader>() + payload.len();
         let mut chunk = Message::<StateChunkHeader>::new(total_size);
         chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(payload);
@@ -819,8 +916,13 @@ where
         ))))
     }
 
-    /// Evict the offer whose segment could not be loaded, and its builder
-    /// cache. Returns whether the cause was transient.
+    /// Evict the offer whose segment could not be loaded, its repair-tail
+    /// lease and its builder cache. Returns whether the cause was transient.
+    ///
+    /// The requester starts again under a new nonce. If that request gets no
+    /// slot, nothing else releases the lease, and the progress replies of the
+    /// requester keep renewing it, so it would pin repair memory that other
+    /// partitions share.
     fn evict_partition_chunk_offer(
         &self,
         partition: &IggyPartition<B, SB>,
@@ -848,6 +950,7 @@ where
             .state_transfer_offers
             .borrow_mut()
             .remove(&(header.group, requester));
+        partition.release_transfer_tail(requester, header.nonce);
         // The builder cache too: it is keyed by commit_op alone,
         // and GC unlinks files WITHOUT a commit, so the restarted
         // requester would otherwise be handed the same offer with
@@ -948,12 +1051,12 @@ where
     /// resident payloads behind them.
     ///
     /// Called wherever a partition's segments stop being the bytes an offer
-    /// describes -- retention cleaning, a committed truncate, an install. None of
-    /// the caches can detect that themselves: the builder cache is keyed on
-    /// `commit_op` (which a metadata-plane truncate never moves), the shard's
-    /// offers on the requester, and the payloads on a checksum over the bytes
-    /// that just went away -- so a puller mid-transfer keeps receiving deleted
-    /// data and keeps both expiry clocks reset while doing it.
+    /// describes -- an install, a tiered eviction, a rebuild. None of the
+    /// caches can detect that themselves: the builder cache is keyed on
+    /// `commit_op`, the shard's offers on the requester, and the payloads on a
+    /// checksum over the bytes that just went away -- so a puller mid-transfer
+    /// keeps receiving deleted data and keeps both expiry clocks reset while
+    /// doing it.
     pub(crate) fn drop_partition_transfer_state(
         &self,
         namespace: IggyNamespace,
@@ -963,6 +1066,31 @@ where
     {
         partition.clear_state_transfer_offer_cache();
         self.drop_served_state_for(namespace.inner());
+    }
+
+    /// Drop what a removal of leading segments, by retention or a committed
+    /// truncate, makes stale on the serving side of `namespace`: the
+    /// partition's offer cache, a build in progress and the resident payloads.
+    ///
+    /// The served offers stay. A removal can run on every cleaner pass of a busy
+    /// topic, and a pull that restarts on each one may never end. The pull
+    /// takes the oldest segment first, as the removal does, so it usually holds
+    /// what a removal takes. With the resident payloads gone, every chunk is
+    /// read from its file, so a chunk of a removed segment fails its read,
+    /// which evicts that offer and restarts the requester without a charge.
+    pub(crate) fn drop_removed_segment_state(
+        &self,
+        namespace: IggyNamespace,
+        partition: &IggyPartition<B, SB>,
+    ) where
+        B: MessageBus,
+    {
+        partition.clear_state_transfer_offer_cache();
+        let namespace = namespace.inner();
+        let _: Option<u32> = self.partition_offer_builds.borrow_mut().remove(&namespace);
+        self.served_segment_cache
+            .borrow_mut()
+            .evict_namespace(namespace);
     }
 
     /// Removal and epoch entry both invalidate requester indices and learners.

@@ -2513,6 +2513,11 @@ impl ServedSegmentCache {
 struct ServedStateTransfer {
     nonce: u128,
     offer: ServedOffer,
+    /// The view stamped on the first descriptor of the offer. Every repeat of
+    /// a partition offer under the nonce stamps it again: the offer holds ops
+    /// through a commit of that view, which a later view can discard, and the
+    /// receiver takes the sender for the primary of the view it stamps.
+    view: u32,
     /// Ticks since this offer last served a chunk. An offer owns a full copy of
     /// the snapshot and the encoded client table, so a completed or abandoned
     /// transfer must not pin them for the process lifetime. There is no
@@ -2526,6 +2531,9 @@ struct ServedStateTransfer {
     /// chunk, while releasing the snapshot copy an order of magnitude sooner
     /// than waiting out the abandoned-transfer timeout.
     fully_served: bool,
+    /// Set once a partition offer served a chunk. An offer that served none
+    /// holds no payload, so a new request of its requester keeps no slot.
+    pulled: bool,
 }
 
 /// One `StateTransferTarget` descriptor: the offer if there is one, plus what
@@ -2539,7 +2547,9 @@ struct ServedStateTransfer {
 struct TransferDescriptor<'a> {
     /// `Some((manifest, commit_op))` when the peer can serve.
     offer: Option<(&'a [consensus::StateArtifact], u64)>,
-    /// Serving replica's view and commit frontier at build time.
+    /// Serving replica's view and commit frontier at build time. A partition
+    /// offer repeated under the same nonce carries the view that first served
+    /// it instead, beside the current `commit_max`.
     view: u32,
     commit_max: u64,
     /// A refusal the requester should retry soon WITHOUT charging its
@@ -3950,7 +3960,9 @@ fn repair_op_in_scope(
 }
 
 /// A fenced replica serves what it has proven: ops up to `fence_floor`, and above
-/// it only entries the adopted view's log names, which `build_dvc_suffix` advertises.
+/// it only the ops that `vouched` admits. Those are the entries the adopted view's
+/// log names, which `build_dvc_suffix` advertises, and for the candidate of a view
+/// change the ops that this replica's vote offered it.
 fn fenced_serve_admits(fence_floor: Option<u64>, op: u64, vouched: impl FnOnce() -> bool) -> bool {
     fence_floor.is_none_or(|floor| op <= floor || vouched())
 }

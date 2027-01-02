@@ -18,7 +18,7 @@
 use super::*;
 use server_common::tracing_capture::logged_events_while;
 
-async fn arm_missing_voter(
+pub(super) async fn arm_missing_voter(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
     directory: &Path,
@@ -236,7 +236,7 @@ async fn given_three_groups_when_the_donor_ticks_slower_should_claim_the_slot() 
     }
 }
 
-fn receiver(
+pub(super) fn receiver(
     bus: &Rc<IggyMessageBus>,
     slots: &partitions::TransferSlots,
     id: u16,
@@ -2413,6 +2413,41 @@ async fn given_fully_served_group_when_it_asks_again_should_leave_its_slot_to_th
     );
 }
 
+/// A requester that asks again under a new nonce before it pulled a chunk
+/// of its offer, such as one without the disk space to stage it, queues
+/// behind the group that waited for the slot. An offer that served a chunk
+/// keeps the slot.
+#[compio::test]
+async fn given_an_unpulled_offer_when_its_requester_asks_again_should_leave_its_slot_to_the_waiting_group()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = one_transfer_slot_owner(&bus);
+    let [renewed, waiting] =
+        [0, 1].map(|partition_id| IggyNamespace::new(0, 0, partition_id).inner());
+    let requester = TransferPeer::Member(REPAIR_BACKUP);
+    let next_nonce = 1;
+    serve_partition_offer(&owner, renewed, false);
+    let _: Option<u128> = owner.drop_unpulled_partition_offer(renewed, requester, next_nonce);
+    assert!(!owner.admit_partition_transfer(waiting));
+
+    owner
+        .state_transfer_offers
+        .borrow_mut()
+        .get_mut(&(renewed, requester))
+        .unwrap()
+        .pulled = false;
+    let _: Option<u128> = owner.drop_unpulled_partition_offer(renewed, requester, next_nonce);
+
+    assert_eq!(
+        (
+            owner.admit_partition_transfer(renewed),
+            owner.admit_partition_transfer(waiting)
+        ),
+        (false, true),
+        "(renewed group admitted, waiting group admitted)"
+    );
+}
+
 /// Refused groups take a freed slot in the order of their first refusal,
 /// whichever of them asks first.
 #[compio::test]
@@ -2576,8 +2611,10 @@ fn serve_partition_offer(owner: &IoTestShard, namespace: u64, fully_served: bool
         crate::ServedStateTransfer {
             nonce: 0,
             offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            view: 0,
             idle_ticks: 0,
             fully_served,
+            pulled: true,
         },
     );
 }
