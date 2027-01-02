@@ -617,6 +617,31 @@ consumer.shutdown().get();
 
 `shutdown()` stops a running loop after its current handler, counts the last message under `PROCESSING`, stores, moves offsets back under `OnRead`, and leaves the group.
 
+### Offset management
+
+`lastStoredOffset(partitionId)` returns the offset that a partition reader last stored for a partition, or empty if there is none. `IggyConsumer` and the blocking reader have the same method, and `partitions()` lists the partitions to ask for. `0.10.0` does not have this method.
+
+The commit policy decides what changes the value:
+| Event | `lastStoredOffset` value under `Manual` or `Auto` commit policies | `lastStoredOffset` value under `OnRead` commit policy |
+| --- | --- | --- |
+| Initializing | Empty, even when the server holds an offset. The reader keeps the value in memory and never loads it from the server, so after a restart the value is empty until the reader stores again. `client.consumerOffsets().getConsumerOffset(...)` reads the offset that the server holds | Empty, as under `Manual` or `Auto` |
+| A read returns messages | No change. Reading does not commit an offset | Equals the offset of the last message that a committing read returned. The server stores it as part of the read, before the reader hands you the messages. The server never moves its offset back, so after a read of messages that the server already stored past, the value is the end of that batch, below the offset of the server. For example, a read of offsets 5 to 8 while the server holds 9 gives 8, and the server keeps 9. A read without a commit, such as the read of a gap after a lost read, leaves the value unchanged |
+| Manual or Auto commit | <ul><li>Equals the offset of the last store that the server accepted: the checkpoint you pass to `commit(checkpoint)`, or, under `Auto`, the offset that the reader commits for you.</li><li>Within one generation of the partition the stores only move forward, so the value is the highest offset stored in that generation.</li><li>Commits that wait behind a store in flight become one store of the highest of their offsets. For example, commits of offsets 5 through 10 all succeed, and the value is 10.</li><li>A commit of a checkpoint that the reader did not deliver in the current generation, or of an offset at or below the highest offset stored in that generation, completes without a store and leaves the value unchanged.</li><li>A seek starts a new generation, so a commit of a message delivered after it can store below the value, and the value moves back to it.</li></ul> | No change. `commit(checkpoint)` is refused and there is no automatic commit, because the read already stored the offset |
+| Seek to offset 0 or `first()` | No change | Empty, because no message comes before offset 0 |
+| Seek to an offset above 0 | No change | Equals the offset just before the target. A seek to 10 gives 9 |
+| Seek to a timestamp | No change | Works like a seek to the offset of the first message at or after that time. No change if there is no such message |
+| Seek to `last()` or `next()` | No change | No change |
+| Close | `Manual`: no change, because close commits nothing. `Auto`: equals the offset that close commits, for the latest message that counts under `CommitAfter` | <ul><li>If a seek still waits for a read in flight when close starts: close runs the seek and does not move the partition back, so the value is the one that the seek gives. If the seek fails, the cases below apply.</li><li>If the reader handed you every batch it read: no change.</li><li>If it handed you some messages of the partition but not all: equals the offset of the last message handed to you.</li><li>If it handed you nothing from the partition: equals the offset before its first batch that was not handed to you.</li><li>If that batch starts at offset 0, or close looks up the stored offset and the server holds none: empty. Close deletes the stored offset when the server holds one.</li><li>If the partition left the assignment: no change, because close moves back only the partitions that the reader still reads.</li></ul> |
+
+Some rules hold for every event:
+
+- Stores and deletes by other members, other readers or other sessions do not change the value, and neither do the calls of `client.consumerOffsets()`, such as `storeConsumerPosition` or `deleteConsumerOffset`. A partition that leaves the assignment and comes back keeps its earlier value until it stores again.
+- A store, delete or seek write that the server refuses leaves the value unchanged. For example, under `OnRead` a seek to offset 100 of a partition whose last message is at offset 50 fails, because the server refuses to store 99, and the value stays.
+- The value includes a store before the future of the store completes. When `commit(checkpoint)` completes, or when `next()` returns a batch under `OnRead`, the value already includes it. Under `Auto` the reader stores in the background, so the value changes after `next()` returns.
+- Under `OnRead`, a cancel of a seek stops the seek only before its write goes out. After that, the write goes on, and the value changes if the write succeeds.
+- A store with an unknown outcome or a cancelled read leaves the value unchanged. A delete with an unknown outcome empties it, and so does a lost read or a seek write with an unknown outcome when the value is the offset before the next read of the partition.
+- Under `OnRead` the value can be ahead of the batches handed over, because each read stores the end of its batch before the reader hands that batch over. The server answers such a read before it replicates the offset, so a failover of the primary can lose that offset (see [Deferred reads and recovery](#deferred-reads-and-recovery)).
+
 ### Geo topic with its shadow topics
 
 `withShadows()` on the reader builder of a consumer group reads a geo topic and the shadow topic of each other datacenter as one `IggyGeoConsumer`. It joins a group of the same name on each topic, so offsets stay per log. The topic in this cluster needs the group before the build, and the consumer creates the group on a shadow topic that has none. A change of the reader builder after `build()` reaches no topic.

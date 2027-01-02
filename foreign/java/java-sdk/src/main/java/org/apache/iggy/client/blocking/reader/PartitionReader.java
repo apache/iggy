@@ -27,6 +27,7 @@ import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 
 import java.io.Closeable;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -99,6 +100,16 @@ public final class PartitionReader implements Closeable {
 
     public List<Long> partitions() {
         return reader.partitions();
+    }
+
+    /**
+     * The offset that this reader last stored for {@code partitionId}. It is empty until the reader stores. Under
+     * {@code OnRead} the delete that a seek to offset 0 or the close sends empties it, and a delete by the client does
+     * not. The call sends no request. See
+     * {@link org.apache.iggy.client.async.reader.PartitionReader#lastStoredOffset}.
+     */
+    public Optional<BigInteger> lastStoredOffset(long partitionId) {
+        return reader.lastStoredOffset(partitionId);
     }
 
     /** See {@link org.apache.iggy.client.async.reader.PartitionReader#closeAsync()}. */
