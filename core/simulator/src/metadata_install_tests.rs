@@ -37,6 +37,8 @@ use packet::{Packet, ProcessId};
 use std::collections::BTreeSet;
 
 const STEPS_PER_CREATE: usize = 40;
+/// The most creates that a setup loop sends before it fails.
+const SETUP_CREATES: usize = 200;
 const RECOVERY_STEPS: u32 = 20_000;
 
 /// The running replica of `replicas` that leads a view in normal status.
@@ -93,6 +95,32 @@ fn create_stream(sim: &mut Simulator, client: &SimClient, via: u8, name: &str) {
     );
     for _ in 0..STEPS_PER_CREATE {
         sim.step();
+    }
+}
+
+/// Create streams named after `prefix` through `via` while `pending` holds,
+/// numbered on from `sequence`. Fails with the commit point of `watched`
+/// when it still holds after [`SETUP_CREATES`] creates.
+fn create_while(
+    sim: &mut Simulator,
+    client: &SimClient,
+    via: u8,
+    prefix: &str,
+    sequence: &mut usize,
+    watched: u8,
+    pending: impl Fn(&Simulator) -> bool,
+) {
+    for created in 0..=SETUP_CREATES {
+        if !pending(sim) {
+            return;
+        }
+        assert!(
+            created < SETUP_CREATES,
+            "replica {watched} stopped at commit {} after {created} {prefix} creates",
+            metadata_commit(sim, watched)
+        );
+        create_stream(sim, client, via, &format!("{prefix}-{sequence}"));
+        *sequence += 1;
     }
 }
 
@@ -157,10 +185,15 @@ fn given_a_damaged_entry_below_the_snapshot_when_installing_should_catch_up() {
     for damaged in [HOLE - 1, HOLE + 1] {
         let (mut sim, client, _directory) = ordered_checkpointing_sim(3, 0x5EED_1659);
         let mut sequence = 0;
-        while metadata_commit(&sim, LAGGING) < HOLE - 1 {
-            create_stream(&mut sim, &client, PRIMARY, &format!("warm-{sequence}"));
-            sequence += 1;
-        }
+        create_while(
+            &mut sim,
+            &client,
+            PRIMARY,
+            "warm",
+            &mut sequence,
+            LAGGING,
+            |sim| metadata_commit(sim, LAGGING) < HOLE - 1,
+        );
         for peer in [PRIMARY, DONOR] {
             *sim.network
                 .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(LAGGING)) =
@@ -169,10 +202,15 @@ fn given_a_damaged_entry_below_the_snapshot_when_installing_should_catch_up() {
         // A backup drops a prepare above its gap, so the ops past the hole
         // reach the lagging replica only through repair, before the donor
         // trims them.
-        while metadata_commit(&sim, PRIMARY) <= HOLE {
-            create_stream(&mut sim, &client, PRIMARY, &format!("past-{sequence}"));
-            sequence += 1;
-        }
+        create_while(
+            &mut sim,
+            &client,
+            PRIMARY,
+            "past",
+            &mut sequence,
+            PRIMARY,
+            |sim| metadata_commit(sim, PRIMARY) <= HOLE,
+        );
         assert!(
             step_until_true(&mut sim, RECOVERY_STEPS, |sim| {
                 journaled(sim, LAGGING, HOLE + 1).is_some()
@@ -320,19 +358,29 @@ impl ReplacedEntry {
         sim.set_metadata_journal_slots(80);
         sim.register_client_with_primary(&client);
         let mut sequence = 0;
-        while metadata_commit(&sim, RECEIVER) < HOLE - 1 {
-            create_stream(&mut sim, &client, OLD_PRIMARY, &format!("warm-{sequence}"));
-            sequence += 1;
-        }
+        create_while(
+            &mut sim,
+            &client,
+            OLD_PRIMARY,
+            "warm",
+            &mut sequence,
+            RECEIVER,
+            |sim| metadata_commit(sim, RECEIVER) < HOLE - 1,
+        );
         for peer in std::iter::once(OLD_PRIMARY).chain(MAJORITY) {
             *sim.network
                 .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(RECEIVER)) =
                 Some(hide_hole);
         }
-        while metadata_commit(&sim, OLD_PRIMARY) < SNAPSHOT_OP - 1 {
-            create_stream(&mut sim, &client, OLD_PRIMARY, &format!("hole-{sequence}"));
-            sequence += 1;
-        }
+        create_while(
+            &mut sim,
+            &client,
+            OLD_PRIMARY,
+            "hole",
+            &mut sequence,
+            OLD_PRIMARY,
+            |sim| metadata_commit(sim, OLD_PRIMARY) < SNAPSHOT_OP - 1,
+        );
         assert_eq!(metadata_commit(&sim, OLD_PRIMARY), SNAPSHOT_OP - 1);
         // A backup drops a prepare above its gap, so the ops past the hole
         // reach the receiver only through repair.
@@ -358,10 +406,15 @@ impl ReplacedEntry {
         let primary = sim
             .metadata_primary_index()
             .expect("the majority's primary");
-        while metadata_commit(&sim, primary) < HEAD {
-            create_stream(&mut sim, &client, primary, &format!("majority-{sequence}"));
-            sequence += 1;
-        }
+        create_while(
+            &mut sim,
+            &client,
+            primary,
+            "majority",
+            &mut sequence,
+            primary,
+            |sim| metadata_commit(sim, primary) < HEAD,
+        );
         assert_eq!(checkpoint_op(&sim, primary), SNAPSHOT_OP);
         let committed = journaled(&sim, primary, SNAPSHOT_OP + 1).expect("the committed op");
         assert_ne!(committed.parent, stale.checksum);
@@ -508,15 +561,15 @@ impl TableAhead {
         sim.shell_login_via(&writer, Self::OLD_DONOR);
         sim.shell_login_via(&admin, Self::OLD_DONOR);
         let mut sequence = 0;
-        while metadata_commit(&sim, Self::DONOR) < Self::HOLE - 1 {
-            create_stream(
-                &mut sim,
-                &early,
-                Self::REQUESTER,
-                &format!("warm-{sequence}"),
-            );
-            sequence += 1;
-        }
+        create_while(
+            &mut sim,
+            &early,
+            Self::REQUESTER,
+            "warm",
+            &mut sequence,
+            Self::DONOR,
+            |sim| metadata_commit(sim, Self::DONOR) < Self::HOLE - 1,
+        );
         for peer in [Self::REQUESTER, Self::OLD_DONOR]
             .into_iter()
             .chain(Self::BACKUPS)
