@@ -58,7 +58,7 @@ public class IggyMessageBatch implements MessageBatch<byte[]> {
 
         // Create metadata with offset information
         StreamMessageMetadata metadata = new StreamMessageMetadata.Builder()
-                .setRecordIngestionTimeMs(System.currentTimeMillis())
+                .setRecordIngestionTimeMs(messageAndOffset.ingestionTimeMs)
                 .setOffset(messageAndOffset.offset, nextOffset)
                 .build();
 
@@ -86,15 +86,22 @@ public class IggyMessageBatch implements MessageBatch<byte[]> {
     }
 
     /**
-     * Container for an Iggy message and its offset.
+     * Container for an Iggy message, its offset and its ingestion time.
      */
     public static class IggyMessageAndOffset {
         private final byte[] message;
         private final IggyStreamPartitionMsgOffset offset;
+        private final long ingestionTimeMs;
 
+        /** Use creation time when the caller has no server timestamp. */
         public IggyMessageAndOffset(byte[] message, IggyStreamPartitionMsgOffset offset) {
+            this(message, offset, System.currentTimeMillis());
+        }
+
+        IggyMessageAndOffset(byte[] message, IggyStreamPartitionMsgOffset offset, long ingestionTimeMs) {
             this.message = message;
             this.offset = offset;
+            this.ingestionTimeMs = ingestionTimeMs;
         }
 
         public byte[] getMessage() {
