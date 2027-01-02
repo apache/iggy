@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::{BodyPosition, IggyPartitions, RepairRingBudget};
+use iggy_binary_protocol::linked::{LinkedStart, mark_linked};
 use iggy_common::PollingStrategy;
 use server_common::disk_io::{DiskIo, direct_test_supported};
 use server_common::sharding::ShardId;
@@ -455,6 +456,62 @@ fn given_offset_gaps_when_reading_the_last_messages_should_count_retained_record
     }
 }
 
+#[compio::test]
+async fn given_a_disk_prefix_and_buffered_journal_when_reading_last_should_require_a_matching_gap()
+{
+    for (gap_start, expected) in [
+        (Some(2), &[1, 50, 51, 52][..]),
+        (Some(3), &[1][..]),
+        (None, &[1][..]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut partition = test_partition();
+        partition.set_partition_dir(root.path().to_string_lossy().into_owned());
+        let mut disk_bytes = Vec::new();
+        let mut parent = 0;
+        for (index, offset) in [0, 1, 50, 51, 52].into_iter().enumerate() {
+            let mut prepare =
+                checksummed_segment_prepare(index as u64 + 1, parent, offset, b"record");
+            parent = prepare.header().checksum;
+            if offset < 2 {
+                disk_bytes.extend_from_slice(prepare.body());
+            } else {
+                if offset == 50
+                    && let Some(gap_start) = gap_start
+                {
+                    mark_linked(
+                        &mut prepare.as_mut_slice()[size_of::<PrepareHeader>()..],
+                        LinkedStart::AfterGap { gap_start },
+                    )
+                    .unwrap();
+                }
+                partition
+                    .log
+                    .journal()
+                    .inner
+                    .append(prepare.into_frozen())
+                    .await
+                    .unwrap();
+            }
+        }
+        std::fs::write(root.path().join("00000000000000000000.log"), &disk_bytes).unwrap();
+        let segment = partition.log.active_segment_mut();
+        segment.end_offset = 1;
+        segment.size = IggyByteSize::from(disk_bytes.len() as u64);
+        partition.offset.store(52, Ordering::Release);
+        partition.dirty_offset.store(52, Ordering::Relaxed);
+        partition.note_committed_seeded();
+
+        let args = PollingArgs::new(PollingStrategy::last(), 4, false);
+        let result = partition
+            .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, true)
+            .execute()
+            .await;
+        assert_eq!(result.read_error, None);
+        assert_eq!(returned_offsets(&poll_bytes(&result)), expected);
+    }
+}
+
 #[test]
 fn given_a_short_reply_after_a_gap_when_reading_last_should_keep_the_suffix_start() {
     let mut partition = test_partition();
@@ -492,6 +549,17 @@ fn given_a_short_reply_after_a_gap_when_reading_last_should_keep_the_suffix_star
     assert_eq!(result.message_count(), 1);
     assert_eq!(result.last_matching_offset(), Some(1));
     assert!(limited);
+}
+
+#[test]
+fn given_a_window_overlapping_disk_when_resolving_last_should_count_only_committed_offsets_once() {
+    let (partition, _) = futures::executor::block_on(flushed_partition(3, HELD));
+    assert_eq!(
+        partition.log.journal().inner.window_message_range(),
+        Some((4, 5))
+    );
+    assert_eq!(partition.last_poll_start_offset(1, 4), 4);
+    assert_eq!(partition.last_poll_start_offset(3, 4), 2);
 }
 
 #[test]

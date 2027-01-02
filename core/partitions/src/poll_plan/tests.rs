@@ -18,14 +18,48 @@
 mod direct;
 
 use super::*;
+use crate::iggy_partition::tests::checksummed_segment_prepare;
 use bytes::Bytes;
 use compio::io::AsyncWriteAtExt;
+use iggy_binary_protocol::consensus::PrepareHeader;
+use iggy_binary_protocol::linked::mark_linked;
 use server_common::disk_io::DataFile;
 use server_common::iobuf::Owned;
 use server_common::send_messages::{
     IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
 };
 use server_common::sharding::IggyNamespace;
+
+#[test]
+fn given_a_disk_match_before_the_journal_when_continuing_should_verify_its_gap_marker() {
+    for (gap_start, corrupt, expected) in [
+        (Some(2), false, true),
+        (Some(1), false, false),
+        (Some(3), false, false),
+        (Some(2), true, false),
+        (None, false, false),
+    ] {
+        let mut prepare = checksummed_segment_prepare(3, 0, 50, b"record");
+        let body = &mut prepare.as_mut_slice()[size_of::<PrepareHeader>()..];
+        if let Some(gap_start) = gap_start {
+            mark_linked(body, LinkedStart::AfterGap { gap_start }).unwrap();
+        }
+        if corrupt {
+            *body.last_mut().unwrap() ^= 1;
+        }
+        let tail = ResidentTailSnapshot {
+            continuation_offset: Some(50),
+            entries: vec![prepare.into_frozen()],
+            ..ResidentTailSnapshot::default()
+        };
+        let continuation = tail.straddle_continuation(1, 3, 52);
+        assert_eq!(continuation.is_some(), expected);
+        if let Some(continuation) = continuation {
+            let (_, last, count) = tail.select(continuation).unwrap();
+            assert_eq!((last, count), (Some(50), 1));
+        }
+    }
+}
 
 #[test]
 fn byte_limit_rewrites_whole_and_split_batches_with_valid_checksums() {

@@ -77,21 +77,6 @@ impl PollWindow {
         self.offsets.first_key_value().map(|(offset, _)| *offset)
     }
 
-    pub(super) fn message_ranges(&self) -> Vec<(u64, u64)> {
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for (&start, batch) in &self.offsets {
-            let end = batch.next_offset.saturating_sub(1);
-            if let Some(last) = ranges.last_mut()
-                && start <= last.1.saturating_add(1)
-            {
-                last.1 = last.1.max(end);
-            } else {
-                ranges.push((start, end));
-            }
-        }
-        ranges
-    }
-
     fn span(&self) -> (u64, u64) {
         let messages = self.offsets.last_key_value().map_or(0, |(_, batch)| {
             batch
@@ -231,6 +216,13 @@ impl PartitionJournal<PartitionJournalMemStorage> {
             .as_deref()
             .and_then(PollWindow::floor)
             .or_else(|| self.oldest_resident_offset())
+    }
+
+    pub(crate) fn window_message_range(&self) -> Option<(u64, u64)> {
+        let window = self.poll_window.borrow();
+        let window = window.as_deref()?;
+        let (_, last) = window.offsets.last_key_value()?;
+        Some((window.floor()?, last.next_offset - 1))
     }
 
     /// Only a located batch can delimit the disk walk. An installed checkpoint

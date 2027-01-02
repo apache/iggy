@@ -284,57 +284,68 @@ where
         if count == 0 || floor > ceiling {
             return ceiling.saturating_add(1);
         }
-        let mut ranges = Vec::new();
-        if self.keeps_long_term_log() {
-            ranges.extend(
-                self.long_term_segments()
-                    .iter()
-                    .map(|segment| (segment.start_offset, segment.end_offset)),
-            );
-            let above_floor = self
-                .long_term_floor()
-                .map_or(floor, |floor| floor.saturating_add(1));
-            ranges.extend(
-                self.log
-                    .segments()
-                    .iter()
-                    .filter(|segment| segment.size.as_bytes_u64() > 0)
-                    .map(|segment| (segment.start_offset.max(above_floor), segment.end_offset))
-                    .filter(|(start, end)| start <= end),
-            );
+        let long_term = if self.keeps_long_term_log() {
+            self.long_term_segments()
         } else {
-            ranges.extend(
-                self.log
-                    .segments()
+            &[]
+        };
+        let local_floor = long_term.last().map_or(floor, |segment| {
+            floor.max(segment.end_offset.saturating_add(1))
+        });
+        let segments = self.log.segments();
+        let segment_cutoff = segments.partition_point(|segment| segment.start_offset <= ceiling);
+        let long_term_cutoff = long_term.partition_point(|segment| segment.start_offset <= ceiling);
+        let mut persisted = segments[..segment_cutoff]
+            .iter()
+            .rev()
+            .filter(|segment| segment.size.as_bytes_u64() > 0)
+            .take_while(|segment| segment.end_offset >= local_floor)
+            .map(|segment| (segment.start_offset.max(local_floor), segment.end_offset))
+            .chain(
+                long_term[..long_term_cutoff]
                     .iter()
-                    .filter(|segment| segment.size.as_bytes_u64() > 0)
+                    .rev()
                     .map(|segment| (segment.start_offset, segment.end_offset)),
-            );
-        }
-        ranges.extend(self.log.journal().inner.resident_message_ranges());
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (start, end) in ranges {
+            )
+            .peekable();
+        let journal = &self.log.journal().inner;
+        let mut resident = journal.resident_message_ranges(ceiling).peekable();
+        let mut window = journal
+            .window_message_range()
+            .filter(|(start, _)| *start <= ceiling);
+
+        let mut remaining = u64::from(count);
+        let mut uncounted_end = ceiling;
+        loop {
+            let persisted_end = persisted.peek().map(|&(_, end)| end);
+            let resident_end = resident.peek().map(|&(_, end)| end);
+            let window_end = window.map(|(_, end)| end);
+            let range = if resident_end >= persisted_end && resident_end >= window_end {
+                resident.next()
+            } else if persisted_end >= window_end {
+                persisted.next()
+            } else {
+                window.take()
+            };
+            let Some((start, end)) = range else {
+                break;
+            };
             let start = start.max(floor);
-            let end = end.min(ceiling);
+            // The ranges are ordered by end offset. Keep only the part
+            // below the ranges already counted, even if two tiers overlap.
+            let end = end.min(uncounted_end);
             if start > end {
                 continue;
             }
-            if let Some(last) = merged.last_mut()
-                && start <= last.1.saturating_add(1)
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-        let mut remaining = u64::from(count);
-        for &(start, end) in merged.iter().rev() {
-            let available = end.saturating_sub(start).saturating_add(1);
+            let available = (end - start).saturating_add(1);
             if remaining <= available {
-                return end.saturating_sub(remaining - 1);
+                return end - (remaining - 1);
             }
             remaining -= available;
+            if start == floor {
+                break;
+            }
+            uncounted_end = start - 1;
         }
         floor
     }
