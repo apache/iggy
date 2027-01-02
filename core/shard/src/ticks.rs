@@ -1653,7 +1653,7 @@ where
             return;
         }
         let partitions = self.plane.partitions();
-        let (rearm_peer, journal_recovered) = {
+        let (rearm_peer, journal_recovered, probe_vote) = {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                 return;
             };
@@ -1671,6 +1671,22 @@ where
             // refuses, at the cost of a build on the donor, so the re-arm
             // waits until this replica adopts a view at or above the vote.
             let fenced = partition.offer_predates_acked_view(partition.consensus().view());
+            // The group can stay below the vote for good, when no quorum
+            // joined the view change this replica voted in, and the commits
+            // of its primary keep this replica from voting to leave. A probe
+            // that names the vote makes that primary lead the group up to
+            // it, once per retry interval while the re-arm waits.
+            let now = self.ticks();
+            let probe_vote = fenced
+                && !journal_recovered
+                && partition.consensus().status() == Status::Normal
+                && partition.transfer_rearm.as_mut().is_some_and(|pending| {
+                    let due = pending.retry_at <= now;
+                    if due {
+                        pending.retry_at = now + u64::from(self.repair_retry_ticks.get().max(1));
+                    }
+                    due
+                });
             let rearm_peer = match partition.transfer_rearm {
                 Some(pending)
                     if (pending.retry_at > self.ticks() || electing || fenced)
@@ -1695,8 +1711,16 @@ where
                 }
                 None => None,
             };
-            (rearm_peer, journal_recovered)
+            (rearm_peer, journal_recovered, probe_vote)
         };
+        if probe_vote && let Some(partition) = partitions.get_mut_by_ns(&namespace) {
+            let consensus = partition.consensus();
+            let probe = [VsrAction::SendRequestStartView {
+                view: consensus.probe_view(),
+                group: consensus.group(),
+            }];
+            dispatch_vsr_actions::<B, _, MJ>(consensus, None, &probe).await;
+        }
         if journal_recovered {
             self.prove_view_log_after_transfer(namespace).await;
             return;

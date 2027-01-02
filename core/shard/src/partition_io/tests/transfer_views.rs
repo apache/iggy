@@ -18,8 +18,8 @@
 use super::transfer_rearm::arm_missing_voter;
 use super::*;
 use crate::MetadataSubmit;
-use iggy_binary_protocol::PrepareProgressHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
+use iggy_binary_protocol::{PrepareProgressHeader, RequestStartViewHeader};
 use partitions::state_transfer::PendingTransferRearm;
 
 /// A re-arm backoff far past anything the tests below tick through.
@@ -516,6 +516,79 @@ async fn given_a_re_arm_parked_by_its_vote_when_another_group_needs_its_donor_sh
             .transfer()
             .is_some(),
         "the group that its vote parks kept the donor from the other group"
+    );
+}
+
+/// The group can stay below the vote of a replica for good, when no quorum
+/// joined the view change that it voted in, and the commits of its primary
+/// keep the replica from voting to leave. While its re-arm waits, the
+/// replica probes with the view of its vote once per retry interval, which
+/// makes that primary lead the group up to it, and asks no donor.
+#[compio::test]
+async fn given_a_re_arm_parked_by_its_vote_when_the_group_stays_below_it_should_probe_with_the_vote_once_per_retry()
+ {
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 2;
+    const RETRY_TICKS: u32 = 4;
+    const RETRIES: u32 = 3;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let requests = Rc::new(Cell::new(0_usize));
+    let probes = Rc::new(RefCell::new(Vec::new()));
+    let (counted, recorded) = (Rc::clone(&requests), Rc::clone(&probes));
+    bus.set_replica_forward_fn(Box::new(move |replica, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        let command = message.header().command;
+        if command == Command::RequestStateTransfer {
+            counted.set(counted.get() + 1);
+        } else if command == Command::RequestStartView && replica == REPAIR_PRIMARY {
+            let probe = Message::<RequestStartViewHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            recorded.borrow_mut().push(probe.header().view);
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, REPAIR_PRIMARY, 1);
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(RETRY_TICKS);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, LAGGING_COMMIT_MAX).await;
+    let head = *prepares.last().unwrap().header();
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut backup = waiting_backup(&bus, namespace, REPAIR_PRIMARY);
+    backup.set_runtime_options(TopicRuntimeOptions {
+        durability: Durability::Replicated,
+        ..TopicRuntimeOptions::default()
+    });
+    backup.transfer_rearm.as_mut().unwrap().retry_at = 0;
+    partitions.insert(namespace, backup);
+    cast_empty_vote(&owner, namespace, VOTE_VIEW).await;
+    owner
+        .on_start_view(start_view_suffix(
+            namespace,
+            REPAIR_VIEW,
+            LAGGING_COMMIT_MAX,
+            LAGGING_COMMIT_MAX,
+            &[head],
+        ))
+        .await;
+    probes.borrow_mut().clear();
+
+    for _ in 0..RETRIES * RETRY_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert_eq!(
+        (partition.consensus().view(), partition.transfer().is_none()),
+        (REPAIR_VIEW, true)
+    );
+    assert_eq!(
+        (probes.borrow().clone(), requests.get()),
+        (vec![VOTE_VIEW; usize::try_from(RETRIES).unwrap()], 0),
+        "(view of each probe to the primary, requests to a donor)"
     );
 }
 
