@@ -754,7 +754,7 @@ impl ShardMetrics {
         );
         registry.register(
             "poll_reply_bytes_in_flight",
-            "bytes reserved for direct polls, including reads and replies that await the last write",
+            "bytes reserved in direct I/O mode for immediate polls and deferred HTTP replies until the last write",
             self.poll_reply_bytes_in_flight.clone(),
         );
     }

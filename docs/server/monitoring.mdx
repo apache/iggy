@@ -62,7 +62,7 @@ curl -s -H "Authorization: Bearer <token>" http://localhost:3000/metrics | grep 
 Two series show whether deferred reads, such as the fetches of the SDK readers, wait for room in `sharding.deferred_poll_max_inflight_bytes`:
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `deferred_poll_inflight_bytes` | gauge | Bytes that the running deferred reads of the shard reserve |
 | `deferred_poll_read_waits_total` | counter | Deferred reads that waited for room in those bytes |
 | `deferred_poll_replica_reads_total` | counter | Rack-local fetches the shard admitted without needing the partition primary |
@@ -99,10 +99,10 @@ Direct I/O and object store reads share one cache per shard. The local counters 
 The server samples the following values on each shard tick. For [direct reads](/docs/server/storage-engine), one physical block can serve several clients. Each reply pays for the whole block until its last view drops. The cache and the replies can hold the same bytes, so do not add their gauges to estimate process memory.
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `local_read_leased_bytes` | gauge | Payload bytes in live direct read slots, counted once across all views |
 | `local_read_idle_bytes` | gauge | Payload bytes in reusable direct read slots outside the cache budget |
-| `poll_reply_bytes_in_flight` | gauge | Bytes reserved for direct polls, including reads and replies that await the last write |
+| `poll_reply_bytes_in_flight` | gauge | Bytes reserved in direct I/O mode for immediate polls and deferred HTTP replies until the last write |
 | `poll_cache_borrow_bytes_total` | counter | Bytes of local cache hits borrowed before record selection |
 | `poll_cache_copy_bytes_total` | counter | Bytes copied to serve complete cache hits or assemble blocks after a miss |
 | `poll_sparse_copy_bytes_total` | counter | Selected bytes copied to release sparse journal or disk views |
@@ -114,12 +114,14 @@ The server samples the following values on each shard tick. For [direct reads](/
 | `poll_reply_charged_bytes_total` | counter | Bytes charged at final admission across replies, including private headers and descriptors |
 | `poll_tcp_borrow_bytes_total` | counter | Bytes from leased cache blocks submitted to the plaintext TCP writer |
 
+Deferred binary polls and fetches bypass the reply budget. Use `deferred_poll_inflight_bytes` to track their read reservations.
+
 Compare rates across all shards because a different shard can write the reply. A poll can borrow a block for selection and still copy a sparse result or pack the reply to fit its budget. The TCP counter measures bytes at submission, before the socket reports success. Copy counters include work on repeated attempts. The refusal counter covers final admission, not requests refused before a read.
 
 The direct I/O series below cover all partitions on a shard. Compare `direct_io_repair_read_bytes_total` with poll traffic to identify replica repair reads during producer workloads.
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `partition_poll_window_offsets` | gauge | Message offsets covered by all in-memory poll windows |
 | `partition_poll_window_bytes` | gauge | Encoded bytes in those windows |
 | `polls_below_window_total` | counter | Offset polls that started before the first in-memory batch |
@@ -135,7 +137,7 @@ The direct I/O series below cover all partitions on a shard. Compare `direct_io_
 In a cluster, each shard counts what it receives as a backup to keep up with its partitions. The `delivery` label is `live` for prepares that the primary replicated or replayed, and `repair` for prepares that a peer sent for a pull repair. A duplicate is a prepare for an op the shard had already applied or held, so a growing share of duplicate bytes means that a backup fetched ops twice:
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `partition_prepares_received_total` | counter | Partition prepares that the shard received as a backup, by `delivery` |
 | `partition_prepare_bytes_received_total` | counter | Bytes of those prepares, by `delivery` |
 | `partition_duplicate_prepares_received_total` | counter | Prepares for an op that the shard had already applied or held, by `delivery` |
@@ -145,7 +147,7 @@ In a cluster, each shard counts what it receives as a backup to keep up with its
 On nodes participating in geo topics, each shard exports consumer-position publishing and commit metrics:
 
 | Metric | Type | What it counts |
-|--------|------|----------------|
+| ------ | ---- | -------------- |
 | `geo_positions_stored_total` | counter | Positions objects stored in this node's object store |
 | `geo_positions_store_failures_total` | counter | Positions object puts that the store refused or that failed |
 | `geo_positions_commits_confirmed_total` | counter | Explicit offset stores on geo and shadow partitions that received a successful reply (normally after reaching the bucket, or without an upload if the group disappeared or a shadow topic detached) |
