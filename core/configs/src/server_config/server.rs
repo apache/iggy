@@ -96,6 +96,13 @@ pub fn server_process_env_vars() -> impl Iterator<Item = &'static str> {
 pub(crate) const SERVER_ALLOWED_ENV_PREFIXES: &[&str] =
     &["IGGY_CONNECTORS_", "IGGY_KAFKA_", "IGGY_MCP_", "IGGY_TEST_"];
 
+/// `http.oidc.required_claims` has no variable, and a server that ignored one
+/// would let in the people whom the operator meant to keep out.
+const SERVER_STRICT_ENV_PREFIXES: &[&str] = &["IGGY_HTTP_OIDC_"];
+
+/// The keys that `#[config_env(skip)]` leaves without a variable.
+const SERVER_FILE_ONLY_KEYS: &[&str] = &["http.oidc.required_claims"];
+
 const DEFAULT_CONFIG_PATH: &str = "core/server/config.toml";
 
 /// Server config keys that became per-topic options, or went away with the
@@ -348,6 +355,8 @@ impl ServerConfig {
                 .collect(),
         )
         .with_allowed_env_prefixes(SERVER_ALLOWED_ENV_PREFIXES)
+        .with_strict_env_prefixes(SERVER_STRICT_ENV_PREFIXES)
+        .with_file_only_keys(SERVER_FILE_ONLY_KEYS)
     }
 
     /// All recognised env var names for [`ServerConfig`].
@@ -1573,5 +1582,56 @@ mod tests {
             "the shipped file sets [ipc]"
         );
         shipped
+    }
+
+    #[test]
+    fn given_unknown_oidc_variable_when_starting_a_release_build_should_refuse_and_name_the_file_key()
+     {
+        let provider = ServerConfig::config_provider("nonexistent-config.toml");
+        let refusal = |name| provider.refusal_of_unknown_env_name(name, false);
+
+        for name in [
+            "IGGY_HTTP_OIDC_REQUIRED_CLAIMS",
+            "IGGY_HTTP_OIDC_REQUIRED_CLAIMS_HD",
+        ] {
+            let message = refusal(name).expect("an ignored restriction must stop the boot");
+            assert!(
+                message.contains("'http.oidc.required_claims' can only be set in the config file"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            refusal("IGGY_HTTP_OIDC_UNKNOWN").as_deref(),
+            Some("Unset it to boot.")
+        );
+        assert_eq!(refusal("IGGY_HTTP_UNKNOWN"), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_digits_in_oidc_text_variables_when_loading_should_keep_leading_zeros() {
+        let config = load_with_env_vars(&[
+            ("IGGY_HTTP_OIDC_DISPLAY_NAME", "007"),
+            ("IGGY_HTTP_OIDC_CLIENT_ID", "007"),
+            ("IGGY_HTTP_OIDC_CLIENT_SECRET", "007"),
+            ("IGGY_HTTP_OIDC_USERNAME_CLAIM", "007"),
+            ("IGGY_HTTP_OIDC_SCOPES", r#"["openid","007", true]"#),
+        ])
+        .expect("digits are text in these keys");
+        let oidc = config.http.oidc;
+        assert_eq!(oidc.display_name, "007");
+        assert_eq!(oidc.client_id, "007");
+        assert_eq!(oidc.client_secret, "007");
+        assert_eq!(oidc.username_claim, "007");
+        assert_eq!(oidc.scopes, ["openid", "007", "true"]);
+    }
+
+    #[test]
+    fn given_file_only_keys_when_listing_variables_should_have_none_for_them() {
+        let names = ServerConfig::all_env_var_names();
+        for key in SERVER_FILE_ONLY_KEYS {
+            let name = format!("IGGY_{}", key.replace('.', "_").to_uppercase());
+            assert!(!names.contains(&name.as_str()), "{key} has a variable");
+        }
     }
 }

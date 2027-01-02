@@ -25,6 +25,8 @@
 use gloo_net::http::Request;
 use serde::Deserialize;
 
+use crate::sso::SingleSignOn;
+
 /// The API URL a development build was compiled against, used when
 /// `config.json` gives none, so `dx serve` can reach a server on another
 /// port without editing the committed file.
@@ -41,6 +43,7 @@ pub struct RuntimeConfig {
     api_url: String,
     metrics_enabled: bool,
     metrics_path: String,
+    oidc: Option<SingleSignOn>,
 }
 
 impl Default for RuntimeConfig {
@@ -49,6 +52,7 @@ impl Default for RuntimeConfig {
             api_url: String::new(),
             metrics_enabled: true,
             metrics_path: DEFAULT_METRICS_PATH.to_owned(),
+            oidc: None,
         }
     }
 }
@@ -90,6 +94,11 @@ impl RuntimeConfig {
     /// The scrape path, `None` when the server has metrics off.
     pub fn metrics_path(&self) -> Option<&str> {
         self.metrics_enabled.then_some(self.metrics_path.as_str())
+    }
+
+    /// `None` when the server offers no single sign-on.
+    pub const fn single_sign_on(&self) -> Option<&SingleSignOn> {
+        self.oidc.as_ref()
     }
 
     /// Empty means the origin that served the UI.
@@ -141,6 +150,19 @@ mod tests {
             parse(r#"{"metrics_enabled":false,"metrics_path":""}"#).metrics_path(),
             None
         );
+    }
+
+    #[test]
+    fn given_oidc_settings_when_reading_should_offer_it_only_when_present() {
+        let parse = |text| serde_json::from_str::<RuntimeConfig>(text).unwrap();
+        assert_eq!(parse("{}").single_sign_on(), None);
+        assert_eq!(parse(r#"{"oidc":null}"#).single_sign_on(), None);
+        let config = parse(
+            r#"{"oidc":{"display_name":"Okta","login_url":"https://iggy.example.com/auth/login"}}"#,
+        );
+        let offered = config.single_sign_on().unwrap();
+        assert_eq!(offered.display_name, "Okta");
+        assert_eq!(offered.login_url, "https://iggy.example.com/auth/login");
     }
 
     #[test]

@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 
 /// A partition that keeps its primary when [`PARTITION_ID`] moves.
 const STAYED: u32 = 0;
@@ -730,16 +730,23 @@ async fn given_a_committing_poll_refused_before_retry_pause_when_cancelled_shoul
             f.driver.poll_with_options(&poll, None, Some(options)),
         );
         tokio::pin!(queued);
+        // Timers fire on whole milliseconds. Off that boundary even a zero pause waits for the
+        // next one, so no pause ends before the sleep below.
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        // The paused clock moves only once every task is idle, so the poll is in its pause.
+        // Biased: a pause that ends on the same tick must not be polled before the cancel.
         tokio::select! {
+            biased;
+            () = sleep(Duration::from_nanos(1)) => {}
             res = &mut queued => panic!("poll ended before retry pause: {res:?}"),
-            () = eventually("first attempt received refusal and entered retry pause", || {
-                f.cluster.count(POLL_MESSAGES_DEFERRED_CODE) == 1
-            }) => {}
         }
-        tokio::task::yield_now().await;
+        assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
         cancel_tx.send_replace(true);
-        let result = tokio::time::timeout(Duration::from_secs(1), &mut queued)
-            .await
+        // A later guard returns the same error after the pause, so the result must be ready at
+        // once. A pause below 1 ms is already over here and cannot tell the two apart.
+        let result = queued
+            .as_mut()
+            .now_or_never()
             .expect("cancelled poll during retry pause must end immediately");
 
         assert_eq!(

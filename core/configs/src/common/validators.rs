@@ -19,6 +19,7 @@
 //! stderr, because config loading runs before the logger starts.
 
 use super::COMPONENT;
+use super::http::HttpOidcConfig;
 use super::server::{DataMaintenanceConfig, MessagesMaintenanceConfig, TelemetryConfig};
 use super::server::{MemoryPoolConfig, PersonalAccessTokenConfig};
 use super::system::{EncryptionConfig, LoggingConfig};
@@ -28,6 +29,7 @@ use err_trail::ErrContext;
 use iggy_common::{ServerKeyContext, Validatable};
 use server_common::log::LogFilter;
 use std::thread::available_parallelism;
+use url::Url;
 
 /// 1 GiB max segment size.
 pub const SEGMENT_MAX_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -55,6 +57,77 @@ impl Validatable<ConfigurationError> for TelemetryConfig {
 
         Ok(())
     }
+}
+
+impl Validatable<ConfigurationError> for HttpOidcConfig {
+    fn validate(&self) -> Result<(), ConfigurationError> {
+        if !self.enabled {
+            return Ok(());
+        }
+
+        let issuer = parse_http_url("http.oidc.issuer", &self.issuer)?;
+        if issuer.query().is_some() || issuer.fragment().is_some() {
+            eprintln!("http.oidc.issuer cannot have a query or a fragment");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // The cookies and the redirects use fixed paths from the root, so a
+        // path here would send the browser to routes that do not exist.
+        let public_url = parse_http_url("http.oidc.public_url", &self.public_url)?;
+        if public_url.path() != "/"
+            || public_url.query().is_some()
+            || public_url.fragment().is_some()
+            || !public_url.username().is_empty()
+            || public_url.password().is_some()
+        {
+            eprintln!(
+                "http.oidc.public_url must be an origin such as https://iggy.example.com, \
+                 without a path, a query or credentials"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if self.display_name.trim().is_empty() {
+            eprintln!("http.oidc.display_name must name the provider on the sign-in button");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if self.client_id.is_empty() {
+            eprintln!("http.oidc.client_id must be set when http.oidc.enabled = true");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if !self.scopes.iter().any(|scope| scope == "openid") {
+            eprintln!("http.oidc.scopes must include \"openid\"");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if self.username_claim.is_empty() {
+            eprintln!("http.oidc.username_claim must be set when http.oidc.enabled = true");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        if self
+            .required_claims
+            .iter()
+            .any(|(claim, value)| claim.is_empty() || value.is_empty())
+        {
+            eprintln!("http.oidc.required_claims cannot have an empty claim name or value");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        Ok(())
+    }
+}
+
+fn parse_http_url(key: &str, value: &str) -> Result<Url, ConfigurationError> {
+    Url::parse(value)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .ok_or_else(|| {
+            eprintln!("{key} must be an http or https URL with a host");
+            ConfigurationError::InvalidConfigurationValue
+        })
 }
 
 impl Validatable<ConfigurationError> for EncryptionConfig {

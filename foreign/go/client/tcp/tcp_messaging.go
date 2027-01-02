@@ -56,16 +56,16 @@ func (c *IggyTcpClient) SendMessages(
 		defer op.release()
 	}
 	if len(partitioning.Value) > 255 ||
-		(partitioning.Kind != iggcon.Balanced && len(partitioning.Value) == 0) {
+		(partitioning.Kind != iggcon.Balanced && partitioning.Kind != iggcon.CustomKind && len(partitioning.Value) == 0) {
 		return nil, ierror.ErrInvalidKeyValueLength
 	}
 	if len(messages) == 0 {
 		return nil, ierror.ErrInvalidMessagesCount
 	}
 
-	// Resolve balanced and key-based routing here so the SDK can cache the
-	// topic's partition count and retain its own round-robin position.
-	resolved, err := c.resolvePartitioning(ctx, streamId, topicId, partitioning)
+	// Resolve balanced, key-based and custom routing here so the SDK can cache
+	// the topic's partition count and retain its own round-robin position.
+	resolved, err := c.resolvePartitioning(ctx, streamId, topicId, partitioning, messages)
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +114,13 @@ func (c *IggyTcpClient) SendMessages(
 			return nil, refreshErr
 		}
 		partition := binary.LittleEndian.Uint32(resolved.Value) % count
-		if partitioning.Kind == iggcon.MessageKey {
+		switch partitioning.Kind {
+		case iggcon.MessageKey:
 			partition = hash.XXHash32(partitioning.Value) % count
+		case iggcon.CustomKind:
+			if partition, err = c.customPartition(streamId, topicId, messages, count); err != nil {
+				return nil, err
+			}
 		}
 		resolved = iggcon.PartitionId(partition)
 		request.Partitioning = resolved
@@ -138,9 +143,14 @@ func (c *IggyTcpClient) resolvePartitioning(
 	streamId iggcon.Identifier,
 	topicId iggcon.Identifier,
 	partitioning iggcon.Partitioning,
+	messages []iggcon.IggyMessage,
 ) (iggcon.Partitioning, error) {
 	if partitioning.Kind == iggcon.PartitionIdKind {
 		return partitioning, nil
+	}
+	if partitioning.Kind == iggcon.CustomKind && c.config.partitioner == nil {
+		return iggcon.Partitioning{}, fmt.Errorf("%w: custom partitioning needs a client created with a partitioner",
+			ierror.ErrInvalidCommand)
 	}
 
 	var keyBuf [516]byte
@@ -165,9 +175,37 @@ func (c *IggyTcpClient) resolvePartitioning(
 		return iggcon.PartitionId(c.topics.nextBalancedBytes(rawKey, partitionsCount)), nil
 	case iggcon.MessageKey:
 		return iggcon.PartitionId(hash.XXHash32(partitioning.Value) % partitionsCount), nil
+	case iggcon.CustomKind:
+		partition, err := c.customPartition(streamId, topicId, messages, partitionsCount)
+		if err != nil {
+			return iggcon.Partitioning{}, err
+		}
+		return iggcon.PartitionId(partition), nil
 	default:
 		return iggcon.Partitioning{}, ierror.ErrInvalidCommand
 	}
+}
+
+// customPartition asks the partitioner of the client for the partition of a
+// batch sent with Custom partitioning. A partition past the count is a bug in
+// the partitioner, not a partition that the server lost, so it is refused here
+// with ErrInvalidCommand, without a round trip and without the retry that
+// ErrPartitionNotFound would start.
+func (c *IggyTcpClient) customPartition(
+	streamId iggcon.Identifier,
+	topicId iggcon.Identifier,
+	messages []iggcon.IggyMessage,
+	partitionsCount uint32,
+) (uint32, error) {
+	partition, err := c.config.partitioner(streamId, topicId, messages, partitionsCount)
+	if err != nil {
+		return 0, err
+	}
+	if partition >= partitionsCount {
+		return 0, fmt.Errorf("%w: the partitioner picked partition %d of a topic with %d partitions",
+			ierror.ErrInvalidCommand, partition, partitionsCount)
+	}
+	return partition, nil
 }
 
 // topicPartitionsCount reads the partition count of a topic, caching it so a

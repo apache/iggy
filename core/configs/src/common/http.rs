@@ -25,6 +25,8 @@ use iggy_common::IggyExpiry;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use std::collections::BTreeMap;
+use url::Url;
 
 use crate::common::defaults::SERVER_CONFIG;
 
@@ -76,6 +78,9 @@ pub struct HttpConfig {
     pub cors: HttpCorsConfig,
     /// Signing and checking of the JWTs that the API issues.
     pub jwt: HttpJwtConfig,
+    /// Single sign-on of the embedded web UI.
+    #[serde(default)]
+    pub oidc: HttpOidcConfig,
     /// The metrics endpoint.
     pub metrics: HttpMetricsConfig,
     /// TLS for the HTTP listener.
@@ -154,6 +159,44 @@ pub struct HttpJwtConfig {
     pub trusted_issuers: Option<Vec<TrustedIssuerConfig>>,
 }
 
+/// The `[http.oidc]` section: sign-in to the embedded web UI through an
+/// OIDC provider.
+///
+/// Unknown keys fail the boot, because a misspelled `required_claims` would
+/// otherwise drop the restriction without a word.
+#[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpOidcConfig {
+    /// Serve the single sign-on routes under `/auth`.
+    pub enabled: bool,
+    /// Name of the provider on the sign-in button.
+    pub display_name: String,
+    /// Issuer URL of the provider, exactly as its discovery document gives it.
+    pub issuer: String,
+    /// Client ID that the provider assigned to this server. It is also the
+    /// `aud` claim that an ID token must carry.
+    pub client_id: String,
+    // skip_serializing for the same reason as the JWT secrets above.
+    /// Client secret that the provider assigned. Empty for a public client,
+    /// which PKCE alone protects.
+    #[serde(skip_serializing)]
+    #[config_env(secret)]
+    pub client_secret: String,
+    /// Origin at which browsers reach this server, without a path. The
+    /// callback URL is this origin plus `/auth/callback`.
+    pub public_url: String,
+    /// Scopes to request. `openid` is required.
+    #[config_env(raw_string)]
+    pub scopes: Vec<String>,
+    /// Claim whose value is the Iggy username.
+    pub username_claim: String,
+    /// Claims that must be present with the given value. A list claim matches
+    /// when it contains the value. It can only be set in the config file, and
+    /// a variable for it fails the boot.
+    #[config_env(skip)]
+    pub required_claims: BTreeMap<String, String>,
+}
+
 /// The `[http.metrics]` section: the Prometheus metrics endpoint.
 #[derive(Debug, Deserialize, Serialize, Clone, ConfigEnv)]
 pub struct HttpMetricsConfig {
@@ -190,6 +233,16 @@ pub struct HttpTlsConfig {
     pub cert_file: String,
     /// Path of the PEM private key file.
     pub key_file: String,
+}
+
+impl HttpOidcConfig {
+    /// `public_url` as a browser writes it in an `Origin` header: lowercase
+    /// host, no default port, no trailing slash. `None` when it is not a URL.
+    #[must_use]
+    pub fn public_origin(&self) -> Option<String> {
+        let url = Url::parse(&self.public_url).ok()?;
+        Some(url.origin().ascii_serialization())
+    }
 }
 
 impl HttpJwtConfig {

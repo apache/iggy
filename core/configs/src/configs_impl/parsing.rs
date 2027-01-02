@@ -53,6 +53,24 @@ pub fn parse_env_value(value: &str) -> FigmentValue {
     FigmentValue::from(value)
 }
 
+/// Parse a list such as `["a", "007"]` and keep every element as text. A value
+/// without brackets stays one text, which no list field accepts.
+pub fn parse_text_list(value: &str) -> FigmentValue {
+    value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map_or_else(
+            || FigmentValue::from(value),
+            |inner| {
+                let elements: Vec<&str> = split_array_elements(inner)
+                    .into_iter()
+                    .map(strip_quotes)
+                    .collect();
+                FigmentValue::from(elements)
+            },
+        )
+}
+
 /// Parse an environment variable value into a JSON value with type inference.
 #[must_use]
 pub fn parse_env_value_to_json(value: &str) -> serde_json::Value {

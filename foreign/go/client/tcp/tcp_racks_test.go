@@ -259,7 +259,7 @@ func TestBalancedSend_PrefersThePartitionsWhosePrimaryIsInTheRack(t *testing.T) 
 	picks := func(count int) []uint32 {
 		var partitions []uint32
 		for range count {
-			resolved, err := client.resolvePartitioning(context.Background(), streamId, topicId, iggcon.None())
+			resolved, err := client.resolvePartitioning(context.Background(), streamId, topicId, iggcon.None(), nil)
 			require.NoError(t, err)
 			partitions = append(partitions, binary.LittleEndian.Uint32(resolved.Value))
 		}
@@ -680,7 +680,7 @@ func TestRackLookups_WaitAtMostTheirBudgetForASilentMetadataPrimary(t *testing.T
 		fixture := silent(t)
 		started := time.Now()
 
-		_, err := fixture.client.resolvePartitioning(context.Background(), fixture.streamId, fixture.topicId, iggcon.None())
+		_, err := fixture.client.resolvePartitioning(context.Background(), fixture.streamId, fixture.topicId, iggcon.None(), nil)
 
 		require.NoError(t, err)
 		assert.Less(t, time.Since(started), racksRefreshBudget+time.Second/2)
