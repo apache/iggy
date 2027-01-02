@@ -36,7 +36,6 @@ use iggy_binary_protocol::codes::{
 use iggy_binary_protocol::primitives::polling_strategy::WirePollingStrategy;
 use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, FetchMessagesRequest};
 use iggy_binary_protocol::{PartitionContext, WireDecode};
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
     Aes256GcmEncryptor, AutoCommit, BinaryTransport, Checkpoint, Client, CommitAfter, CommitEvery,
     CommitPolicy, Consumer, ConsumerGroupClient, ConsumerOffsetClient, DiagnosticEvent,
@@ -152,8 +151,6 @@ async fn given_a_blocked_poll_when_consuming_callbacks_should_return_the_retaine
     );
     let stored = consumer
         .client
-        .read()
-        .await
         .store_consumer_offset(
             &standalone(),
             consumer.stream(),
@@ -450,7 +447,7 @@ async fn group_member_should_drop_the_rest_of_its_batch_once_the_assignment_chan
         );
     }
 
-    reassign(&consumer, NEXT_GENERATION).await;
+    reassign(&consumer, NEXT_GENERATION);
 
     assert!(poll_now(&mut consumer).is_pending());
     assert!(consumer.current.is_none());
@@ -485,7 +482,7 @@ async fn given_a_committed_batch_when_the_generation_or_assignment_changes_shoul
         BATCH[1],
         "the server committed the batch, so a new epoch keeps it"
     );
-    reassign(&consumer, NEXT_GENERATION).await;
+    reassign(&consumer, NEXT_GENERATION);
     assert_eq!(
         next_message(&mut consumer).await.message.header.offset,
         BATCH[2],
@@ -691,7 +688,7 @@ async fn given_an_uncertain_join_when_initializing_again_should_abandon_it_and_j
     let op = cluster.received(JOIN_CONSUMER_GROUP_CODE)[0].header.request;
     assert_eq!(first, Err(IggyError::OperationUncertain(op)));
     assert!(
-        !consumer.client.read().await.retains_operation(op).await,
+        !consumer.client.retains_operation(op),
         "the failed init abandons its join"
     );
 
@@ -753,8 +750,6 @@ async fn given_another_callers_uncertain_join_when_initializing_a_group_should_l
     );
     let first = consumer
         .client
-        .read()
-        .await
         .join_consumer_group(
             consumer.stream(),
             consumer.topic(),
@@ -776,8 +771,6 @@ async fn given_another_callers_uncertain_join_when_initializing_a_group_should_l
     assert!(consumer.reader.is_none());
     consumer
         .client
-        .read()
-        .await
         .resolve_operation(op, (Instant::now() + OPERATION_TIMEOUT).into_std())
         .await
         .unwrap();
@@ -821,7 +814,7 @@ async fn given_a_last_replica_link_that_gives_up_when_a_keepalive_restarts_the_l
     let client = consumer.client.clone();
     let heartbeat = async {
         sleep(POLL_TIMEOUT).await;
-        client.read().await.keepalive().await
+        client.keepalive().await
     };
 
     let (outcome, keepalive) = tokio::join!(
@@ -866,7 +859,7 @@ async fn given_reconnection_disabled_when_every_replica_link_is_lost_should_end_
 #[tokio::test(start_paused = true)]
 async fn given_a_shut_down_client_when_consuming_callbacks_should_end_with_client_shutdown() {
     let (mut consumer, _cluster) = reading_consumer(CommitPolicy::Manual, &[]).await;
-    consumer.client.read().await.shutdown().await.unwrap();
+    consumer.client.shutdown().await.unwrap();
     let (_shutdown, receiver) = oneshot::channel();
 
     let outcome = timeout(
@@ -1211,14 +1204,8 @@ fn script_group(cluster: &FakeCluster, partitions: &[u32]) {
 }
 
 /// Moves the assignment of the group member `consumer` to `generation`, as a rebalance does.
-async fn reassign(consumer: &IggyConsumer, generation: u64) {
-    let state = consumer
-        .client
-        .read()
-        .await
-        .deferred_group_state()
-        .await
-        .unwrap();
+fn reassign(consumer: &IggyConsumer, generation: u64) {
+    let state = consumer.client.deferred_group_state().unwrap();
     let key = group_cache_key(consumer.stream(), consumer.topic(), &consumer.consumer.id);
     state.set_assignment(key, generation, vec![POLLED_PARTITION]);
 }
@@ -1252,7 +1239,7 @@ async fn disconnected_consumer(policy: ReconnectPolicy) -> (IggyConsumer, Arc<Fa
         cluster.count(FETCH_MESSAGES_CODE) == 1
     })
     .await;
-    let mut events = consumer.client.read().await.subscribe_events().await;
+    let mut events = consumer.client.subscribe_events().await;
     take_every_replica_down(&cluster);
     timeout(TEST_BUDGET, async {
         while events.recv().await.unwrap() != DiagnosticEvent::Disconnected {}
@@ -1279,8 +1266,7 @@ fn take_every_replica_down(cluster: &FakeCluster) {
 
 /// Publishes `events` in order on the client of `consumer`.
 async fn publish(consumer: &IggyConsumer, events: &[DiagnosticEvent]) {
-    let client = consumer.client.read().await;
-    let ClientWrapper::Tcp(client) = &*client else {
+    let ClientWrapper::Tcp(client) = &*consumer.client else {
         panic!("a test consumer runs on a TCP client");
     };
     for event in events {

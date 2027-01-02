@@ -34,7 +34,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::{
     Consumer, DEFAULT_POLL_MAX_BYTES, IggyClient, IggyError, PolledMessages, PollingStrategy,
 };
@@ -442,9 +441,7 @@ impl IggyBridge {
         let target = self.topic_target(kafka_topic)?;
         let target = &target;
         let groups = |iggy: Arc<IggyClient>| async move {
-            let transport = iggy.client();
-            let transport = transport.read().await;
-            transport
+            iggy.client()
                 .readiness_groups(&target.stream_id, &target.topic_id, partitions)
                 .await
                 .map_err(BridgeError::Iggy)
@@ -497,10 +494,8 @@ impl IggyBridge {
         };
         let (target, targets) = (&target, &targets);
         let fetch = |iggy: Arc<IggyClient>| async move {
-            let transport = iggy.client();
-            let transport = transport.read().await;
             // A plain consumer without auto commit, so Iggy stores no offset.
-            transport
+            iggy.client()
                 .fetch_messages(
                     &target.stream_id,
                     &target.topic_id,

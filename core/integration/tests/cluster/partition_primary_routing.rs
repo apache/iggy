@@ -54,7 +54,6 @@ use iggy_binary_protocol::{
     ClientVersionInfo, IGGY_PROTOCOL_VERSION, WireDecode, WireEncode, WireIdentifier, WireName,
     WirePartitioning,
 };
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::store_consumer_offset::StoreConsumerOffset;
 use iggy_common::wire_conversions::{
     consumer_to_wire, identifier_to_wire, polling_strategy_to_wire,

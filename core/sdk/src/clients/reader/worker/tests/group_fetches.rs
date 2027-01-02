@@ -119,8 +119,6 @@ async fn rebalance_keeps_the_position_of_a_partition_that_stays_with_the_member(
 #[tokio::test]
 async fn committing_member_retries_a_lost_fetch_until_the_partition_changes_owner() {
     let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0], vec![1]])));
     worker.shared.demand.store(true, ORDERING);
     worker.schedule();
@@ -188,8 +186,6 @@ async fn given_a_message_that_does_not_decrypt_when_polled_should_deliver_the_me
     const FAILED: u64 = 4;
     let encryptor = encryptor();
     let (mut worker, mut receiver) = encrypted_worker(standalone([0]), &encryptor);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [0])));
     worker.complete(polled(
         &worker,
@@ -273,8 +269,6 @@ async fn given_a_message_that_does_not_decrypt_when_polled_should_deliver_the_me
 #[tokio::test]
 async fn committing_member_sends_one_fetch_per_group_on_demand() {
     let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(
         &worker,
         SESSION,
@@ -342,8 +336,6 @@ async fn committing_member_sends_one_fetch_per_group_on_demand() {
 #[tokio::test]
 async fn group_fetch_starts_the_next_fetch_from_the_section_table() {
     let (mut worker, mut receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     let partitions = worker.partitions.clone();
     worker.schedule();
     assert_eq!(
@@ -378,8 +370,6 @@ async fn group_fetch_starts_the_next_fetch_from_the_section_table() {
 #[tokio::test(start_paused = true)]
 async fn partitions_that_turn_idle_share_a_second_fetch_until_the_main_fetch_ends() {
     let (mut worker, _receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.retry(&[0, 1]);
     worker.schedule();
     let main = worker.active[&2].task.id();
@@ -440,8 +430,6 @@ async fn changed_groups_restart_only_the_fetches_that_commit_nothing() {
     for builder in [builder_for(group()), committing(builder_for(group()))] {
         let (mut worker, _receiver) = worker_of(builder);
         let on_read = worker.config.on_read();
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         worker.shared.demand.store(true, ORDERING);
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
         if worker.config.on_read() {
@@ -486,10 +474,8 @@ async fn changed_groups_restart_only_the_fetches_that_commit_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn committing_shutdown_waits_for_its_fetch_and_cancels_its_checks() {
+async fn given_an_unsent_committing_fetch_when_shutting_down_should_cancel_it_and_its_checks() {
     let (mut worker, receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.positions.insert(1, PollingStrategy::last());
     let delivered = Checkpoint::new(0, 4, PartitionContext::default());
@@ -510,8 +496,8 @@ async fn committing_shutdown_waits_for_its_fetch_and_cancels_its_checks() {
     assert!(worker.tasks.is_empty());
     assert_eq!(
         started.elapsed(),
-        worker.request_timeout(),
-        "close waits for the committing fetch until its deadline and no longer"
+        Duration::ZERO,
+        "close waits only for a committing fetch that left the client"
     );
     assert_eq!(
         worker.shared.progress.last_committed(0),
@@ -532,8 +518,6 @@ async fn committing_shutdown_waits_for_its_fetch_and_cancels_its_checks() {
 #[tokio::test]
 async fn served_targets_go_last_and_next_targets_continue_from_an_offset() {
     let (mut worker, _receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     let partitions = worker.partitions.clone();
     let order = |worker: &Worker| -> Vec<u32> {
         worker
@@ -576,8 +560,6 @@ async fn served_targets_go_last_and_next_targets_continue_from_an_offset() {
 #[tokio::test]
 async fn refused_sections_resync_only_their_partitions() {
     let (mut worker, mut receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.positions.insert(1, continuation_at(1, 11, CONTEXT));
     for (partition, offset) in [(2, 21), (3, 31), (4, 41)] {
         worker.positions.insert(partition, at(partition, offset));
@@ -642,8 +624,6 @@ async fn refused_sections_resync_only_their_partitions() {
 #[tokio::test]
 async fn refused_fetch_probes_each_target_alone() {
     let (mut worker, mut receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     let partitions = worker.partitions.clone();
     let read = continuation_at(4, 21, CONTEXT);
     worker.positions.insert(4, read);
@@ -723,8 +703,6 @@ async fn refused_fetch_probes_each_target_alone() {
 async fn fetched_batch_that_does_not_decrypt_keeps_its_position() {
     let (mut worker, mut receiver) =
         in_one_group(encrypted_worker(builder_for(group()), &encryptor()));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.positions.insert(0, PollingStrategy::offset(3));
     worker.schedule();
     worker.complete(reply_of(
@@ -764,8 +742,6 @@ async fn fetched_batch_that_does_not_decrypt_keeps_its_position() {
 async fn given_undecodable_healthy_data_beside_unknown_progress_should_keep_its_start_until_retry_succeeds()
  {
     let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     let context = PartitionContext {
         incarnation: 3,
@@ -869,8 +845,6 @@ async fn given_undecodable_healthy_data_beside_unknown_progress_should_keep_its_
 async fn section_that_does_not_decode_is_read_again_from_its_start() {
     for stale in [served(0, &[5], 6), refused(0, &IggyError::InvalidSizeBytes)] {
         let (mut worker, mut receiver) = fetching_worker();
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         worker.positions.insert(0, PollingStrategy::offset(3));
         worker.schedule();
         let (mut header, records) = served(0, &[3], 5);
@@ -940,8 +914,6 @@ async fn given_a_section_that_does_not_decode_when_its_messages_read_alone_shoul
     const START: u64 = 3;
     const END: u64 = START + 4;
     let (mut worker, _receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.positions.insert(0, at(0, START));
     worker.schedule();
     let (mut header, records) = served(0, &[START], END);
@@ -1051,8 +1023,6 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
     const GOOD: u64 = 3;
     const BAD: u64 = GOOD + 1;
     let (mut worker, mut receiver) = in_one_group(worker_of(committing(builder_for(group()))));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.positions.insert(0, at(0, GOOD));
     worker.shared.demand.store(true, ORDERING);
     if worker.config.on_read() {
@@ -1126,8 +1096,6 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
 async fn given_partial_unknown_progress_when_fetch_completes_should_deliver_healthy_data_and_read_the_lost_target_again()
  {
     let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.shared.demand.store(true, ORDERING);
     if worker.config.on_read() {
@@ -1176,8 +1144,6 @@ async fn given_partial_unknown_progress_when_fetch_completes_should_deliver_heal
 #[tokio::test]
 async fn blocked_lane_of_a_target_holds_only_its_partition() {
     let (mut worker, mut receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     let delivered = Checkpoint::new(1, 7, PartitionContext::default());
     worker.shared.progress.deliver(&delivered);
@@ -1228,8 +1194,6 @@ async fn committing_member_resolves_a_timestamp_start_with_a_check_that_commits_
     let (mut worker, mut receiver) = worker_of(committing(
         builder_for(group()).start(PollingStrategy::offset(0)),
     ));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     // The server holds no offset of partition 0, so it reads from the start.
     worker.positions.insert(0, PollingStrategy::offset(0));

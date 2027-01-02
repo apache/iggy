@@ -34,7 +34,6 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::{BoxFuture, ready};
 use futures::task::{ArcWake, noop_waker_ref, waker};
 use futures::{FutureExt, Stream, StreamExt};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     AutoLogin, Checkpoint, Consumer, Identifier, IggyError, IggyMessage, PartitionContext,
     PollingStrategy, ReaderStamp,
@@ -723,7 +722,7 @@ async fn given_a_consumer_polled_before_init_should_fail_each_poll() {
 async fn given_a_standalone_consumer_when_reading_its_shadows_should_refuse_it_before_sending_anything()
  {
     let builder = IggyConsumerBuilder::new(
-        IggyRwLock::new(ClientWrapper::Tcp(TcpClient::default())),
+        Arc::new(ClientWrapper::Tcp(TcpClient::default())),
         GROUP.to_owned(),
         Consumer::new(Identifier::named(GROUP).unwrap()),
         Identifier::named(STREAM).unwrap(),
@@ -739,7 +738,7 @@ async fn given_a_standalone_consumer_when_reading_its_shadows_should_refuse_it_b
 async fn given_shadows_only_with_partitions_for_a_group_when_initializing_should_refuse_it_before_sending_anything()
  {
     let builder = IggyConsumerBuilder::new(
-        IggyRwLock::new(ClientWrapper::Tcp(TcpClient::default())),
+        Arc::new(ClientWrapper::Tcp(TcpClient::default())),
         GROUP.to_owned(),
         Consumer::group(Identifier::named(GROUP).unwrap()),
         Identifier::named(STREAM).unwrap(),
@@ -1017,7 +1016,7 @@ async fn given_a_shadow_still_joining_when_shutting_down_should_shut_down_the_jo
 #[tokio::test]
 async fn given_http_when_initializing_any_sources_should_refuse_the_transport() {
     let builder = IggyConsumerBuilder::new(
-        IggyRwLock::new(ClientWrapper::Http(HttpClient::default())),
+        Arc::new(ClientWrapper::Http(HttpClient::default())),
         GROUP.to_owned(),
         Consumer::group(Identifier::named(GROUP).unwrap()),
         Identifier::named(STREAM).unwrap(),
@@ -1231,8 +1230,8 @@ fn ready_message(consumer: &mut IggyGeoConsumer) -> GeoReceivedMessage {
         .expect("a message")
 }
 
-fn tcp_client() -> IggyRwLock<ClientWrapper> {
-    IggyRwLock::new(ClientWrapper::Tcp(TcpClient::default()))
+fn tcp_client() -> Arc<ClientWrapper> {
+    Arc::new(ClientWrapper::Tcp(TcpClient::default()))
 }
 
 /// Counts the listings that a listing cache starts.
@@ -1554,8 +1553,8 @@ impl LogCatalog for FakeCatalog {
         Ok(())
     }
 
-    fn check_transport(&self) -> BoxFuture<'static, Result<(), IggyError>> {
-        ready(Ok(())).boxed()
+    fn check_transport(&self) -> Result<(), IggyError> {
+        Ok(())
     }
 
     fn find_local(&self) -> BoxFuture<'static, Result<LocalTopic, IggyError>> {

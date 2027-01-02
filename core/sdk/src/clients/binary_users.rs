@@ -18,7 +18,6 @@
 use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::UserClient;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
     Identifier, IdentityInfo, IggyError, NamedPageQuery, Page, Permissions, UserInfo,
     UserInfoDetails, UserStatus,

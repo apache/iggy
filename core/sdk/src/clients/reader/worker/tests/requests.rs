@@ -26,8 +26,6 @@ async fn given_more_lookups_than_the_request_cap_when_scheduling_should_start_on
     let (mut worker, _receiver) = worker_of(committing(
         standalone(partitions.clone()).start(PollingStrategy::offset(0)),
     ));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, partitions)));
 
     worker.schedule();
@@ -55,8 +53,6 @@ async fn given_a_lookup_refused_by_a_blocked_lane_when_completed_should_block_it
     let (mut worker, mut receiver) = worker_of(committing(
         standalone([0]).start(PollingStrategy::offset(0)),
     ));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [0])));
     worker.schedule();
 

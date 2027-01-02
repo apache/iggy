@@ -55,8 +55,6 @@ async fn given_a_zero_wait_when_a_poll_returns_nothing_should_poll_again_after_t
 async fn given_a_zero_wait_when_a_fetch_returns_nothing_should_fetch_again_after_the_retry_interval()
  {
     let (mut worker, _receiver) = worker_of(builder_for(group()).options(PollOptions::default()));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1, 2]])));
     worker.schedule();
 
@@ -406,8 +404,6 @@ async fn committing_worker_should_drop_only_the_continuation_of_a_partition_with
     let (mut worker, mut receiver) = worker_of(committing(
         standalone([3, 4]).start(PollingStrategy::first()),
     ));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [3, 4])));
     let read = continuation_at(3, 11, CONTEXT);
     worker.positions.insert(3, read);
@@ -460,8 +456,6 @@ async fn given_a_store_before_any_delivery_when_the_read_after_it_is_refused_as_
  {
     const STORED: u64 = 10;
     let (mut worker, receiver) = worker_of(committing(standalone([3])));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [3])));
     worker.shared.progress.read_after(
         Checkpoint::new(3, STORED, PartitionContext::default()),
@@ -494,8 +488,6 @@ async fn given_a_store_before_any_delivery_when_the_read_after_it_is_refused_as_
 async fn given_a_standalone_reader_with_readiness_groups_when_a_primary_moves_should_regroup_its_fetches()
  {
     let (mut worker, receiver) = worker_of(standalone([0, 1, 2]));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1, 2]])));
     worker.schedule();
     let fetch = fetch_of(&worker, 0);

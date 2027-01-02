@@ -29,7 +29,6 @@ use crate::driver::operation_deadline;
 use crate::http::http_client::track_http_write;
 use crate::links::{RETRY_BACKOFF_BASE, RETRY_BACKOFF_MAX, backoff};
 use bytes::Bytes;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     BatchProducer, Durability, EncryptorKind, IdKind, Identifier, IggyError, IggyExpiry,
     IggyMessage, MaxTopicSize, Partitioner, Partitioning, PartitioningKind,
@@ -51,7 +50,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use topic_orders::TopicOrders;
 use tracing::{debug, error, info, trace, warn};
 
@@ -270,7 +269,7 @@ impl MockProducerCoreBackend {
 /// [`ProducerDispatcher`].
 pub struct ProducerCore {
     initialized: AtomicBool,
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     stream_id: Arc<Identifier>,
     stream_name: String,
     topic_id: Arc<Identifier>,
@@ -317,8 +316,8 @@ impl ProducerCore {
         let stream_id = self.stream_id.clone();
         let topic_id = self.topic_id.clone();
         info!("Initializing producer for stream: {stream_id} and topic: {topic_id}...");
-        let client = self.client.read().await;
-        with_binary_lineage(client.operation_lineage().await, async {
+        let client = &self.client;
+        with_binary_lineage(client.operation_lineage(), async {
             if client.get_stream(&stream_id).await?.is_none() {
                 let name = match stream_id.kind {
                     IdKind::String => stream_id.get_string_value()?,
@@ -423,7 +422,7 @@ impl ProducerCore {
         if let Some(partition_id) = chunk.selected {
             partitioning = partitioning.with_selected(partition_id);
         }
-        let result = if self.direct_config.is_none() && self.over_http().await? {
+        let result = if self.direct_config.is_none() && self.client.is_http() {
             // Boxed, so a path that only HTTP takes does not grow the future of every send.
             Box::pin(self.send_over_http(stream, topic, &mut partitioning, messages)).await
         } else {
@@ -580,7 +579,7 @@ impl ProducerCore {
                         chunk.written(count);
                         return Ok(no_confirmations());
                     }
-                    if self.client.read().await.retains_operation(op).await {
+                    if self.client.retains_operation(op) {
                         return Err(IggyError::OperationUncertain(op));
                     }
                     if !self.pause_before_rewrite(retry).await {
@@ -677,24 +676,14 @@ impl ProducerCore {
         super::with_client!(self, client => client.select_send_partition(stream, topic, partitioning, fresh).await)
     }
 
-    async fn over_http(&self) -> Result<bool, IggyError> {
-        super::with_client!(self, client => Ok(client.is_http().await))
-    }
-
     /// Frees the lane of an uncertain chunk that this producer sends again.
     async fn abandon_operation(&self, op: u64) {
         let _: bool = self.uncertain_operations().remove(&op);
-        if let Err(error) = self.client.read().await.abandon_operation(op).await {
+        if let Err(error) = self.client.abandon_operation(op).await {
             trace!("Uncertain operation {op} was already released: {error}");
         }
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the send, the resolve of a blocking operation and the resend go through one \
-                  client read guard, which blocks only a caller that takes the write side of \
-                  the shared client lock"
-    )]
     async fn try_send_messages(
         &self,
         stream: &Identifier,
@@ -704,11 +693,9 @@ impl ProducerCore {
     ) -> Result<SendMessagesResponse, IggyError> {
         super::with_client!(self, client => {
             let deadline = operation_deadline();
-            timeout_at(deadline, self.prune_uncertain_operations(&client))
-                .await
-                .map_err(|_| IggyError::TransientNotAccepted)?;
+            self.prune_uncertain_operations();
             let send = client.send_messages_with_partitioning(stream, topic, partitioning, messages);
-            let mut result = if self.direct_config.is_some() && client.is_http().await {
+            let mut result = if self.direct_config.is_some() && client.is_http() {
                 Box::pin(track_http_write(send, sleep_until(deadline))).await
             } else {
                 send.await
@@ -749,10 +736,12 @@ impl ProducerCore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn prune_uncertain_operations(&self, client: &ClientWrapper) {
+    fn prune_uncertain_operations(&self) {
+        // Each check scans every lane of the session, so it runs without the mutex,
+        // which the sends to other partitions need too.
         let operations: Vec<_> = self.uncertain_operations().iter().copied().collect();
         for op in operations {
-            if !client.retains_operation(op).await {
+            if !self.client.retains_operation(op) {
                 let _: bool = self.uncertain_operations().remove(&op);
             }
         }
@@ -777,16 +766,14 @@ impl ProducerCore {
     }
 
     /// Does to the messages what the client layers after `transforms` would do in a send.
-    async fn transform_unsent(
+    fn transform_unsent(
         &self,
         transforms: SendTransforms,
         messages: &mut [IggyMessage],
     ) -> Result<(), IggyError> {
-        super::with_client!(self, client => {
-            let mut partitioning =
-                BinarySendPartitioning::new(&self.default_partitioning).with_transforms(transforms);
-            client.transform_messages(&mut partitioning, messages).await
-        })
+        let mut partitioning =
+            BinarySendPartitioning::new(&self.default_partitioning).with_transforms(transforms);
+        self.client.transform_messages(&mut partitioning, messages)
     }
 
     fn get_partitioning(
@@ -933,6 +920,10 @@ impl ProducerCoreBackend for ProducerCore {
             .await
     }
 
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the method of the public trait returns a future"
+    )]
     async fn fail_unsent(&self, batch: PartitionBatch, error: IggyError) -> IggyError {
         let (mut messages, transforms) = batch.into_parts();
         if transforms.is_none()
@@ -941,7 +932,7 @@ impl ProducerCoreBackend for ProducerCore {
             return self.make_failed_error(failure, messages, 0, Vec::new());
         }
         let transforms = transforms.unwrap_or_default();
-        match self.transform_unsent(transforms, &mut messages).await {
+        match self.transform_unsent(transforms, &mut messages) {
             Ok(()) => {
                 if matches!(error, IggyError::ProducerSendFailed { .. }) {
                     error_with_messages(error, messages)
@@ -988,7 +979,7 @@ impl ProducerCore {
         selected: Option<u32>,
     ) -> Result<SendMessagesResponse, PartitionSendError> {
         let (mut msgs, transforms) = batch.into_parts();
-        let lineage = self.client.read().await.operation_lineage().await;
+        let lineage = self.client.operation_lineage();
         with_binary_lineage(lineage, async {
             if msgs.is_empty() {
                 return Ok(no_confirmations());
@@ -1062,9 +1053,12 @@ impl ProducerCore {
                         self.topic_orders.invalidate(stream, topic);
                     }
                     // A batch that failed before the client took it still owes the transforms.
-                    if !attempts.uncertain && !leaves_unknown(&error) {
-                        let owed = self.transform_unsent(attempts.transforms, &mut msgs);
-                        error = owed.await.err().unwrap_or(error);
+                    if !attempts.uncertain
+                        && !leaves_unknown(&error)
+                        && let Err(transform_err) =
+                            self.transform_unsent(attempts.transforms, &mut msgs)
+                    {
+                        error = transform_err;
                     }
                     let sent = msgs.len();
                     Err(self
@@ -1127,16 +1121,14 @@ impl ProducerCore {
                     let sent = end - index;
                     let unknown = attempts.uncertain || leaves_unknown(&err);
                     if !unknown
-                        && let Err(transform_err) = self
-                            .transform_unsent(attempts.transforms, &mut failed_tail[..sent])
-                            .await
+                        && let Err(transform_err) =
+                            self.transform_unsent(attempts.transforms, &mut failed_tail[..sent])
                     {
                         err = transform_err;
                     }
                     if failed_tail.len() > sent
                         && let Err(transform_err) = self
                             .transform_unsent(SendTransforms::default(), &mut failed_tail[sent..])
-                            .await
                         && !unknown
                     {
                         err = transform_err;
@@ -1723,7 +1715,7 @@ impl IggyProducer {
                   options once, so a params struct would repeat the builder"
     )]
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         stream: Identifier,
         stream_name: String,
         topic: Identifier,
@@ -1950,8 +1942,12 @@ impl IggyProducer {
             return Ok(no_confirmations());
         }
 
-        let lineage = self.core.client.read().await.operation_lineage().await;
+        let lineage = self.core.client.operation_lineage();
         with_binary_lineage(lineage, async {
+            // A background send that finds room in the queue waits for nothing, and neither does a
+            // direct send whose encryption or partitioner fails. A caller that sends in a loop
+            // would never yield, and a `timeout` around the loop would never fire.
+            tokio::task::coop::consume_budget().await;
             match &self.dispatcher {
                 Some(disp) => {
                     let topic_order = self.core.topic_order(&stream, &topic).await?;
@@ -2037,7 +2033,6 @@ mod tests {
     };
     use iggy_binary_protocol::responses::streams::StreamResponse;
     use iggy_binary_protocol::{WireDecode, WireEncode, WireName, WireOptions, WirePartitioning};
-    use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
     use iggy_common::{
         Aes256GcmEncryptor, BatchProducer, Client, EncryptorKind, HttpClientConfig, Identifier,
         IggyDuration, IggyError, IggyMessage, PartitionContext, Partitioner, Partitioning,
@@ -2049,7 +2044,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::Instant;
+    use tokio::time::{Instant, sleep};
 
     async fn connected_producer() -> (Arc<FakeCluster>, IggyProducer) {
         let cluster = FakeCluster::new(1);
@@ -2062,15 +2057,15 @@ mod tests {
             primary_replica: 0,
         });
         let client = TcpClient::from_links(connected(&cluster, 1).await);
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
+        let producer = producer_on(Arc::new(ClientWrapper::Tcp(client)));
         (cluster, producer)
     }
 
-    fn producer_on(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
+    fn producer_on(client: Arc<ClientWrapper>) -> IggyProducer {
         producer_batching(client, 1)
     }
 
-    fn producer_batching(client: IggyRwLock<ClientWrapper>, batch_length: u32) -> IggyProducer {
+    fn producer_batching(client: Arc<ClientWrapper>, batch_length: u32) -> IggyProducer {
         IggyProducerBuilder::new(
             client,
             Identifier::numeric(1).unwrap(),
@@ -2115,8 +2110,6 @@ mod tests {
         producer
             .core
             .client
-            .read()
-            .await
             .resolve_operation(op, (Instant::now() + OPERATION_TIMEOUT).into_std())
             .await
     }
@@ -2158,8 +2151,6 @@ mod tests {
         producer
             .core
             .client
-            .read()
-            .await
             .login_user("iggy", "iggy")
             .await
             .unwrap();
@@ -2222,8 +2213,6 @@ mod tests {
         producer
             .core
             .client
-            .read()
-            .await
             .login_user("iggy", "iggy")
             .await
             .unwrap();
@@ -2255,8 +2244,6 @@ mod tests {
         producer
             .core
             .client
-            .read()
-            .await
             .login_user("iggy", "iggy")
             .await
             .unwrap();
@@ -2315,8 +2302,6 @@ mod tests {
         producer
             .core
             .client
-            .read()
-            .await
             .login_user("iggy", "iggy")
             .await
             .unwrap();
@@ -2393,8 +2378,6 @@ mod tests {
         producer
             .core
             .client
-            .read()
-            .await
             .login_user("iggy", "iggy")
             .await
             .unwrap();
@@ -2431,10 +2414,7 @@ mod tests {
             .collect()
     }
 
-    fn idempotent_producer(
-        client: IggyRwLock<ClientWrapper>,
-        partitioning: Partitioning,
-    ) -> IggyProducer {
+    fn idempotent_producer(client: Arc<ClientWrapper>, partitioning: Partitioning) -> IggyProducer {
         IggyProducerBuilder::new(
             client,
             Identifier::numeric(1).unwrap(),
@@ -2590,10 +2570,9 @@ mod tests {
         .await;
         assert!(dropped.is_err(), "the app timeout drops the send");
         // A new session no longer holds the dropped send, so nothing blocks the next one.
-        let client = plain.core.client.read().await;
+        let client = &plain.core.client;
         client.disconnect().await.unwrap();
         client.connect().await.unwrap();
-        drop(client);
         cluster.script(&endpoint(0), SEND_MESSAGES_CODE, [confirmation(0)]);
 
         producer_under_test
@@ -2666,13 +2645,7 @@ mod tests {
         };
         assert_eq!(uncertain, 1);
         assert!(
-            producer_under_test
-                .core
-                .client
-                .read()
-                .await
-                .retains_operation(op)
-                .await,
+            producer_under_test.core.client.retains_operation(op),
             "the caller can still resolve the last resend"
         );
         let sent = sent_producers(&cluster);
@@ -3196,6 +3169,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_a_slow_resolve_of_a_blocker_when_the_resend_is_unanswered_should_end_by_one_deadline()
+     {
+        const RESOLVED_AFTER: Duration = Duration::from_secs(20);
+        let (cluster, producer) = connected_producer().await;
+        cluster.script(
+            &endpoint(0),
+            SEND_MESSAGES_CODE,
+            [Answer::Silence, confirmation(0), Answer::Silence],
+        );
+        assert!(producer.send(vec![message(b"old")]).await.is_err());
+        cluster.hold(SEND_MESSAGES_CODE);
+        let started = Instant::now();
+
+        let (sent, ()) = tokio::join!(producer.send(vec![message(b"new")]), async {
+            sleep(RESOLVED_AFTER).await;
+            cluster.release(SEND_MESSAGES_CODE);
+        });
+
+        let Err(IggyError::ProducerSendFailed { cause, .. }) = sent else {
+            panic!("the unanswered resend must fail");
+        };
+        let sends = cluster.received(SEND_MESSAGES_CODE);
+        assert_eq!(sends.len(), 3, "old chunk, its replay, new chunk");
+        assert_eq!(
+            *cause,
+            IggyError::OperationUncertain(sends[2].header.request)
+        );
+        assert_eq!(started.elapsed(), OPERATION_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_an_outer_deadline_past_the_default_budget_when_a_send_is_unanswered_should_end_at_the_outer_deadline()
      {
         const OUTER_DEADLINE: Duration = OPERATION_TIMEOUT.saturating_mul(2);
@@ -3229,7 +3233,7 @@ mod tests {
             );
             assert!(producer.send(vec![message(b"old")]).await.is_err());
             let op = cluster.received(SEND_MESSAGES_CODE)[0].header.request;
-            let client = producer.core.client.read().await;
+            let client = &producer.core.client;
             if reset_session {
                 client.disconnect().await.unwrap();
                 client.connect().await.unwrap();
@@ -3242,7 +3246,6 @@ mod tests {
                     .await,
                 Err(IggyError::OperationNotRetained(op))
             );
-            drop(client);
 
             producer.send(vec![message(b"new")]).await.unwrap();
 
@@ -3262,7 +3265,7 @@ mod tests {
     #[test]
     fn given_a_direct_producer_when_a_send_is_created_should_hold_at_most_four_kibibytes() {
         const MAX_SEND_FUTURE_BYTES: usize = 4096;
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(TcpClient::default())));
+        let producer = producer_on(Arc::new(ClientWrapper::Tcp(TcpClient::default())));
 
         let send = producer.send_with_partitioning(Vec::new(), None);
 
@@ -3339,7 +3342,7 @@ mod tests {
     async fn assert_send_stops_on_request_too_old(client: ClientWrapper) {
         const SEND_TIMEOUT: Duration = Duration::from_secs(1);
         let producer = IggyProducerBuilder::new(
-            IggyRwLock::new(client),
+            Arc::new(client),
             Identifier::numeric(1).unwrap(),
             "stream".to_owned(),
             Identifier::numeric(1).unwrap(),
@@ -3365,9 +3368,7 @@ mod tests {
             "unexpected producer error: {cause:?}"
         );
         assert_eq!(failed.len(), 1);
-        Client::shutdown(&*producer.core.client.read().await)
-            .await
-            .unwrap();
+        Client::shutdown(&*producer.core.client).await.unwrap();
     }
 
     /// Reads one HTTP/1.1 request whose body has a `content-length` and returns

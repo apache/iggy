@@ -110,8 +110,7 @@ impl<P: BenchmarkProducerClient> BenchmarkProducer<P> {
                 continue;
             };
             self.client
-                .ensure_uses_ipc(ActorKind::Producer, self.config.producer_id)
-                .await?;
+                .ensure_uses_ipc(ActorKind::Producer, self.config.producer_id)?;
 
             messages_processed += u64::from(batch.messages);
             batches_processed += 1;

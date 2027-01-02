@@ -25,7 +25,6 @@ use crate::clients::reader::{
 use crate::clients::reader_builder::ReaderBuilder;
 use futures::Stream;
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     Checkpoint, CommitAfter, CommitPolicy, Consumer, ConsumerKind, EncryptorKind, IdKind,
     Identifier, IggyDuration, IggyError, IggyMessage, NonZeroIggyDuration, PollOptions,
@@ -79,7 +78,7 @@ impl Debug for IggyConsumerState {
 
 impl IggyConsumerState {
     fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         consumer: Arc<Consumer>,
         stream_id: Arc<Identifier>,
         topic_id: Arc<Identifier>,
@@ -286,7 +285,7 @@ impl IggyConsumerState {
 /// moves past it. `OnRead` with an encryptor is refused, because the server would store the
 /// offset of a batch before it decrypts.
 pub struct IggyConsumer {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     consumer_name: String,
     consumer: Arc<Consumer>,
     stream_id: Arc<Identifier>,
@@ -364,7 +363,7 @@ impl IggyConsumer {
                   options once, so a params struct would repeat the builder"
     )]
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         consumer_name: String,
         consumer: Consumer,
         stream_id: Identifier,
@@ -572,7 +571,7 @@ impl IggyConsumer {
                 Some(Ok(message)) => return Ok(Some(message)),
                 None => return Ok(None),
                 Some(Err(err)) => {
-                    if self.read_error_ends_consumption(&err).await {
+                    if self.read_error_ends_consumption(&err) {
                         error!(
                             "Client error: {err} for consumer: {name} on topic: {topic} and stream: {stream}",
                             name = self.consumer_name,
@@ -616,14 +615,10 @@ impl IggyConsumer {
         }
     }
 
-    /// Whether the client is up or comes back without the caller.
-    pub(crate) async fn client_can_recover(&self) -> bool {
-        self.client.read().await.can_recover().await
-    }
-
     /// Whether a read error ends consumption. Any other error is logged and reading goes on.
     /// See `consume_messages` for the full rules.
-    pub async fn read_error_ends_consumption(&self, error: &ReadError) -> bool {
+    #[must_use]
+    pub fn read_error_ends_consumption(&self, error: &ReadError) -> bool {
         error.skip.is_some()
             || matches!(
                 error.error,
@@ -640,7 +635,7 @@ impl IggyConsumer {
                     | IggyError::ClientShutdown
             )
             || error.is_lasting_refusal()
-            || !self.client_can_recover().await
+            || !self.client.can_recover()
     }
 
     /// Returns the name of the consumer.
@@ -877,11 +872,6 @@ impl IggyConsumer {
     }
 
     /// Looks up the stream and the topic of the consumer, with the init retries of its builder.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "every lookup and retry reads through this client guard, and a read guard \
-                  blocks only a caller that takes the write side of the shared client lock"
-    )]
     pub(crate) async fn find(&self) -> Result<(StreamDetails, TopicDetails), IggyError> {
         let stream_id = &self.stream_id;
         let topic_id = &self.topic_id;
@@ -889,7 +879,7 @@ impl IggyConsumer {
         let init_retries = self.init_retries.unwrap_or_default();
         let interval = self.init_retry_interval;
 
-        let client = self.client.read().await;
+        let client = &self.client;
         let mut stream = client.get_stream(stream_id).await?;
         let mut topic = client.get_topic(stream_id, topic_id).await?;
 

@@ -504,10 +504,12 @@ impl ProducerDispatcher {
         let batch_bytes = shard_message.get_size_bytes();
 
         if self.config.max_buffer_size != 0 && batch_bytes > self.config.max_buffer_size {
-            return Err(IggyError::BackgroundSendBufferOverflow);
+            return Err(Self::overflow().await);
         }
 
-        let permit_count = Self::permit_count(batch_bytes)?;
+        let Ok(permit_count) = Self::permit_count(batch_bytes) else {
+            return Err(Self::overflow().await);
+        };
         let bytes_permit = if self.config.max_buffer_size == 0 {
             None
         } else {
@@ -518,9 +520,7 @@ impl ProducerDispatcher {
             {
                 Ok(permit) => permit,
                 Err(_) => match &self.config.failure_mode {
-                    BackpressureMode::FailImmediately => {
-                        return Err(IggyError::BackgroundSendBufferOverflow);
-                    }
+                    BackpressureMode::FailImmediately => return Err(Self::overflow().await),
                     BackpressureMode::Block => self
                         .bytes_permit
                         .clone()
@@ -562,6 +562,17 @@ impl ProducerDispatcher {
                 bytes_permit,
             ))
             .await
+    }
+
+    /// The refusal of a batch that is too large, or that finds the buffer full.
+    ///
+    /// It waits for nothing, so it spends Tokio's task budget. Otherwise a caller that retries at
+    /// once would never yield.
+    /// On a single runtime thread that starves every other task, also the worker that frees the
+    /// buffer. On any runtime a `timeout` around the loop would never fire.
+    async fn overflow() -> IggyError {
+        tokio::task::coop::consume_budget().await;
+        IggyError::BackgroundSendBufferOverflow
     }
 
     fn permit_count(batch_size: IggyByteSize) -> Result<u32, IggyError> {
@@ -617,6 +628,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
+    use iggy_common::IggyDuration;
     use tokio::time::sleep;
 
     use crate::clients::producer::{MockProducerCoreBackend, no_confirmations};
@@ -734,6 +746,94 @@ mod tests {
             result,
             Err(IggyError::BackgroundSendBufferOverflow)
         ));
+    }
+
+    #[tokio::test]
+    async fn given_a_batch_over_the_whole_buffer_when_retrying_in_a_tight_loop_should_let_other_tasks_run()
+     {
+        const MAX_ATTEMPTS: usize = 10_000;
+        for failure_mode in [
+            BackpressureMode::FailImmediately,
+            BackpressureMode::Block,
+            BackpressureMode::BlockWithTimeout(IggyDuration::ONE_SECOND),
+        ] {
+            let config = BackgroundConfig::builder()
+                .max_buffer_size(1.into())
+                .failure_mode(failure_mode)
+                .num_shards(1)
+                .build();
+            let dispatcher =
+                ProducerDispatcher::new(Arc::new(MockProducerCoreBackend::sequential()), config);
+            let other = tokio::spawn(async {});
+
+            let mut attempts = 0;
+            while !other.is_finished() {
+                // Without the size check, a blocking dispatch would wait for permits that the
+                // buffer never has.
+                let refused = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    dispatcher.dispatch(
+                        vec![dummy_message(5)],
+                        dummy_identifier(),
+                        dummy_identifier(),
+                        None,
+                    ),
+                )
+                .await
+                .expect("the dispatch of an oversized batch never ended");
+                assert_eq!(refused, Err(IggyError::BackgroundSendBufferOverflow));
+                attempts += 1;
+                assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+            }
+
+            dispatcher.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_full_buffer_on_one_thread_when_retrying_in_a_tight_loop_should_let_the_worker_free_it()
+     {
+        const MAX_ATTEMPTS: usize = 10_000;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sends);
+        let mut mock = MockProducerCoreBackend::sequential();
+        mock.expect_send_internal().returning(move |_, _, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(no_confirmations()) })
+        });
+        let batch = ShardMessage {
+            stream: dummy_identifier(),
+            topic: dummy_identifier(),
+            messages: vec![dummy_message(5)],
+            partitioning: None,
+        };
+        let config = BackgroundConfig::builder()
+            .max_buffer_size(batch.get_size_bytes())
+            .failure_mode(BackpressureMode::FailImmediately)
+            .num_shards(1)
+            .batch_length(1)
+            .build();
+        let dispatcher = ProducerDispatcher::new(Arc::new(mock), config);
+        let dispatch = || {
+            dispatcher.dispatch(
+                vec![dummy_message(5)],
+                dummy_identifier(),
+                dummy_identifier(),
+                None,
+            )
+        };
+        dispatch().await.unwrap();
+
+        let mut refusals = 0;
+        while let Err(error) = dispatch().await {
+            assert_eq!(error, IggyError::BackgroundSendBufferOverflow);
+            refusals += 1;
+            assert!(refusals < MAX_ATTEMPTS, "the worker never ran");
+        }
+
+        assert!(refusals > 0, "the buffer must be full at first");
+        dispatcher.shutdown().await;
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

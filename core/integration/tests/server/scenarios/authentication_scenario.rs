@@ -27,7 +27,6 @@
 
 use crate::server::scenarios::create_client;
 use bytes::Bytes;
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::*;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::codes::*;
@@ -91,8 +90,7 @@ pub async fn run(harness: &TestHarness) {
 
     let registered = harness.tcp_root_client().await.unwrap();
     let binding_identity = {
-        let handle = registered.client();
-        let transport = handle.read().await;
+        let transport = registered.client();
         let ClientWrapper::Tcp(tcp) = &*transport else {
             panic!("TCP fixture must use the TCP transport");
         };

@@ -27,7 +27,6 @@ use std::time::Duration;
 
 use async_broadcast::Receiver;
 use bytes::Bytes;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     AssignmentVersion, AutoCommit, Checkpoint, CommitAfter, CommitPolicy, Consumer,
     ConsumerGroupClientState, ConsumerKind, DiagnosticEvent, EncryptorKind, Identifier, IggyError,
@@ -216,7 +215,7 @@ pub struct ReadError {
 pub(crate) struct Config {
     #[cfg(feature = "reader-diagnostics")]
     pub(super) queue_probe: Arc<diagnostics::QueueProbe>,
-    pub(super) client: IggyRwLock<ClientWrapper>,
+    pub(super) client: Arc<ClientWrapper>,
     pub(super) stream: Arc<Identifier>,
     pub(super) topic: Arc<Identifier>,
     pub(super) consumer: Arc<Consumer>,
@@ -591,8 +590,14 @@ impl PartitionReader {
         };
         // Checked after the hold, because the read that it waited for can leave an unknown
         // outcome.
-        progress.unblock_abandoned().await;
+        progress.unblock_abandoned();
         if let Some(operation) = progress.blocked(partition) {
+            // With no other seek or read in progress, nothing above spends task budget. A caller
+            // that retries at once would then never yield to a task that resolves or abandons the
+            // operation. The hold goes first, so the yield does not keep other seeks and reads
+            // from the partition.
+            drop(hold);
+            tokio::task::coop::consume_budget().await;
             return Err(IggyError::PartitionLaneBlocked(partition, operation));
         }
         if !writes {
@@ -665,8 +670,6 @@ impl PartitionReader {
         let config = &self.config;
         let probed = config
             .client
-            .read()
-            .await
             .poll_messages(
                 &config.stream,
                 &config.topic,
@@ -747,7 +750,7 @@ impl PartitionReader {
             .filter_map(|entry| entry.result.ok())
             .collect();
         // The worker lifts the block of an abandoned operation only at its next turn.
-        self.shared.progress.unblock_abandoned().await;
+        self.shared.progress.unblock_abandoned();
         let (_, drain) = watch::channel(Some(budget));
         let mut result = if self.config.on_read() {
             let owned = self.shared.owned_partitions();

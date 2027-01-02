@@ -73,8 +73,6 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
-#[cfg(test)]
-use tokio::sync::Semaphore;
 use tokio::sync::{OnceCell, watch};
 use tokio::time::{Instant, sleep, timeout_at};
 use tracing::debug;
@@ -402,7 +400,11 @@ impl OperationDriver {
         partitions: &[u32],
         on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
+        // Read before the yield, so a lookup never runs under a sign-in that came after it started.
         let lineage = self.session.operation_lineage().lineage();
+        // Without a ready replica the lookup fails without waiting, before any request spends
+        // budget in `drive_with_retries`, so a caller that retries at once would never yield.
+        tokio::task::coop::consume_budget().await;
         let rack = self.client_rack.as_deref().filter(|_| !on_primary);
         // A reader in a rack groups by primary only to size and place
         // requests, and reads each partition in its rack, so an idle cached
@@ -771,6 +773,9 @@ impl OperationDriver {
     /// [`Self::resolve`], which also tells what ended a replay that proved
     /// no outcome.
     pub(crate) async fn replay(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
+        // `resume` can refuse a replay without waiting, before `drive_with_retries` spends budget,
+        // so a caller that retries at once would never yield.
+        tokio::task::coop::consume_budget().await;
         let (ticket, retained) = match self.session.resume(op, deadline).await {
             Err(IggyError::OperationNotRetained(_)) => {
                 return self.session.proved_outcome(op).map_err(CallFailure::from);
@@ -806,7 +811,11 @@ impl OperationDriver {
         mut call: Call,
         attempts: Attempts,
     ) -> Result<CallReply, CallFailure> {
+        // Read before the yield, so a call never runs under a sign-in that came after it started.
         let lineage = self.session.operation_lineage().lineage();
+        // A stopped connection or a blocked lane refuses the call without waiting, so a caller that
+        // retries at once would never yield to the task that reconnects or frees the lane.
+        tokio::task::coop::consume_budget().await;
         if call.code != iggy_binary_protocol::codes::LOGOUT_USER_CODE {
             let started = SessionEpoch {
                 lineage,

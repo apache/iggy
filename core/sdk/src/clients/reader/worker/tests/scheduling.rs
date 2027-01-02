@@ -50,8 +50,6 @@ async fn given_a_last_start_when_reads_return_nothing_should_keep_it_until_one_r
         } else {
             FetchKind::Alone
         };
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
         worker.schedule();
         assert_eq!(
@@ -117,8 +115,6 @@ async fn given_a_seek_when_a_read_of_the_older_generation_completes_should_drop_
     const SEEK: u64 = 10;
     for builder in [builder_for(group()), committing(builder_for(group()))] {
         let (mut worker, mut receiver) = worker_of(builder);
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
         worker.shared.demand.store(true, ORDERING);
         if worker.config.on_read() {
@@ -180,8 +176,6 @@ async fn given_an_empty_or_uncertain_fetch_section_when_closing_should_rewind_on
             0,
             PollingStrategy::continuation(0, PollingKind::Next, 5, CONTEXT),
         );
-        let client = worker.config.client.clone();
-        let blocked = client.write().await;
         worker.shared.demand.store(true, ORDERING);
         worker.schedule();
         let fetch = fetch_of(&worker, 0);
@@ -198,7 +192,6 @@ async fn given_an_empty_or_uncertain_fetch_section_when_closing_should_rewind_on
             Ok(response),
         ));
         worker.tasks.abort_all();
-        drop(blocked);
         worker.abandon_lost().await;
         worker
             .shared
@@ -216,7 +209,7 @@ async fn given_an_empty_or_uncertain_fetch_section_when_closing_should_rewind_on
 #[tokio::test]
 async fn given_http_when_a_committing_reply_is_lost_should_keep_its_partition_blocked() {
     let builder = ReaderBuilder::new(
-        IggyRwLock::new(ClientWrapper::Http(HttpClient::default())),
+        Arc::new(ClientWrapper::Http(HttpClient::default())),
         Identifier::numeric(1).unwrap(),
         Identifier::numeric(1).unwrap(),
         Consumer::default(),
@@ -243,8 +236,6 @@ async fn given_http_when_a_committing_reply_is_lost_should_keep_its_partition_bl
 #[tokio::test]
 async fn given_a_lost_committing_reply_when_completed_should_abandon_it_and_read_on() {
     let (mut worker, receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0]])));
     worker.shared.demand.store(true, ORDERING);
     worker.positions.insert(0, next_at(0, 0));
@@ -265,7 +256,6 @@ async fn given_a_lost_committing_reply_when_completed_should_abandon_it_and_read
     assert!(!worker.stopped.contains(&0));
     assert!(worker.retry_at.contains_key(&0));
     assert_eq!(worker.abandoning, [(OPERATION, vec![0])]);
-    drop(blocked_connection);
     worker.abandon_lost().await;
     assert_eq!(worker.abandoning, Vec::<(u64, Vec<u32>)>::new());
     worker.retry_at.clear();
@@ -284,8 +274,6 @@ async fn given_a_committing_poll_that_does_not_decode_when_it_read_from_next_sho
         (at(0, DELIVERED + 1), false),
     ] {
         let (mut worker, mut receiver) = worker_of(committing(standalone([0])));
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         assert!(worker.apply(assigned(&worker, SESSION, VERSION, [0])));
         let progress = Arc::clone(&worker.shared.progress);
         let delivered = Checkpoint::new(0, DELIVERED, PartitionContext::default());
@@ -337,8 +325,6 @@ async fn given_many_regroups_when_fetches_restart_should_never_hold_more_than_th
         worker_with_slots(builder_for(group()).options(options), SLOTS as usize);
     let slots = worker.config.slots;
     assert_eq!(slots, SLOTS as usize);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.report(ReadError::new(None, IggyError::CannotReadMessage));
     worker.flush_errors();
     let layouts = [vec![vec![0, 1], vec![2, 3]], vec![vec![0, 2], vec![1, 3]]];
@@ -385,8 +371,6 @@ async fn given_a_single_batch_budget_and_idle_groups_when_another_group_has_data
                 .prefetch_messages(options.count)
                 .prefetch_bytes(options.max_bytes),
         );
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         let groups = (0..GROUPS).map(|partition| vec![partition]).collect();
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, groups)));
         if worker.config.on_read() {
@@ -435,8 +419,6 @@ async fn given_a_budget_above_the_request_limit_and_idle_partitions_when_schedul
             .prefetch_bytes(options.max_bytes * BATCHES),
     );
     assert_eq!(worker.config.slots, BATCHES as usize);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     let (evens, odds) = (0..IDLE + 2).partition(|partition| partition % 2 == 0);
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![evens, odds])));
     for partition in [BUSY, BUSY + 1] {
@@ -480,8 +462,6 @@ async fn given_more_idle_partitions_than_requests_when_an_on_demand_poll_ends_sh
             .prefetch_messages(options.count * BATCHES)
             .prefetch_bytes(options.max_bytes * BATCHES),
     );
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(
         &worker,
         SESSION,
@@ -521,8 +501,6 @@ async fn given_more_groups_than_slots_when_each_fetch_ends_should_give_every_gro
     for builder in [builder_for(group()), committing(builder_for(group()))] {
         let (mut worker, _receiver) = worker_with_slots(builder, 1);
         assert_eq!(worker.config.slots, 1);
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         let groups = (0..GROUPS).map(|partition| vec![partition]).collect();
         assert!(worker.apply(grouped(&worker, SESSION, VERSION, groups)));
 
@@ -565,8 +543,6 @@ async fn given_one_fetch_slot_when_another_partition_needs_a_start_should_check_
     };
     let (mut worker, _receiver) = worker_with_slots(builder_for(group()).options(options), 1);
     assert_eq!(worker.config.slots, 1);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.positions.insert(0, next_at(0, 0));
     worker.shared.demand.store(true, ORDERING);
@@ -584,8 +560,6 @@ async fn given_a_group_without_a_fetch_when_a_slot_is_free_should_start_it_befor
     let (mut worker, _receiver) =
         worker_with_slots(builder_for(group()).options(options), SLOTS as usize);
     assert_eq!(worker.config.slots, SLOTS as usize);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(
         &worker,
         SESSION,
@@ -614,8 +588,6 @@ async fn given_backlogged_partitions_of_one_group_when_slots_are_free_should_rea
  {
     const BACKLOGGED: [u32; 4] = [0, 1, 2, 3];
     let (mut worker, _receiver) = fetching_worker();
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     worker.schedule();
     assert_eq!(worker.tasks.len(), 1);
 
@@ -676,8 +648,6 @@ async fn given_more_backlogged_partitions_than_free_slots_when_scheduled_should_
     let (mut worker, _receiver) =
         worker_with_slots(builder_for(group()).options(options), SLOTS as usize);
     assert_eq!(worker.config.slots, SLOTS as usize);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(
         &worker,
         SESSION,
@@ -717,8 +687,6 @@ async fn given_backlogged_partitions_of_a_committing_group_when_the_application_
     let (mut worker, mut receiver) =
         worker_with_slots(builder_for(group()).options(options), SLOTS as usize);
     assert_eq!(worker.config.slots, SLOTS as usize);
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(
         &worker,
         SESSION,

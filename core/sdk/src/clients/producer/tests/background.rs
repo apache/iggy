@@ -18,14 +18,14 @@
 //! Writes of a background worker: the partition it targets and the retries of a write.
 
 use super::*;
-use crate::clients::producer_sharding::ShardMessage;
+use crate::clients::producer_sharding::{QUEUE_CAPACITY, ShardMessage};
 use crate::http::scripted_server::{Reply, ScriptedServer};
 use futures::future::join_all;
 use iggy_common::{SendMessagesResponse, calculate_32};
 use std::collections::HashSet;
 
 fn partitioned_producer(
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     partitioner: Arc<CountingPartitioner>,
 ) -> IggyProducerBuilder {
     IggyProducerBuilder::new(
@@ -374,12 +374,72 @@ async fn given_no_answer_about_another_name_when_its_batches_are_written_should_
     assert!(started.elapsed() < 2 * OPERATION_TIMEOUT);
 }
 
+/// Without a ready link, a signed-out client refuses the lookup of the other name without a wait.
+#[tokio::test(start_paused = true)]
+async fn given_a_signed_out_client_without_a_link_when_retrying_another_name_in_a_tight_loop_should_let_the_waiting_batches_end()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (cluster, plain) = connected_producer().await;
+    let client = plain.core.client.clone();
+    let producer = background_producer(client.clone());
+    let named = Arc::new(Identifier::named("topic").unwrap());
+    let topic = producer.core.topic_id.clone();
+    let stream = producer.core.stream_id.clone();
+    let waiting = producer.core.topic_order(&stream, &topic).await.unwrap();
+    client.logout_user().await.unwrap();
+    cluster.down.lock().unwrap().insert(endpoint(0));
+    cluster.drop_connections(&endpoint(0));
+    let ClientWrapper::Tcp(tcp) = &*client else {
+        unreachable!("the producer runs on TCP")
+    };
+    eventually("the client has no ready link", || {
+        tcp.driver.links().ready_replicas().is_empty()
+    })
+    .await;
+    let written = tokio::spawn(async move { drop(waiting) });
+
+    let mut refusals = 0;
+    let own = loop {
+        match producer.core.topic_order(&stream, &named).await {
+            Ok(own) => break own,
+            Err(error) => assert_eq!(error, IggyError::Unauthenticated),
+        }
+        refusals += 1;
+        assert!(refusals < MAX_ATTEMPTS, "the other task never ran");
+    };
+
+    assert!(refusals > 0, "the lookup must be refused at first");
+    assert_eq!(own.key.topic, named);
+    written.await.unwrap();
+}
+
+/// On one thread the worker empties its queue only after the sender yields, so a sender that yields
+/// before the queue is full does not yield because of the queue.
+#[tokio::test]
+async fn given_room_in_the_queue_when_sending_in_a_tight_loop_should_let_another_task_run() {
+    let (_cluster, plain) = connected_producer().await;
+    let producer = background_producer(plain.core.client.clone());
+    let other = tokio::spawn(async {});
+
+    let mut sends = 0;
+    while !other.is_finished() {
+        producer.send(vec![message(b"new")]).await.unwrap();
+        sends += 1;
+        assert!(
+            sends < QUEUE_CAPACITY,
+            "only a full queue let the other task run"
+        );
+    }
+
+    assert!(sends > 0, "the other task ran before the first send");
+}
+
 /// The clock stands still until everything waits, so it goes straight to the deadline.
 #[tokio::test(start_paused = true)]
 async fn given_an_http_server_that_stalls_when_another_name_of_a_waiting_topic_comes_should_give_up_at_the_deadline()
  {
     let server = ScriptedServer::start(vec![Reply::stall()]).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     let named = Arc::new(Identifier::named("topic").unwrap());
     let topic = producer.core.topic_id.clone();
     let stream = producer.core.stream_id.clone();
@@ -404,7 +464,7 @@ async fn given_many_waiting_topics_of_one_stream_when_a_name_comes_over_http_sho
     const NAMED: u32 = 42;
     let topics: Vec<_> = (0..TOPICS).map(|id| format!("topic-{id}")).collect();
     let server = ScriptedServer::start(vec![Reply::stream_of(&topics)]).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     let stream = producer.core.stream_id.clone();
     let mut waiting = Vec::new();
     for id in 0..TOPICS {
@@ -432,7 +492,7 @@ async fn given_a_number_as_a_name_when_its_topic_has_waiting_batches_should_shar
     let one = Arc::new(Identifier::numeric(1).unwrap());
     let spellings = [["1", "1"], ["01", "1"], ["1", "01"], ["+1", "001"]]
         .map(|names| names.map(|name| Arc::new(Identifier::named(name).unwrap())));
-    let http = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let http = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     let waiting = http.core.topic_order(&one, &one).await.unwrap();
 
     for [stream, topic] in &spellings {
@@ -464,7 +524,7 @@ async fn given_ended_write_retries_when_a_server_refused_a_topic_should_not_ask_
     ] {
         let replies = (0..1000).map(|_| Reply::error(status, &refused)).collect();
         let server = ScriptedServer::start(replies).await;
-        let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
         let [first, second] = ["1", "01"].map(|name| Arc::new(Identifier::named(name).unwrap()));
         let _waiting = producer.core.topic_order(&first, &first).await.unwrap();
         producer.core.end_write_retries();
@@ -595,7 +655,7 @@ async fn given_a_partitioner_that_fails_when_a_worker_targets_a_batch_should_rep
 async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_name_the_partition()
 {
     let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(client)));
 
     let target = producer
         .core
@@ -613,13 +673,13 @@ async fn given_an_http_client_when_a_worker_asks_for_an_explicit_target_should_n
 #[tokio::test]
 async fn given_an_http_client_when_a_server_picks_the_partition_should_not_look_for_its_count() {
     let client = HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap();
-    let http = IggyRwLock::new(ClientWrapper::Http(client));
+    let http = Arc::new(ClientWrapper::Http(client));
     let nested = IggyClient::create(
         ClientWrapper::Http(HttpClient::create(Arc::new(HttpClientConfig::default())).unwrap()),
         None,
         None,
     );
-    for client in [http, IggyRwLock::new(ClientWrapper::Iggy(nested))] {
+    for client in [http, Arc::new(ClientWrapper::Iggy(nested))] {
         let producer = background_producer(client);
         let (stream, topic) = (producer.stream(), producer.topic());
         let partitioning = Partitioning::balanced();
@@ -627,10 +687,7 @@ async fn given_an_http_client_when_a_server_picks_the_partition_should_not_look_
         let routed = producer
             .core
             .client
-            .read()
-            .await
-            .routed_partition_count(stream, topic, &partitioning)
-            .await;
+            .routed_partition_count(stream, topic, &partitioning);
         let target = producer
             .core
             .target_partition(stream, topic, &[], Some(Arc::new(partitioning)))
@@ -698,14 +755,7 @@ async fn given_a_count_lookup_in_flight_when_a_caller_signs_in_again_should_look
         cluster.count(GET_TOPIC_CODE) == 1
     })
     .await;
-    plain
-        .core
-        .client
-        .read()
-        .await
-        .login_user("iggy", "iggy")
-        .await
-        .unwrap();
+    plain.core.client.login_user("iggy", "iggy").await.unwrap();
 
     producer.send(vec![message(b"new")]).await.unwrap();
     eventually("the new session looks up for itself", || {
@@ -981,7 +1031,7 @@ async fn given_a_topic_that_grew_when_the_route_of_a_key_is_not_in_use_should_co
     ] {
         let cluster = FakeCluster::new(REPLICAS);
         let client = TcpClient::from_links(connected(&cluster, REPLICAS.into()).await);
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Tcp(client)));
+        let producer = producer_on(Arc::new(ClientWrapper::Tcp(client)));
         prepare_routes(&cluster, &producer, route).await;
         topic_is(&cluster, 1, 3);
         cluster.script(&endpoint(1), SEND_MESSAGES_CODE, (0..2).map(confirmation));
@@ -1208,15 +1258,7 @@ async fn given_an_idempotent_background_write_with_an_unknown_outcome_when_retri
         panic!("expected an unknown outcome, got {cause:?}");
     };
     assert_eq!(cluster.received(SEND_MESSAGES_CODE).len(), 1);
-    assert!(
-        producer
-            .core
-            .client
-            .read()
-            .await
-            .retains_operation(op)
-            .await
-    );
+    assert!(producer.core.client.retains_operation(op));
 }
 
 /// A background write to partition 0 of the topic of `producer`.
@@ -1494,7 +1536,7 @@ async fn given_a_client_that_encrypts_when_a_worker_picks_the_partition_and_rese
                 confirmation(0),
             ],
         );
-        let mut builder = background_builder(IggyRwLock::new(ClientWrapper::Iggy(encrypting)))
+        let mut builder = background_builder(Arc::new(ClientWrapper::Iggy(encrypting)))
             .partitioning(Partitioning::balanced());
         if idempotent {
             builder = builder.idempotent();
@@ -1613,7 +1655,7 @@ async fn given_an_encryptor_when_a_shutdown_ends_unsent_batches_should_hand_all_
                     None,
                     Some(encryptor.clone()),
                 );
-                background_builder(IggyRwLock::new(ClientWrapper::Iggy(encrypting)))
+                background_builder(Arc::new(ClientWrapper::Iggy(encrypting)))
             } else {
                 background_builder(plain.core.client.clone()).encryptor(encryptor.clone())
             };
@@ -1648,7 +1690,7 @@ async fn given_a_client_that_encrypts_when_a_batch_fails_behind_a_refusal_should
         None,
         Some(encryptor.clone()),
     );
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Iggy(client)));
+    let producer = background_producer(Arc::new(ClientWrapper::Iggy(client)));
     producer.core.end_write_retries();
     let sent = write_unrouted(&producer).await;
     tokio::time::sleep(OPERATION_TIMEOUT).await;
@@ -1666,11 +1708,11 @@ async fn given_a_client_that_encrypts_when_a_batch_fails_behind_a_refusal_should
     }
 }
 
-fn background_producer(client: IggyRwLock<ClientWrapper>) -> IggyProducer {
+fn background_producer(client: Arc<ClientWrapper>) -> IggyProducer {
     background_builder(client).build()
 }
 
-fn background_builder(client: IggyRwLock<ClientWrapper>) -> IggyProducerBuilder {
+fn background_builder(client: Arc<ClientWrapper>) -> IggyProducerBuilder {
     IggyProducerBuilder::new(
         client,
         Identifier::numeric(1).unwrap(),
@@ -1909,7 +1951,7 @@ async fn given_ended_write_retries_when_a_server_refuses_the_batches_it_places_s
     let refused = IggyError::TransientNotAccepted;
     let replies = (0..1000).map(|_| Reply::error(503, &refused)).collect();
     let server = ScriptedServer::start(replies).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     producer.core.end_write_retries();
     assert_eq!(cause_of(write_unrouted(&producer).await), refused);
     assert!(!server.requests().is_empty());
@@ -1931,7 +1973,7 @@ async fn given_ended_write_retries_when_a_server_refuses_the_batches_it_places_s
 async fn given_ended_write_retries_when_a_server_never_answers_should_report_unknown_outcomes_until_one_more_deadline()
  {
     let server = ScriptedServer::start((0..3).map(|_| Reply::stall()).collect()).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     producer.core.end_write_retries();
     let started = Instant::now();
 
@@ -1960,7 +2002,7 @@ async fn given_ended_write_retries_when_a_server_never_answers_should_report_unk
 async fn given_an_unanswered_batch_that_a_server_places_when_a_later_one_starts_late_should_end_it_with_the_same_deadline()
  {
     let server = ScriptedServer::start((0..2).map(|_| Reply::stall()).collect()).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     producer.core.end_write_retries();
     let started = Instant::now();
     let first = write_unrouted(&producer).await;
@@ -2001,7 +2043,7 @@ async fn given_an_unanswered_http_write_when_the_producer_shuts_down_should_end_
         replies.extend((0..3).map(|_| Reply::stall()));
         let server = ScriptedServer::start(replies).await;
         let (failures, failed) = flume::unbounded();
-        let producer = background_builder(IggyRwLock::new(ClientWrapper::Http(server.client())))
+        let producer = background_builder(Arc::new(ClientWrapper::Http(server.client())))
             .partitioning(partitioning)
             .background(
                 BackgroundConfig::builder()
@@ -2047,7 +2089,7 @@ async fn given_an_unanswered_http_write_when_the_producer_shuts_down_should_end_
 async fn given_a_partition_context_that_never_comes_over_http_when_writing_should_report_a_known_outcome()
  {
     let server = ScriptedServer::start(vec![Reply::stall()]).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     producer.core.end_write_retries();
 
     let unsent = tokio::time::timeout(2 * OPERATION_TIMEOUT, write(&producer, b"payload"))
@@ -2360,7 +2402,7 @@ async fn given_a_shared_topic_order_when_the_named_topic_is_recreated_should_giv
             Reply::stream_of(&["X".to_owned(), "T".to_owned()]),
         ])
         .await;
-        let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
         let stream = Arc::new(Identifier::numeric(1).unwrap());
         let num_zero = Arc::new(Identifier::numeric(0).unwrap());
         let name_t = Arc::new(Identifier::named("T").unwrap());
@@ -2519,7 +2561,7 @@ async fn given_max_in_flight_and_silent_partitions_when_shutting_down_should_end
 #[tokio::test]
 async fn given_a_committed_http_write_when_confirmations_are_invalid_should_keep_success() {
     let server = ScriptedServer::start(vec![Reply::text(201, "invalid json")]).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     let sent = write_unrouted(&producer).await.unwrap();
     assert_eq!(sent.confirmations.len(), 0);
     assert_eq!(server.requests().len(), 1);
@@ -2528,7 +2570,7 @@ async fn given_a_committed_http_write_when_confirmations_are_invalid_should_keep
 #[tokio::test(start_paused = true)]
 async fn given_a_committed_http_write_when_confirmations_stall_should_keep_success() {
     let server = ScriptedServer::start(vec![Reply::text(201, "{}").stalled_body()]).await;
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
     producer.core.end_write_retries();
     let sent = write_unrouted(&producer).await.unwrap();
     assert_eq!(sent.confirmations.len(), 0);
@@ -2544,7 +2586,7 @@ async fn given_a_stalled_tls_handshake_when_retries_end_should_report_an_unsent_
         ..Default::default()
     }))
     .unwrap();
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(client)));
     producer.core.end_write_retries();
     let mut write = Box::pin(write_unrouted(&producer));
     let (mut socket, _) = tokio::select! {
@@ -2572,7 +2614,7 @@ async fn given_a_closed_http_port_with_many_retries_when_retries_end_should_repo
         ..Default::default()
     }))
     .unwrap();
-    let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(client)));
+    let producer = background_producer(Arc::new(ClientWrapper::Http(client)));
     producer.core.end_write_retries();
 
     let result = tokio::time::timeout(2 * OPERATION_TIMEOUT, write_unrouted(&producer))
@@ -2598,7 +2640,7 @@ async fn given_a_pending_order_refresh_when_dropped_or_shut_down_should_release_
             Reply::stall(),
         ])
         .await;
-        let producer = background_producer(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = background_producer(Arc::new(ClientWrapper::Http(server.client())));
         let core = Arc::downgrade(&producer.core);
         let stream = Arc::new(Identifier::numeric(1).unwrap());
         let number = Arc::new(Identifier::numeric(0).unwrap());

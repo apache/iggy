@@ -58,7 +58,7 @@ On TCP, WebSocket and QUIC, losing the logout reply or cancelling logout after s
 
 Unless you need client-side encryption, a custom `Partitioner`, or other settings outside the connection-string options, you should be good to go with the connection string. On the other hand, you can always make use of `IggyClientBuilder::from_connection_string()` to extend the options on top of the provided connection string.
 
-The `IggyClient` internally wraps its transport in an `IggyRwLock`, but the client itself does not implement `Clone`. Share an `Arc<IggyClient>` across tasks. Cloning the `Arc` keeps the same client and connection. Typically, it's a good idea to create a separate connection for producing and consuming, but it's not a requirement.
+The `IggyClient` shares its transport with the producers, consumers and readers that it builds, but the client itself does not implement `Clone`. To use it from several tasks, share an `Arc<IggyClient>`. Cloning that `Arc` keeps the same client and connection. Typically, it's a good idea to create a separate connection for producing and consuming, but it's not a requirement.
 
 The client's heartbeat task is shared with every `PartitionReader`, `IggyConsumer`, `IggyGeoConsumer`, and `IggyProducer` built from it. Dropping `IggyClient` leaves the heartbeat running while any of those handles survives, until binary `disconnect()`, `shutdown()` (including over HTTP), or the last handle drops.
 

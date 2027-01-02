@@ -18,7 +18,6 @@
 use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::SystemClient;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{
     ClientInfo, ClientInfoDetails, IggyError, MetadataChanges, MetadataChangesQuery,
     NonZeroIggyDuration, OptionSpec, OptionsScope, Snapshot, SnapshotCompression, Stats,
@@ -52,7 +51,7 @@ impl SystemClient for IggyClient {
     }
 
     async fn heartbeat_interval(&self) -> NonZeroIggyDuration {
-        self.client.read().await.heartbeat_interval().await
+        self.client.heartbeat_interval().await
     }
 
     async fn snapshot(

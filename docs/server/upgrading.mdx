@@ -159,6 +159,11 @@ Later builds of 0.10.1-edge.2 add a `read_cache` field of type `TopicReadCache` 
 
 A pattern that destructures every field of `TopicResolvedOptions` adds `read_cache` or `..` the same way.
 
+Rust SDK 0.12.1-edge.13 changes two method signatures, and code that calls them the old way stops compiling:
+
+- `IggyClient::client()` returns `Arc<ClientWrapper>` instead of `IggyRwLock<ClientWrapper>`. Remove `.read().await`: `client.client().read().await.ping().await?` becomes `client.client().ping().await?`, and `match &*client.client().read().await` becomes `match &*client.client()`. A field or parameter of type `IggyRwLock<ClientWrapper>` becomes `Arc<ClientWrapper>`. Remove the `IggyRwLockFn` import if nothing else uses it. A write guard is no longer available, so a caller cannot block or replace the shared client.
+- `IggyConsumer::read_error_ends_consumption()` is no longer async. Remove the `.await` after the call: `consumer.read_error_ends_consumption(&error).await` becomes `consumer.read_error_ends_consumption(&error)`.
+
 Later builds of the PHP extension 0.2.3 change methods of `Iggy\Client` that a subclass can override. `createStream()`, `createTopic()` and `loginUser()` return `Iggy\StreamDetails`, `Iggy\TopicDetails` and `Iggy\IdentityInfo` instead of `void`, and `consumer()` and `consumerGroup()` take `$stream` and `$topic` as `mixed`, an id or a name, instead of `string`. PHP stops with a fatal error when it loads a subclass whose override keeps the old signature. Declare the new return type and return the result of the `parent::` call, and declare `$stream` and `$topic` as `mixed`. The new methods `createUser()`, `getUser()`, `updateUser()`, `deleteUser()`, `logoutUser()`, `getStreams()`, `getTopics()`, `createConsumerGroup()`, `getConsumerGroup()`, `deleteConsumerGroup()`, `getConnectionInfo()` and `getClusterMetadata()` stop a subclass in the same way when it already has a method of that name with another signature.
 
 ## Storage preflight

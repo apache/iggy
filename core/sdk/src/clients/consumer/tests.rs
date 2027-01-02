@@ -47,7 +47,6 @@ use iggy_binary_protocol::responses::messages::{
 };
 use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse};
 use iggy_binary_protocol::{WireDecode, WireEncode, WireName, WireOptions};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     CommitPolicy, Consumer, Identifier, IggyDuration, NonZeroIggyDuration, PollOptions,
     PollingStrategy,
@@ -88,7 +87,7 @@ fn group() -> Consumer {
 /// `POLL_RETRY_INTERVAL`.
 fn builder_on(client: TcpClient, consumer: Consumer) -> IggyConsumerBuilder {
     IggyConsumerBuilder::new(
-        IggyRwLock::new(ClientWrapper::Tcp(client)),
+        Arc::new(ClientWrapper::Tcp(client)),
         "consumer".to_owned(),
         consumer,
         Identifier::numeric(1).unwrap(),

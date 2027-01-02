@@ -43,7 +43,7 @@ async fn given_an_encrypting_inner_client_when_a_multi_chunk_direct_send_fails_s
             .with_encryptor(Arc::clone(&encryptor))
             .build()
             .unwrap();
-        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Iggy(inner)), 1);
+        let producer = producer_batching(Arc::new(ClientWrapper::Iggy(inner)), 1);
         cluster.script(
             &endpoint(0),
             SEND_MESSAGES_CODE,
@@ -360,7 +360,7 @@ async fn given_a_direct_http_send_when_created_has_unreadable_confirmations_shou
         Reply::text(201, "{}").stalled_body(),
     ] {
         let server = ScriptedServer::start(vec![reply]).await;
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = producer_on(Arc::new(ClientWrapper::Http(server.client())));
         let result = tokio::time::timeout(
             OPERATION_TIMEOUT * 2,
             producer.send_with_partitioning(
@@ -378,6 +378,111 @@ async fn given_a_direct_http_send_when_created_has_unreadable_confirmations_shou
 }
 
 #[tokio::test]
+async fn given_a_passed_caller_deadline_when_sending_over_http_in_a_tight_loop_should_let_another_task_run()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let server = ScriptedServer::start(Vec::new()).await;
+    let producer = producer_on(Arc::new(ClientWrapper::Http(server.client())));
+    let other = tokio::spawn(async {});
+
+    let attempts = iggy_common::with_binary_deadline(Instant::now(), async {
+        let mut attempts = 0;
+        while !other.is_finished() {
+            let result = producer.send(vec![message(b"late")]).await;
+            assert!(
+                matches!(result, Err(IggyError::ProducerSendFailed {
+                ref cause, uncertain: 0, ..
+            }) if **cause == IggyError::TransientNotAccepted),
+                "{result:?}"
+            );
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+        attempts
+    })
+    .await;
+
+    assert!(attempts > 0, "the send must be refused at least once");
+    assert!(server.requests().is_empty());
+}
+
+/// Refuses every batch with an error that the caller may retry.
+#[derive(Debug)]
+struct RefusingPartitioner;
+
+impl Partitioner for RefusingPartitioner {
+    fn calculate_partition_id(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _messages: &[IggyMessage],
+    ) -> Result<u32, IggyError> {
+        Err(IggyError::TransientNotAccepted)
+    }
+}
+
+#[tokio::test]
+async fn given_a_partitioner_that_refuses_when_sending_in_a_tight_loop_should_let_another_task_run()
+{
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (cluster, plain) = connected_producer().await;
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioner(Arc::new(RefusingPartitioner))
+    .direct(DirectConfig::builder().build())
+    .build();
+    let other = tokio::spawn(async {});
+
+    let mut attempts = 0;
+    while !other.is_finished() {
+        let result = producer.send(vec![message(b"refused")]).await;
+        assert!(
+            matches!(result, Err(IggyError::ProducerSendFailed {
+                ref cause, uncertain: 0, ..
+            }) if **cause == IggyError::TransientNotAccepted),
+            "{result:?}"
+        );
+        attempts += 1;
+        assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+    }
+
+    assert!(attempts > 0, "the send must be refused at least once");
+    assert!(cluster.received(SEND_MESSAGES_CODE).is_empty());
+}
+
+#[tokio::test]
+async fn given_a_signed_in_producer_when_another_user_signs_in_before_a_direct_send_starts_should_refuse_the_send()
+ {
+    let (cluster, producer) = connected_producer().await;
+    let mut send = Box::pin(producer.send(vec![message(b"first user")]));
+
+    // Force the next budget check to suspend the send before it starts.
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::coop::consume_budget().await;
+    }
+    assert!(futures::poll!(&mut send).is_pending());
+    let client = &producer.core.client;
+    client.logout_user().await.unwrap();
+    client.login_user("other", "other").await.unwrap();
+
+    let result = send.await;
+    assert!(
+        matches!(result, Err(IggyError::ProducerSendFailed {
+            ref cause, uncertain: 0, ..
+        }) if **cause == IggyError::Unauthenticated),
+        "{result:?}"
+    );
+    assert!(cluster.received(SEND_MESSAGES_CODE).is_empty());
+}
+
+#[tokio::test]
 async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncertain_send() {
     for reply in [
         Reply::text(200, "<html>proxy</html>"),
@@ -385,7 +490,7 @@ async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncer
         Reply::text(204, ""),
     ] {
         let server = ScriptedServer::start(vec![reply]).await;
-        let producer = producer_on(IggyRwLock::new(ClientWrapper::Http(server.client())));
+        let producer = producer_on(Arc::new(ClientWrapper::Http(server.client())));
         let result = producer
             .send_with_partitioning(
                 vec![message(b"unknown")],
@@ -419,7 +524,7 @@ async fn given_a_multi_chunk_http_send_when_a_chunk_loses_its_confirmation_body_
         let server =
             ScriptedServer::start(vec![Reply::text(201, "invalid json"), confirmed_reply(10)])
                 .await;
-        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Http(server.client())), 1);
+        let producer = producer_batching(Arc::new(ClientWrapper::Http(server.client())), 1);
         let response = producer
             .send_with_partitioning(
                 vec![message(b"c0"), message(b"c1")],
@@ -440,7 +545,7 @@ async fn given_a_multi_chunk_http_send_when_a_chunk_loses_its_confirmation_body_
             Reply::text(401, r#"{"code":"unauthorized","reason":"denied"}"#),
         ])
         .await;
-        let producer = producer_batching(IggyRwLock::new(ClientWrapper::Http(server.client())), 1);
+        let producer = producer_batching(Arc::new(ClientWrapper::Http(server.client())), 1);
         let Err(IggyError::ProducerSendFailed {
             committed, failed, ..
         }) = producer

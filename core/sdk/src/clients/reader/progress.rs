@@ -29,7 +29,6 @@ use dashmap::DashMap;
 use dashmap::mapref::one::RefMut;
 use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     AutoCommit, Checkpoint, Client, CommitEvery, CommitPolicy, Consumer, ConsumerKind,
     ConsumerOffsetClient, Identifier, IggyError, PollOptions, PolledMessages, PollingKind,
@@ -83,7 +82,7 @@ enum WriteKind {
 /// What a reader delivered, counted and committed, its blocked partitions and the generations
 /// of its partitions. The fetch loop, the reader handle and `IggyConsumer` share it.
 pub struct Progress {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     consumer: Arc<Consumer>,
     stream: Arc<Identifier>,
     topic: Arc<Identifier>,
@@ -355,7 +354,7 @@ pub struct LostWrite {
 
 impl Progress {
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         consumer: Arc<Consumer>,
         stream: Arc<Identifier>,
         topic: Arc<Identifier>,
@@ -1108,13 +1107,7 @@ impl Progress {
     ) {
         if let Some(operation) = operation {
             // An operation that the client no longer retains is already free.
-            let _: Option<()> = self
-                .client
-                .read()
-                .await
-                .abandon_operation(operation)
-                .await
-                .ok();
+            let _: Option<()> = self.client.abandon_operation(operation).await.ok();
         }
         {
             let mut generations = self.generations();
@@ -1430,13 +1423,7 @@ impl Progress {
     async fn abandon_unknown(&self, result: Result<(), IggyError>) -> Result<(), IggyError> {
         if let Err(IggyError::OperationUncertain(operation)) = result {
             // An operation that the client no longer retains is already free.
-            let _: Option<()> = self
-                .client
-                .read()
-                .await
-                .abandon_operation(operation)
-                .await
-                .ok();
+            let _: Option<()> = self.client.abandon_operation(operation).await.ok();
             return Err(IggyError::TransientNotCommitted);
         }
         result
@@ -1490,14 +1477,9 @@ impl Progress {
 
     /// Lifts each block whose operation the client no longer retains, as after
     /// `abandon_operation`, which wakes no reader.
-    pub(crate) async fn unblock_abandoned(&self) {
-        let blocks = self.blocks();
-        if blocks.is_empty() {
-            return;
-        }
-        let client = self.client.read().await;
-        for (partition, operation) in blocks {
-            if !client.retains_operation(operation).await {
+    pub(crate) fn unblock_abandoned(&self) {
+        for (partition, operation) in self.blocks() {
+            if !self.client.retains_operation(operation) {
                 self.unblock(partition, operation);
             }
         }
@@ -1963,7 +1945,7 @@ impl Progress {
                 &self.topic,
                 Some(partition_id),
             );
-            if client.is_http().await {
+            if client.is_http() {
                 run_http_with_deadline(read, IggyError::TransientNotAccepted).await
             } else {
                 read.await
@@ -1987,10 +1969,6 @@ impl Progress {
             .collect()
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the watermark that renews the write and the send of that write use one client guard"
-    )]
     async fn mutate_offset(
         &self,
         mutation: OffsetMutation,
@@ -1998,7 +1976,7 @@ impl Progress {
     ) -> Result<Option<Checkpoint>, IggyError> {
         if let WriteKind::Held(_) = kind {
             return crate::clients::with_client!(self, client => {
-                self.send_in_lane(&client, mutation, kind).await
+                self.send_in_lane(client, mutation, kind).await
             });
         }
         let assignment = self.assignment_of(mutation);
@@ -2006,7 +1984,7 @@ impl Progress {
             return match self.for_installed_owner(mutation, assignment, true).await {
                 OwnerResolution::Ready(installed, _) => {
                     crate::clients::with_client!(self, client => {
-                        self.send_in_lane(&client, installed, kind).await
+                        self.send_in_lane(client, installed, kind).await
                     })
                 }
                 OwnerResolution::AssignmentEnded => Err(IggyError::ConsumerGroupPartitionNotOwned(
@@ -2017,9 +1995,9 @@ impl Progress {
             };
         }
         let (mutation, result) = crate::clients::with_client!(self, client => {
-            let mutation = self.renew(mutation, client.metadata_watermark().await);
-            Ok::<_, IggyError>((mutation, self.send_in_lane(&client, mutation, kind).await))
-        })?;
+            let mutation = self.renew(mutation, client.metadata_watermark());
+            (mutation, self.send_in_lane(client, mutation, kind).await)
+        });
         if !matches!(result, Err(IggyError::ConsumerGroupPartitionNotOwned(..))) {
             return result;
         }
@@ -2027,7 +2005,7 @@ impl Progress {
         // for the installed owner can outlast one.
         match self.for_installed_owner(mutation, assignment, false).await {
             OwnerResolution::Ready(installed, _) => crate::clients::with_client!(self, client => {
-                self.send_in_lane(&client, installed, kind).await
+                self.send_in_lane(client, installed, kind).await
             }),
             OwnerResolution::Failed(error @ IggyError::FetchProgressUncertain(_)) => Err(error),
             OwnerResolution::AssignmentEnded | OwnerResolution::Failed(_) => result,
@@ -2426,7 +2404,7 @@ impl Progress {
                 }
             }
         };
-        let result = if client.is_http().await {
+        let result = if client.is_http() {
             run_http_with_deadline(write, IggyError::TransientNotCommitted).await
         } else {
             write.await
@@ -2847,6 +2825,8 @@ async fn run_http_with_deadline<T>(
         .chain(drain)
         .any(|end| end <= Instant::now())
     {
+        // The refusal waits for nothing, so a caller that retries at once would never yield.
+        tokio::task::coop::consume_budget().await;
         return Err(IggyError::TransientNotAccepted);
     }
     tokio::select! {

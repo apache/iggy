@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{Client, ConsumerGroupClient, Identifier, IggyError};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace};
@@ -34,7 +33,7 @@ pub type RejoinCheck = Box<dyn Fn() -> BoxFuture<'static, Result<(), IggyError>>
 /// The membership of a group reader. The reader joins in `build()`, joins again after the
 /// client loses its session, and leaves in `close()`.
 pub struct Membership {
-    client: IggyRwLock<ClientWrapper>,
+    client: Arc<ClientWrapper>,
     stream: Arc<Identifier>,
     topic: Arc<Identifier>,
     group: Identifier,
@@ -54,7 +53,7 @@ pub struct Membership {
 
 impl Membership {
     pub(crate) fn new(
-        client: IggyRwLock<ClientWrapper>,
+        client: Arc<ClientWrapper>,
         stream: Arc<Identifier>,
         topic: Arc<Identifier>,
         group: Identifier,
@@ -134,14 +133,9 @@ impl Membership {
         Ok(())
     }
 
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "every request of the join goes through this client guard, and a read guard \
-                  blocks only a caller that takes the write side of the shared client lock"
-    )]
     async fn join_group(&self) -> Result<(), IggyError> {
         let (stream_id, topic_id, group_id) = (&self.stream, &self.topic, &self.group);
-        let client = self.client.read().await;
+        let client = &self.client;
         self.ensure_open()?;
         trace!("Validating consumer group: {group_id} for topic: {topic_id}, stream: {stream_id}");
         if client
@@ -164,7 +158,7 @@ impl Membership {
             {
                 Ok(_) | Err(IggyError::ConsumerGroupNameAlreadyExists(_, _)) => {}
                 Err(error) => {
-                    abandon_uncertain(&client, &error).await;
+                    abandon_uncertain(client, &error).await;
                     error!(
                         "Failed to create consumer group {group_id} for topic: {topic_id}, stream: {stream_id}: {error}"
                     );
@@ -179,7 +173,7 @@ impl Membership {
             .await
         {
             self.joined.store(false, ORDERING);
-            abandon_uncertain(&client, &error).await;
+            abandon_uncertain(client, &error).await;
             error!(
                 "Failed to join consumer group: {group_id} for topic: {topic_id}, stream: {stream_id}: {error}"
             );
@@ -219,13 +213,13 @@ impl Membership {
 
     async fn leave_group(&self) {
         let (stream_id, topic_id, group_id) = (&self.stream, &self.topic, &self.group);
-        let client = self.client.read().await;
+        let client = &self.client;
         trace!("Leaving consumer group: {group_id} for stream: {stream_id}, topic: {topic_id}");
         if let Err(error) = client
             .leave_consumer_group(stream_id, topic_id, group_id)
             .await
         {
-            abandon_uncertain(&client, &error).await;
+            abandon_uncertain(client, &error).await;
             // Expected for a member that the server already dropped, and for a deleted group.
             debug!(
                 "Failed to leave consumer group: {group_id} for stream: {stream_id}, topic: {topic_id}. {error}"
@@ -274,7 +268,7 @@ mod tests {
             ))],
         );
         let membership = Membership::new(
-            IggyRwLock::new(ClientWrapper::Tcp(client)),
+            Arc::new(ClientWrapper::Tcp(client)),
             Arc::new(identifier(STREAM_ID)),
             Arc::new(identifier(TOPIC_ID)),
             identifier(GROUP_ID),
@@ -296,7 +290,7 @@ mod tests {
     async fn given_a_replaced_topic_when_joining_again_should_send_no_join() {
         let (client, cluster) = connect_to_one_replica().await;
         let membership = Membership::new(
-            IggyRwLock::new(ClientWrapper::Tcp(client)),
+            Arc::new(ClientWrapper::Tcp(client)),
             Arc::new(identifier(STREAM_ID)),
             Arc::new(identifier(TOPIC_ID)),
             identifier(GROUP_ID),
@@ -320,7 +314,7 @@ mod tests {
     async fn given_a_pending_group_lookup_when_closed_should_neither_create_nor_join() {
         let (client, cluster) = connect_to_one_replica().await;
         let membership = Membership::new(
-            IggyRwLock::new(ClientWrapper::Tcp(client)),
+            Arc::new(ClientWrapper::Tcp(client)),
             Arc::new(identifier(STREAM_ID)),
             Arc::new(identifier(TOPIC_ID)),
             identifier(GROUP_ID),

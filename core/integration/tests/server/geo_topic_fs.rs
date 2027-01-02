@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use iggy::prelude::locking::IggyRwLockFn;
 use iggy::prelude::*;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BatchHeader, BatchProducer};
 use iggy_binary_protocol::codes::CREATE_TOPIC_CODE;
@@ -263,7 +262,7 @@ async fn create_geo_topic_without_durability_keys(
             .expect("a block without the durability keys"),
     }
     .to_bytes();
-    match &*tcp.client().read().await {
+    match &*tcp.client() {
         ClientWrapper::Tcp(client) => client
             .send_raw_with_response(CREATE_TOPIC_CODE, create)
             .await

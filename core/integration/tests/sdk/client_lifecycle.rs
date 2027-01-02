@@ -21,7 +21,6 @@
 //! out. These tests pin that contract.
 
 use futures::StreamExt;
-use iggy::prelude::locking::{IggyRwLock, IggyRwLockFn};
 use iggy::prelude::*;
 use iggy_common::{BinaryTransport, ClientState};
 use integration::harness::{TestBinary, TestHarness};
@@ -254,10 +253,7 @@ async fn one_retry_client(harness: &TestHarness) -> IggyClient {
 /// Keeps the server away until the retries run out, then brings it back with a
 /// new message. No retry is left by then, so the client only gets the message
 /// if the heartbeat reconnects it.
-async fn restart_after_retries_run_out(
-    harness: &mut TestHarness,
-    transport: &IggyRwLock<ClientWrapper>,
-) {
+async fn restart_after_retries_run_out(harness: &mut TestHarness, transport: &ClientWrapper) {
     harness.server_mut().stop().unwrap();
     timeout(GIVE_UP_BOUND, async {
         while transport_state(transport).await != ClientState::Disconnected {
@@ -270,8 +266,8 @@ async fn restart_after_retries_run_out(
     send_message(&harness.root_client().await.unwrap(), MESSAGE_AFTER_RESTART).await;
 }
 
-async fn transport_state(transport: &IggyRwLock<ClientWrapper>) -> ClientState {
-    let ClientWrapper::Tcp(client) = &*transport.read().await else {
+async fn transport_state(transport: &ClientWrapper) -> ClientState {
+    let ClientWrapper::Tcp(client) = transport else {
         panic!("one_retry_client() connects over TCP");
     };
     client.get_state().await

@@ -29,7 +29,6 @@ use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
 use iggy_binary_protocol::requests::messages::PollMessagesRequest;
 use iggy_binary_protocol::responses::messages::PollMessagesResponse;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::wire_conversions::{
     consumer_to_wire, identifier_to_wire, polling_strategy_to_wire,
 };
@@ -123,46 +122,28 @@ pub(crate) struct PollProbe {
 }
 
 impl ClientWrapper {
-    pub(crate) async fn operation_lineage(&self) -> Option<BinaryOperationLineage> {
-        match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.operation_lineage()).await,
-            Self::Http(_) => None,
-            Self::Tcp(client) => client.operation_lineage(),
-            Self::Quic(client) => client.operation_lineage(),
-            Self::WebSocket(client) => client.operation_lineage(),
-        }
+    pub(crate) fn operation_lineage(&self) -> Option<BinaryOperationLineage> {
+        self.driver()
+            .map(|driver| driver.session().operation_lineage())
     }
 
     /// The session state that every link of the client shares, with the lineage of its
     /// sign-in, which rises at each login and logout. HTTP keeps no session.
-    pub(crate) async fn session_lineage(&self) -> Option<(Arc<SessionOwner>, u64)> {
-        let session = match self {
-            Self::Iggy(client) => {
-                return Box::pin(client.client.read().await.session_lineage()).await;
-            }
-            Self::Http(_) => return None,
-            Self::Tcp(client) => client.driver.session(),
-            Self::Quic(client) => client.driver.session(),
-            Self::WebSocket(client) => client.driver.session(),
-        };
+    pub(crate) fn session_lineage(&self) -> Option<(Arc<SessionOwner>, u64)> {
+        let session = self.driver()?.session();
         Some((Arc::clone(session), session.epoch().lineage))
     }
 
     /// The highest metadata op that a reply of the session showed. HTTP keeps no session.
-    pub(crate) async fn metadata_watermark(&self) -> u64 {
-        match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.metadata_watermark()).await,
-            Self::Http(_) => 0,
-            Self::Tcp(client) => client.driver.session().metadata_watermark(),
-            Self::Quic(client) => client.driver.session().metadata_watermark(),
-            Self::WebSocket(client) => client.driver.session().metadata_watermark(),
-        }
+    pub(crate) fn metadata_watermark(&self) -> u64 {
+        self.driver()
+            .map_or(0, |driver| driver.session().metadata_watermark())
     }
 
     /// Whether the requests of the client go over HTTP.
-    pub(crate) async fn is_http(&self) -> bool {
+    pub(crate) fn is_http(&self) -> bool {
         match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.is_http()).await,
+            Self::Iggy(client) => client.client.is_http(),
             Self::Http(_) => true,
             Self::Tcp(_) | Self::Quic(_) | Self::WebSocket(_) => false,
         }
@@ -206,13 +187,13 @@ impl ClientWrapper {
     }
 
     /// Does to the messages what the client layers of a send do to them, without the send.
-    pub(crate) async fn transform_messages(
+    pub(crate) fn transform_messages(
         &self,
         partitioning: &mut BinarySendPartitioning<'_>,
         messages: &mut [IggyMessage],
     ) -> Result<(), IggyError> {
         match self {
-            Self::Iggy(client) => Box::pin(client.transform_messages(partitioning, messages)).await,
+            Self::Iggy(client) => client.transform_messages(partitioning, messages),
             Self::Http(_) | Self::Tcp(_) | Self::Quic(_) | Self::WebSocket(_) => Ok(()),
         }
     }
@@ -228,12 +209,11 @@ impl ClientWrapper {
     ) -> Result<u32, IggyError> {
         match self {
             Self::Iggy(client) => {
-                Box::pin(client.client.read().await.select_send_partition(
-                    stream,
-                    topic,
-                    partitioning,
-                    fresh,
-                ))
+                Box::pin(
+                    client
+                        .client
+                        .select_send_partition(stream, topic, partitioning, fresh),
+                )
                 .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
@@ -258,14 +238,7 @@ impl ClientWrapper {
     ) -> Result<u32, IggyError> {
         match self {
             Self::Iggy(client) => {
-                Box::pin(
-                    client
-                        .client
-                        .read()
-                        .await
-                        .look_up_partition_count(stream, topic, idle),
-                )
-                .await
+                Box::pin(client.client.look_up_partition_count(stream, topic, idle)).await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Tcp(client) => look_up_partition_count(client, stream, topic, idle).await,
@@ -275,51 +248,29 @@ impl ClientWrapper {
     }
 
     /// Monotonic count of topic incarnation changes observed in the binary route cache.
-    pub(crate) async fn route_incarnation_changes(&self) -> u64 {
-        match self {
-            Self::Iggy(client) => {
-                Box::pin(client.client.read().await.route_incarnation_changes()).await
-            }
-            Self::Http(_) => 0,
-            Self::Tcp(client) => client.driver.incarnation_changes(),
-            Self::Quic(client) => client.driver.incarnation_changes(),
-            Self::WebSocket(client) => client.driver.incarnation_changes(),
-        }
+    pub(crate) fn route_incarnation_changes(&self) -> u64 {
+        self.driver()
+            .map_or(0, OperationDriver::incarnation_changes)
     }
 
     /// What the cached routes of the topic tell a send with `partitioning` about the partition
     /// count, without a request. HTTP has no routes, and its server picks the partition, so there
     /// it is [`IggyError::FeatureUnavailable`].
-    pub(crate) async fn routed_partition_count(
+    pub(crate) fn routed_partition_count(
         &self,
         stream: &Identifier,
         topic: &Identifier,
         partitioning: &Partitioning,
     ) -> Result<RoutedCount, IggyError> {
-        match self {
-            Self::Iggy(client) => {
-                Box::pin(client.client.read().await.routed_partition_count(
-                    stream,
-                    topic,
-                    partitioning,
-                ))
-                .await
-            }
-            Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Tcp(client) => Ok(client.routed_partition_count(stream, topic, partitioning)),
-            Self::Quic(client) => Ok(client.routed_partition_count(stream, topic, partitioning)),
-            Self::WebSocket(client) => {
-                Ok(client.routed_partition_count(stream, topic, partitioning))
-            }
-        }
+        self.driver()
+            .map(|driver| driver.routed_count(stream, topic, partitioning))
+            .ok_or(IggyError::FeatureUnavailable)
     }
 
     /// The identity of the topic of each name, `None` when there is no such topic.
     pub(crate) async fn topic_identities(&self, names: Vec<Destination>) -> Vec<NamedIdentity> {
         match self {
-            Self::Iggy(client) => {
-                Box::pin(client.client.read().await.topic_identities(names)).await
-            }
+            Self::Iggy(client) => Box::pin(client.client.topic_identities(names)).await,
             Self::Http(client) => topic_numbers(client, names).await,
             Self::Tcp(client) => topic_incarnations(&client.driver, names).await,
             Self::Quic(client) => topic_incarnations(&client.driver, names).await,
@@ -338,12 +289,11 @@ impl ClientWrapper {
     ) -> Result<u32, IggyError> {
         match self {
             Self::Iggy(client) => {
-                Box::pin(client.client.read().await.select_counted_partition(
-                    stream,
-                    topic,
-                    partitioning,
-                    count,
-                ))
+                Box::pin(
+                    client
+                        .client
+                        .select_counted_partition(stream, topic, partitioning, count),
+                )
                 .await
             }
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
@@ -372,8 +322,6 @@ impl ClientWrapper {
                 Box::pin(
                     client
                         .client
-                        .read()
-                        .await
                         .preferred_send_partitions(stream, topic, count),
                 )
                 .await
@@ -389,7 +337,7 @@ impl ClientWrapper {
 
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.keepalive()).await,
+            Self::Iggy(client) => Box::pin(client.client.keepalive()).await,
             Self::Http(client) => timeout(client.heartbeat_interval.get_duration(), client.ping())
                 .await
                 .map_err(|_| IggyError::TaskTimeout)?
@@ -400,9 +348,9 @@ impl ClientWrapper {
         }
     }
 
-    pub(crate) async fn retains_operation(&self, op: u64) -> bool {
+    pub(crate) fn retains_operation(&self, op: u64) -> bool {
         match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.retains_operation(op)).await,
+            Self::Iggy(client) => client.client.retains_operation(op),
             Self::Http(client) => client.retains_operation(op),
             Self::Tcp(client) => client.retains_operation(op),
             Self::Quic(client) => client.retains_operation(op),
@@ -418,7 +366,7 @@ impl ClientWrapper {
         deadline: Instant,
     ) -> Result<(), CallFailure> {
         match self {
-            Self::Iggy(client) => Box::pin(client.replay_until(op, deadline)).await,
+            Self::Iggy(client) => Box::pin(client.client.replay_operation(op, deadline)).await,
             Self::Http(client) => Ok(client.resolve_operation(op, deadline).await?),
             Self::Tcp(client) => client.driver.replay(op, deadline.into()).await,
             Self::Quic(client) => client.driver.replay(op, deadline.into()).await,
@@ -428,7 +376,7 @@ impl ClientWrapper {
 
     pub(crate) async fn is_authenticated(&self) -> bool {
         match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.is_authenticated()).await,
+            Self::Iggy(client) => Box::pin(client.client.is_authenticated()).await,
             Self::Http(client) => client.is_authenticated().await,
             Self::Tcp(client) => client.get_state().await == ClientState::Authenticated,
             Self::Quic(client) => client.get_state().await == ClientState::Authenticated,
@@ -437,9 +385,9 @@ impl ClientWrapper {
     }
 
     /// Whether the client is up or comes back without the caller.
-    pub(crate) async fn can_recover(&self) -> bool {
+    pub(crate) fn can_recover(&self) -> bool {
         match self {
-            Self::Iggy(client) => Box::pin(client.client.read().await.can_recover()).await,
+            Self::Iggy(client) => client.client.can_recover(),
             // HTTP keeps no link state: each request connects on its own.
             Self::Http(_) => true,
             Self::Tcp(client) => client.can_recover(),
@@ -448,16 +396,12 @@ impl ClientWrapper {
         }
     }
 
-    pub(crate) async fn deferred_group_state(
+    pub(crate) fn deferred_group_state(
         &self,
     ) -> Result<std::sync::Arc<iggy_common::ConsumerGroupClientState>, IggyError> {
-        match self {
-            Self::Tcp(client) => Ok(client.consumer_group_state()),
-            Self::Quic(client) => Ok(client.consumer_group_state()),
-            Self::WebSocket(client) => Ok(client.consumer_group_state()),
-            Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Iggy(client) => Box::pin(client.client.read().await.deferred_group_state()).await,
-        }
+        self.driver()
+            .map(|driver| driver.session().consumer_group_state())
+            .ok_or(IggyError::FeatureUnavailable)
     }
 
     /// One `FetchMessages` (109) request for the `targets` of one readiness group, with the
@@ -502,7 +446,7 @@ impl ClientWrapper {
             Self::WebSocket(client) => fetch!(client),
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Iggy(client) => {
-                let sections = Box::pin(client.client.read().await.fetch_messages(
+                let sections = Box::pin(client.client.fetch_messages(
                     stream_id,
                     topic_id,
                     targets,
@@ -558,7 +502,7 @@ impl ClientWrapper {
             Self::WebSocket(client) => poll!(client),
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Iggy(client) => {
-                return Box::pin(client.client.read().await.poll_context(
+                return Box::pin(client.client.poll_context(
                     stream_id,
                     topic_id,
                     partition_id,
@@ -611,37 +555,10 @@ impl ClientWrapper {
         partitions: &[u32],
         on_primary: bool,
     ) -> Result<Vec<Vec<u32>>, IggyError> {
-        match self {
-            Self::Tcp(client) => {
-                client
-                    .driver
-                    .readiness_groups(stream, topic, partitions, on_primary)
-                    .await
-            }
-            Self::Quic(client) => {
-                client
-                    .driver
-                    .readiness_groups(stream, topic, partitions, on_primary)
-                    .await
-            }
-            Self::WebSocket(client) => {
-                client
-                    .driver
-                    .readiness_groups(stream, topic, partitions, on_primary)
-                    .await
-            }
-            Self::Http(_) => Err(IggyError::FeatureUnavailable),
-            Self::Iggy(client) => {
-                Box::pin(
-                    client
-                        .client
-                        .read()
-                        .await
-                        .readiness_groups_of(stream, topic, partitions, on_primary),
-                )
-                .await
-            }
-        }
+        self.driver()
+            .ok_or(IggyError::FeatureUnavailable)?
+            .readiness_groups(stream, topic, partitions, on_primary)
+            .await
     }
 
     pub(crate) async fn deferred_poll_partitions(
@@ -656,15 +573,19 @@ impl ClientWrapper {
             Self::WebSocket(client) => group_assignment(client, stream, topic, group).await,
             Self::Http(_) => Err(IggyError::FeatureUnavailable),
             Self::Iggy(client) => {
-                Box::pin(
-                    client
-                        .client
-                        .read()
-                        .await
-                        .deferred_poll_partitions(stream, topic, group),
-                )
-                .await
+                Box::pin(client.client.deferred_poll_partitions(stream, topic, group)).await
             }
+        }
+    }
+
+    /// The driver of the binary transport, also below nested clients. HTTP has none.
+    fn driver(&self) -> Option<&OperationDriver> {
+        match self {
+            Self::Iggy(client) => client.client.driver(),
+            Self::Http(_) => None,
+            Self::Tcp(client) => Some(&client.driver),
+            Self::Quic(client) => Some(&client.driver),
+            Self::WebSocket(client) => Some(&client.driver),
         }
     }
 }

@@ -134,11 +134,10 @@ impl BenchmarkInit for LowLevelProducerClient {
         Ok(())
     }
 
-    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
-        match &self.ipc {
-            Some(ipc) => ipc.check(actor, actor_id).await,
-            None => Ok(()),
-        }
+    fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        self.ipc
+            .as_ref()
+            .map_or(Ok(()), |ipc| ipc.check(actor, actor_id))
     }
 }
 impl ApiLabel for LowLevelProducerClient {

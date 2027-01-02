@@ -20,7 +20,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{IdKind, Identifier, IggyError, binary_operation_deadline, with_binary_deadline};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout_at};
@@ -114,11 +113,11 @@ impl ProducerCore {
         stream: &Arc<Identifier>,
         topic: &Arc<Identifier>,
     ) -> Result<Arc<BatchOrder>, IggyError> {
-        let name = self.requested_topic(stream, topic).await?;
+        let name = self.requested_topic(stream, topic)?;
         if let Some(order) = self.topic_orders.claim_unshared(&name) {
             return Ok(order);
         }
-        let incarnation_epoch = self.route_incarnation_changes().await?;
+        let incarnation_epoch = self.client.route_incarnation_changes();
         let mut claim = self
             .topic_orders
             .claim(&name, &Identities::new(), incarnation_epoch);
@@ -153,7 +152,7 @@ impl ProducerCore {
                     Claim::Ask(names, verification) => (names, verification),
                     Claim::Wait(mut pending) => {
                         let timed_out = timeout_at(deadline, pending.changed()).await.is_err();
-                        let epoch = self.route_incarnation_changes().await?;
+                        let epoch = self.client.route_incarnation_changes();
                         if timed_out {
                             return self
                                 .topic_orders
@@ -168,7 +167,7 @@ impl ProducerCore {
                         continue;
                     }
                 };
-                let current_epoch = self.route_incarnation_changes().await?;
+                let current_epoch = self.client.route_incarnation_changes();
                 if current_epoch != identity_epoch {
                     identities.clear();
                     identity_epoch = current_epoch;
@@ -208,6 +207,9 @@ impl ProducerCore {
                     {
                         return Ok(order);
                     }
+                    // An unauthenticated lookup can skip both the network and the retry pause, so a
+                    // caller that retries at once would never yield.
+                    tokio::task::coop::consume_budget().await;
                     return Err(error);
                 }
                 retry = retry.saturating_add(1);
@@ -221,9 +223,7 @@ impl ProducerCore {
         let mut ended = self.write_retries_ended.subscribe();
         let task = tokio::spawn(async move {
             let deadline = binary_operation_deadline();
-            let Ok(epoch) = core.route_incarnation_changes().await else {
-                return;
-            };
+            let epoch = core.client.route_incarnation_changes();
             let mut identities = Identities::new();
             tokio::select! {
                 biased;
@@ -236,26 +236,18 @@ impl ProducerCore {
         self.topic_orders.live().refresh_task = Some(task.abort_handle());
     }
 
-    async fn route_incarnation_changes(&self) -> Result<u64, IggyError> {
-        crate::clients::with_client!(self, client => {
-            Ok::<_, IggyError>(client.route_incarnation_changes().await)
-        })
-    }
-
     /// `stream` and `topic` as the server reads them from a request. It takes a number in an HTTP
     /// path for an id, also when the caller gave it as a name.
-    pub(super) async fn requested_topic(
+    pub(super) fn requested_topic(
         &self,
         stream: &Arc<Identifier>,
         topic: &Arc<Identifier>,
     ) -> Result<Destination, IggyError> {
-        let numbers = [number_in_name(stream), number_in_name(topic)];
-        let [stream_number, topic_number] =
-            if numbers.iter().any(Option::is_some) && self.over_http().await? {
-                numbers
-            } else {
-                [None, None]
-            };
+        let (stream_number, topic_number) = if self.client.is_http() {
+            (number_in_name(stream), number_in_name(topic))
+        } else {
+            (None, None)
+        };
         Ok(Destination::new(
             numbered(stream, stream_number)?,
             numbered(topic, topic_number)?,
@@ -268,9 +260,8 @@ impl ProducerCore {
         names: Vec<Destination>,
         identities: &mut Identities,
     ) -> Result<(), IggyError> {
-        let answers = crate::clients::with_client!(self, client => {
-            Ok::<_, IggyError>(client.topic_identities(names).await)
-        })?;
+        let answers =
+            crate::clients::with_client!(self, client => client.topic_identities(names).await);
         let mut failure = None;
         for (name, identity) in answers {
             match identity {

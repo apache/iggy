@@ -41,7 +41,8 @@ impl ConsumerOffsetClient for HttpClient {
             topic_id,
             checkpoint.partition_id(),
             Some(checkpoint.context()),
-        ))?;
+        ))
+        .await?;
         let _: reqwest::Response = self
             .put_bounded(
                 &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
@@ -69,7 +70,8 @@ impl ConsumerOffsetClient for HttpClient {
             topic_id,
             partition_id.unwrap_or(DEFAULT_PARTITION_ID),
             None,
-        ))?;
+        ))
+        .await?;
         let _: reqwest::Response = self
             .put_bounded(
                 &get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
@@ -127,7 +129,8 @@ impl ConsumerOffsetClient for HttpClient {
             topic_id,
             partition_id.unwrap_or(DEFAULT_PARTITION_ID),
             None,
-        ))?;
+        ))
+        .await?;
         let path = format!(
             "{}/{}",
             get_path(&stream_id.as_cow_str(), &topic_id.as_cow_str()),
@@ -158,7 +161,8 @@ impl ConsumerOffsetClient for HttpClient {
             topic_id,
             checkpoint.partition_id(),
             Some(checkpoint.context()),
-        ))?;
+        ))
+        .await?;
         self.delete_consumer_offset(
             consumer,
             stream_id,

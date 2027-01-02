@@ -148,8 +148,6 @@ async fn given_a_join_in_flight_when_the_reader_drops_should_let_it_finish_and_k
     drop(reader);
     cluster.release(JOIN_CONSUMER_GROUP_CODE);
     let deleted = client
-        .read()
-        .await
         .delete_topic(&identifier(STREAM_ID), &identifier(TOPIC_ID))
         .await;
 
@@ -257,8 +255,7 @@ async fn given_a_group_member_when_a_fetch_finds_its_session_ended_should_sign_i
 
 /// Publishes `events` in order on the client of `reader`.
 async fn publish(reader: &PartitionReader, events: &[DiagnosticEvent]) {
-    let client = reader.config.client.read().await;
-    let ClientWrapper::Tcp(client) = &*client else {
+    let ClientWrapper::Tcp(client) = &*reader.config.client else {
         panic!("a test reader runs on a TCP client");
     };
     for event in events {
@@ -270,7 +267,7 @@ async fn publish(reader: &PartitionReader, events: &[DiagnosticEvent]) {
 async fn given_a_left_membership_when_join_runs_afterwards_should_send_no_request() {
     let (client, cluster) = connect_to_three_replicas().await;
     let membership = crate::clients::reader::membership::Membership::new(
-        IggyRwLock::new(ClientWrapper::Tcp(client)),
+        Arc::new(ClientWrapper::Tcp(client)),
         Arc::new(identifier(STREAM_ID)),
         Arc::new(identifier(TOPIC_ID)),
         Identifier::named("recreated-group").unwrap(),

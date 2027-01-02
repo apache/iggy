@@ -35,7 +35,6 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::requests::messages::DeferredPollMessagesRequest;
 use iggy_binary_protocol::{WireDecode, WirePollingStrategy};
-use iggy_common::locking::IggyRwLock;
 use iggy_common::{Aes256GcmEncryptor, AutoCommit, Consumer, Identifier, IggyTimestamp};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::yield_now;

@@ -94,10 +94,10 @@ Server releases from 0.9.0 on that do not have the link refuse a configuration f
 
 ## Rust client
 
-A TCP client can move its connection to a server on the same host to shared memory. By default, the client does not ask for the link. It needs Linux and the cargo feature `ipc`:
+A TCP client can move its connection to a server on the same host to shared memory. By default, the client does not ask for the link. It needs Linux and the cargo feature `ipc`. Add the SDK from the source checkout that you built the server from, so that both link the same iceoryx2 release:
 
 ```bash
-cargo add iggy --features ipc
+cargo add --path /path/to/iggy/core/sdk --features ipc
 ```
 
 Turn the link on with the connection string key `ipc`, or with `with_ipc_enabled(true)` on the TCP builder:
@@ -147,14 +147,13 @@ After three links in a row close soon after their move, the connection stays on 
 
 ### See whether the client uses the link
 
-To check in code that the client uses the link, call `uses_ipc()` on the TCP client. It needs the cargo feature `ipc`. It returns `true` while the connection that moved to the link uses it. It returns `false` before the move, while that connection is down or back on TCP, and always on a system that is not Linux. After `connect()` and after a reconnect, a connection starts on TCP and moves only after the sign-in. So the result can be `false` for a short time. An `IggyClient` holds the TCP client in its `ClientWrapper`:
+To check in code that the client uses the link, call `uses_ipc()` on the TCP client. It needs the cargo feature `ipc`. It returns `true` while the connection that moved to the link uses it. It returns `false` before the move, while that connection is down or back on TCP, and always on a system that is not Linux. After `connect()` and after a reconnect, a connection starts on TCP and moves only after the sign-in. So the result can be `false` for a short time. An `IggyClient` holds the TCP client in its `ClientWrapper`. This example needs Rust SDK 0.12.1-edge.13 or later:
 
 ```rust
 use iggy::prelude::*;
-use iggy::prelude::locking::IggyRwLockFn;
 
 let wrapper = client.client();
-if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
+if let ClientWrapper::Tcp(tcp) = &*wrapper {
     println!("The client uses the link: {}", tcp.uses_ipc());
 }
 ```

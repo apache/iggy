@@ -122,7 +122,7 @@ use tracing::trace;
 ///         Err(error) => {
 ///             eprintln!("Failed to read a message: {error}");
 ///             // Errors such as HistoryUnavailable stop a partition until the caller seeks.
-///             if consumer.read_error_ends_consumption(&error).await {
+///             if consumer.read_error_ends_consumption(&error) {
 ///                 break;
 ///             }
 ///         }

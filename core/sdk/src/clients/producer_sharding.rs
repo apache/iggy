@@ -37,7 +37,7 @@ mod lanes;
 
 /// How many sends a worker queues, and how many routed batches wait for their write before it
 /// takes more.
-const QUEUE_CAPACITY: usize = 256;
+pub(super) const QUEUE_CAPACITY: usize = 256;
 
 /// A strategy for distributing messages across shards.
 ///

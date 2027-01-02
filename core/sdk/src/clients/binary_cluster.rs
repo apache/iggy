@@ -25,7 +25,6 @@ use iggy_common::{
     EvacuateClusterNode, IggyError, MaintainClusterNode, MigrationAttestation,
     MoveClusterPartition, OpenImport, PageQuery, PrepareImport, PromoteMetadataVoters,
     RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode, SealMigration,
-    locking::IggyRwLockFn,
 };
 
 #[async_trait]

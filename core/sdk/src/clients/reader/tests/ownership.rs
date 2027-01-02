@@ -813,7 +813,6 @@ async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expi
         standalone_on(client, [PARTITION])
             .options(auto(Some(CommitEvery::Message), CommitAfter::Delivery)),
     );
-    let client_lock = fed.reader.config.client.clone();
     // Prime the partition route so the first store attempt goes out immediately, then stall the
     // retry lookup triggered after the store becomes uncertain and hits `NotPrimary`.
     let _: Option<u64> = fed.progress().stored_offset(PARTITION).await.unwrap();
@@ -847,7 +846,7 @@ async fn given_an_uncertain_store_retrying_route_lookup_when_drain_deadline_expi
         );
     assert_eq!(result, Err(IggyError::TransientNotCommitted));
     assert!(
-        !client_lock.read().await.retains_operation(op).await,
+        !fed.reader.config.client.retains_operation(op),
         "expired retry lookup must abandon the uncertain store and free the lane"
     );
     cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
@@ -983,17 +982,14 @@ async fn given_zero_offset_drain_timeout_when_unsent_store_waits_for_partition_l
         standalone_on(client, [PARTITION])
             .options(auto(Some(CommitEvery::Message), CommitAfter::Delivery)),
     );
-    let client_lock = fed.reader.config.client.clone();
     // Warm route so the blocking write and the committer store both target the same partition lane.
     let _: Option<u64> = fed.progress().stored_offset(PARTITION).await.unwrap();
     cluster.hold(STORE_CONSUMER_OFFSET_CODE);
 
     let blocker = tokio::spawn({
-        let client_lock = client_lock.clone();
+        let client = fed.reader.config.client.clone();
         async move {
-            let _: Option<()> = client_lock
-                .read()
-                .await
+            let _: Option<()> = client
                 .store_consumer_offset(
                     &Consumer::default(),
                     &identifier(STREAM_ID),
@@ -1389,6 +1385,36 @@ async fn given_a_stalled_http_offset_write_under_caller_deadline_should_fail_tra
     );
 }
 
+#[tokio::test]
+async fn given_a_passed_caller_deadline_when_storing_over_http_in_a_tight_loop_should_let_another_task_run()
+ {
+    const MAX_ATTEMPTS: usize = 10_000;
+    let server = ScriptedServer::start(Vec::new()).await;
+    let fed = FedReader::new(
+        builder_with(ClientWrapper::Http(server.client()), consumer(), None)
+            .partitions([PARTITION]),
+    );
+    let progress = &fed.reader.shared.progress;
+    let other = tokio::spawn(async {});
+
+    let attempts = iggy_common::with_binary_deadline(Instant::now(), async {
+        let mut attempts = 0;
+        while !other.is_finished() {
+            assert_eq!(
+                progress.store_offset(PARTITION, DELIVERED_OFFSET).await,
+                Err(IggyError::TransientNotAccepted)
+            );
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+        attempts
+    })
+    .await;
+
+    assert!(attempts > 0, "the store must be refused at least once");
+    assert!(server.requests().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_lifecycle_busy_http_offset_writes_under_caller_deadline_should_stop_at_caller_deadline()
  {
@@ -1443,7 +1469,7 @@ async fn given_an_uncertain_reader_commit_vs_raw_client_store_should_abandon_onl
         STORE_CONSUMER_OFFSET_CODE,
         [Answer::Silence],
     );
-    let raw_client = fed.reader.config.client.read().await;
+    let raw_client = &fed.reader.config.client;
     let raw_result = raw_client
         .store_consumer_offset(
             &consumer(),

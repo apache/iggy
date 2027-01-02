@@ -39,8 +39,6 @@ async fn byte_and_message_reservations_cover_inflight_and_queued_replies() {
                 .prefetch_messages(messages),
         );
         assert_eq!(worker.config.slots, SLOTS);
-        let client = worker.config.client.clone();
-        let _blocked_connection = client.write().await;
         assert!(worker.apply(assigned(
             &worker,
             SESSION,
@@ -181,8 +179,6 @@ async fn given_an_empty_next_probe_when_seeking_after_resolution_should_resolve_
 async fn given_an_empty_partition_in_a_committing_group_when_another_start_resolves_should_fetch_it_beside_the_check()
  {
     let (mut worker, receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.shared.demand.store(true, ORDERING);
     worker.schedule();
@@ -227,8 +223,6 @@ async fn given_an_empty_partition_in_a_committing_group_when_another_start_resol
 async fn given_an_empty_partition_in_a_committing_group_when_the_epoch_changes_should_still_not_hold_the_group_fetch()
  {
     let (mut worker, _receiver) = worker_of(committing(builder_for(group())));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(grouped(&worker, SESSION, VERSION, vec![vec![0, 1]])));
     worker.shared.demand.store(true, ORDERING);
     worker.schedule();
@@ -284,8 +278,6 @@ async fn given_a_dynamic_on_read_start_when_polling_alone_should_resolve_it_befo
 #[tokio::test(start_paused = true)]
 async fn committing_poll_waits_for_demand_and_survives_invalidation() {
     let (mut worker, mut receiver) = worker_of(committing(standalone([0, 1])));
-    let client = worker.config.client.clone();
-    let _blocked_connection = client.write().await;
     assert!(worker.apply(assigned(&worker, SESSION, VERSION, [0, 1])));
     if worker.config.on_read() {
         for (partition, offset) in [(0, 3), (1, 0)] {
@@ -353,8 +345,9 @@ async fn committing_poll_waits_for_demand_and_survives_invalidation() {
     assert_eq!(worker.position(0), next_at(0, 6));
 }
 
-/// Fails the reads in flight, which time out on the blocked connection.
+/// Fails the reads in flight, which wait for a session until their deadline.
 async fn fail_reads(worker: &mut Worker) {
+    let started = Instant::now();
     while let Some(completed) = worker.tasks.join_next().await {
         let Completed::Poll(mut completed) = completed.unwrap() else {
             panic!("a reader without readiness groups polls one partition");
@@ -367,8 +360,9 @@ async fn fail_reads(worker: &mut Worker) {
                     ..
                 })
             ),
-            "a read that waits past its deadline for the client was never sent"
+            "a read that waits past its deadline for a session was never sent"
         );
+        assert_eq!(started.elapsed(), worker.request_timeout());
         completed.result = Err(DecodeError::without_record(IggyError::CannotReadMessage));
         worker.complete(Completed::Poll(completed));
     }

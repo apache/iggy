@@ -57,10 +57,12 @@ Mixed versions and rolling upgrades are unsupported. Binary clients share one lo
 cargo add iggy
 ```
 
-All four transports are included. The shared memory link needs the optional Cargo feature `ipc`:
+All four transports are included. The shared memory link needs the optional Cargo feature `ipc`.
+Add the SDK from the source checkout that you built the server from, so that both link the same
+iceoryx2 release:
 
 ```bash
-cargo add iggy --features ipc
+cargo add --path /path/to/iggy/core/sdk --features ipc
 ```
 
 With `ipc`, a TCP client can move its connections to a server on the same host

@@ -22,7 +22,6 @@ use super::{ProducerCore, SendTarget};
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     BinaryOperationLineage, Identifier, IdleRoute, IggyError, IggyMessage, Partitioning,
     PartitioningKind, RoutedCount, SendTransforms, binary_operation_deadline,
@@ -30,7 +29,6 @@ use iggy_common::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::time::timeout_at;
 
 /// The messages of one write to a partition, which can come back unwritten in a
 /// [`PartitionSendError::Missing`].
@@ -220,21 +218,12 @@ impl ProducerCore {
         topic: &Identifier,
         partitions_count: u32,
     ) -> Arc<[u32]> {
-        let preferred = async {
-            crate::clients::with_client!(self, client => {
-                Ok::<_, IggyError>(
-                    client
-                        .preferred_send_partitions(stream, topic, partitions_count)
-                        .await,
-                )
-            })
-        };
-        // A client that is not free in time picks as one without a rack would.
-        preferred
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| Arc::from([]))
+        let preferred = crate::clients::with_client!(self, client => {
+            client
+                .preferred_send_partitions(stream, topic, partitions_count)
+                .await
+        });
+        preferred.unwrap_or_else(|| Arc::from([]))
     }
 
     /// [`Self::counted_target`], asked again after each refusal until the write retries end.
@@ -272,9 +261,8 @@ impl ProducerCore {
         let routed = if fresh {
             RoutedCount::Unknown
         } else {
-            crate::clients::with_client!(self, client => {
-                client.routed_partition_count(stream, topic, partitioning).await
-            })?
+            self.client
+                .routed_partition_count(stream, topic, partitioning)?
         };
         let partitions_count = match routed {
             RoutedCount::Known(count) => count,
@@ -368,17 +356,12 @@ impl CountLookups {
     }
 }
 
-fn count_lookup(client: IggyRwLock<ClientWrapper>, key: CountKey) -> CountLookup {
+fn count_lookup(client: Arc<ClientWrapper>, key: CountKey) -> CountLookup {
     with_binary_lineage(key.lineage, async move {
-        let deadline = binary_operation_deadline();
-        with_binary_deadline(deadline, async {
-            let client = timeout_at(deadline, client.read())
-                .await
-                .map_err(|_| IggyError::TransientNotAccepted)?;
-            client
-                .look_up_partition_count(&key.stream, &key.topic, key.idle)
-                .await
-        })
+        with_binary_deadline(
+            binary_operation_deadline(),
+            client.look_up_partition_count(&key.stream, &key.topic, key.idle),
+        )
         .await
     })
     .boxed()

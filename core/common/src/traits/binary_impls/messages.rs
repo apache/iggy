@@ -716,6 +716,9 @@ impl<B: BinaryClient> MessageClient for B {
     }
 
     async fn next_producer_id(&self) -> Result<u64, IggyError> {
+        // The session answers without waiting, so a caller that retries at once while signed out
+        // would never let another task sign in.
+        tokio::task::coop::consume_budget().await;
         VsrSessionControl::next_producer_id(self)
     }
 }

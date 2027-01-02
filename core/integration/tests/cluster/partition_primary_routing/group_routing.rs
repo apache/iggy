@@ -741,9 +741,7 @@ async fn assert_data_session_fences(
 
 /// The bind request for the session of `member`, which must use a binary transport.
 async fn bind_request_for(member: &IggyClient) -> BindSessionRequest {
-    let client = member.client();
-    let client = client.read().await;
-    let (identity, bind_secret) = match &*client {
+    let (identity, bind_secret) = match &*member.client() {
         ClientWrapper::Tcp(client) => (
             client.session_identity().await.unwrap(),
             client.session_bind_secret().await,

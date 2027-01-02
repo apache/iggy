@@ -18,7 +18,6 @@
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::client_wrappers::connection_info::ConnectionInfo;
 use crate::clients::client_builder::IggyClientBuilder;
-use crate::driver::CallFailure;
 use crate::http::http_client::HttpClient;
 use crate::http::http_transport::HttpTransport;
 use crate::prelude::EncryptorKind;
@@ -38,7 +37,6 @@ use iggy_binary_protocol::codes::{
     LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE, LOGOUT_USER_CODE,
 };
 use iggy_common::Consumer;
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{BinaryTransport, Client, HttpMethod, SystemClient};
 use iggy_common::{ConnectionStringUtils, DiagnosticEvent, Partitioner, TransportProtocol};
 use std::error::Error;
@@ -69,10 +67,9 @@ const SESSION_CONTROL_CODES: [u32; 5] = [
 /// The `IggyClient` is configured with one of these transport modes, hence abstracting
 /// transport specific implementations away.
 ///
-/// The [`ClientWrapper`] lives behind an [`IggyRwLock`] so that the connection
-/// can be shared safely. You create a single client and use it from many tasks
-/// at once (e.g. producers, consumers). Every operation takes a shared read
-/// guard.
+/// The [`ClientWrapper`] is shared through an [`Arc`]. You create a single
+/// client and use its connection from many tasks at once (e.g. producers,
+/// consumers).
 ///
 /// A [`Partitioner`] and a client-side [`EncryptorKind`] are optional, and both
 /// default to disabled. The [`Partitioner`] computes on the client-side the target
@@ -256,7 +253,7 @@ const SESSION_CONTROL_CODES: [u32; 5] = [
 /// [`abandon_operation`]: crate::prelude::Client::abandon_operation
 #[derive(Debug)]
 pub struct IggyClient {
-    pub(crate) client: IggyRwLock<ClientWrapper>,
+    pub(crate) client: Arc<ClientWrapper>,
     partitioner: Option<Arc<dyn Partitioner>>,
     pub(crate) encryptor: Option<Arc<EncryptorKind>>,
     heartbeat: Arc<HeartbeatOwner>,
@@ -545,13 +542,7 @@ impl IggyClient {
     /// [`TcpClient`]: crate::prelude::TcpClient
     /// [`ClientWrapper`]: enum@crate::prelude::ClientWrapper
     pub fn new(client: ClientWrapper) -> Self {
-        let client = IggyRwLock::new(client);
-        Self {
-            client,
-            partitioner: None,
-            encryptor: None,
-            heartbeat: Arc::default(),
-        }
+        Self::create(client, None, None)
     }
 
     /// Creates a new `IggyClient` directly from a connection string.
@@ -657,9 +648,8 @@ impl IggyClient {
             info!("Client-side encryption is enabled.");
         }
 
-        let client = IggyRwLock::new(client);
         Self {
-            client,
+            client: Arc::new(client),
             partitioner,
             encryptor,
             heartbeat: Arc::default(),
@@ -668,28 +658,38 @@ impl IggyClient {
 
     /// Returns a handle to the underlying transport client.
     ///
-    /// The returned [`enum@ClientWrapper`] is behind an [`IggyRwLock`].
-    /// Thus, the returned type shares ownership with this `IggyClient`, meaning
-    /// changes made through either are visible to both.
+    /// The handle shares the connection with this `IggyClient` and with every
+    /// producer, consumer and reader built from it, so on TCP, QUIC and WebSocket a
+    /// `disconnect()` or `shutdown()` through the handle affects all of them.
+    ///
+    /// Prefer [`connect()`](Client::connect) and [`disconnect()`](Client::disconnect)
+    /// of the `IggyClient` itself, which also manage its heartbeat. The methods of
+    /// the handle do not manage that heartbeat, and without one a link that used up
+    /// its retries stays down until the next `connect()` or explicit login.
+    ///
+    /// The handle also skips the [`EncryptorKind`] of this `IggyClient`, but not the
+    /// one of an `IggyClient` that it wraps ([`ClientWrapper::Iggy`]), which still
+    /// encrypts and decrypts. To use the encryptor of this `IggyClient`, send and poll
+    /// through it, or through a producer, consumer or reader built from it. The
+    /// [`Partitioner`] applies only to producers built with
+    /// [`producer()`](IggyClient::producer).
     ///
     /// # Examples
     ///
-    /// Take the shared handle, acquire a read guard, and reach the underlying
-    /// transport directly, here to ping the server over the raw connection.
+    /// Reach the underlying transport directly, here to ping the server over
+    /// the raw connection.
     ///
     /// ```no_run
     /// use iggy::prelude::*;
-    /// use crate::iggy::prelude::locking::IggyRwLockFn;
     ///
     /// # async fn run(client: IggyClient) -> Result<(), IggyError> {
-    /// let handle = client.client();
-    /// handle.read().await.ping().await?;
+    /// client.client().ping().await?;
     /// # Ok(())
     /// # }
     /// ```
     #[must_use]
-    pub fn client(&self) -> IggyRwLock<ClientWrapper> {
-        self.client.clone()
+    pub fn client(&self) -> Arc<ClientWrapper> {
+        Arc::clone(&self.client)
     }
 
     /// Returns an [`IggyConsumerBuilder`] to build a standalone consumer.
@@ -964,7 +964,7 @@ impl IggyClient {
     /// # }
     /// ```
     pub async fn get_connection_info(&self) -> ConnectionInfo {
-        self.client.read().await.get_connection_info().await
+        self.client.get_connection_info().await
     }
 
     /// Sends a raw binary command (`code` plus serialized `payload`) and returns
@@ -1037,7 +1037,7 @@ impl IggyClient {
         if SESSION_CONTROL_CODES.contains(&code) {
             return Err(IggyError::InvalidCommand);
         }
-        super::with_client!(self, client => match &*client {
+        super::with_client!(self, client => match client {
             ClientWrapper::Tcp(client) => client.send_raw_with_response(code, payload).await,
             ClientWrapper::Quic(client) => client.send_raw_with_response(code, payload).await,
             ClientWrapper::WebSocket(client) => client.send_raw_with_response(code, payload).await,
@@ -1047,7 +1047,7 @@ impl IggyClient {
 
     /// Sends a raw binary request with a caller-supplied deadline.
     ///
-    /// The deadline covers client-lock acquisition, routing, admission and retries.
+    /// The deadline covers routing, admission and retries.
     /// An earlier enclosing operation deadline still applies. Routing, cancellation
     /// and error handling follow [`Self::send_binary_request`].
     ///
@@ -1123,7 +1123,7 @@ impl IggyClient {
         if SESSION_CONTROL_CODES.contains(&code) {
             return Err(IggyError::InvalidCommand);
         }
-        super::with_client!(self, client => match &*client {
+        super::with_client!(self, client => match client {
             ClientWrapper::Tcp(client) => client.send_raw_to_replica(code, payload, replica_id).await,
             ClientWrapper::Quic(client) => client.send_raw_to_replica(code, payload, replica_id).await,
             ClientWrapper::WebSocket(client) => {
@@ -1151,7 +1151,7 @@ impl IggyClient {
         if SESSION_CONTROL_CODES.contains(&code) {
             return Err(IggyError::InvalidCommand);
         }
-        super::with_client!(self, client => match &*client {
+        super::with_client!(self, client => match client {
             ClientWrapper::Tcp(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
             ClientWrapper::Quic(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
             ClientWrapper::WebSocket(client) => client.driver.send_to_replica_once(code, payload, replica_id).await,
@@ -1161,7 +1161,7 @@ impl IggyClient {
 
     /// Sends a raw binary request to a named replica with a caller-supplied deadline.
     ///
-    /// The deadline covers client-lock acquisition, connection setup and the reply.
+    /// The deadline covers connection setup and the reply.
     /// An earlier enclosing operation deadline still applies. The command restrictions
     /// and error handling follow [`Self::send_binary_request_to_replica`].
     ///
@@ -1226,7 +1226,7 @@ impl IggyClient {
         path: &str,
         body: Option<Bytes>,
     ) -> Result<Bytes, IggyError> {
-        match &*self.client.read().await {
+        match &*self.client {
             ClientWrapper::Http(client) => client.send_http_request(method, path, body).await,
             ClientWrapper::Tcp(_)
             | ClientWrapper::Quic(_)
@@ -1245,7 +1245,7 @@ impl IggyClient {
     /// producer. In both cases the operation stays retained and keeps its lane, so a caller that
     /// gives up calls [`Client::abandon_operation`].
     ///
-    /// The deadline covers client-lock acquisition and retries. An earlier enclosing operation
+    /// The deadline covers the retries. An earlier enclosing operation
     /// deadline still applies.
     ///
     /// # Errors
@@ -1254,7 +1254,8 @@ impl IggyClient {
     /// [`ReplayError::Failed`] with the error that [`Client::resolve_operation`] returns.
     pub async fn replay_operation(&self, op: u64, deadline: Instant) -> Result<(), ReplayError> {
         iggy_common::with_binary_deadline(deadline.into(), async {
-            self.replay_until(op, iggy_common::binary_operation_deadline().into_std())
+            self.client
+                .replay_operation(op, iggy_common::binary_operation_deadline().into_std())
                 .await
         })
         .await
@@ -1265,14 +1266,6 @@ impl IggyClient {
             ) => ReplayError::OutOfSequence(refusal.clone()),
             Some(refusal) => ReplayError::Refused(refusal.clone()),
         })
-    }
-
-    /// Replays `op` until `deadline`, which also ends the wait for the client lock.
-    pub(crate) async fn replay_until(&self, op: u64, deadline: Instant) -> Result<(), CallFailure> {
-        let client = timeout_at(deadline.into(), self.client.read())
-            .await
-            .map_err(|_| IggyError::OperationUncertain(op))?;
-        client.replay_operation(op, deadline).await
     }
 }
 
@@ -1314,7 +1307,7 @@ impl Error for ReplayError {
 
 impl IggyClient {
     async fn start_heartbeat(&self) {
-        let heartbeat_interval = self.client.read().await.heartbeat_interval().await;
+        let heartbeat_interval = self.client.heartbeat_interval().await;
         let mut heartbeat = self.heartbeat();
         if heartbeat.stopped
             || heartbeat
@@ -1330,7 +1323,7 @@ impl IggyClient {
         heartbeat.handle = Some(spawn(async move {
             loop {
                 debug!("Sending the heartbeat...");
-                let keepalive = client.read().await.keepalive().await;
+                let keepalive = client.keepalive().await;
                 let next_tick = tokio::time::Instant::now() + heartbeat_interval.get_duration();
                 match keepalive {
                     Err(error) => {
@@ -1346,13 +1339,7 @@ impl IggyClient {
                         // All groups share the time until the next tick, so syncs that the
                         // coordinator leaves unanswered never delay the keepalive, which
                         // restarts the stopped links.
-                        let refresh = async {
-                            client
-                                .read()
-                                .await
-                                .refresh_consumer_group_assignments()
-                                .await;
-                        };
+                        let refresh = client.refresh_consumer_group_assignments();
                         if timeout_at(next_tick, refresh).await.is_err() {
                             warn!(
                                 "The consumer group assignments were not refreshed before the next heartbeat."
@@ -1379,7 +1366,7 @@ impl IggyClient {
 impl Client for IggyClient {
     async fn connect(&self) -> Result<(), IggyError> {
         self.heartbeat().stopped = false;
-        self.client.read().await.connect().await?;
+        self.client.connect().await?;
         self.start_heartbeat().await;
         Ok(())
     }
@@ -1389,7 +1376,7 @@ impl Client for IggyClient {
     async fn disconnect(&self) -> Result<(), IggyError> {
         // HTTP keeps no connection, so its disconnect changes nothing and the
         // heartbeat keeps running.
-        let is_http = matches!(&*self.client.read().await, ClientWrapper::Http(_));
+        let is_http = matches!(&*self.client, ClientWrapper::Http(_));
         // A heartbeat ping on a disconnected client only logs errors, and on
         // QUIC a redial it starts during the disconnect blocks the call. The
         // aborted task is awaited, so a reconnect it owned is over before the
@@ -1399,7 +1386,7 @@ impl Client for IggyClient {
             // The result only tells how the task ended, and it has ended either way.
             let _: Option<()> = handle.await.ok();
         }
-        self.client.read().await.disconnect().await
+        self.client.disconnect().await
     }
 
     async fn shutdown(&self) -> Result<(), IggyError> {
@@ -1407,21 +1394,18 @@ impl Client for IggyClient {
             handle.abort();
             let _: Option<()> = handle.await.ok();
         }
-        self.client.read().await.shutdown().await
+        self.client.shutdown().await
     }
 
     async fn subscribe_events(&self) -> Receiver<DiagnosticEvent> {
-        self.client.read().await.subscribe_events().await
+        self.client.subscribe_events().await
     }
 
     async fn resolve_operation(&self, op: u64, deadline: Instant) -> Result<(), IggyError> {
         iggy_common::with_binary_deadline(deadline.into(), async {
             // An enclosing deadline can be earlier, and the driver takes only the one it gets.
             let stop = iggy_common::binary_operation_deadline();
-            let client = timeout_at(stop, self.client.read())
-                .await
-                .map_err(|_| IggyError::OperationUncertain(op))?;
-            client.resolve_operation(op, stop.into_std()).await
+            self.client.resolve_operation(op, stop.into_std()).await
         })
         .await
     }
@@ -1434,23 +1418,25 @@ impl Client for IggyClient {
 #[cfg(test)]
 #[expect(
     unused_results,
-    clippy::shadow_unrelated,
-    reason = "test code discards the results that it does not assert on and reuses names for each step"
+    reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
     use super::*;
+    use crate::clients::producer_config::DirectConfig;
     use crate::links::fake_cluster::{
         Answer, FakeCluster, connected, connected_with, endpoint, eventually,
     };
     use crate::links::test_support::LOCALHOST;
     use crate::links::{OPERATION_TIMEOUT, ReconnectPolicy};
     use iggy_binary_protocol::codes::{
-        CREATE_STREAM_CODE, GET_STATS_CODE, PING_CODE, SEND_MESSAGES_CODE, SYNC_CONSUMER_GROUP_CODE,
+        CREATE_STREAM_CODE, GET_STATS_CODE, LOGIN_REGISTER_CODE, PING_CODE, SEND_MESSAGES_CODE,
+        SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
     use iggy_common::{
-        BatchProducer, IggyMessage, MessageClient, StreamClient, StreamCreateOptions,
-        TcpClientConfig, TcpClientReconnectionConfig,
+        BatchProducer, IggyMessage, MessageClient, Partitioning, PersonalAccessTokenClient,
+        StreamClient, StreamCreateOptions, TcpClientConfig, TcpClientReconnectionConfig,
+        UserClient,
     };
     use std::iter::repeat_n;
     use std::str::FromStr;
@@ -1518,16 +1504,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn given_a_raw_request_deadline_when_the_wrapper_is_locked_should_expire_without_sending()
-    {
+    async fn given_a_client_that_owes_its_sign_in_when_a_request_waits_should_expire_without_sending()
+     {
         for replica in [None, Some(1)] {
             let cluster = FakeCluster::new(2);
             let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
-                connected(&cluster, 1).await,
+                connected(&cluster, 2).await,
             )));
-            let guard = client.client.write().await;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let result = match replica {
+            cluster.script(
+                &endpoint(replica.unwrap_or(0)),
+                GET_STATS_CODE,
+                [Answer::Body(Vec::new())],
+            );
+            let request = async |deadline: tokio::time::Instant| match replica {
                 None => {
                     client
                         .send_binary_request_with_deadline(
@@ -1548,10 +1537,31 @@ mod tests {
                         .await
                 }
             };
-            assert_eq!(result, Err(IggyError::TransientNotAccepted));
+            cluster
+                .held_registers
+                .lock()
+                .unwrap()
+                .insert("iggy".to_owned());
+            *cluster.session.lock().unwrap() = None;
+            cluster.drop_connections(&endpoint(0));
+            eventually("the client signs in again", || {
+                cluster.count(LOGIN_REGISTER_CODE) == 2
+            })
+            .await;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let expired = request(deadline).await;
+
+            assert_eq!(expired, Err(IggyError::TransientNotAccepted));
             assert_eq!(tokio::time::Instant::now(), deadline);
             assert_eq!(cluster.count(GET_STATS_CODE), 0);
-            drop(guard);
+
+            // The same request goes out once the sign-in ends, so only the wait held it back.
+            cluster.held_registers.lock().unwrap().clear();
+            let served = request(tokio::time::Instant::now() + OPERATION_TIMEOUT).await;
+
+            assert_eq!(served, Ok(Bytes::new()));
+            assert_eq!(cluster.count(GET_STATS_CODE), 1);
         }
     }
 
@@ -1666,69 +1676,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn given_nested_client_locks_when_reading_should_share_one_deadline() {
-        let cluster = FakeCluster::new(1);
-        let inner = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
-            connected(&cluster, 1).await,
-        )));
-        let inner_lock = inner.client.clone();
-        let outer = IggyClient::new(ClientWrapper::Iggy(inner));
-        let outer_lock = outer.client.clone();
-        let inner_guard = inner_lock.write().await;
-        let outer_guard = outer_lock.write().await;
-        let lock_wait = Duration::from_secs(20);
-        let start = tokio::time::Instant::now();
-
-        let ((result, finished), ()) = tokio::join!(
-            async { (outer.get_stats().await, tokio::time::Instant::now()) },
-            async {
-                sleep(lock_wait).await;
-                drop(outer_guard);
-                sleep(lock_wait).await;
-                drop(inner_guard);
-            }
-        );
-
-        assert!(matches!(result, Err(IggyError::TransientNotAccepted)));
-        assert_eq!(finished - start, OPERATION_TIMEOUT);
-        assert_eq!(cluster.count(GET_STATS_CODE), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn given_a_wrapper_lock_wait_when_a_mutation_times_out_should_preserve_its_operation() {
+    async fn given_a_producer_when_the_handle_of_its_client_shuts_down_should_fail_with_the_client()
+    {
         let cluster = FakeCluster::new(1);
         let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
             connected(&cluster, 1).await,
         )));
-        cluster.script(&endpoint(0), CREATE_STREAM_CODE, [Answer::Silence]);
-        let client_lock = client.client.clone();
-        let guard = client_lock.write().await;
-        let start = tokio::time::Instant::now();
-        let options = StreamCreateOptions::default();
-        let (result, ()) = tokio::join!(client.create_stream("stream", &options), async {
-            sleep(Duration::from_secs(20)).await;
-            drop(guard);
-        });
+        let producer = client.producer("stream", "topic").unwrap().build();
+        assert_eq!(client.ping().await, Ok(()));
 
-        let Err(IggyError::OperationUncertain(op)) = result else {
+        client.client().shutdown().await.unwrap();
+
+        assert_eq!(client.ping().await, Err(IggyError::ClientShutdown));
+        let sent = producer
+            .send_one(IggyMessage::from_str("message").unwrap())
+            .await;
+        drop(producer);
+        let Err(IggyError::ProducerSendFailed { cause, .. }) = sent else {
+            panic!("a send after the shutdown must fail: {sent:?}");
+        };
+        assert_eq!(*cause, IggyError::ClientShutdown);
+        assert_eq!(cluster.count(SEND_MESSAGES_CODE), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_silent_server_when_resolving_an_operation_should_end_by_the_given_deadline_and_retain_it()
+     {
+        let cluster = FakeCluster::new(1);
+        let client = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
+            connected(&cluster, 1).await,
+        )));
+        cluster.script(
+            &endpoint(0),
+            CREATE_STREAM_CODE,
+            [Answer::Silence, Answer::Silence],
+        );
+        let created = client
+            .create_stream("stream", &StreamCreateOptions::default())
+            .await;
+        let Err(IggyError::OperationUncertain(op)) = created else {
             panic!("a sent mutation must return its retained operation identity");
         };
-        assert_eq!(tokio::time::Instant::now() - start, OPERATION_TIMEOUT);
-        assert_eq!(cluster.count(CREATE_STREAM_CODE), 1);
-        assert!(client_lock.read().await.retains_operation(op).await);
+        let budget = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
 
-        let guard = client_lock.write().await;
-        let resolve_budget = Duration::from_secs(5);
-        let result = client
-            .resolve_operation(
-                op,
-                (tokio::time::Instant::now() + resolve_budget).into_std(),
-            )
+        let resolved = client
+            .resolve_operation(op, (start + budget).into_std())
             .await;
-        assert_eq!(result, Err(IggyError::OperationUncertain(op)));
-        drop(guard);
-        assert!(client_lock.read().await.retains_operation(op).await);
-        client.abandon_operation(op).await.unwrap();
+
+        assert_eq!(resolved, Err(IggyError::OperationUncertain(op)));
+        assert_eq!(start.elapsed(), budget);
+        assert_eq!(
+            cluster.count(CREATE_STREAM_CODE),
+            2,
+            "the create and its replay"
+        );
+        assert!(client.client.retains_operation(op));
     }
 
     /// `OperationUncertain` alone would make a caller replay such an operation without end.
@@ -1836,7 +1839,6 @@ mod tests {
         let inner = IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
             connected(&cluster, 1).await,
         )));
-        let inner_lock = inner.client.clone();
         let outer = IggyClient::new(ClientWrapper::Iggy(inner));
         cluster.script(
             &endpoint(0),
@@ -1852,36 +1854,23 @@ mod tests {
         let budget = Duration::from_secs(5);
         let uncertain = IggyError::OperationUncertain(op);
 
-        for (case, locked) in [("the server is silent", false), ("the lock is taken", true)] {
-            let guard = if locked {
-                Some(inner_lock.write().await)
-            } else {
-                None
-            };
-            let start = tokio::time::Instant::now();
-            let later = (start + OPERATION_TIMEOUT).into_std();
-            assert_eq!(
-                iggy_common::with_binary_deadline(
-                    start + budget,
-                    outer.replay_operation(op, later)
-                )
+        let start = tokio::time::Instant::now();
+        let later = (start + OPERATION_TIMEOUT).into_std();
+        assert_eq!(
+            iggy_common::with_binary_deadline(start + budget, outer.replay_operation(op, later))
                 .await,
-                Err(ReplayError::Failed(uncertain.clone())),
-                "{case}"
-            );
-            assert_eq!(start.elapsed(), budget, "{case}");
-            assert_eq!(
-                iggy_common::with_binary_deadline(
-                    start + budget * 2,
-                    outer.resolve_operation(op, later)
-                )
-                .await,
-                Err(uncertain.clone()),
-                "{case}"
-            );
-            assert_eq!(start.elapsed(), budget * 2, "{case}");
-            drop(guard);
-        }
+            Err(ReplayError::Failed(uncertain.clone()))
+        );
+        assert_eq!(start.elapsed(), budget);
+        assert_eq!(
+            iggy_common::with_binary_deadline(
+                start + budget * 2,
+                outer.resolve_operation(op, later)
+            )
+            .await,
+            Err(uncertain)
+        );
+        assert_eq!(start.elapsed(), budget * 2);
     }
 
     #[test]
@@ -2190,6 +2179,407 @@ mod tests {
             restarts >= TICKS as usize,
             "{restarts} link restarts in {TICKS} heartbeat ticks"
         );
+    }
+
+    /// How long a tight loop may fail before its test gives up. The loop checks it itself, because
+    /// a `timeout` around a loop that never yields does not fire.
+    const TIGHT_LOOP_LIMIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn given_a_signed_out_client_when_login_finishes_during_a_refusal_should_send_no_create()
+    {
+        let (cluster, client) = signed_in_client().await;
+        client.logout_user().await.unwrap();
+        let options = StreamCreateOptions::default();
+        let mut call = client.create_stream("stream", &options);
+
+        // Force the next budget check to suspend the call before login.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures::poll!(&mut call).is_pending());
+        client.login_user("iggy", "iggy").await.unwrap();
+
+        let result = call.await;
+        assert_eq!(cluster.count(CREATE_STREAM_CODE), 0);
+        assert_eq!(result.map(drop), Err(IggyError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn given_a_signed_in_client_when_another_user_signs_in_before_a_call_is_sent_should_refuse_the_call()
+     {
+        let (cluster, client) = signed_in_client().await;
+        let options = StreamCreateOptions::default();
+        let mut call = client.create_stream("stream", &options);
+
+        // Force the next budget check to suspend the call before it is sent.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures::poll!(&mut call).is_pending());
+        client.logout_user().await.unwrap();
+        client.login_user("other", "other").await.unwrap();
+
+        let result = call.await;
+        assert_eq!(cluster.count(CREATE_STREAM_CODE), 0);
+        assert_eq!(result.map(drop), Err(IggyError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn given_a_signed_in_client_when_another_user_signs_in_before_a_readiness_lookup_should_refuse_the_lookup()
+     {
+        let (cluster, client) = signed_in_client().await;
+        *cluster.route.lock().unwrap() = Some(ONE_PARTITION);
+        let handle = client.client();
+        let id = Identifier::numeric(1).unwrap();
+        let mut lookup = Box::pin(handle.readiness_groups(&id, &id, &[0]));
+
+        // Force the next budget check to suspend the lookup before it starts.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures::poll!(&mut lookup).is_pending());
+        client.logout_user().await.unwrap();
+        client.login_user("other", "other").await.unwrap();
+
+        assert_eq!(lookup.await, Err(IggyError::Unauthenticated));
+    }
+
+    #[tokio::test]
+    async fn given_a_signed_in_client_when_another_login_is_dropped_before_it_starts_should_keep_the_session()
+     {
+        let (cluster, client) = signed_in_client().await;
+        let logins = cluster.count(LOGIN_REGISTER_CODE);
+        let mut login = client.login_user("other", "other");
+
+        // Force the next budget check to suspend the login before it starts.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures::poll!(&mut login).is_pending());
+        drop(login);
+
+        let options = StreamCreateOptions::default();
+        let created = client.create_stream("stream", &options).await;
+        assert_ne!(created.map(drop), Err(IggyError::Unauthenticated));
+        assert_eq!(cluster.count(CREATE_STREAM_CODE), 1);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), logins);
+    }
+
+    #[tokio::test]
+    async fn given_a_shut_down_client_when_connecting_in_a_tight_loop_should_let_another_task_run()
+    {
+        let client = shut_down_client().await;
+
+        refuse_until_another_task_runs(&IggyError::ClientShutdown, async || client.connect().await)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_shut_down_client_when_logging_in_in_a_tight_loop_should_let_another_task_run()
+    {
+        let client = shut_down_client().await;
+
+        refuse_until_another_task_runs(&IggyError::ClientShutdown, async || {
+            client.login_user("iggy", "iggy").await.map(drop)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_shut_down_client_when_logging_in_with_a_token_in_a_tight_loop_should_let_another_task_run()
+     {
+        let client = shut_down_client().await;
+
+        refuse_until_another_task_runs(&IggyError::ClientShutdown, async || {
+            client
+                .login_with_personal_access_token("token")
+                .await
+                .map(drop)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn given_an_unknown_operation_when_abandoning_it_in_a_tight_loop_should_let_another_task_run()
+     {
+        const UNKNOWN: u64 = 1_000;
+        let (_cluster, client) = signed_in_client().await;
+
+        refuse_until_another_task_runs(&IggyError::OperationNotRetained(UNKNOWN), async || {
+            client.abandon_operation(UNKNOWN).await
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_gave_up_when_looking_up_readiness_groups_in_a_tight_loop_should_let_another_task_reconnect()
+     {
+        let (cluster, client) = client_that_gave_up().await;
+        *cluster.route.lock().unwrap() = Some(ONE_PARTITION);
+        let handle = client.client();
+        let id = Identifier::numeric(1).unwrap();
+        let reconnected = reconnect(&client);
+
+        retry_at_once(IggyError::NotConnected, async || {
+            handle.readiness_groups(&id, &id, &[0]).await.map(drop)
+        })
+        .await;
+
+        reconnected.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_gave_up_when_pinging_in_a_tight_loop_should_let_another_task_reconnect()
+     {
+        let (_cluster, client) = client_that_gave_up().await;
+        let reconnected = reconnect(&client);
+
+        retry_at_once(IggyError::NotConnected, async || client.ping().await).await;
+
+        reconnected.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_gave_up_when_pinging_on_its_handle_in_a_tight_loop_should_let_another_task_reconnect()
+     {
+        let (_cluster, client) = client_that_gave_up().await;
+        let handle = client.client();
+        let reconnected = reconnect(&client);
+
+        retry_at_once(IggyError::NotConnected, async || handle.ping().await).await;
+
+        reconnected.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_gave_up_when_sending_directly_in_a_tight_loop_should_let_another_task_reconnect()
+     {
+        let (cluster, client) = client_that_gave_up().await;
+        *cluster.route.lock().unwrap() = Some(ONE_PARTITION);
+        let producer = client
+            .producer("1", "1")
+            .unwrap()
+            .partitioning(Partitioning::partition_id(0))
+            .direct(DirectConfig::builder().build())
+            .build();
+        let reconnected = reconnect(&client);
+
+        retry_at_once(IggyError::Disconnected, async || {
+            match producer.send(vec![message()]).await {
+                Err(IggyError::ProducerSendFailed { cause, .. }) => Err(*cause),
+                sent => sent.map(drop),
+            }
+        })
+        .await;
+
+        reconnected.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_a_signed_out_client_when_requesting_in_a_tight_loop_should_let_another_task_sign_in()
+     {
+        let (_cluster, client) = signed_in_client().await;
+        client.logout_user().await.unwrap();
+        let signing_in = Arc::clone(&client);
+        let signed_in = spawn(async move { signing_in.login_user("iggy", "iggy").await });
+
+        retry_at_once(IggyError::Unauthenticated, async || {
+            match client.get_streams().await {
+                // The fake cluster sends no stream list, so this is an answer to a signed-in client.
+                Err(IggyError::InvalidFormat) => Ok(()),
+                listed => listed.map(drop),
+            }
+        })
+        .await;
+
+        signed_in.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_a_signed_out_client_when_asking_for_a_producer_id_in_a_tight_loop_should_let_another_task_sign_in()
+     {
+        let (_cluster, client) = signed_in_client().await;
+        client.logout_user().await.unwrap();
+        let signing_in = Arc::clone(&client);
+        let signed_in = spawn(async move { signing_in.login_user("iggy", "iggy").await });
+
+        retry_at_once(IggyError::Unauthenticated, async || {
+            client.next_producer_id().await.map(drop)
+        })
+        .await;
+
+        signed_in.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_gave_up_when_a_timeout_wraps_a_tight_loop_should_end_the_loop() {
+        let (_cluster, client) = client_that_gave_up().await;
+        let started = std::time::Instant::now();
+
+        let outcome = tokio::time::timeout(Duration::from_millis(50), async {
+            while started.elapsed() < TIGHT_LOOP_LIMIT {
+                client.ping().await.unwrap_err();
+            }
+        })
+        .await;
+
+        assert!(outcome.is_err(), "the timeout never fired");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_blocked_metadata_lane_when_creating_in_a_tight_loop_should_let_another_task_abandon_the_block()
+     {
+        let (cluster, client) = signed_in_client().await;
+
+        abandon_while_retrying(&cluster, &client, CREATE_STREAM_CODE, async || {
+            client
+                .create_stream("stream", &StreamCreateOptions::default())
+                .await
+                .map(drop)
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_blocked_partition_lane_when_sending_in_a_tight_loop_should_let_another_task_abandon_the_block()
+     {
+        let (cluster, client) = signed_in_client().await;
+        *cluster.route.lock().unwrap() = Some(ONE_PARTITION);
+        let id = Identifier::numeric(1).unwrap();
+        let partitioning = Partitioning::partition_id(0);
+
+        abandon_while_retrying(&cluster, &client, SEND_MESSAGES_CODE, async || {
+            client
+                .send_messages(&id, &id, &partitioning, &mut [message()])
+                .await
+                .map(drop)
+        })
+        .await;
+    }
+
+    const ONE_PARTITION: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
+        incarnation: 7,
+        configuration_epoch: 0,
+        metadata_op: 11,
+        view: 0,
+        partitions_count: 1,
+        primary_replica: 0,
+    };
+
+    fn message() -> IggyMessage {
+        IggyMessage::builder()
+            .payload(Bytes::from_static(b"payload"))
+            .build()
+            .unwrap()
+    }
+
+    async fn signed_in_client() -> (Arc<FakeCluster>, Arc<IggyClient>) {
+        let cluster = FakeCluster::new(1);
+        let tcp = TcpClient::from_links(connected(&cluster, 1).await);
+        (cluster, Arc::new(IggyClient::new(ClientWrapper::Tcp(tcp))))
+    }
+
+    async fn shut_down_client() -> Arc<IggyClient> {
+        let (_cluster, client) = signed_in_client().await;
+        client.shutdown().await.unwrap();
+        client
+    }
+
+    /// Repeats `call` at once until another task runs. Each call must end with `refusal`.
+    async fn refuse_until_another_task_runs(
+        refusal: &IggyError,
+        mut call: impl AsyncFnMut() -> Result<(), IggyError>,
+    ) {
+        const MAX_ATTEMPTS: usize = 10_000;
+        let other = spawn(async {});
+        let mut attempts = 0;
+        while !other.is_finished() {
+            assert_eq!(call().await.as_ref(), Err(refusal));
+            attempts += 1;
+            assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+        }
+    }
+
+    /// Loses the reply of `call`, which sends `code`, so its operation blocks the lane. Then
+    /// repeats `call` at once until another task abandons the operation.
+    async fn abandon_while_retrying(
+        cluster: &FakeCluster,
+        client: &Arc<IggyClient>,
+        code: u32,
+        mut call: impl AsyncFnMut() -> Result<(), IggyError>,
+    ) {
+        const MAX_ATTEMPTS: usize = 10_000;
+        cluster.script(&endpoint(0), code, [Answer::Silence]);
+        let lost = call().await;
+        let operation = cluster.received(code)[0].header.request;
+        assert_eq!(lost, Err(IggyError::OperationUncertain(operation)));
+        // The lost reply also makes a send look its route up again, which yields. The later
+        // refusals find the route in the cache.
+        assert_eq!(call().await, Err(IggyError::LaneBlocked(operation)));
+        let abandoning = Arc::clone(client);
+        let abandoned = spawn(async move { abandoning.abandon_operation(operation).await });
+
+        let mut refusals = 0;
+        while call().await == Err(IggyError::LaneBlocked(operation)) {
+            refusals += 1;
+            assert!(refusals < MAX_ATTEMPTS, "the other task never ran");
+        }
+
+        assert!(refusals > 0, "the lane must be blocked at first");
+        assert_eq!(abandoned.await.unwrap(), Ok(()));
+        assert_eq!(
+            cluster.count(code),
+            2,
+            "the last call must reach the server"
+        );
+    }
+
+    /// A client that used up its reconnection attempts, on a cluster that is up again. A request
+    /// does not reconnect it.
+    async fn client_that_gave_up() -> (Arc<FakeCluster>, Arc<IggyClient>) {
+        let cluster = FakeCluster::new(1);
+        let no_retry = TcpClientReconnectionConfig {
+            max_retries: Some(0),
+            ..TcpClientReconnectionConfig::default()
+        };
+        let links = connected_with(&cluster, 1, ReconnectPolicy::from(&no_retry)).await;
+        let client = Arc::new(IggyClient::new(ClientWrapper::Tcp(TcpClient::from_links(
+            links,
+        ))));
+        cluster.down.lock().unwrap().insert(endpoint(0));
+        cluster.drop_connections(&endpoint(0));
+        let started = std::time::Instant::now();
+        while client.ping().await != Err(IggyError::NotConnected) {
+            assert!(
+                started.elapsed() < TIGHT_LOOP_LIMIT,
+                "the client never gave up"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+        cluster.down.lock().unwrap().clear();
+        (cluster, client)
+    }
+
+    fn reconnect(client: &Arc<IggyClient>) -> JoinHandle<()> {
+        let client = Arc::clone(client);
+        spawn(async move { client.connect().await.unwrap() })
+    }
+
+    /// Repeats `call` without a pause until it succeeds. The first call must end with `refusal`.
+    /// Later ones can also meet the states in between.
+    async fn retry_at_once(
+        refusal: IggyError,
+        mut call: impl AsyncFnMut() -> Result<(), IggyError>,
+    ) {
+        let started = std::time::Instant::now();
+        assert_eq!(call().await, Err(refusal));
+        while let Err(error) = call().await {
+            assert!(
+                started.elapsed() < TIGHT_LOOP_LIMIT,
+                "no retry succeeded in time, last error: {error}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

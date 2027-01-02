@@ -32,7 +32,6 @@ use iggy_binary_protocol::codes::{
 };
 use iggy_binary_protocol::requests::messages::FetchMessagesRequest;
 use iggy_binary_protocol::{PartitionContext, WireDecode, WirePollingStrategy};
-use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     AutoCommit, Checkpoint, CommitAfter, CommitEvery, CommitPolicy, Consumer, Identifier,
     IggyDuration, IggyError, NonZeroIggyDuration, PollOptions, PollingStrategy,
@@ -434,7 +433,7 @@ async fn given_an_uncertain_commit_when_abandoned_by_reader_should_return_transi
         .header
         .request;
     assert!(
-        !consumer.client.read().await.retains_operation(op).await,
+        !consumer.client.retains_operation(op),
         "reader must still abandon the uncertain store on the client"
     );
 }
@@ -1350,7 +1349,7 @@ async fn given_auto_commit_with_slow_store_past_drain_timeout_when_shutting_down
  {
     const REPLY_DELAY: Duration = Duration::from_secs(8);
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-    let builder_on_shared = |client: IggyRwLock<ClientWrapper>, consumer: Consumer| {
+    let builder_on_shared = |client: Arc<ClientWrapper>, consumer: Consumer| {
         IggyConsumerBuilder::new(
             client,
             "consumer".to_owned(),
@@ -1364,7 +1363,7 @@ async fn given_auto_commit_with_slow_store_past_drain_timeout_when_shutting_down
     for in_background in [false, true] {
         let (client, cluster) = connect_to_three_replicas().await;
         answer_lookups(&cluster);
-        let client_ref = IggyRwLock::new(ClientWrapper::Tcp(client));
+        let client_ref = Arc::new(ClientWrapper::Tcp(client));
         script_primary(
             &cluster,
             FETCH_MESSAGES_CODE,
@@ -1430,7 +1429,7 @@ async fn given_auto_commit_with_slow_store_past_drain_timeout_when_shutting_down
 async fn given_zero_offset_drain_timeout_when_shutting_down_with_pending_auto_commit_should_skip_drain_and_return_ok()
  {
     let (client, cluster) = connect_to_three_replicas().await;
-    let client_ref = IggyRwLock::new(ClientWrapper::Tcp(client));
+    let client_ref = Arc::new(ClientWrapper::Tcp(client));
     answer_lookups(&cluster);
     script_primary(
         &cluster,

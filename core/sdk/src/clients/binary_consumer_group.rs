@@ -20,7 +20,7 @@ use async_dropper::AsyncDrop;
 use async_trait::async_trait;
 use iggy_common::{
     ConsumerGroup, ConsumerGroupAssignment, ConsumerGroupDetails, Identifier, IggyError,
-    NamedPageQuery, Page, locking::IggyRwLockFn,
+    NamedPageQuery, Page,
 };
 use iggy_common::{ConsumerGroupClient, UserClient};
 

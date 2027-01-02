@@ -212,8 +212,6 @@ async fn given_a_blocked_partition_when_committing_through_reader_should_report_
     let lost = reader
         .config
         .client
-        .read()
-        .await
         .poll_messages(
             &identifier(STREAM_ID),
             &identifier(TOPIC_ID),

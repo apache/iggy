@@ -15,20 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+/// Runs the body under one operation deadline, so the requests of one call share it instead of
+/// each taking a full timeout.
 macro_rules! with_client {
     ($self:expr, $client:ident => $body:expr) => {
-        $crate::clients::with_client!($self, iggy_common::binary_operation_deadline(), $client => $body)
-    };
-    ($self:expr, $deadline:expr, $client:ident => $body:expr) => {{
-        let deadline = $deadline;
-        iggy_common::with_binary_deadline(deadline, async {
-            let $client = tokio::time::timeout_at(deadline, $self.client.read())
-                .await
-                .map_err(|_| iggy_common::IggyError::TransientNotAccepted)?;
+        iggy_common::with_binary_deadline(iggy_common::binary_operation_deadline(), async {
+            let $client: &$crate::client_wrappers::client_wrapper::ClientWrapper = &$self.client;
             $body
         })
         .await
-    }};
+    };
 }
 
 pub(crate) use with_client;

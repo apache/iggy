@@ -353,9 +353,13 @@ async fn given_a_committing_fetch_without_a_reply_when_closing_should_wait_for_i
         started.elapsed() >= request_timeout,
         "the server can commit until the deadline of the fetch, so the close waits for it"
     );
+    assert!(
+        started.elapsed() < request_timeout * 2,
+        "the close waits for one deadline only"
+    );
     closed.unwrap();
     assert!(
-        !reader_client.read().await.retains_operation(op).await,
+        !reader_client.retains_operation(op),
         "the close abandons the lost fetch, so the client reads the partition again"
     );
     assert!(stored_offsets(&cluster).is_empty(), "nothing was delivered");

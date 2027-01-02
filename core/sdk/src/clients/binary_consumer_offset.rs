@@ -18,7 +18,6 @@
 use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::ConsumerOffsetClient;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{Checkpoint, Consumer, ConsumerOffsetInfo, Identifier, IggyError};
 
 #[async_trait]

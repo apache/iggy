@@ -55,6 +55,7 @@ use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::{sleep, sleep_until, timeout};
 
 mod fetches;

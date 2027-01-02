@@ -18,7 +18,6 @@
 use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::StreamClient;
-use iggy_common::locking::IggyRwLockFn;
 use iggy_common::{Identifier, IggyError, NamedPageQuery, Page, Stream, StreamDetails};
 use iggy_common::{StreamCreateOptions, StreamUpdateOptions};
 
