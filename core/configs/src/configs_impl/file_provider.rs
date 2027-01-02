@@ -79,6 +79,8 @@ pub struct FileConfigProvider<P> {
     relocated_keys: &'static [RelocatedKey],
     known_env_names: Option<Vec<&'static str>>,
     allowed_env_prefixes: &'static [&'static str],
+    strict_env_prefixes: &'static [&'static str],
+    file_only_keys: &'static [&'static str],
 }
 
 impl<P: Provider> FileConfigProvider<P> {
@@ -104,6 +106,8 @@ impl<P: Provider> FileConfigProvider<P> {
             relocated_keys: &[],
             known_env_names: None,
             allowed_env_prefixes: &[],
+            strict_env_prefixes: &[],
+            file_only_keys: &[],
         }
     }
 
@@ -128,7 +132,8 @@ impl<P: Provider> FileConfigProvider<P> {
     /// Check every env var that starts with the prefix of
     /// [`Self::with_relocated_keys`] against `names`, the full list this
     /// config reads. A debug build refuses to load on a name outside the
-    /// list, and a release build prints a warning and goes on.
+    /// list. A release build prints a warning and goes on, unless
+    /// [`Self::with_strict_env_prefixes`] covers the name.
     #[must_use]
     pub fn with_known_env_names(mut self, names: Vec<&'static str>) -> Self {
         self.known_env_names = Some(names);
@@ -143,8 +148,57 @@ impl<P: Provider> FileConfigProvider<P> {
         self
     }
 
+    /// Refuse to load, in release builds too, on an env var that starts with
+    /// one of `prefixes` and that [`Self::with_known_env_names`] does not list.
+    /// For sections where an ignored setting would leave out an access
+    /// restriction.
+    #[must_use]
+    pub const fn with_strict_env_prefixes(mut self, prefixes: &'static [&'static str]) -> Self {
+        self.strict_env_prefixes = prefixes;
+        self
+    }
+
+    /// Name the config `keys` that have no env var, so the refusal of a
+    /// variable for one says where to set it. "Unset it" alone would lead an
+    /// operator to boot without the setting.
+    #[must_use]
+    pub const fn with_file_only_keys(mut self, keys: &'static [&'static str]) -> Self {
+        self.file_only_keys = keys;
+        self
+    }
+
+    /// Why an unknown env var stops the load and what to do, `None` when it is
+    /// only ignored.
+    pub(crate) fn refusal_of_unknown_env_name(
+        &self,
+        name: &str,
+        debug_build: bool,
+    ) -> Option<String> {
+        let is_strict = self
+            .strict_env_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        if !debug_build && !is_strict {
+            return None;
+        }
+        let file_only_key = self
+            .file_only_keys
+            .iter()
+            .find(|key| names_key(name, &env_name_of_path(self.env_prefix, key)));
+        Some(file_only_key.map_or_else(
+            || "Unset it to boot.".to_owned(),
+            |key| {
+                format!(
+                    "'{key}' can only be set in the config file. Set it there, then unset the \
+                     variable to boot."
+                )
+            },
+        ))
+    }
+
     /// Debug builds refuse to boot on an unknown name, so CI and local runs
-    /// catch a stray or misspelled variable. Release builds warn and ignore it.
+    /// catch a stray or misspelled variable. Release builds warn and ignore it,
+    /// unless [`Self::with_strict_env_prefixes`] covers it.
     fn check_unknown_env_names(&self) -> Result<(), ConfigurationError> {
         let Some(known) = &self.known_env_names else {
             return Ok(());
@@ -160,16 +214,14 @@ impl<P: Provider> FileConfigProvider<P> {
         }
         // Config load runs before the logger is configured, so a `warn!` record
         // can be filtered by `RUST_LOG` or lost when boot fails before `late_init`.
-        let refuse = cfg!(debug_assertions);
-        let remedy = if refuse {
-            "Unset it to boot."
-        } else {
-            "It will be ignored."
-        };
+        let mut refused = false;
         for name in &unknown {
+            let refusal = self.refusal_of_unknown_env_name(name, cfg!(debug_assertions));
+            refused |= refusal.is_some();
+            let remedy = refusal.as_deref().unwrap_or("It will be ignored.");
             eprintln!("Unknown configuration environment variable '{name}'. {remedy}");
         }
-        if refuse {
+        if refused {
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
         Ok(())
@@ -295,28 +347,31 @@ fn relocated_env_vars<'keys>(
 ) -> Vec<(String, &'keys RelocatedKey)> {
     let mut derived: Vec<(String, &RelocatedKey)> = keys
         .iter()
-        .map(|key| {
-            (
-                format!("{prefix}{}", key.path.replace('.', "_").to_uppercase()),
-                key,
-            )
-        })
+        .map(|key| (env_name_of_path(prefix, key.path), key))
         .collect();
 
     derived.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     let mut found = Vec::new();
     for name in names {
         for (env_name, key) in &derived {
-            let nested = name
-                .strip_prefix(env_name.as_str())
-                .is_some_and(|rest| rest.starts_with('_'));
-            if &name == env_name || nested {
+            if names_key(&name, env_name) {
                 found.push((name, *key));
                 break;
             }
         }
     }
     found
+}
+
+/// The variable that `#[derive(ConfigEnv)]` generates for a config path.
+fn env_name_of_path(prefix: &str, path: &str) -> String {
+    format!("{prefix}{}", path.replace('.', "_").to_uppercase())
+}
+
+/// Whether the variable `name` addresses the key of `env_name` or its child.
+fn names_key(name: &str, env_name: &str) -> bool {
+    name.strip_prefix(env_name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
 }
 
 fn unknown_env_names(

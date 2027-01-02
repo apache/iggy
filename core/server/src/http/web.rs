@@ -27,6 +27,8 @@ use bytes::Bytes;
 use rust_embed::Embed;
 use serde_json::json;
 
+use crate::http::oidc::login::OidcLogin;
+
 /// Precompressed copies that the bundle ships next to its assets, as the
 /// content coding and the file suffix, most preferred first.
 const PRECOMPRESSED: [(&str, &str); 2] = [("br", ".br"), ("gzip", ".gz")];
@@ -49,9 +51,9 @@ impl WebAssets {
 }
 
 /// `metrics_endpoint` is the scrape path the server resolved at start-up,
-/// `None` when metrics are off.
-pub fn router(metrics_endpoint: Option<&str>) -> Router {
-    let config = runtime_config(metrics_endpoint);
+/// `None` when metrics are off. `oidc` is `None` when single sign-on is off.
+pub fn router(metrics_endpoint: Option<&str>, oidc: Option<&OidcLogin>) -> Router {
+    let config = runtime_config(metrics_endpoint, oidc);
     Router::new()
         // Shadows the `config.json` of the bundle, which cannot know them.
         .route(
@@ -65,11 +67,15 @@ pub fn router(metrics_endpoint: Option<&str>) -> Router {
 
 /// The settings the UI reads before its first API call. An empty `api_url`
 /// means the origin that served the UI.
-fn runtime_config(metrics_endpoint: Option<&str>) -> Bytes {
+fn runtime_config(metrics_endpoint: Option<&str>, oidc: Option<&OidcLogin>) -> Bytes {
     let config = json!({
         "api_url": "",
         "metrics_enabled": metrics_endpoint.is_some(),
         "metrics_path": metrics_endpoint.unwrap_or_default(),
+        "oidc": oidc.map(|oidc| json!({
+            "display_name": oidc.display_name,
+            "login_url": oidc.login_url,
+        })),
     });
     Bytes::from(config.to_string())
 }
@@ -286,12 +292,36 @@ mod tests {
     fn given_metrics_setting_when_building_the_config_should_name_the_endpoint() {
         let parse = |config: Bytes| serde_json::from_slice::<serde_json::Value>(&config).unwrap();
         assert_eq!(
-            parse(runtime_config(Some("/custom"))),
-            json!({"api_url": "", "metrics_enabled": true, "metrics_path": "/custom"})
+            parse(runtime_config(Some("/custom"), None)),
+            json!({
+                "api_url": "",
+                "metrics_enabled": true,
+                "metrics_path": "/custom",
+                "oidc": null,
+            })
         );
         assert_eq!(
-            parse(runtime_config(None)),
-            json!({"api_url": "", "metrics_enabled": false, "metrics_path": ""})
+            parse(runtime_config(None, None)),
+            json!({
+                "api_url": "",
+                "metrics_enabled": false,
+                "metrics_path": "",
+                "oidc": null,
+            })
+        );
+    }
+
+    #[test]
+    fn given_oidc_when_building_the_config_should_name_the_provider_and_login_url() {
+        let oidc = crate::http::oidc::login::tests::with_web_ui::oidc_login();
+        let config: serde_json::Value =
+            serde_json::from_slice(&runtime_config(None, Some(&oidc))).unwrap();
+        assert_eq!(
+            config["oidc"],
+            json!({
+                "display_name": "Example",
+                "login_url": "https://iggy.example.com/auth/login",
+            })
         );
     }
 

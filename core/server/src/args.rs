@@ -51,8 +51,10 @@ CONFIGURATION:
         IGGY_CONFIG_PATH=custom.toml iggy-server       # Custom config file path
 
 ENVIRONMENT VARIABLES:
-    Any configuration value can be overridden with an IGGY_ prefixed variable;
-    underscores separate the nested keys (IGGY_TCP_ADDRESS sets [tcp] address).
+    Any configuration value except http.oidc.required_claims can be overridden
+    with an IGGY_ prefixed variable; underscores separate the nested keys
+    (IGGY_TCP_ADDRESS sets [tcp] address). The server does not start when a
+    variable tries to set http.oidc.required_claims.
     A '.env' file in the working directory or its parents is loaded at startup,
     or the one named by IGGY_ENV_PATH.
 

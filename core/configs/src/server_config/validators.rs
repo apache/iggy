@@ -23,7 +23,7 @@
 //! server-default expiry sanity.
 
 use super::COMPONENT;
-use super::cluster::STATE_CHUNK_HEADER_LEN;
+use super::cluster::{STATE_CHUNK_HEADER_LEN, http_forwarding_key_material};
 use super::partition::{CONCURRENT_SERVED_SEGMENTS, SEGMENT_SIZE_OVERSHOOT_BYTES};
 use super::server::{QUIC_ADDRESS, ServerConfig};
 use super::tcp::ClientAuthMode;
@@ -64,6 +64,7 @@ impl ServerConfig {
     pub fn validate_formation(&self, released_slots: u32) -> Result<(), ConfigurationError> {
         self.validate_sections(released_slots)?;
         self.validate_http()?;
+        self.validate_oidc()?;
         self.validate_cluster_ports()?;
 
         // Validate the bus knobs BEFORE any cross-section bound derived from
@@ -233,6 +234,51 @@ impl ServerConfig {
         {
             eprintln!(
                 "http.tls.enabled=true requires non-empty http.tls.cert_file and http.tls.key_file"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+
+    /// Checks of the `[http.oidc]` section and of what it needs from the
+    /// other sections.
+    fn validate_oidc(&self) -> Result<(), ConfigurationError> {
+        if !self.http.enabled || !self.http.oidc.enabled {
+            return Ok(());
+        }
+        self.http.oidc.validate()?;
+
+        if !self.http.web_ui {
+            eprintln!("http.oidc.enabled=true requires http.web_ui=true");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // The end of the token is the only thing that ends the access of a
+        // user whom the provider disabled.
+        if self.http.jwt.access_token_expiry == IggyExpiry::NeverExpire {
+            eprintln!("http.oidc.enabled=true requires http.jwt.access_token_expiry to be finite");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // The web UI collects its token right after the sign-in, and the server
+        // refuses a token that is not valid yet.
+        if self.http.jwt.not_before.as_secs() > self.http.jwt.clock_skew.as_secs() {
+            eprintln!(
+                "http.oidc.enabled=true requires http.jwt.not_before ({}) to be at most \
+                 http.jwt.clock_skew ({})",
+                self.http.jwt.not_before, self.http.jwt.clock_skew
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+
+        // Any node can serve any step of a sign-in, so the token that one
+        // node issues must verify on every other.
+        if self.cluster.enabled
+            && http_forwarding_key_material(&self.http.jwt, &self.cluster).is_none()
+        {
+            eprintln!(
+                "http.oidc.enabled=true in a cluster requires a shared JWT key: set the \
+                 http.jwt secrets to the same value on every node, or enable cluster.auth"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -1619,5 +1665,164 @@ mod tests {
         cfg.cluster.auth.enabled = true;
         cfg.cluster.auth.shared_secret = "0123456789abcdef0123456789abcdef".to_string();
         assert!(cfg.validate().is_ok());
+    }
+
+    fn oidc_config() -> ServerConfig {
+        config_with_override(
+            r#"
+            [http]
+            web_ui = true
+            [http.oidc]
+            enabled = true
+            issuer = "https://idp.example.com/realms/main"
+            client_id = "iggy"
+            public_url = "https://iggy.example.com"
+            required_claims = { hd = "example.com" }
+            "#,
+        )
+    }
+
+    #[test]
+    fn given_complete_oidc_section_when_validating_should_accept() {
+        let mut config = oidc_config();
+        assert_eq!(config.http.oidc.required_claims["hd"], "example.com");
+        config.validate().expect("a complete section must boot");
+
+        config.http.jwt.not_before = config.http.jwt.clock_skew;
+        config
+            .validate()
+            .expect("the clock skew covers this not_before");
+    }
+
+    #[test]
+    fn given_shipped_config_when_reading_oidc_should_be_disabled() {
+        assert!(!config_with_override("").http.oidc.enabled);
+    }
+
+    #[test]
+    fn given_invalid_oidc_value_when_validating_should_reject() {
+        type Edit = fn(&mut ServerConfig);
+        let edits: [(&str, Edit); 18] = [
+            ("no issuer", |config| config.http.oidc.issuer.clear()),
+            ("issuer that is not http", |config| {
+                config.http.oidc.issuer = "ftp://idp.example.com".to_owned();
+            }),
+            ("issuer with a query", |config| {
+                config.http.oidc.issuer = "https://idp.example.com?a=b".to_owned();
+            }),
+            ("no display name", |config| {
+                config.http.oidc.display_name = " ".to_owned();
+            }),
+            ("no client id", |config| config.http.oidc.client_id.clear()),
+            ("no public url", |config| {
+                config.http.oidc.public_url.clear();
+            }),
+            ("public url with a path", |config| {
+                config.http.oidc.public_url = "https://iggy.example.com/iggy".to_owned();
+            }),
+            ("public url with a query", |config| {
+                config.http.oidc.public_url = "https://iggy.example.com?a=b".to_owned();
+            }),
+            ("public url with credentials", |config| {
+                config.http.oidc.public_url = "https://user:pass@iggy.example.com".to_owned();
+            }),
+            ("no openid scope", |config| {
+                config.http.oidc.scopes = vec!["email".to_owned()];
+            }),
+            ("no username claim", |config| {
+                config.http.oidc.username_claim.clear();
+            }),
+            ("required claim without a name", |config| {
+                config
+                    .http
+                    .oidc
+                    .required_claims
+                    .extend([(String::new(), "value".to_owned())]);
+            }),
+            ("required claim without a value", |config| {
+                config
+                    .http
+                    .oidc
+                    .required_claims
+                    .extend([("hd".to_owned(), String::new())]);
+            }),
+            ("web ui off", |config| config.http.web_ui = false),
+            ("tokens that never expire", |config| {
+                config.http.jwt.access_token_expiry = IggyExpiry::NeverExpire;
+            }),
+            ("tokens that are not valid at once", |config| {
+                config.http.jwt.clock_skew = "5 s".parse().unwrap();
+                config.http.jwt.not_before = "6 s".parse().unwrap();
+            }),
+            ("issuer without a host", |config| {
+                config.http.oidc.issuer = "https://".to_owned();
+            }),
+            ("public url that is not a url", |config| {
+                config.http.oidc.public_url = "iggy.example.com".to_owned();
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut config = oidc_config();
+            edit(&mut config);
+            assert!(config.validate().is_err(), "{name} must refuse boot");
+        }
+    }
+
+    #[test]
+    fn given_disabled_oidc_with_invalid_values_when_validating_should_accept() {
+        let mut config = oidc_config();
+        config.http.oidc.enabled = false;
+        config.http.oidc.issuer.clear();
+        config
+            .validate()
+            .expect("a disabled section is not checked");
+    }
+
+    #[test]
+    fn given_unknown_oidc_key_when_loading_should_fail() {
+        let loaded = Figment::new()
+            .merge(Toml::string(DEFAULT_CONFIG))
+            .merge(Toml::string(
+                "[http.oidc]\nrequired_claim = { hd = \"a\" }\n",
+            ))
+            .extract::<ServerConfig>();
+        assert!(
+            loaded.is_err(),
+            "a misspelled restriction must not be dropped"
+        );
+    }
+
+    #[test]
+    fn given_cluster_with_oidc_when_validating_should_require_a_shared_jwt_key() {
+        let mut config = clustered_http_config(vec![
+            cluster_node(0, Some(3000)),
+            cluster_node(1, Some(3001)),
+        ]);
+        config.http.web_ui = true;
+        config.http.oidc = oidc_config().http.oidc;
+        assert!(
+            config.validate().is_err(),
+            "node-local keys must refuse boot"
+        );
+
+        let mut with_jwt_secret = config.clone();
+        with_jwt_secret.http.jwt.encoding_secret = "0123456789abcdef0123456789abcdef".to_owned();
+        with_jwt_secret
+            .validate()
+            .expect("a shared JWT secret must boot");
+
+        config.cluster.auth.enabled = true;
+        config.cluster.auth.shared_secret = "0123456789abcdef0123456789abcdef".to_owned();
+        config.validate().expect("a cluster PSK must boot");
+    }
+
+    #[test]
+    fn given_oidc_client_secret_when_printing_the_config_should_leave_it_out() {
+        let mut config = oidc_config();
+        config.http.oidc.client_secret = "do-not-print".to_owned();
+        let written = serde_json::to_string(&config.http).expect("the section serializes");
+        assert!(written.contains("client_id"));
+        assert!(!written.contains("do-not-print"));
+        assert!(!config.http.to_string().contains("do-not-print"));
     }
 }

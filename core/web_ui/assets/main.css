@@ -244,6 +244,22 @@ select:focus {
   margin: 0 auto 0.5rem;
 }
 
+.sso-link {
+  padding: 0.55rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  text-align: center;
+}
+
+.sso-link:hover {
+  border-color: var(--accent-dim);
+  color: var(--accent-strong);
+  text-decoration: none;
+}
+
 .form-error,
 .error-box {
   margin: 0;

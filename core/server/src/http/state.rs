@@ -27,6 +27,7 @@ use crate::http::admission::RelayTargets;
 use crate::http::error::{AuthError, ReadError, primary_http_authority, primary_redirect_location};
 use crate::http::jwt::{JwtManager, TrustedIssuer};
 use crate::http::metrics::HttpMetrics;
+use crate::http::oidc::login::OidcLogin;
 use crate::http::peer::PeerResolver;
 use crate::http::relay_proof::RelayKey;
 use crate::http::session::{
@@ -303,6 +304,8 @@ pub(in crate::http) struct HttpInner {
     pub(crate) session_liveness: Rc<RefCell<ConsumerGroupLiveness>>,
     pub(in crate::http) shard: Rc<ServerShard>,
     pub(in crate::http) jwt: JwtManager,
+    /// Single sign-on of the web UI, `None` when `[http.oidc]` is disabled.
+    pub(in crate::http) oidc: Option<Arc<OidcLogin>>,
     /// Read-only server config for the snapshot collector (log directory +
     /// runtime config paths); the shard does not expose config on the read
     /// path.
