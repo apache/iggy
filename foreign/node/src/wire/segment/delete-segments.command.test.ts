@@ -86,5 +86,28 @@ describe('DeleteSegments', () => {
       });
     }
 
+    const counted = { streamId: 1, topicId: 2, segmentsCount: 1 };
+
+    for (const [partitionId, bytes] of [
+      [0, [0, 0, 0, 0]],
+      [3, [3, 0, 0, 0]],
+      [MAX_U32, [0xff, 0xff, 0xff, 0xff]]
+    ] as const) {
+      it(`encodes a partition id of ${partitionId}`, () => {
+        const serialized = DELETE_SEGMENTS.serialize({ ...counted, partitionId });
+        // The partition id sits in the four bytes before the segments count.
+        assert.deepEqual(serialized.subarray(-8, -4), Buffer.from(bytes));
+      });
+    }
+
+    for (const partitionId of [-1, 1.5, 0.9, Number.NaN, MAX_U32 + 1]) {
+      it(`rejects a partition id of ${partitionId}`, () => {
+        assert.throws(
+          () => DELETE_SEGMENTS.serialize({ ...counted, partitionId }),
+          { name: 'RangeError', message: `partitionId must be an integer between 0 and ${MAX_U32}` }
+        );
+      });
+    }
+
   });
 });
