@@ -629,6 +629,11 @@ where
                 });
             if past_cut {
                 consensus.forget_adopted_view();
+                // A primary-elect would start its view from that merge once
+                // the install releases the gates, and lead a lost epoch.
+                if consensus.forget_lost_merge() {
+                    consensus.begin_view_probe();
+                }
             }
             let (truncate_from, remove_boundary) =
                 self.wal_truncation(consensus, snapshot_seq, donor_view);

@@ -19,7 +19,7 @@ use super::transfers::with_failed_wal_cut;
 use super::*;
 use crate::impls::metadata::state_transfer::rewrite_around_unreadable;
 use crate::impls::recovery::inspect_recovery;
-use iggy_binary_protocol::ConsensusHeader;
+use iggy_binary_protocol::{ConsensusHeader, DoViewChangeHeader};
 use std::io::{Seek, SeekFrom, Write};
 
 const CLIENT: u128 = 1;
@@ -808,6 +808,60 @@ async fn given_a_primary_with_a_pipeline_above_the_snapshot_when_a_past_cut_inst
         ),
         (TRANSFER_FLOOR, TRANSFER_FLOOR)
     );
+}
+
+/// As above, but the voter won the view change as primary-elect and waits
+/// to start its view from the merged log, with nothing in its pipeline yet.
+/// The install proves that view lost above the cut, so the merge must go
+/// with the entries it names, or the view starts from it right after the
+/// install and the voter leads the old epoch.
+#[compio::test]
+async fn given_a_primary_elect_when_a_past_cut_install_lands_should_forget_its_merge() {
+    const ELECTED_VIEW: u32 = TRANSFER_RECEIVER.replica_count as u32;
+    const PEER: u8 = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    consensus.clear_pipeline();
+    let held: Vec<PrepareHeader> = (1..=TRANSFER_RECEIVER_HEAD)
+        .rev()
+        .map(|op| *journal.header(usize::try_from(op).unwrap()).unwrap())
+        .collect();
+    let present = (1_u128 << held.len()) - 1;
+    consensus.set_local_dvc_suffix(consensus::DvcSuffix::new(held, 0, present));
+    let vote = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
+        .transmute_header(|_, header: &mut DoViewChangeHeader| {
+            header.cluster = TRANSFER_RECEIVER.cluster;
+            header.group = server_common::sharding::METADATA_GROUP;
+            header.view = ELECTED_VIEW;
+            header.replica = PEER;
+            header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.command = Command::DoViewChange;
+            header.size = u32::try_from(size_of::<DoViewChangeHeader>()).unwrap();
+        });
+    let _: Vec<_> = consensus.handle_do_view_change(PlaneKind::Metadata, vote.header(), &[]);
+    assert!(consensus.is_primary_elect());
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
+
+    metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+
+    assert!(!consensus.is_primary_elect());
+    assert!(consensus.start_pending_view(PlaneKind::Metadata).is_empty());
+    assert!(!consensus.is_normal());
+    assert!(journal.last_op().is_none_or(|op| op <= TRANSFER_FLOOR));
+    assert_eq!(consensus.sequencer().current_sequence(), TRANSFER_FLOOR);
 }
 
 /// A past-cut install forgets the view, but its superblock write fails. The
