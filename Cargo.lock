@@ -6139,7 +6139,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_common"
-version = "0.12.1-edge.10"
+version = "0.12.1-edge.11"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",

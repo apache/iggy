@@ -406,6 +406,82 @@ async fn given_a_passed_caller_deadline_when_sending_over_http_in_a_tight_loop_s
     assert!(server.requests().is_empty());
 }
 
+/// Refuses every batch with an error that the caller may retry.
+#[derive(Debug)]
+struct RefusingPartitioner;
+
+impl Partitioner for RefusingPartitioner {
+    fn calculate_partition_id(
+        &self,
+        _stream_id: &Identifier,
+        _topic_id: &Identifier,
+        _messages: &[IggyMessage],
+    ) -> Result<u32, IggyError> {
+        Err(IggyError::TransientNotAccepted)
+    }
+}
+
+#[tokio::test]
+async fn given_a_partitioner_that_refuses_when_sending_in_a_tight_loop_should_let_another_task_run()
+{
+    const MAX_ATTEMPTS: usize = 10_000;
+    let (cluster, plain) = connected_producer().await;
+    let producer = IggyProducerBuilder::new(
+        plain.core.client.clone(),
+        Identifier::numeric(1).unwrap(),
+        "stream".to_owned(),
+        Identifier::numeric(1).unwrap(),
+        "topic".to_owned(),
+        None,
+        None,
+    )
+    .partitioner(Arc::new(RefusingPartitioner))
+    .direct(DirectConfig::builder().build())
+    .build();
+    let other = tokio::spawn(async {});
+
+    let mut attempts = 0;
+    while !other.is_finished() {
+        let result = producer.send(vec![message(b"refused")]).await;
+        assert!(
+            matches!(result, Err(IggyError::ProducerSendFailed {
+                ref cause, uncertain: 0, ..
+            }) if **cause == IggyError::TransientNotAccepted),
+            "{result:?}"
+        );
+        attempts += 1;
+        assert!(attempts < MAX_ATTEMPTS, "the other task never ran");
+    }
+
+    assert!(attempts > 0, "the send must be refused at least once");
+    assert!(cluster.received(SEND_MESSAGES_CODE).is_empty());
+}
+
+#[tokio::test]
+async fn given_a_signed_in_producer_when_another_user_signs_in_before_a_direct_send_starts_should_refuse_the_send()
+ {
+    let (cluster, producer) = connected_producer().await;
+    let mut send = Box::pin(producer.send(vec![message(b"first user")]));
+
+    // Force the next budget check to suspend the send before it starts.
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::coop::consume_budget().await;
+    }
+    assert!(futures::poll!(&mut send).is_pending());
+    let client = &producer.core.client;
+    client.logout_user().await.unwrap();
+    client.login_user("other", "other").await.unwrap();
+
+    let result = send.await;
+    assert!(
+        matches!(result, Err(IggyError::ProducerSendFailed {
+            ref cause, uncertain: 0, ..
+        }) if **cause == IggyError::Unauthenticated),
+        "{result:?}"
+    );
+    assert!(cluster.received(SEND_MESSAGES_CODE).is_empty());
+}
+
 #[tokio::test]
 async fn given_a_proxy_success_when_status_is_not_created_should_report_an_uncertain_send() {
     for reply in [

@@ -1944,11 +1944,12 @@ impl IggyProducer {
 
         let lineage = self.core.client.operation_lineage();
         with_binary_lineage(lineage, async {
+            // A background send that finds room in the queue waits for nothing, and neither does a
+            // direct send whose encryption or partitioner fails. A caller that sends in a loop
+            // would never yield, and a `timeout` around the loop would never fire.
+            tokio::task::coop::consume_budget().await;
             match &self.dispatcher {
                 Some(disp) => {
-                    // A send that finds room in the queue waits for nothing, so a caller that sends
-                    // in a loop would never yield, and a `timeout` around the loop would never fire.
-                    tokio::task::coop::consume_budget().await;
                     let topic_order = self.core.topic_order(&stream, &topic).await?;
                     disp.dispatch_in_order_of(topic_order, messages, stream, topic, partitioning)
                         .await

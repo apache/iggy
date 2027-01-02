@@ -2397,6 +2397,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_signed_out_client_when_asking_for_a_producer_id_in_a_tight_loop_should_let_another_task_sign_in()
+     {
+        let (_cluster, client) = signed_in_client().await;
+        client.logout_user().await.unwrap();
+        let signing_in = Arc::clone(&client);
+        let signed_in = spawn(async move { signing_in.login_user("iggy", "iggy").await });
+
+        retry_at_once(IggyError::Unauthenticated, async || {
+            client.next_producer_id().await.map(drop)
+        })
+        .await;
+
+        signed_in.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn given_a_client_that_gave_up_when_a_timeout_wraps_a_tight_loop_should_end_the_loop() {
         let (_cluster, client) = client_that_gave_up().await;
         let started = std::time::Instant::now();
