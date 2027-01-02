@@ -29,6 +29,7 @@ use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
 #[cfg(feature = "simulator")]
 use crate::transfer_history::InstallResult;
+use crate::view_changes::drop_transfer_of_older_view;
 use consensus::{
     ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
     StateTransferStage,
@@ -651,8 +652,8 @@ where
         // A pull that holds every byte waits only for its install, and the
         // renewal that keeps its offer meanwhile draws answers. A refusal or a
         // rebuilt offer would throw the pull away, though the install checks
-        // each artifact against the accepted manifest. A view adoption drops a
-        // pull whose offer an older view served.
+        // each artifact against the accepted manifest. A pull whose offer an
+        // older view served is dropped on adoption or before its install.
         if partition
             .transfer()
             .is_some_and(PartitionTransferSession::holds_every_artifact)
@@ -1150,6 +1151,9 @@ where
 
         if partition.history_is_busy() {
             partition.notify_io();
+            return;
+        }
+        if drop_transfer_of_older_view(self.id, partition, transfer_peer_of_view(partition)) {
             return;
         }
 
@@ -1717,5 +1721,23 @@ where
             seeded,
             work,
         });
+    }
+}
+
+/// Where a pull that an older view served starts again: the primary of this
+/// replica's view, or the donor of the pull when this replica is that
+/// primary's candidate, as it asks no transfer of itself. An adoption moves
+/// the re-arm to the primary that starts the view.
+fn transfer_peer_of_view<B, SB>(partition: &IggyPartition<B, SB>) -> u8
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    let primary = consensus.primary_index(consensus.view());
+    if primary == consensus.replica() {
+        partition.transfer().map_or(primary, |session| session.peer)
+    } else {
+        primary
     }
 }

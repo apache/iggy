@@ -580,7 +580,7 @@ where
         if partition.consensus().log_view() <= prior_log_view {
             return;
         }
-        drop_transfer_of_older_view(self.id, partition, primary);
+        let _: bool = drop_transfer_of_older_view(self.id, partition, primary);
         let now = self.ticks();
         if let Some(rearm) = &mut partition.transfer_rearm {
             if rearm.peer != primary {
@@ -628,44 +628,53 @@ where
     partition.set_transfer(None);
 }
 
-/// Drop an accepted pull whose offer a view older than the adopted log view
-/// served, and pull again from `primary`, the primary of the adopted view.
+/// Drop an accepted pull whose offer a view older than this replica's view
+/// served, and pull again from `primary`, the primary of that view. Returns
+/// whether it dropped the pull.
 ///
 /// Under `replicated` durability a view change can discard ops that the old
 /// primary applied, and the offer holds every op through its `commit_op`.
-/// Installing it would bring back ops that the adopted log discarded. An offer
-/// of the adopted view or a later one holds only ops that such a view
-/// committed, and a first offer behind the log view is refused on arrival for
-/// the same reason. The staged segments stay for the reuse scan of the next
-/// pull. Where every acknowledged prepare is on disk first, a committed op sits
-/// on the disk of a quorum and no view discards it, so the pull stays.
-fn drop_transfer_of_older_view<B, SB>(shard: u16, partition: &mut IggyPartition<B, SB>, primary: u8)
+/// Installing it would bring back ops that the new view discards, and the
+/// replica would then refuse that view. The check runs on adoption and again
+/// before the install: a replica that voted for a newer view has not adopted
+/// it when a slow local write lets its complete pull install. An offer of the
+/// current view or a later one holds only ops that such a view committed, and
+/// a first offer behind the log view is refused on arrival for the same
+/// reason. The staged segments stay for the reuse scan of the next pull.
+/// Where every acknowledged prepare is on disk first, a committed op sits on
+/// the disk of a quorum and no view discards it, so the pull stays.
+pub fn drop_transfer_of_older_view<B, SB>(
+    shard: u16,
+    partition: &mut IggyPartition<B, SB>,
+    primary: u8,
+) -> bool
 where
     B: MessageBus,
     SB: SuperblockStore,
 {
     if partition.acknowledges_only_written_prepares() {
-        return;
+        return false;
     }
-    let log_view = partition.consensus().log_view();
+    let view = partition.consensus().view();
     let Some((offer_view, commit_op)) = partition
         .transfer()
-        .filter(|session| session.target_accepted && session.offer_view < log_view)
+        .filter(|session| session.target_accepted && session.offer_view < view)
         .map(|session| (session.offer_view, session.commit_op))
     else {
-        return;
+        return false;
     };
     tracing::info!(
         target: "shard",
         shard,
         namespace_raw = partition.consensus().group(),
         offer_view,
-        log_view,
+        view,
         commit_op,
         peer = primary,
-        "adopted a view newer than the accepted partition offer; pulling again from its primary"
+        "the accepted partition offer predates this replica's view; pulling again from its primary"
     );
     partition.schedule_transfer_rearm(primary, 0);
+    true
 }
 
 /// Whether a normal primary that heard its quorum refuses the vote of `voter`

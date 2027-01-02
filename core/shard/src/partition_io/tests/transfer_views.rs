@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::MetadataSubmit;
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use partitions::state_transfer::PendingTransferRearm;
 
 /// A re-arm backoff far past anything the tests below tick through.
@@ -176,6 +178,75 @@ async fn given_an_accepted_pull_when_a_newer_view_discards_its_ops_should_pull_a
             );
         }
     }
+}
+
+/// Under `replicated` durability a replica that voted for a newer view has
+/// not adopted it yet when its local writes land, and a complete pull of an
+/// older view's offer would install then. The view it joins can discard ops
+/// of that offer, and the replica would refuse the view after the install.
+/// The pull never begins its install: the replica pulls again from the
+/// primary of the view it voted for, without a charge.
+#[compio::test]
+async fn given_a_complete_pull_of_an_older_view_when_the_replica_voted_for_a_newer_view_should_not_install()
+ {
+    /// Led by [`REPAIR_NEXT_PEER`].
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    partitions.insert(
+        namespace,
+        completed_pull(&owner, &bus, namespace, REPAIR_VIEW),
+    );
+    owner
+        .on_message(view_control_message(
+            namespace,
+            Command::StartViewChange,
+            VOTE_VIEW,
+            REPAIR_PRIMARY,
+        ))
+        .await;
+    {
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        let consensus = partition.consensus();
+        assert_eq!(
+            (consensus.view(), consensus.log_view()),
+            (VOTE_VIEW, REPAIR_VIEW)
+        );
+        assert!(!partition.history_is_busy());
+        assert!(partition.transfer().is_some());
+    }
+    while owner.inbox.try_recv().is_ok() {}
+
+    owner
+        .on_partition_transfer_progress(namespace.inner())
+        .await;
+
+    // The install withdraws the retention start of this voter first.
+    let install_began = std::iter::from_fn(|| owner.inbox.try_recv().ok()).any(|frame| {
+        matches!(
+            frame,
+            ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                MetadataSubmit::ReportClusterTransition(
+                    ReportClusterTransitionRequest::RetentionStart { .. }
+                )
+            ))
+        )
+    });
+    assert!(
+        !install_began,
+        "the pull of view {REPAIR_VIEW} began its install"
+    );
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(partition.transfer().is_none());
+    let rearm = partition.transfer_rearm.expect("the replica pulls again");
+    assert_eq!(rearm.peer, REPAIR_NEXT_PEER);
+    assert!(
+        rearm.retry_at <= owner.ticks() + 1,
+        "the dropped pull charged a backoff"
+    );
 }
 
 /// A pull that holds every byte waits only for its install. The renewal of
