@@ -540,6 +540,21 @@ where
             if !consensus.pipeline_holds_entry(header.op, header.checksum) {
                 return SlotPrep::Stop;
             }
+            // That unwind needs a normal view. An earlier prepare that stopped
+            // after a step-down keeps its claim, and an append above it would
+            // leave a hole at its op that no replica can fill.
+            let (below, _) = metadata_wal_head(journal.handle(), header.op);
+            if below.saturating_add(1) < header.op {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    op = header.op,
+                    expected = below + 1,
+                    "on_replicate: dropping primary prepare above an op that never reached the WAL"
+                );
+                return SlotPrep::Stop;
+            }
             debug_assert_eq!(
                 header.op, current_op,
                 "primary: sequencer pre-advance broken"
