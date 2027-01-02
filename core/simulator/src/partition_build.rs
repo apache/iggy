@@ -303,6 +303,11 @@ impl PartitionBoot {
             limits: &config.partition,
             namespace,
             metadata: &self.metadata,
+            release_floor: server::LocalPartitionBoot::published_floor(
+                shard.plane.metadata().mux_stm.streams(),
+                namespace,
+                &self.metadata,
+            ),
             peer_prefix: self.peer_prefix,
             node: self.node,
             placement: self.placement,

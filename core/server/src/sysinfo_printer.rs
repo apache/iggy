@@ -23,7 +23,7 @@
 //! CPU usage is the latest sampler delta (1 s), not the interval between logs.
 
 use crate::shell::ServerShard;
-use crate::sysinfo_probe::{SystemStats, probe_system_stats};
+use crate::sysinfo_probe::{SystemStats, probe_system_stats, sysinfo_logging_enabled};
 use consensus::MetadataHandle;
 use iggy_common::IggyByteSize;
 use metadata::impls::metadata::StreamsFrontend;
@@ -31,7 +31,6 @@ use shard::Receiver;
 use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
-use tracing::level_filters::LevelFilter;
 use tracing::{info, trace};
 
 /// Run the printer until `stop` fires, logging one line every `interval`.
@@ -48,9 +47,7 @@ pub async fn run_sysinfo_printer(shard: Rc<ServerShard>, stop: Receiver<()>, int
 }
 
 async fn print_sysinfo(shard: &Rc<ServerShard>) {
-    // The global max level, not `tracing::enabled!`: the logger's idle
-    // OpenTelemetry layers veto every `enabled` query, so that is always false.
-    if LevelFilter::current() < LevelFilter::INFO {
+    if !sysinfo_logging_enabled() {
         return;
     }
     let clients_count = shard.count_all_clients().await;
@@ -125,6 +122,9 @@ impl fmt::Display for SysinfoLine {
         if system.threads_count > 0 {
             write!(f, ", Threads: {}", system.threads_count)?;
         }
+        if let Some(bytes) = system.anon_huge_pages {
+            write!(f, ", AnonHugePages: {}", IggyByteSize::from(bytes))?;
+        }
         match (system.open_files_count, system.open_files_limit) {
             (0, _) => {}
             (open_files, 0) => write!(f, ", OpenFDs: {open_files}/unknown (Current/Max)")?,
@@ -147,6 +147,9 @@ mod tests {
                 memory_usage: 1_000_000,
                 total_memory: 4_000_000,
                 available_memory: 1_000_000,
+                cgroup: None,
+                thp_enabled: None,
+                anon_huge_pages: None,
                 run_time: 0,
                 start_time: 0,
                 read_bytes: 0,

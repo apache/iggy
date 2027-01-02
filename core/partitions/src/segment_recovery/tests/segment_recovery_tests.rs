@@ -201,6 +201,42 @@ fn bytes_of(path: &str) -> Vec<u8> {
 }
 
 #[compio::test]
+async fn given_a_sparse_replicated_index_when_validating_should_probe_headers_and_detect_a_bad_mapping()
+ {
+    let tmp = tempdir().unwrap();
+    let config = test_config(&tmp);
+    let directory = prepare_partition_dir(&config);
+    let payload = Bytes::from(vec![0; 128 * 1024]);
+    let mut log = encoded_batch_with_payload(0, 1, &payload);
+    let position = log.len() as u64;
+    log.extend(encoded_batch_with_payload(1, 1, &payload));
+    for offset in [1, 2] {
+        let index = [index_entry(0, 0), index_entry(offset, position)].concat();
+        let (messages_path, index_path) = write_segment(&config, 0, &log, &index);
+        let segment = IndexedSegment {
+            identity: PartitionIdentity {
+                storage: &WalStorage::new(config.disk_io),
+                partition_path: &directory,
+                stream_id: STREAM_ID,
+                topic_id: TOPIC_ID,
+                partition_id: PARTITION_ID,
+            },
+            index_path: &index_path,
+            messages_path: &messages_path,
+            start_offset: 0,
+            messages_size: log.len() as u64,
+            durable_segments: false,
+            entry_count: 2,
+        };
+        let mut scratch = ScanScratch::default();
+        let result = index_is_consistent(segment, &mut scratch).await.unwrap();
+        assert!(result.structurally_consistent);
+        assert_eq!(result.mappings_match, offset == 1);
+        assert_eq!(scratch.spill.as_slice().len(), COMMAND_HEADER_SIZE);
+    }
+}
+
+#[compio::test]
 async fn given_a_newer_unindexed_batch_when_recovering_should_keep_its_timestamp_as_the_maximum() {
     let tmp = tempdir().unwrap();
     let config = test_config(&tmp);
