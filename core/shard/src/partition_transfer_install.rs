@@ -29,7 +29,7 @@ use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
 #[cfg(feature = "simulator")]
 use crate::transfer_history::InstallResult;
-use crate::view_changes::{drop_transfer_of_older_view, offer_predates_view_or_vote};
+use crate::view_changes::drop_transfer_of_older_view;
 use consensus::{
     ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
     StateTransferStage,
@@ -926,7 +926,7 @@ where
         }
         // The install would refuse it after the whole pull, so the reuse scan
         // and the download never start.
-        if offer_predates_view_or_vote(partition, header.view) {
+        if partition.offer_predates_acked_view(header.view) {
             tracing::warn!(
                 target: "shard",
                 shard = self.id,
@@ -934,8 +934,8 @@ where
                 peer = header.replica,
                 serving_view = header.view,
                 local_view,
-                "refusing a partition transfer offer that a view older than this replica's view \
-                 or vote served"
+                "refusing a partition transfer offer that a view older than one this replica \
+                 voted in served"
             );
             self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
                 .await;

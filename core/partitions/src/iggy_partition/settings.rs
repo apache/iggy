@@ -493,6 +493,25 @@ where
         self.durability().is_persisted() && self.consumer_offset_durability().is_persisted()
     }
 
+    /// Whether this replica must not install an offer that `offer_view` served:
+    /// under `replicated` durability, the replica adopted a newer view or voted
+    /// in one, with a full or an empty vote.
+    ///
+    /// A view change can then discard ops that the old primary applied, and the
+    /// offer holds every op through its `commit_op`. Installing it would bring
+    /// back ops that the new view discards, and the replica would then refuse
+    /// that view. A view that only this replica's own view changes raised does
+    /// not count: no quorum joined them, and the primary of the group's view
+    /// serves the only offer that such a replica can install. Where every
+    /// acknowledged prepare is on disk first, a committed op sits on the disk of
+    /// a quorum and no view discards it, so the rule never holds there.
+    #[must_use]
+    pub const fn offer_predates_acked_view(&self, offer_view: u32) -> bool {
+        let consensus = self.consensus();
+        !self.acknowledges_only_written_prepares()
+            && (offer_view < consensus.log_view() || consensus.acks_fenced_in(offer_view))
+    }
+
     /// The topic options this partition runs with.
     #[must_use]
     pub const fn runtime_options(&self) -> TopicRuntimeOptions {

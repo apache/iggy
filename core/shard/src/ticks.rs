@@ -31,7 +31,6 @@ use crate::prepare_repair::PreparesRequest;
 use crate::{commit_batch, next_repair_peer};
 
 use crate::shards_table::ShardsTable;
-use crate::view_changes::offer_predates_view_or_vote;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
 use consensus::{
     Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, StateTransferStage,
@@ -1671,7 +1670,7 @@ where
             // of that view could serve only an offer that this replica
             // refuses, at the cost of a build on the donor, so the re-arm
             // waits until this replica adopts a view at or above the vote.
-            let fenced = offer_predates_view_or_vote(partition, partition.consensus().view());
+            let fenced = partition.offer_predates_acked_view(partition.consensus().view());
             let rearm_peer = match partition.transfer_rearm {
                 Some(pending)
                     if (pending.retry_at > self.ticks() || electing || fenced)

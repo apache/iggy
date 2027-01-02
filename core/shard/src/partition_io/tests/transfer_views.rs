@@ -99,9 +99,19 @@ fn completed_pull(
     namespace: IggyNamespace,
     offer_view: u32,
 ) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
-    const OFFSETS: &[u8] = b"offsets";
     let mut backup = repairing_backup(bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
     backup.set_repair(None);
+    complete_pull(owner, backup, offer_view)
+}
+
+/// `backup` under `replicated` durability, once it accepted the offer of
+/// `offer_view` through [`LAGGING_COMMIT_MAX`] and pulled every byte of it.
+fn complete_pull(
+    owner: &IoTestShard,
+    mut backup: IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
+    offer_view: u32,
+) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
+    const OFFSETS: &[u8] = b"offsets";
     backup.set_runtime_options(TopicRuntimeOptions {
         durability: Durability::Replicated,
         ..TopicRuntimeOptions::default()
@@ -236,6 +246,50 @@ async fn given_a_complete_pull_of_an_older_view_when_the_replica_voted_for_a_new
     assert!(
         rearm.retry_at <= owner.ticks() + 1,
         "the dropped pull charged a backoff"
+    );
+}
+
+/// A replica whose own view changes raised its view, with no quorum that
+/// joined them, cast no vote in those views, and no view above the offer
+/// can count on it. The primary of the group's view serves the only offer
+/// that it can install, so a complete pull of that offer installs.
+#[compio::test]
+async fn given_a_complete_pull_when_this_replica_raised_its_view_alone_should_install() {
+    const LONE_VIEW: u32 = REPAIR_VIEW + 5;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut consensus = VsrConsensus::new(
+        1,
+        REPAIR_BACKUP,
+        3,
+        namespace.inner(),
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(LONE_VIEW);
+    consensus.set_log_view(REPAIR_VIEW);
+    consensus.init();
+    consensus.restore_commit_state(LAGGING_COMMIT_MIN, LAGGING_COMMIT_MIN);
+    consensus.advance_commit_max(LAGGING_COMMIT_MAX);
+    assert!(!consensus.acks_fenced_in(REPAIR_VIEW));
+    let backup = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(SEGMENT_BYTES),
+    );
+    partitions.insert(namespace, complete_pull(&owner, backup, REPAIR_VIEW));
+    while owner.inbox.try_recv().is_ok() {}
+
+    owner
+        .on_partition_transfer_progress(namespace.inner())
+        .await;
+
+    assert!(
+        install_began(&owner),
+        "the pull of view {REPAIR_VIEW} did not install in a view that this replica raised alone"
     );
 }
 
