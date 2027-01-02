@@ -630,10 +630,15 @@ where
         }
         // Ahead of the deferral, which cancels a planned primary transfer: a
         // descriptor of no session changes nothing.
-        let session_matches = partition
+        let Some(answered) = partition
             .transfer()
-            .is_some_and(|session| session.nonce == header.nonce);
-        if !session_matches {
+            .filter(|session| session.nonce == header.nonce)
+        else {
+            return;
+        };
+        // The answer to a renewal after the last chunk. The install needs
+        // nothing more from the peer, so not even a refusal ends the session.
+        if answered.fully_received() {
             return;
         }
         if partition.history_is_busy() {

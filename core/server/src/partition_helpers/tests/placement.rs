@@ -677,7 +677,44 @@ async fn given_unreadable_superblock_for_staged_singleton_when_reloading_should_
 #[compio::test]
 async fn given_leftover_removing_dir_next_to_live_copy_when_loading_should_sweep_and_load() {
     let root = tempfile::tempdir().unwrap();
-    let config = solo_config(&root);
+    let removing = Box::pin(load_next_to_removing_dir(&root, |_| {})).await;
+    assert!(
+        !removing.exists(),
+        "loading the live copy should sweep the leftover .removing directory"
+    );
+}
+
+#[compio::test]
+async fn given_unremovable_removing_dir_next_to_live_copy_when_loading_should_keep_it_and_load() {
+    const NO_REMOVALS: u32 = 0o500;
+    let root = tempfile::tempdir().unwrap();
+    // Root ignores the mode, so nothing would fail the sweep.
+    let probe = root.path().join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::write(probe.join("file"), b"probe").unwrap();
+    std::fs::set_permissions(&probe, Permissions::from_mode(NO_REMOVALS)).unwrap();
+    let blocked = std::fs::remove_file(probe.join("file")).is_err();
+    std::fs::set_permissions(&probe, Permissions::from_mode(0o700)).unwrap();
+    if !blocked {
+        return;
+    }
+
+    let removing = Box::pin(load_next_to_removing_dir(&root, |removing| {
+        std::fs::set_permissions(removing, Permissions::from_mode(NO_REMOVALS)).unwrap();
+    }))
+    .await;
+    let kept = removing.join("stale.log").exists();
+    std::fs::set_permissions(&removing, Permissions::from_mode(0o700)).unwrap();
+    assert!(kept, "the sweep must fail for the load to continue past it");
+}
+
+/// Load a live copy next to a leftover `.removing` directory that `prepare`
+/// saw last. Returns the path of that directory.
+async fn load_next_to_removing_dir(
+    root: &tempfile::TempDir,
+    prepare: impl FnOnce(&Path),
+) -> PathBuf {
+    let config = solo_config(root);
     let namespace = IggyNamespace::new(1, 1, 0);
     let metadata = Partition {
         created_op: 7,
@@ -719,7 +756,7 @@ async fn given_leftover_removing_dir_next_to_live_copy_when_loading_should_sweep
     let removing = PathBuf::from(format!("{directory}.removing"));
     std::fs::create_dir_all(&removing).unwrap();
     std::fs::write(removing.join("stale.log"), b"leftover").unwrap();
-    assert!(removing.exists());
+    prepare(&removing);
 
     let reloaded_partitions = solo_partitions(&config);
     let (loaded, _) = load_partition_or_fence(
@@ -744,10 +781,7 @@ async fn given_leftover_removing_dir_next_to_live_copy_when_loading_should_sweep
 
     assert!(loaded.is_some());
     assert!(!reloaded_partitions.is_tombstoned(&namespace));
-    assert!(
-        !removing.exists(),
-        "loading the live copy should sweep the leftover .removing directory"
-    );
+    removing
 }
 
 /// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.

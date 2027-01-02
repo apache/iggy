@@ -1903,7 +1903,9 @@ Those clusters and clusters on revisions 23 through 34 can also reuse them in a 
 
 Revision 36 keeps the storage formats of revision 35. Clusters that can reuse their directories on revision 35 can also reuse them on revision 36 after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a manual coordinated restart.
 
-Revision 37 adds `ICO1` version 19 for sealed-tail ordinary transfers and persists `retained.front` on first writable boot of ordinary partitions. Clusters upgrading to revision 37 use [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a [manual coordinated restart](../../docs/server/upgrading.mdx#manual-coordinated-restart). Do not start revision 36 or earlier on a disk revision 37 opened writable; roll back by restoring the consistent backup.
+Revision 37 adds `ICO1` version 19 for sealed-tail ordinary transfers and persists `retained.front` on first writable boot of ordinary partitions. Do not start revision 36 or earlier on a disk revision 37 opened writable; roll back by restoring the consistent backup.
+
+A cluster without geo peers that runs server 0.10.1-edge.20 with revision 35 at activation level 1 can upgrade to revision 37 with `iggy-upgrade restart`, as described in [supervised coordinated restart](../../docs/server/upgrading.mdx#supervised-coordinated-restart). Every other cluster, including one on revision 36 or at activation level 2, uses [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a [manual coordinated restart](../../docs/server/upgrading.mdx#manual-coordinated-restart).
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 

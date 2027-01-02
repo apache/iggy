@@ -18,6 +18,7 @@
 use super::handoffs::insert_led_partition;
 use super::*;
 use iggy_binary_protocol::{PrepareHeader, StateTransferTargetHeader};
+use partitions::state_transfer::PartitionTransferSession;
 
 const LED_VIEW: u32 = 0;
 
@@ -130,7 +131,7 @@ fn transfer_pending(shard: &TestShard) -> bool {
 async fn given_a_draining_primary_when_a_view_frame_consensus_ignores_arrives_should_keep_the_transfer()
  {
     type Frame = fn(&TestShard) -> MessageBag;
-    let cases: [(&str, Frame); 7] = [
+    let cases: [(&str, Frame); 8] = [
         ("lone vote for the next view", |shard| {
             vote_of_node_1(led().inner(), led_incarnation(shard), LED_VIEW + 1)
         }),
@@ -161,6 +162,27 @@ async fn given_a_draining_primary_when_a_view_frame_consensus_ignores_arrives_sh
             start_view(shard, LED_VIEW, 0, false)
         }),
         ("transfer descriptor of no session", |shard| {
+            transfer_target(shard, NONCE)
+        }),
+        ("transfer descriptor after the last chunk", |shard| {
+            let partitions = shard.plane.partitions();
+            partitions.get_mut_by_ns(&led()).unwrap().set_transfer(Some(
+                PartitionTransferSession {
+                    nonce: NONCE,
+                    peer: SOURCE,
+                    commit_op: 0,
+                    artifacts: Vec::new(),
+                    target_accepted: true,
+                    hash_seals: false,
+                    idle_ticks: 0,
+                    local_writer_wait_ticks: 0,
+                    spill: None,
+                    scan: None,
+                    seed: None,
+                    pulled_len: 0,
+                    slot: partitions.transfer_slot(),
+                },
+            ));
             transfer_target(shard, NONCE)
         }),
     ];

@@ -271,6 +271,52 @@ fn given_a_seeded_partition_when_restart_io_fails_once_should_reopen_the_log() {
 }
 
 #[test]
+fn given_an_unremovable_removing_dir_when_restarting_should_open_the_log_at_once() {
+    let (mut sim, client, namespace) = cluster(1, DiskIo::Buffered);
+    let reply = send_messages_to(&mut sim, &client, 0, namespace, b"committed");
+    assert_eq!(reply.header().status, 0);
+    sim.replica_crash(0);
+    let replica = &sim.replicas[0];
+    let removing = format!("{}.removing", replica.partition_path(namespace));
+    block_on(
+        replica
+            .partition_storage
+            .create_directories(Path::new(&removing)),
+    )
+    .unwrap();
+    sim.storage_faults(0)
+        .fail_next(StorageOperation::RemoveTree, FaultMode::Before)
+        .unwrap();
+
+    sim.replica_restart(0);
+
+    assert!(
+        sim.partition_incarnation(0, namespace).is_some(),
+        "a failed sweep must not defer the partition"
+    );
+    assert!(
+        block_on(
+            sim.replicas[0]
+                .partition_storage
+                .exists(Path::new(&removing))
+        )
+        .unwrap(),
+        "the sweep must fail for the boot to continue past it"
+    );
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        namespace,
+        reply.header().op,
+        SETUP_TOTAL_STEPS
+    ));
+    assert_eq!(
+        polled(&mut sim, 0, namespace),
+        [(0, "committed".to_owned())]
+    );
+}
+
+#[test]
 fn given_a_pending_restart_when_the_fixture_is_recreated_should_mount_the_new_revision() {
     let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
     sim.replica_crash(BACKUP);

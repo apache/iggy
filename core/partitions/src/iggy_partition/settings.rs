@@ -241,6 +241,24 @@ where
         self.transfer_preflight = None;
     }
 
+    /// A fixture that keeps a remote replacement preflight of the transfer
+    /// session `nonce` running until that session closes.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn hold_transfer_remote_preflight(&mut self, nonce: u128) {
+        let view = self.consensus().view();
+        let ready_state_key = self.remote_preflight_state_key(view, 0, None);
+        self.transfer_preflight = Some(Box::new(crate::state_transfer::TransferRemotePreflight {
+            nonce,
+            view,
+            last_remote_end: None,
+            work: Some(crate::state_transfer::LocalWork::default()),
+            validated: None,
+            scope: None,
+            ready: false,
+            ready_state_key,
+        }));
+    }
+
     /// Whether a remote replacement preflight is running for the open transfer.
     #[must_use]
     pub fn transfer_remote_preflight_pending(&self) -> bool {

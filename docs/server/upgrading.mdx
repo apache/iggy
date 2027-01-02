@@ -109,7 +109,7 @@ Two builds can accept the same clients and still refuse to join the same cluster
 | Same build on every replica | Rolling restart (`iggy-upgrade --deployment <file> roll --target <path>`), one replica at a time, while the others serve traffic. |
 | New build with the same replica protocol, listed as compatible | Rolling restart is allowed. `RELEASE_COMPATIBILITY` in the server currently ships empty, so no pair of different releases supports mixed-version rolling yet. |
 | New build with a different replica protocol | Coordinated restart (`iggy-upgrade --deployment <file> restart ...` when a qualified route exists, or [manual coordinated restart](#manual-coordinated-restart)). Stop all replicas, back up, inspect disks with `--storage-preflight`, restart all replicas on the new build and verify. |
-| No qualified route from your build | The supervisor refuses (exit code `4`). Follow the [manual coordinated restart](#manual-coordinated-restart) procedure for builds without a qualified catalog step, such as replica wire revision 37 or clusters with configured geo peers. |
+| No qualified route from your build | The supervisor refuses (exit code `4`). Follow the [manual coordinated restart](#manual-coordinated-restart) procedure for builds without a qualified catalog step, such as an upgrade from replica wire revision 36 to 37, and for clusters with configured geo peers. |
 
 The upgrade supervisor carries a compiled catalog of qualified routes and runs nothing else. Before any window, run `assess` without stopping any server processes:
 
@@ -393,7 +393,9 @@ A coordinated restart takes longer than replacing the binaries. You need a backu
 
 ### Manual coordinated restart
 
-Use this procedure whenever no qualified supervisor catalog route exists (including upgrades to replica wire revision 37) or when the cluster has configured geo peers (which `iggy-upgrade` refuses):
+Use this procedure whenever no qualified supervisor catalog route exists or when the cluster has configured geo peers (which `iggy-upgrade` refuses).
+
+An upgrade to replica wire revision 37 has one qualified route. A cluster without geo peers that runs server `0.10.1-edge.20` with revision 35 at activation level 1 can use `iggy-upgrade restart`, as described in [Supervised coordinated restart](#supervised-coordinated-restart). An upgrade from any other build still needs this manual procedure, and so does one from revision 36 or from a cluster at activation level 2:
 
 1. Finish membership changes, pause clients and stop all voters and learners.
 2. Back up the complete data directory of each replica and every required object-store root at the same recovery point. Preserve hard links between partition logs and WAL segments in both the backup and any restore, and include `local.expiry`, `local.expiry-reservation` and `retained.front` files when present.

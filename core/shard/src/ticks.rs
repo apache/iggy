@@ -1503,16 +1503,12 @@ where
             let preflight_pending = partition.transfer_remote_preflight_pending();
             let preflight_landed = partition.transfer_remote_preflight_landed();
             let history_busy = partition.history_is_busy();
-            let all_chunks_received = partition.transfer().is_some_and(|session| {
-                session.target_accepted
-                    && session.scan.is_none()
-                    && session.spill.is_none()
-                    && session.seed.is_none()
-                    && session
-                        .artifacts
-                        .iter()
-                        .all(consensus::ChunkProgress::complete)
-            });
+            let all_chunks_received = partition
+                .transfer()
+                .is_some_and(partitions::state_transfer::PartitionTransferSession::fully_received);
+            // The progress replies of a member renew its repair tail on the
+            // donor. A learner sends none, so only its requests renew it.
+            let renews_received_offer = all_chunks_received && partition.consensus().is_learner();
             let waiting_for_local_writer =
                 all_chunks_received && !preflight_pending && history_busy;
             let ready_to_install = all_chunks_received && !preflight_pending && !history_busy;
@@ -1522,15 +1518,14 @@ where
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
                 // A nonce-preserving retry renews the same pinned offer
-                // while this node validates or syncs its local files before
-                // every chunk has arrived. Once all chunks are local
-                // (`preflight_pending` or `waiting_for_local_writer`), nothing
-                // more is needed from the donor, so probing it would only abort
-                // on a peer view change or restart.
+                // while this node validates or syncs its local files. Once all
+                // chunks are local, a learner still needs the repair tail that
+                // the donor leases to it, and a member needs nothing more.
                 if session.target_accepted
                     && (session.scan.is_some()
                         || session.spill.is_some()
-                        || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
+                        || matches!(session.seed, Some(PrefixSeed::Reading { .. }))
+                        || renews_received_offer)
                     && session
                         .idle_ticks
                         .is_multiple_of(sweep.repair_retry_ticks.max(1))

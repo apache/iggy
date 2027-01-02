@@ -274,6 +274,20 @@ impl PartitionTransferSession {
         }
     }
 
+    /// Whether every artifact of the accepted offer is local, so the session
+    /// needs nothing more from its peer.
+    #[must_use]
+    pub fn fully_received(&self) -> bool {
+        self.target_accepted
+            && self.scan.is_none()
+            && self.spill.is_none()
+            && self.seed.is_none()
+            && self
+                .artifacts
+                .iter()
+                .all(consensus::ChunkProgress::complete)
+    }
+
     /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
     #[must_use]
     pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
