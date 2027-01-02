@@ -636,8 +636,10 @@ where
                 self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
             }
             self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
+            let drops_entries =
+                self.drops_journal_entries(snapshot_seq, truncate_from, remove_boundary);
             pairing_durable = self
-                .persist_installed_pairing(consensus, snapshot_seq, commit_op)
+                .persist_installed_pairing(consensus, snapshot_seq, commit_op, drops_entries)
                 .await?;
             self.drop_unvouched_entries(
                 consensus,
@@ -906,6 +908,30 @@ where
             })
     }
 
+    /// Whether the install of the snapshot at `snapshot_seq` removes a WAL
+    /// entry from the range that [`Self::wal_truncation`] returned, for
+    /// [`Self::install_state_transfer`].
+    fn drops_journal_entries(
+        &self,
+        snapshot_seq: u64,
+        truncate_from: u64,
+        remove_boundary: bool,
+    ) -> bool {
+        self.journal.as_ref().is_some_and(|journal| {
+            let journal = journal.handle();
+            let held = |op: u64| {
+                usize::try_from(op)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some()
+            };
+            (remove_boundary && held(snapshot_seq))
+                || journal
+                    .last_op()
+                    .is_some_and(|head| (truncate_from..=head).any(held))
+        })
+    }
+
     /// Begin storage recovery when the install drops an entry above the commit
     /// point, for [`Self::install_state_transfer`]. This replica may have acked
     /// that entry, so its `DoViewChange` must not count toward dropping it.
@@ -964,12 +990,14 @@ where
 
     /// Write the superblock record of an install, for
     /// [`Self::install_state_transfer`]. Returns whether the pairing reached
-    /// the superblock, `true` without one.
+    /// the superblock, `true` without one. `drops_entries` says whether the
+    /// install removes a WAL entry above the snapshot op or at it.
     async fn persist_installed_pairing(
         &self,
         consensus: &VsrConsensus<B>,
         snapshot_seq: u64,
         commit_op: u64,
+        drops_entries: bool,
     ) -> Result<bool, SnapshotError> {
         let mut pairing_durable = true;
         if let Some(superblock) = self.superblock.as_ref() {
@@ -979,13 +1007,15 @@ where
             // A failed write is only DEGRADED while the durable binding survives
             // the truncate and no dropped entry needs the recovery record: the
             // snapshot on disk is the one the recorded pairing names or a newer
-            // one, and `verify_checkpoint_pairing` accepts both. A forgotten
-            // view counts too, since a restart would resume it and raise the
-            // head back over the entries that the rewrite drops.
+            // one, and `verify_checkpoint_pairing` accepts both. A view that is
+            // not durable counts too when the rewrite drops an entry, since a
+            // restart would resume the recorded view over the dropped head.
+            // Every accepted `StartView` leaves one, so an install that drops
+            // nothing still completes degraded.
             if !pairing_durable {
                 if consensus.history_certificate_needs_persist()
                     || consensus.storage_recovering_needs_persist()
-                    || consensus.adopted_view_needs_persist()
+                    || (drops_entries && consensus.adopted_view_needs_persist())
                 {
                     return Err(SnapshotError::TransferSuperblockNotDurable { snapshot_seq });
                 }

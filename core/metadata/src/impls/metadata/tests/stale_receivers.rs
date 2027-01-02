@@ -904,6 +904,49 @@ async fn given_a_lagging_voter_with_committed_entries_above_the_checkpoint_when_
     assert!(merged.commit_max >= TRANSFER_RECEIVER_HEAD);
 }
 
+/// The receiver adopted a `StartView`, whose record is not durable yet, and
+/// the view names every entry that the receiver holds, so the install drops
+/// none. A failed superblock write then only delays the pairing, as with no
+/// adopted view.
+#[compio::test]
+async fn given_an_adopted_view_when_an_install_that_drops_nothing_fails_its_superblock_write_should_complete()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.set_log_view(CERTIFIED_VIEW);
+    adopt_receiver_log(&metadata);
+    assert!(consensus.adopted_view_needs_persist());
+    // The fixture's write used A. Refuse B's atomic rename.
+    let blocked = directory
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join(journal::superblock::SLOT_FILE_NAMES[1]);
+    std::fs::create_dir(&blocked).unwrap();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            ADOPTED_VIEW,
+        )
+        .await;
+
+    let installed = installed.unwrap();
+    assert!(!installed.pairing_durable);
+    assert_eq!(consensus.commit_min(), TRANSFER_FLOOR);
+    assert_eq!(
+        metadata.journal.as_ref().unwrap().handle().last_op(),
+        Some(TRANSFER_RECEIVER_HEAD)
+    );
+}
+
 /// The `DoViewChange` of `voter` as the shard builds it from `journal`, sent
 /// as `replica`.
 fn journaled_vote(
