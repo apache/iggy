@@ -495,10 +495,9 @@ fn given_an_empty_vote_for_the_next_view_should_keep_the_primary_in_its_view() {
     assert_eq!(consensus.view(), VIEW);
 }
 
-/// A barred partition copy that voted empty in view `NEXT_VIEW + 1`, then
-/// adopted the late answer to its probe in view `VIEW`, where its vote fences
-/// every ack.
-fn fenced_in_a_lower_view() -> VsrConsensus<NoopBus, LocalPipeline> {
+/// A barred partition copy in view `VIEW` that voted empty in view
+/// `NEXT_VIEW + 1` while it probed.
+fn voted_empty_above_its_view() -> VsrConsensus<NoopBus, LocalPipeline> {
     let plane = PlaneKind::Partitions;
     let consensus = VsrConsensus::new(
         1,
@@ -532,6 +531,14 @@ fn fenced_in_a_lower_view() -> VsrConsensus<NoopBus, LocalPipeline> {
         ),
         "{empty_vote:?}"
     );
+    consensus
+}
+
+/// [`voted_empty_above_its_view`], once it adopted the late answer to its
+/// probe in view `VIEW`, where its vote fences every ack.
+fn fenced_in_a_lower_view() -> VsrConsensus<NoopBus, LocalPipeline> {
+    let plane = PlaneKind::Partitions;
+    let consensus = voted_empty_above_its_view();
     // The answer to its probe arrives late: it adopts view 0, fenced.
     let answer = test_bus::make_start_view(VIEW, 0, 0, PRIMARY, 0).transmute_header(
         |old, header: &mut StartViewHeader| {
@@ -548,6 +555,29 @@ fn fenced_in_a_lower_view() -> VsrConsensus<NoopBus, LocalPipeline> {
     );
     assert!(consensus.acks_fenced());
     consensus
+}
+
+/// The probe of a copy whose vote sits above its view names the view of the
+/// vote. The primary of the older view then leads the group up to it, where
+/// the copy acknowledges again. A `StartView` of the older view would leave
+/// every ack fenced, with nothing that moves the group on.
+#[test]
+fn given_an_empty_vote_above_its_view_when_the_probe_fires_should_name_the_view_of_the_vote() {
+    const TICKS_MAX: usize = 1_000;
+    let consensus = voted_empty_above_its_view();
+    assert!(consensus.acks_fenced());
+
+    let probe = (0..TICKS_MAX)
+        .flat_map(|_| advance_and_tick(&consensus, PlaneKind::Partitions))
+        .find_map(|action| {
+            if let VsrAction::SendRequestStartView { view, .. } = action {
+                Some(view)
+            } else {
+                None
+            }
+        });
+
+    assert_eq!(probe, Some(NEXT_VIEW + 1));
 }
 
 /// A replica that voted in a view above its own must neither enter nor lead

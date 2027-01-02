@@ -324,7 +324,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     }
                     drop(timeouts);
                     actions.push(VsrAction::SendRequestStartView {
-                        view: self.view.get(),
+                        view: self.probe_view(),
                         group: self.group,
                     });
                 }
@@ -334,7 +334,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     .borrow_mut()
                     .reset(TimeoutKind::RequestStartViewMessage);
                 actions.push(VsrAction::SendRequestStartView {
-                    view: self.view.get(),
+                    view: self.probe_view(),
                     group: self.group,
                 });
             }

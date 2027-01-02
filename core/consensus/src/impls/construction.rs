@@ -1553,6 +1553,18 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         view < self.vote_view.get()
     }
 
+    /// The view a `RequestStartView` of this replica names: its own, or the
+    /// view of a vote above it. The primary of an older view answers a probe
+    /// that names a newer one by leading the group up to it, where this
+    /// replica acknowledges again, and a `StartView` of the older view would
+    /// leave every ack fenced. With a voter down as well, the group may not
+    /// finish that view change and steps up views until the voter returns:
+    /// the two faults together exceed what the group tolerates.
+    #[must_use]
+    pub fn probe_view(&self) -> u32 {
+        self.view.get().max(self.vote_view.get())
+    }
+
     /// Members whose registered incarnation changed since the last call.
     pub const fn take_reregistered(&self) -> u32 {
         self.reregistered.replace(0)
