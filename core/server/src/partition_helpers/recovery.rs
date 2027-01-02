@@ -320,29 +320,9 @@ impl LocalPartitionBoot<'_> {
         )
         .await?;
         if peer_end.is_none() && partition.consensus().replica_count() == 1 {
-            // Only a zero checkpoint can inherit a published level. Both paths
-            // below can write the first checkpoint before the mount check.
-            if let Some(floor @ PartitionReleaseFloor::Initialized(_)) = self.release_floor {
-                partition.enforce_release_floor(floor);
-            }
-            if !partition.durability().is_persisted() {
-                partition
-                    .reanchor_to_offset_frontier(self.config)
-                    .await
-                    .inspect_err(|_| partition.stats.zero_out_all())
-                    .map_err(reanchor_load_error)?;
-            } else if !partition.consensus().is_learner()
-                && !partition.requires_state_transfer()
-                && !partition
-                    .checkpoint_recovered_tail(self.config)
-                    .await
-                    .inspect_err(|_| partition.stats.zero_out_all())?
-            {
-                warn!(
-                    namespace_raw = self.namespace.inner(),
-                    "deferred the recovered WAL checkpoint to the shard"
-                );
-            }
+            self.checkpoint_singleton(partition)
+                .await
+                .inspect_err(|_| partition.stats.zero_out_all())?;
         }
         // The ceiling must see replayed data and the re-anchored reservation.
         match peer_end {
@@ -365,6 +345,33 @@ impl LocalPartitionBoot<'_> {
             replayed,
             chain_started,
         })
+    }
+
+    async fn checkpoint_singleton<B: MessageBus, SB: SuperblockStore>(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+    ) -> Result<(), ServerError> {
+        // Only a zero checkpoint can inherit a published level. Both paths
+        // below can write the first checkpoint before the mount check.
+        if let Some(floor @ PartitionReleaseFloor::Initialized(_)) = self.release_floor {
+            partition.enforce_release_floor(floor);
+        }
+        if !partition.durability().is_persisted() {
+            return partition
+                .reanchor_to_offset_frontier(self.config)
+                .await
+                .map_err(reanchor_load_error);
+        }
+        if !partition.consensus().is_learner()
+            && !partition.requires_state_transfer()
+            && !partition.checkpoint_recovered_tail(self.config).await?
+        {
+            warn!(
+                namespace_raw = self.namespace.inner(),
+                "deferred the recovered WAL checkpoint to the shard"
+            );
+        }
+        Ok(())
     }
 
     async fn restore_checkpoint<B: MessageBus, SB: SuperblockStore>(
