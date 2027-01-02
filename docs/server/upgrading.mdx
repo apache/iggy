@@ -666,7 +666,7 @@ The restart creates its own recovery point. If the coordinated journal contains 
 
 List every voter and learner in the deployment. Each slot needs one running process on the expected disk. Give the supervisor access to the full catalog, partition routes and statistics. The supervisor reads membership from the metadata primary and compares two inventories of the partitions. It asks the assigned replicas for each partition's route. If reports disagree about a partition or its primary, wait for the cluster to settle before retrying.
 
-For a historical target without per-partition preflight, keep the current `iggy-server` executable beside `iggy-upgrade`. The current executable checks the stopped disks independently of the historical target. The supervisor refuses incomplete reports.
+For a historical target without per-partition preflight, keep the current `iggy-server` executable beside `iggy-upgrade`. The current executable checks the stopped disks independently of the historical target. The supervisor omits the retired memory pool settings only from this independent check. The historical server still uses its original configuration. The supervisor refuses incomplete reports.
 
 For a declared historical build in the catalog through replica wire revision 16, the supervisor can use local disk and process identities if every member is a static voter and all disk IDs are unbound. These disks cannot activate before binding. The supervisor uses level 1, reads replica authentication from each launch configuration and logs a warning.
 
