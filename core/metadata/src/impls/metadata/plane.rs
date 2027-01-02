@@ -166,21 +166,6 @@ where
             return;
         };
 
-        // An install that stopped between its superblock write and its WAL cut
-        // keeps the entry that its checkpoint replaced at the snapshot op, and
-        // an append behind it breaks the chain that a boot reads. A backup gets
-        // the prepare again when its primary retransmits it, which retries the
-        // removal. A primary claimed the op, and no retransmit carries a
-        // prepare that it never journaled, so the op goes back.
-        if self.drop_replaced_floor_entry(consensus, &header).await == FloorEntry::Stays {
-            if !consensus.is_follower()
-                && consensus.pipeline_holds_entry(header.op, header.checksum)
-            {
-                hand_back_unpersisted_primary_prepare(consensus, journal.handle(), &header);
-            }
-            return;
-        }
-
         // Verify hash chain integrity BEFORE checkpoint. `checkpoint_if_needed`
         // can drain WAL entries, making previous_header return None.
         if let Some(previous) = journal.handle().previous_header(&header) {
@@ -226,6 +211,23 @@ where
         // Before the checkpoint too, or the reconcile of the view waits one out
         // on the gate for a prepare that is then dropped.
         if view_ended() {
+            return;
+        }
+
+        // An install that stopped between its superblock write and its WAL cut
+        // keeps the entry that its checkpoint replaced at the snapshot op, and
+        // an append behind it breaks the chain that a boot reads. Under the
+        // gate, so no later prepare lands above the entry while it stays. A
+        // backup gets the prepare again when its primary retransmits it, which
+        // retries the removal. A primary claimed the op, and no retransmit
+        // carries a prepare that it never journaled, so the op goes back, with
+        // the prepares behind it that wait for the gate.
+        if self.remove_replaced_floor_entry(consensus, &header).await == FloorEntry::Stays {
+            if !consensus.is_follower()
+                && consensus.pipeline_holds_entry(header.op, header.checksum)
+            {
+                hand_back_unpersisted_primary_prepare(consensus, journal.handle(), &header);
+            }
             return;
         }
 

@@ -1161,6 +1161,56 @@ async fn given_a_failed_rewrite_of_the_replaced_entry_when_the_primary_prepares_
     assert!(journal.header(usize::try_from(floor).unwrap()).is_none());
 }
 
+/// As above, with a second prepare pipelined behind the first while the
+/// superblock write that the removal starts with is in flight. The second
+/// must not reach the WAL ahead of the first, or the hand-back of the first
+/// finds the WAL past its op and stops the node. Both ops go back.
+#[compio::test]
+async fn given_a_prepare_pipelined_behind_a_failed_floor_removal_when_the_primary_appends_should_hand_both_ops_back()
+ {
+    const LED_VIEW: u32 = TRANSFER_RECEIVER.replica_count as u32;
+    const FLOOR: u64 = TRANSFER_RECEIVER_HEAD;
+    let directory = tempfile::tempdir().unwrap();
+    let mut metadata = transfer_receiver(directory.path(), false).await;
+    let consensus = metadata.consensus.as_mut().unwrap();
+    consensus.set_view(LED_VIEW);
+    consensus.set_log_view(LED_VIEW);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    assert!(consensus.is_primary() && consensus.is_normal());
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    // The checkpoint at the floor replaced the entry there, and the log of
+    // the view names another prepare at that op.
+    journal.set_snapshot_op(FLOOR);
+    consensus.clear_pipeline();
+    consensus.advance_commit_max(FLOOR);
+    consensus.set_commit_floor(FLOOR);
+    consensus.set_last_prepare_checksum(0x5eed);
+    damage_entry_body(directory.path(), journal, 1);
+    let first = metadata
+        .prepare_request(create_stream_request(1, FLOOR + 1, "first"))
+        .expect("CreateStream is client-allowed");
+    consensus.pipeline_message(PlaneKind::Metadata, &first);
+    let second = metadata
+        .prepare_request(create_stream_request(1, FLOOR + 2, "second"))
+        .expect("CreateStream is client-allowed");
+    consensus.pipeline_message(PlaneKind::Metadata, &second);
+    let claimed = [first.header(), second.header()].map(|header| (header.op, header.checksum));
+    let gate = metadata.hold_journal_writes().await;
+    let mut first_replication = std::pin::pin!(metadata.on_replicate(first));
+    assert!(futures::poll!(&mut first_replication).is_pending());
+    let mut second_replication = std::pin::pin!(metadata.on_replicate(second));
+    assert!(futures::poll!(&mut second_replication).is_pending());
+
+    drop(gate);
+    futures::join!(first_replication, second_replication);
+
+    assert_eq!(journal.last_op(), Some(FLOOR));
+    assert_eq!(consensus.sequencer().current_sequence(), FLOOR);
+    for (op, checksum) in claimed {
+        assert!(!consensus.pipeline_holds_entry(op, checksum), "op {op}");
+    }
+}
+
 /// An install past the cut stops after its superblock write and before its
 /// WAL rewrite, with the checkpoint above the cut op. Its WAL still holds an
 /// entry of the cut epoch at the checkpoint op, which no view of that epoch

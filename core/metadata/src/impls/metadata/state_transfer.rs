@@ -1313,26 +1313,29 @@ where
         consensus: &VsrConsensus<B>,
         above: &PrepareHeader,
     ) -> FloorEntry {
+        if !self.holds_replaced_floor_entry(above) {
+            return FloorEntry::Chains;
+        }
+        let _journal_writes = self.journal_gate.acquire().await;
+        self.remove_replaced_floor_entry(consensus, above).await
+    }
+
+    /// [`Self::drop_replaced_floor_entry`] for a caller that holds the
+    /// journal gate. A WAL writer that overtook the removal could append
+    /// above the entry while it stays.
+    pub(super) async fn remove_replaced_floor_entry(
+        &self,
+        consensus: &VsrConsensus<B>,
+        above: &PrepareHeader,
+    ) -> FloorEntry {
         let Some(journal) = &self.journal else {
             return FloorEntry::Chains;
         };
-        let journal = journal.handle();
-        let Some(op) = above.op.checked_sub(1).filter(|op| *op > 0) else {
-            return FloorEntry::Chains;
-        };
-        let replaced = || {
-            op <= journal.snapshot_op()
-                && above.parent != CHECKSUM_UNSEALED
-                && usize::try_from(op)
-                    .ok()
-                    .and_then(|slot| journal.header(slot))
-                    .is_some_and(|held| {
-                        held.checksum != CHECKSUM_UNSEALED && held.checksum != above.parent
-                    })
-        };
-        if !replaced() {
+        if !self.holds_replaced_floor_entry(above) {
             return FloorEntry::Chains;
         }
+        let journal = journal.handle();
+        let op = above.op - 1;
         // Only a binding to this entry moves. The rewrite removes no other
         // entry, and a binding lowered below the entries above it would let
         // the next boot after a view change drop ops this replica acknowledged.
@@ -1345,10 +1348,6 @@ where
         }
         if !self.persist_superblock_if_needed(consensus).await {
             return FloorEntry::Stays;
-        }
-        let _journal_writes = self.journal_gate.acquire().await;
-        if !replaced() {
-            return FloorEntry::Chains;
         }
         match journal.remove_range(op..=op).await {
             Ok(0) => FloorEntry::Chains,
@@ -1372,6 +1371,26 @@ where
                 FloorEntry::Stays
             }
         }
+    }
+
+    /// Whether the WAL holds an entry at or below the snapshot floor, one op
+    /// under `above`, that `above` does not chain to.
+    fn holds_replaced_floor_entry(&self, above: &PrepareHeader) -> bool {
+        let Some(journal) = &self.journal else {
+            return false;
+        };
+        let journal = journal.handle();
+        above.op.checked_sub(1).is_some_and(|op| {
+            op > 0
+                && op <= journal.snapshot_op()
+                && above.parent != CHECKSUM_UNSEALED
+                && usize::try_from(op)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some_and(|held| {
+                        held.checksum != CHECKSUM_UNSEALED && held.checksum != above.parent
+                    })
+        })
     }
 }
 
