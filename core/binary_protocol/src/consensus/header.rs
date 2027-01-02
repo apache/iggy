@@ -2998,13 +2998,18 @@ pub struct StateTransferTargetHeader {
     /// Read by the partition receiver only. Metadata receivers use `available`
     /// and `unavailable_transient` to select transfer retry or journal repair.
     ///
-    /// A partition receiver refuses an offer from a replica that knows LESS
-    /// than it does:
+    /// A partition receiver refuses to accept an offer from a replica that
+    /// knows LESS than it does:
     /// without this the descriptor carried no proof of the sender's own
     /// progress, and a phantom view-0 primary (a group whose directory vanished
     /// boots `init()` rather than `init_as_backup()`, comes up Normal at view 0,
     /// and an empty log is trivially caught up) could hand a data-holding
     /// rejoiner an empty offer that unlinks its chain.
+    ///
+    /// The rule holds only for the first acceptance. A repeat of the accepted
+    /// offer under the same nonce carries the donor's progress at the repeat,
+    /// which can trail what a newer primary told the receiver, and the
+    /// receiver keeps the pull when the repeat names the same artifacts.
     pub commit_max: u64,
     /// Partition incarnation of the group. It fences frames of an old partition history.
     pub partition_incarnation: u64,
