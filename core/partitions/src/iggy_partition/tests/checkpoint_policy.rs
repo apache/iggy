@@ -1270,16 +1270,15 @@ async fn check_replay_budget(replicas: u8, restart_first: bool) {
     drop(partition);
 
     let mut restored = Box::pin(reboot(&config, revision, replicas)).await;
-    mount(&restored);
     let journal = &restored.log.journal().inner;
     assert_eq!(journal.repair_header(2).unwrap().checksum, parent);
     assert_eq!(journal.repair_entry(1).is_some(), restart_first);
+    if restart_first && replicas == 1 {
+        Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
+    }
+    mount(&restored);
     if restart_first {
-        assert!(other_journal.append(contender.clone()).await.is_err());
-        if replicas == 1 {
-            Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
-            other_journal.append(contender).await.unwrap();
-        }
+        assert_eq!(other_journal.append(contender).await.is_ok(), replicas == 1);
     }
 }
 
@@ -1287,12 +1286,127 @@ async fn replace_restored_checkpoint(
     restored: &mut IggyPartition<RecordingBus>,
     config: &PartitionsConfig,
 ) {
-    restored.consensus.advance_commit_max(2);
-    Box::pin(restored.commit_journal(config)).await;
-    restored.persistence.as_ref().unwrap().request_checkpoint();
-    Box::pin(run_checkpoint(restored, config)).await;
+    assert!(restored.checkpoint_recovered_tail(config).await.unwrap());
     assert_eq!(restored.persistence.as_ref().unwrap().checkpoint_op(), 2);
     assert!(restored.log.journal().inner.repair_entry(1).is_none());
+    assert!(!restored.retry_checkpoint_path(1).unwrap().exists());
+    assert!(restored.retry_checkpoint_path(2).unwrap().is_file());
+}
+
+#[compio::test]
+async fn given_a_buffered_singleton_when_replacing_a_recovered_checkpoint_should_drop_the_old_body()
+{
+    let root = tempfile::tempdir().unwrap();
+    let (mut partition, _, config, parent) =
+        Box::pin(partition_with_committed_send(root.path(), Persisted, 1)).await;
+    assert_eq!(config.disk_io, DiskIo::Buffered);
+    let revision = partition.created_revision();
+    let wal = Rc::clone(partition.persistence.as_ref().unwrap());
+    wal.request_checkpoint();
+    Box::pin(run_checkpoint(&mut partition, &config)).await;
+    assert_eq!(wal.checkpoint_op(), 1);
+    let next = checksummed_segment_prepare(2, parent, 1, b"second");
+    wal.append(next.into_frozen(), true).unwrap();
+    assert!(wal.start());
+    wal.run().await;
+    drop(partition);
+
+    let mut restored = Box::pin(reboot(&config, revision, 1)).await;
+    assert!(restored.log.journal().inner.repair_entry(1).is_some());
+    Box::pin(replace_restored_checkpoint(&mut restored, &config)).await;
+}
+
+#[compio::test]
+async fn given_replayed_commands_when_checkpointing_before_mount_should_keep_only_the_commit_point()
+{
+    for mode in [DiskIo::Buffered, DiskIo::Direct] {
+        let root = tempfile::tempdir().unwrap();
+        if mode == DiskIo::Direct && !direct_test_supported(root.path()).await {
+            continue;
+        }
+        let mut config = offsets_config(&root);
+        config.disk_io = mode;
+        let directory = config.get_partition_path(1, 1, 0);
+        std::fs::create_dir_all(&directory).unwrap();
+        let (mut partition, _) = recording_partition_at(0, 1);
+        let (wal, _) = reopened_wal(&config, partition.created_revision()).await;
+        let first = command_prepare(1, 0, COMMAND_KIND, 3);
+        let second = command_prepare(2, first.header().checksum, COMMAND_KIND, 4);
+        for prepare in [first, second] {
+            wal.append(prepare.into_frozen(), true).unwrap();
+        }
+        assert!(wal.start());
+        wal.run().await;
+
+        partition.set_disk_io(mode);
+        partition.set_partition_dir(directory);
+        partition.log.retire_front().unwrap();
+        Box::pin(partition.install_empty_segment(&config, 0))
+            .await
+            .unwrap();
+        partition
+            .register_state_machine(Box::new(
+                crate::state_machine::registry::tests::CounterMachine::new(1, &[COMMAND_KIND]),
+            ))
+            .unwrap();
+        Box::pin(partition.open_persistence()).await.unwrap();
+        assert_eq!(partition.log.journal().inner.command_ops(), [1, 2]);
+        assert!(
+            Box::pin(partition.checkpoint_recovered_tail(&config))
+                .await
+                .unwrap()
+        );
+        assert_eq!(partition.consensus.commit_min(), 2);
+        assert_eq!(partition.log.journal().inner.command_ops(), [2], "{mode:?}");
+    }
+}
+
+#[compio::test]
+async fn given_a_recovery_checkpoint_when_an_append_completes_late_should_keep_the_next_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let (partition, _, config, _) =
+        Box::pin(partition_with_committed_send(root.path(), Persisted, 1)).await;
+    let revision = partition.created_revision();
+    drop(partition);
+
+    let mut restored = Box::pin(reboot(&config, revision, 1)).await;
+    assert!(
+        Box::pin(restored.checkpoint_recovered_tail(&config))
+            .await
+            .unwrap()
+    );
+    let wal = Rc::clone(restored.persistence.as_ref().unwrap());
+    assert_eq!(wal.checkpoint_op(), 1);
+    let completion = Rc::new(Cell::new(None));
+    let captured = Rc::clone(&completion);
+    wal.set_notifier(Rc::new(move |value| captured.set(Some(value))));
+    let request = store_offset_request(42, 1, ConsumerKind::Consumer, 7, 0, AckLevel::Quorum);
+    Box::pin(restored.on_request(request, None)).await;
+    wal.drain().await.unwrap();
+    let delayed = completion.take().unwrap();
+    restored.drive_persistence().await;
+    assert_eq!(wal.head(), 2);
+    restored.consensus.advance_commit_max(2);
+    Box::pin(restored.commit_journal(&config)).await;
+    assert_eq!(restored.consensus.commit_min(), 2);
+
+    dispatch_io(&restored);
+    wal.request_checkpoint();
+    Box::pin(restored.checkpoint_persistence(&config))
+        .await
+        .unwrap();
+    assert!(!Box::pin(step_checkpoint(&mut restored, &config, 1)).await);
+    let receipt = restored.retry_checkpoint_path(2).unwrap();
+    assert!(receipt.is_file());
+    assert_eq!(wal.checkpoint_op(), 1);
+    Box::pin(restored.on_persistence_completed(delayed, &config)).await;
+    assert!(receipt.is_file());
+    Box::pin(finish_checkpoint(&mut restored, &config)).await;
+    assert_eq!(wal.checkpoint_op(), 2);
+    drop(wal);
+    drop(restored);
+    let reopened = Box::pin(reboot(&config, revision, 1)).await;
+    assert_eq!(reopened.consensus.commit_min(), 2);
 }
 
 /// On the I/O lane, a commit that flushes ops below a started checkpoint

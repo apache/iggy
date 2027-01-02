@@ -127,11 +127,6 @@ fn served_transfer_slots(config: &ServerConfig) -> (u64, u64) {
 impl ServerConfig {
     /// Validate each section on its own, in boot order.
     fn validate_sections(&self, released_slots: u32) -> Result<(), ConfigurationError> {
-        self.memory_pool
-            .validate()
-            .error(|e: &ConfigurationError| {
-                format!("{COMPONENT} (error: {e}) - failed to validate memory pool config")
-            })?;
         self.data_maintenance
             .validate()
             .error(|e: &ConfigurationError| {

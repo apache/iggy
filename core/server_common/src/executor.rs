@@ -17,8 +17,8 @@
 
 //! The compio runtime of a shard thread.
 
-use compio::driver::ProactorBuilder;
 use compio::runtime::Runtime;
+use compio_driver::ProactorBuilder;
 
 const DEFAULT_SHARD_RUNTIME_CAPACITY: u32 = 4096;
 const SHARD_RUNTIME_CAPACITY_ENV: &str = "IGGY_SHARD_RUNTIME_CAPACITY";

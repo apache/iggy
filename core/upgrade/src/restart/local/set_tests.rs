@@ -17,8 +17,9 @@
 
 use super::observation::set_release_state;
 use super::{
-    DATA_PATH_VARIABLE, IdentityProof, Ledger, LedgerCheck, LocalRestartExecutor, MetadataPosition,
-    Observation, Observations, PinnedBuild, clone_preflight,
+    CONFIG_PATH_VARIABLE, DATA_PATH_VARIABLE, IdentityProof, Ledger, LedgerCheck,
+    LocalRestartExecutor, MetadataPosition, Observation, Observations, PinnedBuild,
+    clone_preflight,
 };
 use crate::catalog::{candidate_identity, historical_identities};
 use crate::cluster_control::ClusterControl;
@@ -234,12 +235,24 @@ async fn given_a_historical_source_without_applied_op_when_rehearsing_should_aud
     };
     let (source, source_digest) = write_script(
         "historical-source",
-        "#!/bin/sh\necho 'Local metadata preflight passed. Replica 0, storage marker 1, checkpoint op 0.'\n",
+        r#"#!/bin/sh
+test "$IGGY_MEMORY_POOL_ENABLED" = false || exit 1
+grep -Fq '[memory_pool]' "$IGGY_CONFIG_PATH" || exit 1
+echo 'Local metadata preflight passed. Replica 0, storage marker 1, checkpoint op 0.'
+"#,
     );
     let (auditor, auditor_digest) = write_script(
         "candidate-auditor",
-        "#!/bin/sh\necho \"Local storage preflight passed. Replica $IGGY_TEST_SLOT, storage marker 1, checkpoint op 0, applied op $IGGY_TEST_OP.\"\n",
+        r#"#!/bin/sh
+test -z "$IGGY_MEMORY_POOL_ENABLED" || exit 1
+grep -Fq '[metadata]' "$IGGY_CONFIG_PATH" || exit 1
+if grep -Fq '[memory_pool]' "$IGGY_CONFIG_PATH"; then exit 1; fi
+echo "Local storage preflight passed. Replica $IGGY_TEST_SLOT, storage marker 1, checkpoint op 0, applied op $IGGY_TEST_OP."
+"#,
     );
+    let path = root.path().join("source.toml");
+    let original = "[metadata]\njournal_slots = 1024\n[memory_pool]\nenabled = true\n";
+    fs::write(&path, original).expect("historical config");
     let launches: Vec<SlotLaunch> = [(0, 12), (1, 17), (2, 15)]
         .into_iter()
         .map(|(slot, op)| SlotLaunch {
@@ -251,8 +264,10 @@ async fn given_a_historical_source_without_applied_op_when_rehearsing_should_aud
             environment: BTreeMap::from([
                 ("IGGY_TEST_SLOT".to_owned(), slot.to_string()),
                 ("IGGY_TEST_OP".to_owned(), op.to_string()),
+                (CONFIG_PATH_VARIABLE.into(), path.display().to_string()),
+                ("IGGY_MEMORY_POOL_ENABLED".into(), "false".into()),
             ]),
-            configuration: None,
+            configuration: Some(path.clone()),
             arguments: Vec::new(),
         })
         .collect();
@@ -269,4 +284,5 @@ async fn given_a_historical_source_without_applied_op_when_rehearsing_should_aud
     .await
     .expect("audited frontier");
     assert_eq!(metadata, MetadataPosition(17));
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
 }

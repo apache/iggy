@@ -1598,7 +1598,7 @@ where
         if self
             .persistence
             .as_ref()
-            .is_some_and(|persistence| !persistence.has_capacity(frame_bytes))
+            .is_some_and(|persistence| !persistence.admit_request(frame_bytes))
         {
             Self::send_partition_deny_or_log(
                 consensus,
@@ -2109,7 +2109,7 @@ where
             return ControlFlow::Break(QueueRefusal::Stop);
         }
         if self.persistence.as_ref().is_some_and(|persistence| {
-            !persistence.has_capacity(Self::prepared_request_size(&request.message))
+            !persistence.admit_request(Self::prepared_request_size(&request.message))
         }) || (header.operation != Operation::SendMessages
             && !self.reserve_request_floor(&request.message))
         {

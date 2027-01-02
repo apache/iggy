@@ -62,7 +62,8 @@ Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING
 ### Validation at boot
 
 - Array-valued environment settings replace the corresponding TOML array. For an indexed array such as `cluster.nodes`, supply every entry and its required fields through environment variables. A single field override does not merge into the existing TOML roster.
-- Unknown top-level TOML fields **reject startup**. A release build prints unknown server `IGGY_` environment names and ignores them. On master (edge builds), an unknown name that starts with `IGGY_HTTP_OIDC_` rejects startup. A debug build rejects every unknown name. Some nested tables can still ignore unknown fields, so compare the effective configuration with the intended settings.
+- Unknown top-level TOML fields stop startup. Some nested tables can still ignore unknown fields, so compare the effective configuration with the intended settings.
+- Release builds warn and ignore unknown server `IGGY_` environment variables. Debug builds reject them. On master (edge builds), both reject unknown names starting with `IGGY_HTTP_OIDC_` and [retired settings](#relocated-configuration-keys) such as `IGGY_MEMORY_POOL_ENABLED`.
 - The old `[system]` table and its environment mappings are rejected. Removed placeholders such as `archive_expired` and `recreate_missing_state` must be removed, not set to `false`.
 - Several sections validate relationships between keys (QUIC windows, sharding shutdown budgets, metadata journal sizing, partition transfer floors). A violation aborts boot with an error naming the keys. The constraints are listed with their sections below.
 - The `RUST_LOG` environment variable takes precedence over `logging.level`. An invalid effective filter stops startup.
@@ -90,7 +91,8 @@ The server configuration no longer has a `[system]` wrapper. Its runtime tables 
 | Old server key | Replacement |
 |----------------|-------------|
 | `system.path` / `IGGY_SYSTEM_PATH` | Root `path` / `IGGY_PATH` |
-| `system.runtime`, `system.logging`, `system.encryption`, `system.memory_pool`, `system.sharding` | Root tables `runtime`, `logging`, `encryption`, `memory_pool`, `sharding`. Remove `SYSTEM_` from their environment names |
+| `system.runtime`, `system.logging`, `system.encryption`, `system.sharding` | Root tables `runtime`, `logging`, `encryption`, `sharding`. Remove `SYSTEM_` from their environment names |
+| `[memory_pool]`, `[system.memory_pool]` | Remove the entire table before upgrading, even if disabled. Unset `IGGY_MEMORY_POOL_ENABLED`, `IGGY_MEMORY_POOL_SIZE`, `IGGY_MEMORY_POOL_BUCKET_CAPACITY` and any `IGGY_SYSTEM_MEMORY_POOL_*` variables. The server refuses to start with these settings. [Direct read buffers](/docs/server/storage-engine#disk-io) are managed per shard and need no replacement setting. |
 | `system.partition.validate_checksum` | `partition.validate_checksum` |
 | `system.partition.path`, `partition.path` / `IGGY_PARTITION_PATH` | Removed. The `partitions` path component is fixed. |
 | `system.topic.max_size` | `max_topic_size` topic option |
@@ -380,16 +382,6 @@ See [Stream options](/docs/server/stream-options) for the rotation procedure. En
 
 The service maps a caller to an existing active, non-root account. Local usernames and valid local personal access tokens never use the callout. See [External authentication](/docs/server/external-authentication) for the JSON contract and failure behavior.
 
-### `[memory_pool]`
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `enabled` | `true` | Reuse aligned buffers through the memory pool. Buffers are allocated on demand. |
-| `size` | `"4 GiB"` | Pool allocation budget, not a process memory limit. When the pool cannot supply a buffer within this budget, allocation continues outside it. Minimum 512 MiB. Must be a multiple of 4096 (page size). |
-| `bucket_capacity` | `8192` | Maximum buffers per bucket. Must be a power of two. Minimum 128. |
-
-The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
-
 ### `[data_maintenance.messages]`
 
 | Key | Default | Description |
@@ -527,6 +519,8 @@ An append that shares the last block with an earlier batch rewrites the block wi
 
 Direct reads use the shard's `[tiered_storage]` cache even with `backend = "none"`. Each shard separately limits demand reads, speculative reads and blocks held by active polls. In both disk modes, `jobs.demand_fetch_bytes` also limits the blocks that readers can hold across waits. Remote misses queue for that budget in request order. When that queue fills, local misses can bypass the cache under the local disk budget. An oversized append or demand read runs alone.
 
+With the cache enabled, each shard can keep up to 128 MiB of [idle direct read buffers](/docs/server/storage-engine#reading-in-direct-mode) plus bookkeeping outside `read_cache_size`. The server allocates these buffers on demand.
+
 Append buffers and immediate poll replies each have a 64 MiB budget per shard. Direct polls target half the reply budget, with room for a larger first message. Polls that wait for an object store share half the budget during the read. A poll can exceed the reply budget temporarily only when it runs alone. A single snapshot entry can use up to 8 KiB extra for overhead. A placed read can hold its first batch alongside its snapshot. A large copy can hold up to 128 MiB plus 8 KiB for the source, destination and framing. The completed binary reply must fit the 64 MiB budget. HTTP encodes the JSON in chunks and retains the charge until the transport releases the last chunk.
 
 A byte limit can shorten a poll. A `Last` poll starts at the first offset in the requested final range. If the reply ends early, continue from the offset after the last returned message.
@@ -617,7 +611,7 @@ The keys below control each shard's reads from its own object store, its geo pee
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `read_cache_size` | `"64 MiB"` | Per-shard budget shared by direct local reads and object-store reads. Fresh uploads for geo topics can use up to seven eighths. `"0"` disables retention of reads and readahead. Fresh uploads then have a separate 64 MiB budget. Otherwise use at least 8 blocks of `read_cache_block_size`. |
+| `read_cache_size` | `"64 MiB"` | Per-shard budget shared by direct local reads and object-store reads. Excludes up to 128 MiB of [idle direct read buffers](#direct-io) per shard. Fresh uploads for geo topics can use up to seven eighths. `"0"` disables retention of reads, idle buffers and readahead. Fresh uploads then have a separate 64 MiB budget. Otherwise use at least 8 blocks of `read_cache_block_size`. |
 | `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. Direct mode requires a multiple of 4096 bytes even with the cache disabled. |
 | `read_ahead` | `"2 MiB"` | Bytes that a shard fetches past the last poll when polls read a segment in order. `"0"` turns readahead off. Otherwise at least 2 blocks, and at most an eighth of `read_cache_size`. |
 

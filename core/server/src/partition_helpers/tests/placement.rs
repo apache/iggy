@@ -147,6 +147,7 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
                     },
                     namespace,
                     partition_stats: Arc::new(PartitionStats::default()),
+                    release_floor: None,
                     partition_metadata: &metadata,
                     peer_prefix: None,
                     topic_runtime: TopicRuntimeOptions {
@@ -481,6 +482,7 @@ async fn build_and_reload_incoming_copy(
             dates: dates(),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),

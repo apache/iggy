@@ -421,6 +421,26 @@ fn given_fresh_uploads_when_they_settle_should_record_the_size_of_each_stored_ob
 }
 
 #[test]
+fn given_poll_copies_on_one_shard_when_scraping_should_drain_each_delta_once() {
+    let metrics = ShardMetrics::for_shard();
+    poll_metrics::CACHE_BORROW_BYTES.set(65_536);
+    poll_metrics::TCP_BORROW_BYTES.set(49_152);
+    poll_metrics::SPARSE_COPY_BYTES.set(16_384);
+    metrics.record_poll_buffers(262_144);
+    poll_metrics::SPARSE_COPY_BYTES.set(4096);
+    metrics.record_poll_buffers(8192);
+    let scrape = metrics.scrape();
+    for series in [
+        "poll_cache_borrow_bytes_total 65536",
+        "poll_tcp_borrow_bytes_total 49152",
+        "poll_sparse_copy_bytes_total 20480",
+        "poll_reply_bytes_in_flight 8192",
+    ] {
+        assert!(scrape.lines().any(|line| line == series), "{series}");
+    }
+}
+
+#[test]
 fn given_remote_reads_of_two_sweeps_when_scraping_should_add_the_counts_and_show_the_last_level() {
     let metrics = ShardMetrics::for_shard();
     let reads = partitions::RemoteReadMetrics {
@@ -437,6 +457,8 @@ fn given_remote_reads_of_two_sweeps_when_scraping_should_add_the_counts_and_show
         local_demand_bytes_in_flight: 11,
         local_ahead_bytes_in_flight: 12,
         block_bytes_in_flight: 13,
+        local_leased_bytes: 4096,
+        local_idle_bytes: 8192,
         block_hits: 3,
         block_misses: 2,
         read_ahead_hits: 1,
@@ -474,6 +496,8 @@ fn given_remote_reads_of_two_sweeps_when_scraping_should_add_the_counts_and_show
         "local_read_demand_bytes_in_flight 11",
         "local_read_ahead_bytes_in_flight 12",
         "read_cache_block_bytes_in_flight 13",
+        "local_read_leased_bytes 4096",
+        "local_read_idle_bytes 8192",
         "remote_read_block_misses_total 4",
         "remote_read_ahead_hits_total 2",
         "remote_read_blocks_fetched_ahead_total 8",

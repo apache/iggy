@@ -43,12 +43,12 @@ bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
 compio-buf = { workspace = true }
+compio-driver = { workspace = true }
 crossbeam = { workspace = true }
 derive_more = { workspace = true }
 err_trail = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
-human-repr = { workspace = true }
 iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 opentelemetry = { workspace = true }

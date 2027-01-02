@@ -1405,7 +1405,7 @@ smoke_stateful_set() {
     --set "server.users.root.existingSecret.name=$release,server.cluster.auth.existingSecret.name=$release" \
     --set "server.image.repository=${image%:*},server.image.pullPolicy=Never" --set-string "server.image.tag=${image##*:}" \
     --set-string "server.env[0].name=IGGY_SHARDING_CPU_ALLOCATION,server.env[0].value=$HELM_SMOKE_SERVER_CPU_ALLOCATION" \
-    --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false,server.env[2].name=IGGY_MEMORY_POOL_SIZE,server.env[2].value=512 MiB'
+    --set-string 'server.env[1].name=IGGY_SHARDING_PIN_CORES,server.env[1].value=false'
   for id in 0 1 2; do
     "${kube[@]}" wait --for=create "${pods[id]}" --timeout="$HELM_SMOKE_TIMEOUT"
   done

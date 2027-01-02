@@ -42,16 +42,19 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::LocalKey;
 use std::time::Duration;
 
 use iggy_binary_protocol::{COMMAND_TABLE, Command, command_index};
 use iggy_common::ConsumerKind;
 
 use partitions::CheckpointTrigger;
+use server_common::poll::metrics as poll_metrics;
 use server_common::sharding::IggyNamespace;
 
 mod catch_up;
@@ -66,6 +69,59 @@ mod partition_state;
 mod prepare_receipts;
 pub use prepare_receipts::PrepareDelivery;
 mod registration;
+
+const POLL_COUNTERS: &[(&str, &str, &LocalKey<Cell<u64>>)] = &[
+    (
+        "poll_cache_borrow_bytes",
+        "bytes of local cache hits borrowed before record selection",
+        &poll_metrics::CACHE_BORROW_BYTES,
+    ),
+    (
+        "poll_cache_copy_bytes",
+        "bytes copied to serve complete cache hits or assemble blocks after a miss",
+        &poll_metrics::CACHE_COPY_BYTES,
+    ),
+    (
+        "poll_sparse_copy_bytes",
+        "selected bytes copied to release sparse journal or disk views",
+        &poll_metrics::SPARSE_COPY_BYTES,
+    ),
+    (
+        "poll_header_copy_bytes",
+        "batch header bytes rewritten during selection or reply truncation",
+        &poll_metrics::HEADER_COPY_BYTES,
+    ),
+    (
+        "poll_reply_pack_bytes",
+        "record bytes copied to compact or pack poll replies",
+        &poll_metrics::REPLY_PACK_BYTES,
+    ),
+    (
+        "poll_local_read_retries",
+        "retries of local poll reads after a transient fault",
+        &poll_metrics::LOCAL_READ_RETRIES,
+    ),
+    (
+        "poll_reply_refusals",
+        "reply reservations refused for retry",
+        &poll_metrics::REPLY_REFUSALS,
+    ),
+    (
+        "poll_reply_truncations",
+        "admitted replies limited to a prefix of the requested records",
+        &poll_metrics::REPLY_TRUNCATIONS,
+    ),
+    (
+        "poll_reply_charged_bytes",
+        "bytes charged at final admission across replies, including private headers and descriptors",
+        &poll_metrics::REPLY_CHARGED_BYTES,
+    ),
+    (
+        "poll_tcp_borrow_bytes",
+        "bytes from leased cache blocks submitted to the plaintext TCP writer",
+        &poll_metrics::TCP_BORROW_BYTES,
+    ),
+];
 
 /// Label for `frame_drops_total`.
 ///
@@ -660,6 +716,7 @@ pub struct ShardMetrics {
     partition_checkpoints_queued_in_flight: Gauge,
     partition_stop_checkpoints_missed: Counter,
     partition_wal_errors: Counter,
+    partition_wal_backpressure_refusals: Counter,
     partition_tick_visits: Counter,
     partition_missed_wakeups: Counter,
     frame_drops: FrameDropMetrics,
@@ -832,6 +889,10 @@ pub struct ShardMetrics {
     local_read_demand_bytes_in_flight: Gauge,
     local_read_ahead_bytes_in_flight: Gauge,
     read_cache_block_bytes_in_flight: Gauge,
+    poll_counters: [Counter; POLL_COUNTERS.len()],
+    local_read_leased_bytes: Gauge,
+    local_read_idle_bytes: Gauge,
+    poll_reply_bytes_in_flight: Gauge,
     /// 1 while this node passes the store identity check of tiered storage.
     /// Both object store gauges hold for the whole node, so every shard
     /// exports the same ones, see [`Self::share_object_store_gauges`].
@@ -1036,6 +1097,7 @@ impl ShardMetrics {
             partition_checkpoints_queued_in_flight: Gauge::default(),
             partition_stop_checkpoints_missed: Counter::default(),
             partition_wal_errors: Counter::default(),
+            partition_wal_backpressure_refusals: Counter::default(),
             partition_tick_visits: Counter::default(),
             partition_missed_wakeups: Counter::default(),
             frame_drops: FrameDropMetrics::new(),
@@ -1169,6 +1231,10 @@ impl ShardMetrics {
             local_read_demand_bytes_in_flight: Gauge::default(),
             local_read_ahead_bytes_in_flight: Gauge::default(),
             read_cache_block_bytes_in_flight: Gauge::default(),
+            poll_counters: Default::default(),
+            local_read_leased_bytes: Gauge::default(),
+            local_read_idle_bytes: Gauge::default(),
+            poll_reply_bytes_in_flight: Gauge::default(),
             object_store_identity_verified: Gauge::default(),
             object_store_unreachable: Gauge::default(),
             tier_store: TierStoreCounters::default(),

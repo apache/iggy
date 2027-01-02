@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod audit;
 mod canaries;
 mod observation;
 mod roster;
@@ -22,6 +23,7 @@ pub use observation::rolling_inventory;
 mod store;
 mod swap;
 
+use self::audit::historical_auditor;
 use self::canaries::Observations;
 use self::roster::{has_stored_roster, stored_roster};
 pub(super) use self::swap::stage_swap;
@@ -1332,18 +1334,17 @@ impl RestartExecutor for LocalRestartExecutor {
             self.settings.boot_budget,
             build.digest,
             planned_copies,
+            Stdio::null(),
         )
         .await?;
         if build.identity.key.wire.0 >= 20 || !report.contains("Replica ") {
             return Ok(report);
         }
         let auditor = historical_auditor()?;
-        let mut audit = launch;
-        audit.executable = auditor.path;
-        let evidence = run_preflight(
-            &audit,
+        let evidence = audit::run(
+            launch,
+            (auditor.path, auditor.digest),
             self.settings.boot_budget,
-            auditor.digest,
             planned_copies,
         )
         .await?;
@@ -1828,11 +1829,7 @@ fn resolve_environment(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
         .environment
         .entry(DATA_PATH_VARIABLE.into())
         .or_insert_with(|| launch.data_directory.display().to_string());
-    launch.environment.extend(launch.file_environment()?);
-    let _previous = launch
-        .environment
-        .insert(ENV_PATH_VARIABLE.into(), "/dev/null".into());
-    launch.configuration = launch.configuration_file()?;
+    resolve_launch_files(launch)?;
     let config = launch_config(launch)?;
     let path = launch
         .environment
@@ -1880,6 +1877,15 @@ fn resolve_environment(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
             launch.slot
         )));
     }
+    Ok(())
+}
+
+fn resolve_launch_files(launch: &mut SlotLaunch) -> Result<(), ExecutorError> {
+    launch.environment.extend(launch.file_environment()?);
+    let _previous = launch
+        .environment
+        .insert(ENV_PATH_VARIABLE.into(), "/dev/null".into());
+    launch.configuration = launch.configuration_file()?;
     Ok(())
 }
 
@@ -2308,14 +2314,12 @@ async fn clone_preflight(
         })
         .collect();
     let positions = run_jobs(jobs, move |(launch, copies, job_auditor)| async move {
-        let report = run_preflight(&launch, budget, expected, copies).await?;
-        if let Some((executable, digest)) = job_auditor
+        let report = run_preflight(&launch, budget, expected, copies, Stdio::null()).await?;
+        if let Some(image) = job_auditor
             && !report.contains(APPLIED_OP)
             && report.contains("Replica ")
         {
-            let mut audit = launch;
-            audit.executable = executable;
-            return metadata_position(&run_preflight(&audit, budget, digest, copies).await?);
+            return metadata_position(&audit::run(launch, image, budget, copies).await?);
         }
         metadata_position(&report)
     })
@@ -2447,26 +2451,6 @@ fn back_up_tree(
     })
 }
 
-fn historical_auditor() -> Result<crate::supervisor::ExecutableIdentity, ExecutorError> {
-    let path = std::env::var_os("CARGO_BIN_EXE_iggy-server").map_or_else(
-        || {
-            std::env::current_exe()
-                .map(|binary| binary.with_file_name("iggy-server"))
-                .map_err(|error| unavailable(error.to_string()))
-        },
-        |path| Ok(PathBuf::from(path)),
-    )?;
-    let auditor = Supervisor::executable_identity(&path)?;
-    if auditor.release
-        != crate::catalog::candidate_identity().map_err(|error| unavailable(error.to_string()))?
-    {
-        return Err(unavailable(
-            "the current server must verify historical preflight reports".to_owned(),
-        ));
-    }
-    Ok(auditor)
-}
-
 const PREFLIGHT_REPORT_BASE_BYTES: usize = 1024 * 1024;
 const PREFLIGHT_REPORT_BYTES_PER_COPY: usize = 1024;
 
@@ -2480,6 +2464,7 @@ async fn run_preflight(
     budget: Duration,
     expected: Digest,
     planned_copies: usize,
+    stdin: Stdio,
 ) -> Result<String, ExecutorError> {
     let failed = |error: io::Error| refused(ExecutorRefusal::StartFailed, error.to_string());
     let image = ExecutableImage::load(&launch.executable, Some(expected))?;
@@ -2497,7 +2482,7 @@ async fn run_preflight(
         .envs(&launch.environment)
         .env(DATA_PATH_VARIABLE, &launch.data_directory)
         .current_dir(&launch.working_directory)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)

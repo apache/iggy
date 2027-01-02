@@ -82,6 +82,59 @@ impl Collector for StatsRollupUnderflows {
     }
 }
 
+#[derive(Debug)]
+struct MemoryMetrics;
+
+impl Collector for MemoryMetrics {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let sample = crate::sysinfo_probe::probe_system_stats();
+        let gauges = [
+            (
+                "process_thp_enabled",
+                "whether the process permits transparent huge pages at startup",
+                sample.thp_enabled.map(u64::from),
+            ),
+            (
+                "cgroup_memory_limit_bytes",
+                "memory limit of the cgroup with the least headroom",
+                sample.cgroup.map(|group| group.limit),
+            ),
+            (
+                "cgroup_memory_current_bytes",
+                "total memory charged to the cgroup",
+                sample.cgroup.map(|group| group.current),
+            ),
+            (
+                "cgroup_memory_anon_bytes",
+                "anonymous memory charged to the cgroup",
+                sample.cgroup.and_then(|group| group.anon),
+            ),
+            (
+                "cgroup_memory_anon_thp_bytes",
+                "anonymous transparent huge pages charged to the cgroup",
+                sample.cgroup.and_then(|group| group.anon_thp),
+            ),
+            (
+                "cgroup_memory_file_bytes",
+                "file cache charged to the cgroup",
+                sample.cgroup.and_then(|group| group.file),
+            ),
+        ];
+        for (name, help, value) in gauges {
+            if let Some(value) = value {
+                let gauge = ConstGauge::new(value);
+                gauge.encode(encoder.encode_descriptor(
+                    name,
+                    help,
+                    None,
+                    gauge.metric_type(),
+                )?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Exports the node's free-space reserve, read at encode time. Absent when
 /// the reserve is 0. It describes the host's volume, so it lives in the stats
 /// registry next to [`DiskUsageMetrics`].
@@ -438,6 +491,7 @@ impl HttpMetrics {
         registry.register_collector(Box::new(StatsRollupUnderflows));
         let mut stats_registry = Registry::default();
         stats_registry.register_collector(Box::new(DataDiskFreeSpace));
+        stats_registry.register_collector(Box::new(MemoryMetrics));
         let topic_usage = TopicUsage::default();
         stats_registry.register_collector(Box::new(topic_usage.clone()));
         let long_term_lags = LongTermLags::default();

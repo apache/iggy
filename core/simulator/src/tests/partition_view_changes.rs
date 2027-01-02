@@ -46,11 +46,6 @@ fn namespace() -> IggyNamespace {
 /// `replicas` replicas holding one `replicated` partition, on an ordered or
 /// the default network, once replica 0 leads its group.
 fn partition_cluster(replicas: u8, ordered: bool) -> (Simulator, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = packet::PacketSimulatorOptions {
         node_count: replicas,
         client_count: 4,
@@ -651,11 +646,6 @@ fn given_a_primary_with_waiting_clients_when_it_steps_down_into_a_probe_should_a
     const SLOW_ACK_TICKS: u64 = 200;
     /// How soon after the step-down every waiting client must be answered.
     const ANSWER_STEPS: usize = 50;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = packet::PacketSimulatorOptions {
         node_count: 3,
         client_count: u8::try_from(CLIENT_COUNT).expect("the client count fits u8"),

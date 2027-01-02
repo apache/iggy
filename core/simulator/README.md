@@ -101,9 +101,7 @@ The oracle reports what it actually compared (`ops_compared`, `replicas_compared
 This example runs as an integration test in `core/simulator/tests/`. Use the same `Invariants` instance throughout the run so the checker retains the commit history across phases.
 
 ```rust
-use iggy_common::IggyByteSize;
 use server_common::sharding::IggyNamespace;
-use server_common::{MemoryPool, MemoryPoolSettings};
 use simulator::Simulator;
 use simulator::client::SimClient;
 use simulator::packet::PacketSimulatorOptions;
@@ -114,11 +112,6 @@ use simulator::workload::{self, Workload, oracle};
 
 #[test]
 fn given_a_mixed_workload_when_it_drains_should_converge() {
-    MemoryPool::init_pool(&MemoryPoolSettings {
-        enabled: false,
-        size: IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let seed = 0xC0FF_EE00;
     let client_id = 1;
     let network = PacketSimulatorOptions {
@@ -283,7 +276,7 @@ replica 2: live | metadata ... commit=1407..1414 barrier=1359 transferring=false
 
 ## Tests
 
-The suite lives in `src/tests/`, one file per topic, with the shared fixtures in `src/tests/fixtures.rs`. The other simulation tests sit in `src/*_tests.rs` files beside it, and unit tests sit next to the modules they cover. Names follow `given_X_when_Y_should_Z` where there is a meaningful given; older behavioural names remain where there is not. Every test that touches replies initialises `MemoryPool` first, as above.
+The suite lives in `src/tests/`, one file per topic, with the shared fixtures in `src/tests/fixtures.rs`. The other simulation tests sit in `src/*_tests.rs` files beside it, and unit tests sit next to the modules they cover. Names follow `given_X_when_Y_should_Z` where there is a meaningful given. Older behavioural names remain elsewhere.
 
 What the suite pins, by example: `workload_replay_is_deterministic` and `multi_shard_replay_is_deterministic` (the seed contract), `committed_metadata_agrees_across_replicas`, `given_advanced_view_when_metadata_replica_restarts_should_recover_view_from_superblock`, `given_superblock_write_fails_when_primary_crashes_should_withhold_the_new_view_from_peers`, `checkpointing_cluster_serves_a_chunked_state_transfer`, `shell_detects_partition_borrow_held_across_await`.
 

@@ -29,11 +29,6 @@ const CLIENT: u128 = 1;
 const SETTLE_STEPS: usize = 10_000;
 
 fn metadata_cluster(replicas: u8) -> (Simulator, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = packet::PacketSimulatorOptions {
         node_count: replicas,
         client_count: 1,
@@ -400,11 +395,6 @@ const TRANSFER_RETRY_TICKS: u32 = 1_000_000;
 fn given_a_suffix_built_before_a_start_view_when_the_view_keeps_op_and_commit_should_vote_the_new_header()
  {
     const REPLICAS: u8 = 5;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = packet::PacketSimulatorOptions {
         node_count: REPLICAS,
         client_count: 3,

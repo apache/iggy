@@ -118,11 +118,6 @@ fn consumer_group_disconnect_cluster(
     replica_count: u8,
     client_capacity: usize,
 ) -> (Simulator, SimClient, SimClient) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let original = SimClient::new(1);
     let replacement = SimClient::new(2);
     let mut sim = Simulator::with_shards_shell(
@@ -292,11 +287,6 @@ fn given_a_fenced_fresh_bootstrap_when_a_voter_is_missing_should_start_no_view_u
 }
 
 fn fenced_bootstrap(seed: u64) -> Simulator {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = PacketSimulatorOptions {
         node_count: 3,
         client_count: 1,
@@ -705,11 +695,6 @@ fn checkpointing_cluster(
 
 /// A checkpointing cluster with one registered client and nothing else committed.
 pub fn checkpointing_sim(replicas: u8, seed: u64) -> (Simulator, SimClient, tempfile::TempDir) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let root = tempfile::tempdir().expect("temp dir for the simulator's snapshots");
     let client_id: u128 = 1;
     let mut sim = Simulator::with_checkpoints(

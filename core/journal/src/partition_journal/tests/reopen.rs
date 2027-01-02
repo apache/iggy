@@ -61,6 +61,131 @@ async fn given_buffered_appends_past_the_frontier_when_reopened_should_keep_and_
 }
 
 #[compio::test]
+async fn given_a_large_kept_tail_when_reopening_should_bound_buffered_writes_before_publication() {
+    const BODY_BYTES: usize = 1024 * 1024;
+    const COUNT: u64 = 17;
+    for segmented in [true, false] {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = open_test_wal(&directory).await.unwrap();
+        if segmented {
+            journal
+                .enable_segment_storage(SegmentPosition::default(), COUNT * BODY_BYTES as u64, None)
+                .await
+                .unwrap();
+        }
+        let mut parent = 0;
+        for op in 1..=COUNT {
+            let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
+            parent = prepare.header().checksum;
+            journal
+                .append_buffered(prepare.into_frozen())
+                .await
+                .unwrap();
+        }
+        let path = if segmented {
+            let reference = journal.entries[&1].reference.unwrap();
+            segment_path(&directory, reference.generation, reference.start_offset)
+        } else {
+            data_path(&directory, journal.state.generation)
+        };
+        drop(journal);
+        let storage = FaultyStorage::default();
+        let journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        assert_eq!(journal.head(), COUNT);
+        assert_eq!(journal.state.head_checksum, parent);
+        let steps = storage.file_steps.borrow();
+        let mut unsynced = 0;
+        let mut total = 0;
+        let mut published = false;
+        for (file, step) in steps.iter() {
+            if file == &path {
+                let bytes = match step {
+                    FileStep::Write(length) => *length,
+                    FileStep::AlignedWrite => journal.entries[&1].length,
+                    FileStep::Sync => {
+                        unsynced = 0;
+                        continue;
+                    }
+                };
+                assert!(!published);
+                if !journal.is_direct() {
+                    assert!(
+                        unsynced < KEPT_TAIL_SYNC_BYTES,
+                        "{unsynced} unsynced bytes in {path:?}"
+                    );
+                }
+                unsynced += bytes;
+                total += bytes;
+            } else if file.ends_with(FRONTIER_FILE_NAME) && *step == FileStep::AlignedWrite {
+                assert_eq!(unsynced, 0);
+                published = true;
+            }
+        }
+        assert!(published);
+        assert!(
+            total as u64 >= COUNT * BODY_BYTES as u64,
+            "{total} bytes in {path:?}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_kept_tail_across_short_segments_when_reopening_should_sync_each_once() {
+    const BODY_BYTES: usize = 1024 * 1024;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = open_test_wal(&directory).await.unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), BODY_BYTES as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
+    let third = segment_prepare(3, second.header().checksum, 2, BODY_BYTES);
+    journal.append_buffered(first.into_frozen()).await.unwrap();
+    journal.append_buffered(second.into_frozen()).await.unwrap();
+    journal.append_buffered(third.into_frozen()).await.unwrap();
+    let paths = [1, 2, 3].map(|op| journal.entries[&op].reference.unwrap().path(&directory));
+    assert_ne!(paths[0], paths[1]);
+    drop(journal);
+    // A previous recovery can leave padding even on a sealed segment.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&paths[0])
+        .unwrap()
+        .set_len((BODY_BYTES + PARTITION_WAL_BLOCK_SIZE) as u64)
+        .unwrap();
+
+    let storage = FaultyStorage::default();
+    let journal = PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 3);
+    let steps = storage.file_steps.borrow();
+    for path in paths {
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), BODY_BYTES as u64);
+        let writes: Vec<_> = steps
+            .iter()
+            .filter(|(file, _)| file == &path)
+            .map(|(_, step)| *step)
+            .collect();
+        assert_eq!(writes.last(), Some(&FileStep::Sync));
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|step| **step == FileStep::Sync)
+                .count(),
+            1,
+            "{path:?} {writes:?}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_a_damaged_record_in_the_tail_when_reopened_should_keep_what_precedes_it() {
     for damage in ["zeroed", "shortened"] {
         let directory = tempdir().unwrap();

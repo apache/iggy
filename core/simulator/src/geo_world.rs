@@ -165,11 +165,6 @@ impl GeoWorld {
     pub fn new(options: &GeoWorldOptions) -> Self {
         let count = usize::from(options.clusters);
         assert!((1..=ORIGINS.len()).contains(&count), "one or two clusters");
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let seeds = GeoSeeds::derive(options.seed);
         let buckets: Vec<SimBucket> = (0..count)
             .map(|index| SimBucket::new(cluster_id(index), seeds.stores[index], options.faults))

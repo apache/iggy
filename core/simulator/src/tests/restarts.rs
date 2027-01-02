@@ -27,12 +27,6 @@ use shard::PARTITION_TRANSFERS_INFLIGHT_MAX;
 /// plus its metadata, log a client in against root, produce one message,
 /// then poll. Returns the poll reply's raw bytes and the schedule hash.
 fn shell_produce_poll(seed: u64) -> (Vec<u8>, u64) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 3,
@@ -203,11 +197,6 @@ fn given_different_dedup_limits_when_primary_fails_should_not_append_a_replay() 
     const CLIENTS: [u128; 2] = [1, 2];
     const DEDUP_CAPACITIES: [usize; REPLICA_COUNT as usize] = [2, 1, 1];
     const PROGRESS_STEPS: usize = 800;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::new(
         usize::from(REPLICA_COUNT),
         CLIENTS.iter().copied(),
@@ -883,12 +872,6 @@ fn stage_redispatch(sim: &mut Simulator, replica: usize, namespace: IggyNamespac
 fn parked_prepare_redispatch_trace(seed: u64) -> (usize, Vec<PartitionOffsets>, u64) {
     const CLIENT_ID: u128 = 1;
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 3,
         client_count: 1,
@@ -1004,12 +987,6 @@ fn parked_prepare_redispatch_is_seed_replayable() {
 fn redispatched_solo_request_commits_without_another_inbox_frame() {
     const CLIENT_ID: u128 = 1;
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 1,
         client_count: 1,
@@ -1080,12 +1057,6 @@ fn shell_detects_partition_borrow_held_across_await() {
     use crate::executor::DetExecutor;
     use consensus::PartitionsHandle;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let network_opts = packet::PacketSimulatorOptions {
         node_count: 3,

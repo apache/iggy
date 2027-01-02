@@ -396,11 +396,6 @@ fn given_a_fixture_deleted_before_a_checkpoint_when_the_replica_restarts_should_
     const STREAMS: u32 = 40;
     const STEPS_PER_STREAM: usize = 40;
     const CLIENT_ID: u128 = 1;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let root = tempfile::tempdir().expect("temp dir for the simulator's snapshots");
     let mut sim = Simulator::with_checkpoints(
         1,
@@ -606,12 +601,6 @@ fn given_a_backup_below_the_floor_when_a_voter_is_missing_should_wait_then_trans
 #[should_panic(expected = "no live replica hosts it at quiesce")]
 fn a_live_namespace_with_no_host_fails_convergence() {
     use crate::workload::{Workload, options::WorkloadOptions, oracle};
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
@@ -906,12 +895,6 @@ fn cut_before_root(sim: &mut Simulator, replica: u8) {
 #[test]
 fn login_via_backup_forwards_the_register_to_the_primary() {
     use iggy_binary_protocol::Command;
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 3;
     let client_id: u128 = 1;

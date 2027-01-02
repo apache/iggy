@@ -476,6 +476,7 @@ async fn boot_retained_voter(
             namespace: copy.namespace,
             partition_stats: Arc::default(),
             partition_metadata: &copy.metadata,
+            release_floor: copy.release_floor,
             peer_prefix: copy.peer_prefix,
             topic_runtime: copy.runtime,
             cluster_id: preflight.topology.cluster_id,

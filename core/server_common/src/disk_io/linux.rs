@@ -191,12 +191,52 @@ pub(super) fn cached_pages(file: &File) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::time::Duration;
 
     use nix::fcntl::{FcntlArg, fcntl};
     use tempfile::tempdir;
 
     use super::*;
     use crate::disk_io::{DataFile, DiskIo, direct_test_supported};
+    use crate::iobuf::MessageAllocator;
+
+    #[compio::test]
+    async fn given_a_pending_block_read_when_cancelled_should_recover_the_slot_after_io() {
+        let directory = tempdir().unwrap();
+        if !direct_test_supported(directory.path()).await {
+            return;
+        }
+        let mut options = OpenOptions::new();
+        let _: &mut OpenOptions = options.read(true).write(true).create_new(true);
+        let mut file = DirectFile::open(&directory.path().join("cancel.log"), options)
+            .await
+            .unwrap();
+        file.write_aligned(0, Owned::zeroed(BLOCK_SIZE))
+            .await
+            .unwrap();
+        let allocator = MessageAllocator::new(BLOCK_SIZE, 1).unwrap();
+        let block = allocator.checkout();
+        let base = block.as_slice().as_ptr();
+        {
+            let mut read = std::pin::pin!(file.read_block(0, block));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert!(allocator.try_checkout().is_none());
+        }
+        assert!(allocator.try_checkout().is_none());
+        let recycled = compio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(slot) = allocator.try_checkout() {
+                    break slot;
+                }
+                crate::yield_to_reactor().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(recycled.as_slice().as_ptr(), base);
+        assert_eq!(recycled.as_slice(), &[] as &[u8]);
+        assert!(allocator.try_checkout().is_none());
+    }
 
     #[compio::test]
     async fn given_an_unaligned_end_when_reading_should_expose_only_the_logical_range() {
@@ -221,20 +261,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(short.kind(), io::ErrorKind::Other);
+        let allocator = MessageAllocator::new(BLOCK_SIZE, 1).unwrap();
+        let mut block = allocator.checkout();
+        block.extend_from_slice(b"stale");
+        let base = block.as_slice().as_ptr();
+        let filled = file.read_block(0, block).await.unwrap();
+        assert_eq!(filled.as_slice().as_ptr(), base);
+        assert_eq!(filled.as_slice(), &source[..BLOCK_SIZE]);
+        drop(filled);
+        let eof = file
+            .read_block(BLOCK_SIZE as u64, allocator.try_checkout().unwrap())
+            .await;
+        assert_eq!(eof.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let invalid = [(0, 0), (0, BLOCK_SIZE - 1), (1, BLOCK_SIZE)];
+        for (offset, capacity) in invalid {
+            let result = file
+                .read_block(offset, Owned::with_capacity(capacity))
+                .await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(allocator.try_checkout().unwrap().as_slice().as_ptr(), base);
         let file = DataFile::Direct(file);
-        let (read, buffers) = file
-            .read_vectored_at(
-                0,
-                vec![Owned::zeroed(BLOCK_SIZE), Owned::zeroed(BLOCK_SIZE)],
-            )
-            .await
-            .unwrap();
+        for (offset, capacity) in invalid {
+            let buffers = vec![
+                Owned::with_capacity(BLOCK_SIZE),
+                Owned::with_capacity(capacity),
+            ];
+            let result = file.read_vectored_at(offset, buffers).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        let buffers = (0..3).map(|_| Owned::with_capacity(BLOCK_SIZE)).collect();
+        let (read, buffers) = file.read_vectored_at(0, buffers).await.unwrap();
         assert_eq!(read, end);
         assert_eq!(buffers[0].as_slice(), &source[..BLOCK_SIZE]);
-        assert_eq!(
-            &buffers[1].as_slice()[..end - BLOCK_SIZE],
-            &source[BLOCK_SIZE..end]
-        );
+        assert_eq!(buffers[1].as_slice(), &source[BLOCK_SIZE..end]);
+        assert_eq!(buffers[2].as_slice(), b"");
+        let (read_at_eof, buffers) = file
+            .read_vectored_at(source.len() as u64, buffers)
+            .await
+            .unwrap();
+        assert_eq!(read_at_eof, 0);
+        assert!(buffers.iter().all(|buffer| buffer.as_slice().is_empty()));
         for offset in (0..=2).chain(BLOCK_SIZE - 2..=end + 1) {
             for length in 0..=end.saturating_sub(offset) + 1 {
                 let result = file.read_range(offset as u64, length).await;

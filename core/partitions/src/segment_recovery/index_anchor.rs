@@ -33,6 +33,8 @@ use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE};
 use std::path::Path;
 use tracing::{error, warn};
 
+const SPARSE_INDEX_STRIDE_BYTES: u64 = 64 * 1024;
+
 /// How far the index has outrun the log, in the terms the refusal reports.
 pub(super) struct IndexAnchorSearch {
     /// Entries at or below the highest one the log still proves, that entry
@@ -67,6 +69,7 @@ struct IndexLogScanner<'scan> {
     path: &'scan str,
     file_len: u64,
     durable_segments: bool,
+    window_capacity: usize,
     window: &'scan mut ReadWindow,
     window_start: u64,
     next_position: u64,
@@ -80,12 +83,22 @@ impl<'scan> IndexLogScanner<'scan> {
         window: &'scan mut ReadWindow,
     ) -> Self {
         window.clear();
+        // Replicated logs get a full checksum walk after this pass. Avoid
+        // reading the intervening payload twice when the entries are far apart.
+        let window_capacity = if !segment.durable_segments
+            && segment.messages_size / segment.entry_count >= SPARSE_INDEX_STRIDE_BYTES
+        {
+            COMMAND_HEADER_SIZE
+        } else {
+            SCAN_WINDOW_CAPACITY
+        };
         Self {
             identity: segment.identity,
             file,
             path: segment.messages_path,
             file_len: segment.messages_size,
             durable_segments: segment.durable_segments,
+            window_capacity,
             window,
             window_start: 0,
             next_position: 0,
@@ -134,11 +147,13 @@ impl<'scan> IndexLogScanner<'scan> {
         }
         let window_end = self.window_start + self.window.as_slice().len() as u64;
         if position < self.window_start || header_end > window_end {
-            if window_end > 0 {
+            // Header probes already yield at the index entry stride.
+            if window_end > 0 && self.window_capacity == SCAN_WINDOW_CAPACITY {
                 yield_between_chunks().await;
             }
-            let fill = usize::try_from((self.file_len - position).min(SCAN_WINDOW_CAPACITY as u64))
-                .unwrap_or(SCAN_WINDOW_CAPACITY);
+            let fill = usize::try_from(self.file_len - position)
+                .unwrap_or(usize::MAX)
+                .min(self.window_capacity);
             self.window
                 .read_segment(self.file, position, fill)
                 .await

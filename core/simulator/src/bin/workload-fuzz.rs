@@ -65,7 +65,6 @@ use configs::partition::PartitionConfig;
 use iggy_common::{IggyByteSize, IggyDuration};
 use server_common::disk_io::DiskIo;
 use server_common::sharding::IggyNamespace;
-use server_common::{MemoryPool, MemoryPoolSettings};
 use simulator::client::SimClient;
 use simulator::geo_fuzz::{self, GeoFaults, GeoFuzzOptions};
 use simulator::geo_world::GeoSeeds;
@@ -1084,14 +1083,6 @@ fn run() -> Result<(), ExitCode> {
     let network_opts = network_options(&args, replicas, clients, seed);
     exit_on_unusable_configuration(&args, &network_opts);
     print_run_banner(&args, seed, &network_opts);
-
-    // poll_messages / reply paths panic without an initialized pool; disabled
-    // pooling falls through to the system allocator.
-    MemoryPool::init_pool(&MemoryPoolSettings {
-        enabled: false,
-        size: IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let (mut sim, sim_clients, ns) = build_cluster(&args, seed, replicas, clients, network_opts);
     if args.visit_every_partition {

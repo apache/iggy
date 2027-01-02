@@ -32,8 +32,8 @@ use server_common::{DISK_USAGE, DiskCharge, unreserved_bytes};
 
 use super::direct::{Tail, verify_messages};
 use super::{
-    JournalState, PartitionPrepareJournal, REWRITE_EXTENT_BYTES, SegmentReference, StoredPrepare,
-    encode_record_into, invalid, segment_path,
+    JournalState, KEPT_TAIL_SYNC_BYTES, PartitionPrepareJournal, REWRITE_EXTENT_BYTES,
+    SegmentReference, StoredPrepare, encode_record_into, invalid, segment_path,
 };
 use crate::durable_storage::{
     DurableFile, DurableStorage, OpenMode, StorageEntry, read_direct_tail, write_padded,
@@ -1537,6 +1537,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// its own.
     pub(super) async fn sync_kept_tail(&mut self, published_length: u64) -> io::Result<()> {
         let mut bodies_through = 0;
+        let mut unsynced_records = 0;
         for index in 0..self.recovered_prepares.len() {
             let prepare = &self.recovered_prepares[index];
             let Some(entry) = self
@@ -1562,39 +1563,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 self.segment_links_dirty = true;
             }
             self.file.write_aligned(entry.position, record).await?;
-        }
-        // A crash between an aligned rewrite and its truncate leaves padding
-        // even on sealed files. The last verified reference gives each end.
-        let mut checked = None;
-        for reference in self
-            .entries
-            .values()
-            .rev()
-            .take_while(|entry| entry.position >= published_length)
-            .filter_map(|entry| entry.reference)
-        {
-            let key = (reference.generation, reference.start_offset);
-            if checked == Some(key) {
-                continue;
-            }
-            checked = Some(key);
-            let segment = self
-                .segment_files
-                .get(&key)
-                .ok_or_else(|| invalid("kept segment handle is absent"))?;
-            let end = reference.position + reference.length;
-            let length = segment.file.length().await?;
-            if length < end {
-                return Err(invalid("rewritten segment lost verified bytes"));
-            }
-            if length > end {
-                segment.file.truncate(end).await?;
-                if segment.file.is_direct() {
-                    // Direct truncation includes the durability barrier.
-                    continue;
+            if !self.file.is_direct() {
+                unsynced_records += entry.length;
+                if unsynced_records >= KEPT_TAIL_SYNC_BYTES {
+                    // Only the final journal sync may publish the frontier.
+                    self.file.sync().await?;
+                    unsynced_records = 0;
                 }
             }
-            segment.file.sync().await?;
         }
         self.sync().await
     }
@@ -1614,6 +1590,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .ok_or_else(|| invalid("kept segment handle is absent"))?;
         let mut extent = Vec::new();
         let mut next = first;
+        let mut unsynced = 0;
         for (index, prepare) in self.recovered_prepares.iter().enumerate().skip(first) {
             let Some(body) = self
                 .entries
@@ -1622,10 +1599,11 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             else {
                 continue;
             };
-            if (body.generation, body.start_offset) != key
-                || body.position != position + extent.len() as u64
-            {
+            if (body.generation, body.start_offset) != key {
                 break;
+            }
+            if body.position != position + extent.len() as u64 {
+                return Err(invalid("kept bodies do not extend the segment tail"));
             }
             next = index + 1;
             let mut bytes = &prepare.as_slice()[size_of::<PrepareHeader>()..];
@@ -1645,13 +1623,38 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                         .write(position, std::mem::take(&mut extent))
                         .await?;
                     position += length as u64;
+                    if !segment.file.is_direct() {
+                        unsynced += length;
+                        if unsynced >= KEPT_TAIL_SYNC_BYTES {
+                            segment.file.sync().await?;
+                            unsynced = 0;
+                        }
+                    }
                 }
             }
         }
+        let end = position + extent.len() as u64;
         if !extent.is_empty() && segment.file.is_direct() {
             let _: Option<u64> = write_padded(&mut segment.file, position, &extent).await?;
         } else if !extent.is_empty() {
+            unsynced += extent.len();
             segment.file.write(position, extent).await?;
+        }
+        // Even a sealed file can have padding from an interrupted rewrite.
+        // Finish it before moving on so short segments cannot pile up.
+        let length = segment.file.length().await?;
+        if length < end {
+            return Err(invalid("rewritten segment lost verified bytes"));
+        }
+        let needs_sync = if length > end {
+            segment.file.truncate(end).await?;
+            // Direct truncation includes the durability barrier.
+            !segment.file.is_direct()
+        } else {
+            segment.file.is_direct() || unsynced > 0
+        };
+        if needs_sync {
+            segment.file.sync().await?;
         }
         Ok(next)
     }

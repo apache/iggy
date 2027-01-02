@@ -20,7 +20,7 @@
 //!
 //! - The shard runtime: [`create_shard_executor`], [`yield_to_reactor`] and
 //!   the [`fatal`] stop.
-//! - Aligned IO buffers: [`iobuf`], the [`MemoryPool`] and [`PooledBuffer`].
+//! - Aligned IO buffers and per-shard recycling in [`iobuf`].
 //! - Consensus frames: [`Message`] and the [`MessageBag`] of a received frame.
 //! - Message batches: [`send_messages`].
 //! - Storage: [`SegmentStorage`], [`DiskUsage`], write-back hints and
@@ -35,7 +35,6 @@
 )]
 
 pub mod bootstrap;
-mod buffer;
 mod certificates;
 mod consensus_message;
 pub mod crypto;
@@ -47,7 +46,6 @@ pub mod fatal;
 pub mod fs_utils;
 pub mod iobuf;
 pub mod log;
-mod memory_pool;
 pub mod poll;
 mod reactor_yield;
 pub mod replica_endpoint;
@@ -60,7 +58,6 @@ pub mod tracing_capture;
 mod write_back;
 
 pub use bootstrap::create_directories;
-pub use buffer::PooledBuffer;
 pub use certificates::generate_self_signed_certificate;
 pub use consensus_message::{
     ConsensusMessage, FragmentedBacking, MESSAGE_ALIGN, Message, MessageBacking, MessageBag,
@@ -70,7 +67,6 @@ pub use consensus_message::{
 pub use disk_usage::{DISK_USAGE, DiskCharge, DiskUsage, unreserved_bytes};
 pub use executor::create_shard_executor;
 use iggy_common::TopicRuntimeOptions;
-pub use memory_pool::{MEMORY_POOL, MemoryPool, MemoryPoolSettings, memory_pool};
 pub use reactor_yield::yield_to_reactor;
 pub use segment_storage::{IndexReader, MessagesReader, SegmentStorage};
 pub use storage::Storage;

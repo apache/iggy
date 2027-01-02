@@ -48,9 +48,9 @@ use server_common::bootstrap::SystemPaths;
 use std::env;
 
 pub use crate::common::server::{
-    ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, MemoryPoolConfig,
-    MessagesMaintenanceConfig, PersonalAccessTokenCleanerConfig, PersonalAccessTokenConfig,
-    TelemetryConfig, TelemetryLogsConfig, TelemetryTracesConfig, TelemetryTransport,
+    ConsumerGroupConfig, DataMaintenanceConfig, HeartbeatConfig, MessagesMaintenanceConfig,
+    PersonalAccessTokenCleanerConfig, PersonalAccessTokenConfig, TelemetryConfig,
+    TelemetryLogsConfig, TelemetryTracesConfig, TelemetryTransport,
 };
 
 pub(super) const QUIC_ADDRESS: &str = "quic.address";
@@ -143,8 +143,8 @@ const RELOCATED_CONFIG_KEYS: &[RelocatedKey] = &[
         replacement: RelocatedTarget::MovedTo("sharding"),
     },
     RelocatedKey {
-        path: "system.memory_pool",
-        replacement: RelocatedTarget::MovedTo("memory_pool"),
+        path: "memory_pool",
+        replacement: RelocatedTarget::Removed,
     },
     RelocatedKey {
         path: "stream",
@@ -209,8 +209,6 @@ pub struct ServerConfig {
     pub logging: LoggingConfig,
     /// The `[encryption]` section.
     pub encryption: EncryptionConfig,
-    /// The `[memory_pool]` section.
-    pub memory_pool: MemoryPoolConfig,
     /// The `[sharding]` section.
     pub sharding: ShardingConfig,
     /// The `[quic]` section.

@@ -125,7 +125,7 @@ impl PartitionJournal<PartitionJournalMemStorage> {
 
     pub(crate) fn checkpoint_durable(&self, checkpoint_op: u64) {
         // A single replica only puts the restored checkpoint in the repair ring.
-        if self.disk_io() == DiskIo::Direct && !self.repair_retention.get() && checkpoint_op > 0 {
+        if !self.repair_retention.get() && checkpoint_op > 0 {
             self.forget_released_through(checkpoint_op - 1);
         }
         self.release_drained_floor();
