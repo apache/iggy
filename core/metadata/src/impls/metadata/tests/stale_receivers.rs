@@ -758,6 +758,58 @@ async fn given_a_gap_under_a_dead_entry_when_a_past_cut_install_drops_it_should_
     assert_eq!(consensus.sequencer().current_sequence(), TRANSFER_FLOOR);
 }
 
+/// A voter started the view that it led as primary-elect while it fetched a
+/// checkpoint past the cut, and its pipeline holds the prepares of that
+/// view above the snapshot op. The install drops them from the WAL, so the
+/// pipeline must go with them and the voter must stop leading that view, or
+/// its head stays above the commit point and it never enters the newer epoch.
+#[compio::test]
+async fn given_a_primary_with_a_pipeline_above_the_snapshot_when_a_past_cut_install_lands_should_drop_it_and_step_down()
+ {
+    const LED_VIEW: u32 = TRANSFER_RECEIVER.replica_count as u32;
+    let directory = tempfile::tempdir().unwrap();
+    let mut metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_mut().unwrap();
+    consensus.set_view(LED_VIEW);
+    consensus.set_log_view(LED_VIEW);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    assert!(consensus.is_acting_primary());
+    let head = *metadata
+        .journal
+        .as_ref()
+        .unwrap()
+        .handle()
+        .header(usize::try_from(TRANSFER_RECEIVER_HEAD).unwrap())
+        .unwrap();
+    assert!(consensus.pipeline_holds_entry(head.op, head.checksum));
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let snapshot = past_cut_snapshot(TRANSFER_FLOOR, consensus.configuration_epoch(), &table);
+
+    metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            u32::MAX,
+        )
+        .await
+        .unwrap();
+
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    assert!(journal.last_op().is_none_or(|op| op <= TRANSFER_FLOOR));
+    assert!(consensus.pipeline_is_empty());
+    assert!(!consensus.is_acting_primary());
+    assert_eq!(
+        (
+            consensus.commit_min(),
+            consensus.sequencer().current_sequence()
+        ),
+        (TRANSFER_FLOOR, TRANSFER_FLOOR)
+    );
+}
+
 /// A past-cut install forgets the view, but its superblock write fails. The
 /// durable record still holds the view, so the install keeps the entries it
 /// names and fails, or a restart would resume the view over a head that the

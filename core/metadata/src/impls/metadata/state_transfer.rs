@@ -654,6 +654,7 @@ where
                 pairing_durable,
             )
             .await?;
+            leave_lost_view(consensus, donor_view);
             self.lower_dead_head(consensus, snapshot_seq, donor_view);
 
             // Commits may progress while the snapshot reaches disk. Its bytes remain
@@ -1392,6 +1393,25 @@ where
                     })
         })
     }
+}
+
+/// Drop the pipeline of a log older than the donor's view, and stop leading
+/// that view, for [`IggyMetadata::install_state_transfer`].
+///
+/// A primary-elect can start its view while it fetches, and rebuild its
+/// pipeline from the merged log above the snapshot op. The install drops the
+/// WAL entries of such a log, and no quorum commits them once the donor's
+/// view or epoch replaced it. A pipeline left with them never drains, so the
+/// head stays above the commit point and the node never enters a newer
+/// epoch. A primary that kept leading would also prepare above them.
+fn leave_lost_view<B: MessageBus>(consensus: &VsrConsensus<B>, donor_view: u32) {
+    if consensus.log_view() >= donor_view || consensus.pipeline_is_empty() {
+        return;
+    }
+    if consensus.is_acting_primary() {
+        consensus.begin_view_probe();
+    }
+    consensus.clear_pipeline();
 }
 
 /// What [`IggyMetadata::drop_replaced_floor_entry`] left under a prepare.
