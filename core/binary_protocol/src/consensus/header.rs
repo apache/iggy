@@ -1846,9 +1846,10 @@ pub struct PrepareProgressHeader {
     pub group: u64,
     /// Partition incarnation of the group, echoed by the reply.
     pub partition_incarnation: u64,
-    /// Replication kinds: the op through which the primary sent prepares before this probe, echoed
-    /// by the reply. Recovery kinds: the high 64 bits of the challenge. Learner append kinds:
-    /// the source's reserved append offset, echoed by the learner.
+    /// Replication kinds: the op through which the primary sent prepares before this probe, or for
+    /// a source primary's learner staging probe the active move `operation_id`, echoed by the
+    /// reply. Recovery kinds: the high 64 bits of the challenge. Learner append kinds: the
+    /// source's reserved append offset, echoed by the learner.
     pub observed_op: u64,
     /// Set by a reply: the end of the prefix that meets the prepare acknowledgment rules, at most
     /// `held_op`. A learner append frame carries the preceding segment start plus one,
@@ -1972,7 +1973,9 @@ impl PrepareProgressHeader {
     /// [`Self::kind`] of a replication progress probe, from the primary.
     pub const PROBE: u8 = 0;
     /// A backup's answer to a [`Self::PROBE`] or a partition learner's
-    /// unsolicited confirmation of its durable applied prefix (`replica = 255`).
+    /// staging readiness report (`replica = 255`): `ready = 1` confirms its
+    /// durable applied prefix, while `ready = 0` with zeroed `held_op` and
+    /// `received_op` withdraws readiness.
     pub const REPLY: u8 = 1;
     /// [`Self::kind`] of a storage recovery probe, which carries a 128-bit challenge.
     pub const RECOVERY_PROBE: u8 = 2;

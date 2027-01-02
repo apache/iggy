@@ -940,6 +940,12 @@ func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code comm
 		if bound && isDetachedError(reply.err) {
 			return nil, &detachedLinkError{err: ierror.ErrTransientNotCommitted}
 		}
+		// A session loss closes its links with the shutdown error, also under a
+		// read that started after it. The client is still open, so the read can
+		// go again like one on any other lost link.
+		if errors.Is(reply.err, ierror.ErrClientShutdown) && !c.isClosed.Load() {
+			return nil, ierror.ErrTransientNotCommitted
+		}
 		return nil, reply.err
 	}
 	outcome, err := vsr.DecodeReplyFor((*[vsr.HeaderSize]byte)(frame), &reply.header, reply.body)
