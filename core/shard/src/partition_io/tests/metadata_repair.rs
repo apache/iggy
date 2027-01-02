@@ -356,6 +356,75 @@ async fn given_a_superseded_view_when_its_truncation_fails_should_forget_the_vie
     assert_eq!(metadata.journal.as_ref().unwrap().last_op(), Some(3));
 }
 
+/// As above, but the backup also holds a prepare of an older view at the cut
+/// op, which the proof of the view fails to remove, and the WAL reads back
+/// again only after the next request. With no view left to prove against,
+/// that request asks for the head, whose committed prepare names no local
+/// parent. The forgotten view must still name every op from the failed
+/// truncation up, or each later reply is dropped and the cut never lands.
+#[compio::test]
+async fn given_a_forgotten_view_over_a_held_entry_when_its_truncation_fails_should_land_the_cut_history_later()
+ {
+    const PEER: u8 = 1;
+    const ROUNDS: usize = 4;
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _inbox, committed) =
+        Box::pin(superseded_view_backup_holding(directory.path(), true)).await;
+    let metadata = owner.plane.metadata();
+    let group = metadata.consensus.as_ref().unwrap();
+    let wal_path = directory.path().join(METADATA_JOURNAL_FILE);
+    let intact = std::fs::read(&wal_path).unwrap();
+    let first_size = u64::from(metadata.journal.as_ref().unwrap().header(1).unwrap().size);
+    let mut wal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal_path)
+        .unwrap();
+    wal.seek(SeekFrom::Start(first_size - 1)).unwrap();
+    wal.write_all(&[0xAA]).unwrap();
+    wal.sync_all().unwrap();
+    let next = requested_cut_ops(&owner, PEER);
+    owner.request_metadata_cut_history(group, PEER).await;
+    let (op, nonce) = next.take().unwrap();
+    assert_eq!(op, 3);
+    owner
+        .install_metadata_cut_history(&cut_reply(PEER, nonce, &committed[2]), PEER)
+        .await;
+    assert_eq!(group.commit_min(), 2);
+    assert!(group.adopted_view_head().is_none());
+    std::fs::write(&wal_path, intact).unwrap();
+
+    let mut requested = Vec::new();
+    for _ in 0..ROUNDS {
+        if group.commit_min() >= 3 {
+            break;
+        }
+        // The request of an op still in flight waits out its retry interval.
+        for _ in 0..group.request_start_view_ticks() {
+            owner.plane.partitions().tick_clock().advance();
+        }
+        owner.request_metadata_cut_history(group, PEER).await;
+        let (op, nonce) = next.take().unwrap();
+        requested.push(op);
+        let entry = &committed[usize::try_from(op).unwrap() - 1];
+        owner
+            .install_metadata_cut_history(&cut_reply(PEER, nonce, entry), PEER)
+            .await;
+    }
+
+    assert_eq!(group.commit_min(), 3, "requested {requested:?}");
+    assert!(!group.view_log_unproven());
+    assert_eq!(
+        metadata
+            .journal
+            .as_ref()
+            .unwrap()
+            .header(3)
+            .unwrap()
+            .checksum,
+        committed[2].header().checksum
+    );
+}
+
 /// A view change drops the parked copy of the lost view's log and keeps it
 /// unproven, so the adopted view stands in for it when the cut history
 /// lands.
@@ -695,6 +764,20 @@ async fn superseded_view_backup(
     Receiver<ShardFrame>,
     Vec<Message<PrepareHeader>>,
 ) {
+    Box::pin(superseded_view_backup_holding(directory, false)).await
+}
+
+/// [`superseded_view_backup`], which also holds a prepare of view 0 at op 3
+/// when `holds_stale_cut` is set. Neither the adopted view nor the committed
+/// history names that prepare.
+async fn superseded_view_backup_holding(
+    directory: &Path,
+    holds_stale_cut: bool,
+) -> (
+    crate::partition_placement_tests::PlacementShard,
+    Receiver<ShardFrame>,
+    Vec<Message<PrepareHeader>>,
+) {
     let store = PingPongSuperblock::open(directory).await.unwrap();
     let journal = PrepareJournal::open(&directory.join(METADATA_JOURNAL_FILE), 0)
         .await
@@ -702,7 +785,13 @@ async fn superseded_view_backup(
     let committed = metadata_prepares(4, 1);
     let dead_at_cut = restamped(&committed[2], 2, committed[1].header().checksum);
     let dead_head = restamped(&committed[3], 2, dead_at_cut.header().checksum);
-    for prepare in [&committed[0], &committed[1], &dead_head] {
+    let stale_at_cut = restamped(&committed[2], 0, committed[1].header().checksum);
+    let held = if holds_stale_cut {
+        vec![&committed[0], &committed[1], &stale_at_cut, &dead_head]
+    } else {
+        vec![&committed[0], &committed[1], &dead_head]
+    };
+    for prepare in held {
         journal.append(prepare.clone()).await.unwrap();
     }
     let (mut owner, inbox) = crate::partition_placement_tests::owner(0);

@@ -41,9 +41,18 @@ use std::cell::Cell;
 pub struct CutProgress {
     pub(super) pull: Cell<Option<CutPull>>,
     entrants: Cell<EpochEntrants>,
-    /// The op and checksum of the committed prepare whose adopted view this
-    /// node forgot ahead of a truncation.
-    forgotten_view: Cell<Option<(u64, u128)>>,
+    forgotten_view: Cell<Option<ForgottenView>>,
+}
+
+/// An adopted view that this node forgot ahead of a truncation from
+/// `from_op`, in the configuration epoch and log view that it held after.
+/// The truncation can fail over an entry that it keeps, and the next request
+/// can then ask for an op above `from_op`.
+#[derive(Clone, Copy)]
+struct ForgottenView {
+    configuration_epoch: u64,
+    log_view: u32,
+    from_op: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -338,7 +347,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         }
         let (bound_op, bound_checksum) = metadata_wal_head(journal, committed + 1);
         consensus.lower_history_certificate(committed + 1, bound_op, bound_checksum);
-        self.forget_lost_view(consensus, header);
+        self.forget_lost_view(consensus, header, committed + 1);
         if !metadata.persist_superblock_if_needed(consensus).await
             || journal.truncate_from(committed + 1).await.is_err()
         {
@@ -386,21 +395,31 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
     /// open waits for the committed prepare all the same.
     fn names_lost_view(&self, consensus: &VsrConsensus<B>, header: &PrepareHeader) -> bool {
         names_superseded_prepare(consensus, header)
-            || (self.metadata_cut.forgotten_view.get() == Some((header.op, header.checksum))
+            || (self
+                .metadata_cut
+                .forgotten_view
+                .get()
+                .is_some_and(|forgotten| {
+                    forgotten.configuration_epoch == consensus.configuration_epoch()
+                        && forgotten.log_view == consensus.log_view()
+                        && header.op >= forgotten.from_op
+                })
                 && consensus.view_log_unproven()
                 && consensus.adopted_view_head().is_none()
                 && consensus.with_pending_view_log(|_| ()).is_none())
     }
 
     /// Forget the adopted view that names a prepare other than the committed
-    /// `header` at its op, ahead of a truncation under it, whose superblock
-    /// write records it. A restart that found the view would resume it over
-    /// a log without its prepares, which no quorum stored.
-    fn forget_lost_view(&self, consensus: &VsrConsensus<B>, header: &PrepareHeader) {
+    /// `header` at its op, ahead of a truncation from `from_op`, whose
+    /// superblock write records it. A restart that found the view would
+    /// resume it over a log without its prepares, which no quorum stored.
+    fn forget_lost_view(&self, consensus: &VsrConsensus<B>, header: &PrepareHeader, from_op: u64) {
         if consensus.forget_superseded_view(header) {
-            self.metadata_cut
-                .forgotten_view
-                .set(Some((header.op, header.checksum)));
+            self.metadata_cut.forgotten_view.set(Some(ForgottenView {
+                configuration_epoch: consensus.configuration_epoch(),
+                log_view: consensus.log_view(),
+                from_op,
+            }));
         }
     }
 
@@ -437,7 +456,7 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         if replace {
             let previous = header.op - 1;
             consensus.lower_history_certificate(header.op, previous, header.parent);
-            self.forget_lost_view(consensus, &header);
+            self.forget_lost_view(consensus, &header, header.op);
             if !metadata.persist_superblock_if_needed(consensus).await
                 || journal.truncate_from(header.op).await.is_err()
             {
