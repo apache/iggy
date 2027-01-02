@@ -2947,7 +2947,9 @@ pub struct StateTransferTargetHeader {
     /// Total frame length in bytes: [`HEADER_SIZE`] plus the state manifest. Exactly
     /// [`HEADER_SIZE`] on a refusal (`available == 0`).
     pub size: u32,
-    /// View of the sender in this group.
+    /// View of the sender in this group. A partition offer repeated under the same nonce
+    /// carries the view that first served it instead, beside the sender's current
+    /// `commit_max`: the offer holds ops through a commit of that view.
     pub view: u32,
     /// Zero: the wire has no release channel (see the module docs).
     pub release: u32,

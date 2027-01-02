@@ -2547,7 +2547,9 @@ struct ServedStateTransfer {
 struct TransferDescriptor<'a> {
     /// `Some((manifest, commit_op))` when the peer can serve.
     offer: Option<(&'a [consensus::StateArtifact], u64)>,
-    /// Serving replica's view and commit frontier at build time.
+    /// Serving replica's view and commit frontier at build time. A partition
+    /// offer repeated under the same nonce carries the view that first served
+    /// it instead, beside the current `commit_max`.
     view: u32,
     commit_max: u64,
     /// A refusal the requester should retry soon WITHOUT charging its
