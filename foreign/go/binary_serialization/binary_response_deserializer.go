@@ -31,16 +31,26 @@ import (
 	"github.com/apache/iggy/foreign/go/internal/batch"
 )
 
-func DeserializeLogInResponse(payload []byte) *iggcon.IdentityInfo {
+func DeserializeLogInResponse(payload []byte) (*iggcon.IdentityInfo, error) {
+	const logInResponseSize = 4
+	if len(payload) != logInResponseSize {
+		return nil, fmt.Errorf("%w: login response: expected %d bytes, got %d", ierror.ErrInvalidFormat, logInResponseSize, len(payload))
+	}
 	userId := binary.LittleEndian.Uint32(payload[0:4])
 	return &iggcon.IdentityInfo{
 		UserId: userId,
-	}
+	}, nil
 }
 
-func DeserializeOffset(payload []byte) *iggcon.ConsumerOffsetInfo {
+func DeserializeOffset(payload []byte) (*iggcon.ConsumerOffsetInfo, error) {
+	// partition_id: u32 (4) + current_offset: u64 (8) + stored_offset: u64 (8)
+	const consumerOffsetInfoFixedSize = 20
+
 	if len(payload) == 0 {
-		return nil
+		return nil, nil
+	}
+	if len(payload) != consumerOffsetInfoFixedSize {
+		return nil, fmt.Errorf("%w: consumer offset response: expected %d bytes, got %d", ierror.ErrInvalidFormat, consumerOffsetInfoFixedSize, len(payload))
 	}
 
 	partitionId := binary.LittleEndian.Uint32(payload[0:4])
@@ -51,7 +61,7 @@ func DeserializeOffset(payload []byte) *iggcon.ConsumerOffsetInfo {
 		PartitionId:   partitionId,
 		CurrentOffset: currentOffset,
 		StoredOffset:  storedOffset,
-	}
+	}, nil
 }
 
 func DeserializeStream(payload []byte) (*iggcon.StreamDetails, error) {
@@ -723,14 +733,14 @@ func DeserializeToConsumerGroup(payload []byte, position int) (iggcon.ConsumerGr
 	remaining := len(payload) - position
 	if remaining < consumerGroupFixedSize {
 		return iggcon.ConsumerGroup{}, 0, fmt.Errorf(
-			"not enough data to read consumer group header: need %d bytes, got %d",
-			consumerGroupFixedSize, remaining)
+			"%w: not enough data to read consumer group header: need %d bytes, got %d",
+			ierror.ErrInvalidFormat, consumerGroupFixedSize, remaining)
 	}
 	readBytes := consumerGroupFixedSize + int(payload[position+12])
 	if remaining < readBytes {
 		return iggcon.ConsumerGroup{}, 0, fmt.Errorf(
-			"not enough data to read consumer group name: need %d bytes, got %d",
-			readBytes, remaining)
+			"%w: not enough data to read consumer group name: need %d bytes, got %d",
+			ierror.ErrInvalidFormat, readBytes, remaining)
 	}
 
 	return iggcon.ConsumerGroup{
@@ -741,17 +751,30 @@ func DeserializeToConsumerGroup(payload []byte, position int) (iggcon.ConsumerGr
 	}, readBytes, nil
 }
 
+// id: u32 (4) + partition_count: u32 (4)
+const consumerGroupMemberFixedSize = 8
+
 func DeserializeConsumerGroup(payload []byte) (*iggcon.ConsumerGroupDetails, error) {
-	consumerGroup, pos, err := DeserializeToConsumerGroup(payload, 0)
+	consumerGroup, offset, err := DeserializeToConsumerGroup(payload, 0)
 	if err != nil {
 		return nil, err
 	}
-	members := make([]iggcon.ConsumerGroupMember, 0)
-	for pos < len(payload) {
-		m, readBytes := DeserializeToConsumerGroupMember(payload, pos)
+	members := make([]iggcon.ConsumerGroupMember, 0,
+		boundedCapacity(consumerGroup.MembersCount, len(payload)-offset, consumerGroupMemberFixedSize))
+
+	for i := range consumerGroup.MembersCount {
+		m, readBytes, err := DeserializeToConsumerGroupMember(payload, offset)
+		if err != nil {
+			return nil, fmt.Errorf("consumer group response: failed to deserialize consumer group %d member of %d: %w", i, consumerGroup.MembersCount, err)
+		}
 		members = append(members, m)
-		pos += readBytes
+		offset += readBytes
 	}
+
+	if offset != len(payload) {
+		return nil, fmt.Errorf("%w: consumer group response: found %d trailing bytes in payload", ierror.ErrInvalidFormat, len(payload)-offset)
+	}
+
 	sort.Slice(members, func(i, j int) bool {
 		return members[i].ID < members[j].ID
 	})
@@ -761,26 +784,43 @@ func DeserializeConsumerGroup(payload []byte) (*iggcon.ConsumerGroupDetails, err
 	}, nil
 }
 
-func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.ConsumerGroupMember, int) {
+func DeserializeToConsumerGroupMember(payload []byte, position int) (iggcon.ConsumerGroupMember, int, error) {
+	if position < 0 || position > len(payload) {
+		return iggcon.ConsumerGroupMember{}, 0, fmt.Errorf("%w: consumer group member: out of bounds position", ierror.ErrInvalidFormat)
+	}
+
+	remaining := len(payload) - position
+	if remaining < consumerGroupMemberFixedSize {
+		return iggcon.ConsumerGroupMember{}, 0, fmt.Errorf("%w: consumer group member: expected at least %d bytes, got %d", ierror.ErrInvalidFormat, consumerGroupMemberFixedSize, remaining)
+	}
+
 	id := binary.LittleEndian.Uint32(payload[position : position+4])
 	partitionsCount := binary.LittleEndian.Uint32(payload[position+4 : position+8])
+	offset := position + consumerGroupMemberFixedSize
+	if uint32((remaining-consumerGroupMemberFixedSize)/4) < partitionsCount {
+		return iggcon.ConsumerGroupMember{}, 0, fmt.Errorf("%w: consumer group member: declares %d partitions, has space for %d", ierror.ErrInvalidFormat, partitionsCount, uint32((remaining-consumerGroupMemberFixedSize)/4))
+	}
 	var partitions []uint32
 	for i := 0; i < int(partitionsCount); i++ {
-		partitionId := binary.LittleEndian.Uint32(payload[position+8+i*4 : position+12+i*4])
+		partitionId := binary.LittleEndian.Uint32(payload[offset : offset+4])
 		partitions = append(partitions, partitionId)
+		offset += 4
 	}
-	readBytes := 4 + 4 + int(partitionsCount)*4
+	readBytes := consumerGroupMemberFixedSize + int(partitionsCount)*4
 	return iggcon.ConsumerGroupMember{
 		ID:              id,
 		PartitionsCount: partitionsCount,
 		Partitions:      partitions,
-	}, readBytes
+	}, readBytes, nil
 }
 
 func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
 	response, position, err := deserializeToUser(payload, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ierror.ErrInvalidFormat, err)
+	}
+	if len(payload) <= position {
+		return nil, fmt.Errorf("%w: user: expected permissions byte at byte %d", ierror.ErrInvalidFormat, position)
 	}
 	hasPermissions := payload[position]
 	userInfo := iggcon.UserInfo{
@@ -791,24 +831,48 @@ func DeserializeUser(payload []byte) (*iggcon.UserInfoDetails, error) {
 		Options:        response.Options,
 		DerivedOptions: response.DerivedOptions,
 	}
-	if hasPermissions == 1 {
-		permissionLength := binary.LittleEndian.Uint32(payload[position+1 : position+5])
-		permissionsPayload := payload[position+5 : position+5+int(permissionLength)]
-		permissions := deserializePermissions(permissionsPayload)
+	if hasPermissions != 0 {
+		position++
+		permissionsPayload, consumed, err := readLengthPrefixed(payload, position, "user permissions")
+		if err != nil {
+			return nil, fmt.Errorf("%w: user response: %w", ierror.ErrInvalidFormat, err)
+		}
+		permissions, err := deserializePermissions(permissionsPayload)
+		if err != nil {
+			return nil, fmt.Errorf("user permissions: %w", err)
+		}
+
+		if len(payload) != position+consumed {
+			return nil, fmt.Errorf("%w: expected %d bytes, got %d", ierror.ErrInvalidFormat, (position + consumed), len(payload))
+		}
+
 		return &iggcon.UserInfoDetails{
 			UserInfo:    userInfo,
 			Permissions: permissions,
 		}, err
 	}
+
+	if len(payload) != position+4 {
+		return nil, fmt.Errorf("%w: expected %d bytes, got %d", ierror.ErrInvalidFormat, position+4, len(payload))
+	}
+
 	return &iggcon.UserInfoDetails{
 		UserInfo:    userInfo,
 		Permissions: nil,
 	}, err
 }
 
-func deserializePermissions(bytes []byte) *iggcon.Permissions {
+func deserializePermissions(bytes []byte) (*iggcon.Permissions, error) {
+	const deserializePermissionsFixedSize = 11
+	const streamPermissionsFixedSize = 11
+	const topicPermissionsFixedSize = 9
+
 	streamMap := make(map[int]*iggcon.StreamPermissions)
 	index := 0
+
+	if len(bytes) < deserializePermissionsFixedSize {
+		return nil, fmt.Errorf("%w: permissions: expected at least %d bytes, got %d", ierror.ErrInvalidFormat, deserializePermissionsFixedSize, len(bytes))
+	}
 
 	globalPermissions := iggcon.GlobalPermissions{
 		ManageServers: bytes[index] == 1,
@@ -828,6 +892,10 @@ func deserializePermissions(bytes []byte) *iggcon.Permissions {
 	if bytes[index] == 1 {
 		for {
 			index += 1
+			if len(bytes) < index+streamPermissionsFixedSize {
+				return nil, fmt.Errorf("%w: stream: expected %d bytes, got %d", ierror.ErrInvalidFormat, streamPermissionsFixedSize, len(bytes)-index)
+			}
+
 			streamId := int(binary.LittleEndian.Uint32(bytes[index : index+4]))
 			index += 4
 
@@ -844,6 +912,10 @@ func deserializePermissions(bytes []byte) *iggcon.Permissions {
 			if bytes[index] == 1 {
 				for {
 					index += 1
+					if len(bytes) < index+topicPermissionsFixedSize {
+						return nil, fmt.Errorf("%w: topic: expected %d bytes, got %d", ierror.ErrInvalidFormat, topicPermissionsFixedSize, len(bytes)-index)
+					}
+
 					topicId := int(binary.LittleEndian.Uint32(bytes[index : index+4]))
 					index += 4
 
@@ -879,16 +951,24 @@ func deserializePermissions(bytes []byte) *iggcon.Permissions {
 
 			index += 1
 
+			if len(bytes) <= index {
+				return nil, fmt.Errorf("%w: stream: expected bit for extra streams", ierror.ErrInvalidFormat)
+			}
+
 			if bytes[index] == 0 {
 				break
 			}
 		}
 	}
 
+	if len(bytes) > index+1 {
+		return nil, fmt.Errorf("%w: found %d trailing bytes", ierror.ErrInvalidFormat, len(bytes)-(index+1))
+	}
+
 	return &iggcon.Permissions{
 		Global:  globalPermissions,
 		Streams: streamMap,
-	}
+	}, nil
 }
 
 func deserializeToUser(payload []byte, position int) (*iggcon.UserInfo, int, error) {
@@ -947,7 +1027,10 @@ func DeserializeClients(payload []byte) ([]iggcon.ClientInfo, error) {
 	position := 0
 
 	for position < length {
-		client, readBytes := MapClientInfo(payload, position)
+		client, readBytes, err := MapClientInfo(payload, position)
+		if err != nil {
+			return nil, err
+		}
 		response = append(response, client)
 		position += readBytes
 	}
@@ -955,8 +1038,16 @@ func DeserializeClients(payload []byte) ([]iggcon.ClientInfo, error) {
 	return response, nil
 }
 
-func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
+func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int, error) {
+	const mapClientInfoFixedSize = 17
+	if position < 0 || position > len(payload) {
+		return iggcon.ClientInfo{}, 0, fmt.Errorf("%w: client: out of bounds position", ierror.ErrInvalidFormat)
+	}
+	remaining := len(payload) - position
 	var readBytes int
+	if remaining < mapClientInfoFixedSize {
+		return iggcon.ClientInfo{}, 0, fmt.Errorf("%w: client info: expected at least %d bytes, got %d", ierror.ErrInvalidFormat, mapClientInfoFixedSize, remaining)
+	}
 	id := binary.LittleEndian.Uint32(payload[position : position+4])
 	userId := binary.LittleEndian.Uint32(payload[position+4 : position+8])
 	transport := "Unknown"
@@ -973,10 +1064,15 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		transport = iggcon.TransportIpc
 	}
 
-	addressLength := int(binary.LittleEndian.Uint32(payload[position+9 : position+13]))
-	address := string(payload[position+13 : position+13+addressLength])
-	readBytes = 4 + 1 + 4 + 4 + addressLength
+	address, addressBytes, err := readLengthPrefixed(payload, position+9, "client address")
+	if err != nil {
+		return iggcon.ClientInfo{}, 0, fmt.Errorf("%w: client info: %w", ierror.ErrInvalidFormat, err)
+	}
+	readBytes = addressBytes + 4 + 4 + 1
 	position += readBytes
+	if position+4 > len(payload) {
+		return iggcon.ClientInfo{}, 0, fmt.Errorf("%w: client info: expected 4 bytes for consumer groups count, got %d", ierror.ErrInvalidFormat, len(payload)-position)
+	}
 	consumerGroupsCount := binary.LittleEndian.Uint32(payload[position : position+4])
 	readBytes += 4
 
@@ -984,13 +1080,20 @@ func MapClientInfo(payload []byte, position int) (iggcon.ClientInfo, int) {
 		ID:                  id,
 		UserID:              userId,
 		Transport:           transport,
-		Address:             address,
+		Address:             string(address),
 		ConsumerGroupsCount: consumerGroupsCount,
-	}, readBytes
+	}, readBytes, nil
 }
 
-func DeserializeClient(payload []byte) *iggcon.ClientInfoDetails {
-	clientInfo, position := MapClientInfo(payload, 0)
+func DeserializeClient(payload []byte) (*iggcon.ClientInfoDetails, error) {
+	const consumerGroupFixedSize = 12
+	clientInfo, position, err := MapClientInfo(payload, 0)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(clientInfo.ConsumerGroupsCount)*consumerGroupFixedSize != uint64(len(payload)-position) {
+		return nil, fmt.Errorf("%w: consumer groups: expected %d bytes after header, got %d", ierror.ErrInvalidFormat, uint64(clientInfo.ConsumerGroupsCount)*consumerGroupFixedSize, len(payload)-position)
+	}
 	consumerGroups := make([]iggcon.ConsumerGroupInfo, 0, clientInfo.ConsumerGroupsCount)
 
 	for i := uint32(0); i < clientInfo.ConsumerGroupsCount; i++ {
@@ -1004,13 +1107,13 @@ func DeserializeClient(payload []byte) *iggcon.ClientInfoDetails {
 			GroupId:  groupId,
 		}
 		consumerGroups = append(consumerGroups, consumerGroup)
-		position += 12
+		position += consumerGroupFixedSize
 	}
 
 	return &iggcon.ClientInfoDetails{
 		ClientInfo:     clientInfo,
 		ConsumerGroups: consumerGroups,
-	}
+	}, nil
 }
 
 func DeserializeAccessToken(payload []byte) (*iggcon.RawPersonalAccessToken, error) {

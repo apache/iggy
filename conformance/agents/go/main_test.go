@@ -25,7 +25,6 @@ import (
 	"testing"
 	"time"
 
-	binaryserialization "github.com/apache/iggy/foreign/go/binary_serialization"
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
 
@@ -57,9 +56,11 @@ func (c *fakeClient) SendMessages(context.Context, iggcon.Identifier, iggcon.Ide
 	return &iggcon.SendMessagesResponse{}, nil
 }
 
-// GetClient decodes an empty reply, which panics inside the SDK.
+// GetClient panics inside the SDK: BufferSize dereferences a nil *ClusterMetadata
 func (c *fakeClient) GetClient(context.Context, uint32) (*iggcon.ClientInfoDetails, error) {
-	return binaryserialization.DeserializeClient(nil), nil
+	var metadata *iggcon.ClusterMetadata
+	metadata.BufferSize()
+	return nil, nil
 }
 
 func (c *fakeClient) GetMe(context.Context) (*iggcon.ClientInfoDetails, error) {
