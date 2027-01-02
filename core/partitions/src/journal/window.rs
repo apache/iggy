@@ -77,6 +77,21 @@ impl PollWindow {
         self.offsets.first_key_value().map(|(offset, _)| *offset)
     }
 
+    pub(super) fn message_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (&start, batch) in &self.offsets {
+            let end = batch.next_offset.saturating_sub(1);
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+        ranges
+    }
+
     fn span(&self) -> (u64, u64) {
         let messages = self.offsets.last_key_value().map_or(0, |(_, batch)| {
             batch

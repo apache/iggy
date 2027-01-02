@@ -2263,6 +2263,45 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.resident_message_snapshot(None).0
     }
 
+    /// Inclusive offset ranges of the readable resident message batches,
+    /// merged where adjacent batches touch. The ranges let a reverse poll
+    /// account for gaps without cloning or decoding the batch bodies.
+    pub(crate) fn resident_message_ranges(&self) -> Vec<(u64, u64)> {
+        let offset_to_op = unsafe { &*self.offset_to_op.get() };
+        let op_to_storage_offset = unsafe { &*self.op_to_storage_offset.get() };
+        let inner = unsafe { &*self.inner.get() };
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (&base_offset, &op) in offset_to_op {
+            let Some(&storage_offset) = op_to_storage_offset.get(&op) else {
+                continue;
+            };
+            let Some(range) = inner.storage.read_at_sync_with(storage_offset, |entry| {
+                let Ok(batch) = decode_prepare_batch_trusted(entry.as_slice()) else {
+                    return None;
+                };
+                let message_count = u64::from(batch.header.message_count);
+                (message_count > 0)
+                    .then_some((base_offset, base_offset.saturating_add(message_count - 1)))
+            }) else {
+                continue;
+            };
+            let Some((start, end)) = range else {
+                continue;
+            };
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+        if let Some(window) = self.poll_window.borrow().as_deref() {
+            ranges.extend(window.message_ranges());
+        }
+        ranges
+    }
+
     pub(crate) fn resident_message_snapshot(
         &self,
         poll: Option<(MessageLookup, usize)>,

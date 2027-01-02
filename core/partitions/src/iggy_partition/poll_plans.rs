@@ -203,8 +203,10 @@ where
                     PollingKind::Offset => args.value,
                     PollingKind::First => 0,
                     // A reader resolves Last to the first returned offset.
-                    // A short reply must keep the start of the requested run.
-                    PollingKind::Last => commit_offset.saturating_sub(u64::from(args.count) - 1),
+                    // Count retained messages instead of subtracting offsets,
+                    // so a gap does not shorten the requested suffix. A short
+                    // reply still keeps the start of the requested run.
+                    PollingKind::Last => self.last_poll_start_offset(args.count, commit_offset),
                     PollingKind::Next => self
                         .get_consumer_offset(consumer)
                         .map_or(0, |offset| offset + 1),
@@ -272,6 +274,69 @@ where
             context,
             tier,
         }
+    }
+
+    /// First retained offset of the last `count` readable messages at or below
+    /// `ceiling`. Segment ranges are contiguous, so counting retained ranges
+    /// avoids turning a gap in the offset space into missing messages.
+    pub(crate) fn last_poll_start_offset(&self, count: u32, ceiling: u64) -> u64 {
+        let floor = self.first_readable_offset();
+        if count == 0 || floor > ceiling {
+            return ceiling.saturating_add(1);
+        }
+        let mut ranges = Vec::new();
+        if self.keeps_long_term_log() {
+            ranges.extend(
+                self.long_term_segments()
+                    .iter()
+                    .map(|segment| (segment.start_offset, segment.end_offset)),
+            );
+            let above_floor = self
+                .long_term_floor()
+                .map_or(floor, |floor| floor.saturating_add(1));
+            ranges.extend(
+                self.log
+                    .segments()
+                    .iter()
+                    .filter(|segment| segment.size.as_bytes_u64() > 0)
+                    .map(|segment| (segment.start_offset.max(above_floor), segment.end_offset))
+                    .filter(|(start, end)| start <= end),
+            );
+        } else {
+            ranges.extend(
+                self.log
+                    .segments()
+                    .iter()
+                    .filter(|segment| segment.size.as_bytes_u64() > 0)
+                    .map(|segment| (segment.start_offset, segment.end_offset)),
+            );
+        }
+        ranges.extend(self.log.journal().inner.resident_message_ranges());
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            let start = start.max(floor);
+            let end = end.min(ceiling);
+            if start > end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && start <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        let mut remaining = u64::from(count);
+        for &(start, end) in merged.iter().rev() {
+            let available = end.saturating_sub(start).saturating_add(1);
+            if remaining <= available {
+                return end.saturating_sub(remaining - 1);
+            }
+            remaining -= available;
+        }
+        floor
     }
 
     fn resident_poll_tier(&self, query: MessageLookup, byte_budget: usize) -> Option<PollTier> {

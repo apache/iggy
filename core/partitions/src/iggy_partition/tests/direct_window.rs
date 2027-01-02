@@ -409,3 +409,149 @@ async fn check_primary_floor(replicas: u8) {
     assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
     assert!(partition.log.journal().inner.repair_entry(1).is_some());
 }
+
+fn returned_offsets(mut bytes: &[u8]) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    while !bytes.is_empty() {
+        let header = BatchHeader::decode(bytes).expect("returned batch header");
+        let total = header.total_size();
+        let batch = decode_batch_slice(&bytes[..total]).expect("returned whole batch");
+        offsets.extend(batch.iter_with_offsets().map(|record| {
+            batch.header.base_offset + u64::from(record.message.header.offset_delta)
+        }));
+        bytes = &bytes[total..];
+    }
+    offsets
+}
+
+#[test]
+fn given_offset_gaps_when_reading_the_last_messages_should_count_retained_records() {
+    for (offsets, expected) in [
+        ([0, 1, 2, 3, 4], vec![1, 2, 3, 4]),
+        ([0, 1, 50, 51, 52], vec![1, 50, 51, 52]),
+    ] {
+        let mut partition = test_partition();
+        let mut parent = 0;
+        for (index, offset) in offsets.into_iter().enumerate() {
+            let prepare = checksummed_segment_prepare(index as u64 + 1, parent, offset, b"record");
+            parent = prepare.header().checksum;
+            let journal = &partition.log.journal().inner;
+            futures::executor::block_on(journal.append(prepare.into_frozen())).unwrap();
+        }
+        let ceiling = *offsets.last().unwrap();
+        partition.offset.store(ceiling, Ordering::Release);
+        partition.dirty_offset.store(ceiling, Ordering::Relaxed);
+        partition.note_committed_seeded();
+
+        let args = PollingArgs::new(PollingStrategy::last(), 4, false);
+        let result = partition
+            .build_poll_plan(PollingConsumer::Consumer(1, 0), &args, true)
+            .execute_resident();
+        assert!(!result.truncated());
+        assert_eq!(result.read_error, None);
+        let (_, count, bytes) = super::peer_log::accepted(&mut partition, result).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(returned_offsets(&bytes), expected);
+    }
+}
+
+#[test]
+fn given_a_short_reply_after_a_gap_when_reading_last_should_keep_the_suffix_start() {
+    let mut partition = test_partition();
+    let mut parent = 0;
+    for (index, offset) in [0, 1, 50, 51, 52].into_iter().enumerate() {
+        let prepare = checksummed_segment_prepare(index as u64 + 1, parent, offset, b"record");
+        parent = prepare.header().checksum;
+        let journal = &partition.log.journal().inner;
+        futures::executor::block_on(journal.append(prepare.into_frozen())).unwrap();
+    }
+    partition.offset.store(52, Ordering::Release);
+    partition.dirty_offset.store(52, Ordering::Relaxed);
+    partition.note_committed_seeded();
+
+    let args = PollingArgs::new(PollingStrategy::last(), 4, false);
+    let result = partition
+        .build_poll_plan_within(
+            PollingConsumer::Consumer(1, 0),
+            &args,
+            true,
+            MESSAGE_ALIGN * 4,
+        )
+        .execute_resident();
+    assert_eq!(result.message_count(), 4);
+    let (result, limited) = result
+        .limit_bytes(
+            iggy_binary_protocol::responses::messages::poll_messages::POLL_RESPONSE_HEADER_SIZE
+                + COMMAND_HEADER_SIZE
+                + 48
+                + 6,
+            usize::MAX,
+            || false,
+        )
+        .unwrap();
+    assert_eq!(result.message_count(), 1);
+    assert_eq!(result.last_matching_offset(), Some(1));
+    assert!(limited);
+}
+
+#[test]
+fn given_segment_ranges_with_gaps_when_resolving_last_should_count_each_message() {
+    let mut partition = test_partition();
+    let max_size = partition.log.active_segment().max_size;
+    let mut first = crate::Segment::new(0, max_size);
+    first.end_offset = 1;
+    first.size = IggyByteSize::from(4096);
+    partition.log.retire_front().unwrap();
+    partition
+        .log
+        .add_persisted_segment(first, SegmentStorage::default(), None, None);
+    let mut second = crate::Segment::new(50, max_size);
+    second.end_offset = 52;
+    second.size = IggyByteSize::from(4096);
+    partition
+        .log
+        .add_persisted_segment(second, SegmentStorage::default(), None, None);
+
+    assert_eq!(partition.last_poll_start_offset(4, 52), 1);
+    assert_eq!(partition.last_poll_start_offset(10, 52), 0);
+}
+
+#[test]
+fn given_long_term_and_local_ranges_with_gaps_when_resolving_last_should_count_both() {
+    let mut partition = test_partition();
+    partition.register_builtin_state_machines().unwrap();
+    partition.set_places_batches(true);
+    let payload = crate::long_term::PublishSegment(iggy_object_store::ManifestSegment {
+        start_offset: 0,
+        end_offset: 2,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        size: 1,
+        crc32c: 0,
+        hash: [0; iggy_object_store::SEGMENT_HASH_LEN],
+    })
+    .encode();
+    partition
+        .state_machines
+        .apply(
+            100,
+            crate::state_machine::MachineCommand {
+                kind: crate::long_term::PUBLISH_SEGMENT,
+                payload: &payload,
+            },
+        )
+        .unwrap();
+    let max_size = partition.log.active_segment().max_size;
+    partition.log.retire_front().unwrap();
+    let mut second = crate::Segment::new(50, max_size);
+    second.end_offset = 52;
+    second.size = IggyByteSize::from(4096);
+    partition
+        .log
+        .add_persisted_segment(second, SegmentStorage::default(), None, None);
+
+    assert_eq!(partition.last_poll_start_offset(4, 52), 2);
+    assert_eq!(partition.last_poll_start_offset(2, 52), 51);
+    assert_eq!(partition.last_poll_start_offset(8, 52), 0);
+}
