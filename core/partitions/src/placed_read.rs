@@ -2021,13 +2021,9 @@ async fn local_index_entry(
             let MessageLookup::Timestamp { timestamp, .. } = wanted.query else {
                 return None;
             };
-            // A batch stamped at the poll's start is one it takes, and
-            // several batches can share a stamp: the walk starts at the
-            // last entry stamped before it.
-            let before = timestamp.checked_sub(1)?;
             let reader = IggyIndexReader::open(storage, &path).await.ok()?;
             let entries = reader.entry_count().await.ok()?;
-            reader.timestamp_lower_bound(entries, before).await.ok()?
+            reader.timestamp_poll_start(entries, timestamp).await.ok()?
         }
     };
     entry.filter(|entry| entry.position < segment.size)

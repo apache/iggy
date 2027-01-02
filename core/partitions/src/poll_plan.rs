@@ -2092,7 +2092,7 @@ impl DiskReadPlan {
                     .await
             }
             MessageLookup::Timestamp { timestamp, .. } => reader
-                .timestamp_lower_bound(entry_count, timestamp)
+                .timestamp_poll_start(entry_count, timestamp)
                 .await
                 .map(|entry| entry.map(|entry| (entry, None))),
         };
@@ -2301,17 +2301,12 @@ const fn index_fallback(segment: &DiskSegment) -> Result<Option<IggyIndex>, Disk
     }
 }
 
-/// Byte position of the sparse-index entry at or below the query's offset /
-/// timestamp, or `None` when the query is below the first indexed entry (the
-/// caller then scans from the segment start). Mirrors `disk_poll_start`'s
-/// resident-index resolution for the sealed, off-pump path.
-/// The entry holds the start byte for `query` and the offset it resolved to.
-/// The entry sits at or before the requested offset, so the difference is the
-/// run the walk has to skip before it can match anything.
+/// Where to start a sealed-segment scan: at or before the requested offset,
+/// or strictly before the requested timestamp. A miss starts at byte zero.
 fn resolve_index_position(index: &IggyIndexCache, query: MessageLookup) -> Option<IggyIndex> {
     match query {
         MessageLookup::Offset { offset, .. } => index.offset_lower_bound(offset),
-        MessageLookup::Timestamp { timestamp, .. } => index.timestamp_lower_bound(timestamp),
+        MessageLookup::Timestamp { timestamp, .. } => index.timestamp_poll_start(timestamp),
     }
     .copied()
 }
