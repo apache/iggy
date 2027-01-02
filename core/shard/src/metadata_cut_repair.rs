@@ -372,6 +372,64 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         }
     }
 
+    /// Journal `prepare` of the cut history, in place of a local entry at its
+    /// op that lost. Call under [`metadata::IggyMetadata::hold_journal_writes`].
+    /// False when the prepare did not reach the journal.
+    async fn journal_cut_prepare(
+        &self,
+        consensus: &VsrConsensus<B>,
+        prepare: Message<PrepareHeader>,
+    ) -> bool
+    where
+        MJ: JournalHandle,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let metadata = self.plane.metadata();
+        let Some(journal) = metadata.journal.as_ref().map(JournalHandle::handle) else {
+            return false;
+        };
+        let header = *prepare.header();
+        let Some(op) = usize::try_from(header.op).ok() else {
+            return false;
+        };
+        // The donor serves only ops that it committed, and this one sits above
+        // the local commit point, so another local entry here lost. Its view
+        // says nothing: a view change carries a prepare with the view that
+        // journaled it first.
+        let existing = journal.header(op).map(|stored| stored.checksum);
+        let replace = existing.is_some_and(|checksum| checksum != header.checksum)
+            || holds_superseded_suffix(consensus, journal, &header);
+        if replace {
+            let previous = header.op - 1;
+            consensus.lower_history_certificate(header.op, previous, header.parent);
+            if !metadata.persist_superblock_if_needed(consensus).await
+                || journal.truncate_from(header.op).await.is_err()
+            {
+                return false;
+            }
+            consensus.sequencer().set_sequence(previous);
+            consensus.set_last_prepare_checksum(header.parent);
+        }
+        if replace || existing.is_none() {
+            // As for a repaired prepare: no `Prepare` frame reaches a node out
+            // of the epoch, so nothing else makes room at the margin, and the
+            // append would refuse the slot.
+            metadata.make_journal_room().await;
+            if let Err(error) = journal.append(prepare).await {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    op = header.op,
+                    %error,
+                    "failed to journal a prepare of the cut history"
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn install_metadata_cut_history<'a>(
         &'a self,
         reply: &'a Message<RepairRangeReplyHeader>,
@@ -451,41 +509,8 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
                 {
                     return;
                 }
-                let Some(op) = usize::try_from(header.op).ok() else {
+                if !self.journal_cut_prepare(consensus, prepare).await {
                     return;
-                };
-                // The donor serves only ops that it committed, and this one
-                // sits above the local commit point, so another local entry
-                // here lost. Its view says nothing: a view change carries a
-                // prepare with the view that journaled it first.
-                let existing = journal.header(op).map(|stored| stored.checksum);
-                let replace = existing.is_some_and(|checksum| checksum != header.checksum)
-                    || holds_superseded_suffix(consensus, journal, &header);
-                if replace {
-                    consensus.lower_history_certificate(header.op, previous, header.parent);
-                    if !metadata.persist_superblock_if_needed(consensus).await
-                        || journal.truncate_from(header.op).await.is_err()
-                    {
-                        return;
-                    }
-                    consensus.sequencer().set_sequence(previous);
-                    consensus.set_last_prepare_checksum(header.parent);
-                }
-                if replace || existing.is_none() {
-                    // As for a repaired prepare: no `Prepare` frame reaches a
-                    // node out of the epoch, so nothing else makes room at
-                    // the margin, and the append would refuse the slot.
-                    metadata.make_journal_room().await;
-                    if let Err(error) = journal.append(prepare).await {
-                        tracing::warn!(
-                            target: "shard",
-                            shard = self.id,
-                            op = header.op,
-                            %error,
-                            "failed to journal a prepare of the cut history"
-                        );
-                        return;
-                    }
                 }
             }
             if consensus.sequencer().current_sequence() <= header.op {

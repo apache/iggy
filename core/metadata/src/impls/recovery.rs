@@ -1357,13 +1357,15 @@ fn forget_adoption_past_cut(
     }
 }
 
-/// Where the boot truncates the WAL entries of the recorded epoch, or an
-/// older one, above a checkpoint whose state passed the cut out of that
-/// epoch, for [`recover`]. No view of that epoch commits above its cut. An
-/// install past the cut that stopped between its superblock write and its
-/// WAL rewrite leaves them under a certified view, which boot otherwise keeps
-/// whole, and the head above the commit point keeps the node out of the
-/// newer epoch.
+/// Where the boot truncates the WAL entries past a cut that the restored
+/// checkpoint passed, for [`recover`].
+///
+/// These are the entries of the recorded epoch, or an older one, above a
+/// checkpoint whose state passed the cut out of that epoch. No view of that
+/// epoch commits above its cut. An install past the cut that stopped between
+/// its superblock write and its WAL rewrite leaves them under a certified
+/// view, which boot otherwise keeps whole, and the head above the commit
+/// point keeps the node out of the newer epoch.
 ///
 /// The entry at the checkpoint op goes too once that op is above the cut, as
 /// the install removes it. Kept, it is the head of a log that disagrees with
