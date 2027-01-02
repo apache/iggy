@@ -745,7 +745,9 @@ where
     /// Holds a descriptor until the partition's history writes land. The pull
     /// keeps asking for chunks meanwhile, and a donor that swapped the
     /// accepted offer serves them from its new one, so a repeat of that offer
-    /// restarts the pull at once.
+    /// restarts the pull at once. A repeat is settled here either way: held,
+    /// it would take the place of a refusal from the same donor in the same
+    /// view that waits already.
     async fn defer_partition_transfer_target(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -760,14 +762,12 @@ where
                 .transfer()
                 .is_some_and(|session| session.target_accepted)
         {
+            partition
+                .consensus()
+                .observe_primary(header.view, header.replica);
             self.on_repeated_partition_offer(partition, msg, header)
                 .await;
-            if partition
-                .transfer()
-                .is_none_or(|session| session.nonce != header.nonce)
-            {
-                return;
-            }
+            return;
         }
         partition.defer_view_transition(MessageBag::StateTransferTarget(msg.clone()));
     }

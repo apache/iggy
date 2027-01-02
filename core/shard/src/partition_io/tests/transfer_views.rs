@@ -105,6 +105,14 @@ fn completed_pull(
     complete_pull(owner, backup, offer_view)
 }
 
+/// The bytes of the one artifact that [`complete_pull`] pulled.
+const PULLED_OFFSETS: &[u8] = b"offsets";
+
+/// The manifest entry of [`PULLED_OFFSETS`].
+fn pulled_artifact() -> StateArtifact {
+    StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, PULLED_OFFSETS)
+}
+
 /// `backup` under `replicated` durability, once it accepted the offer of
 /// `offer_view` through [`LAGGING_COMMIT_MAX`] and pulled every byte of it.
 fn complete_pull(
@@ -112,7 +120,6 @@ fn complete_pull(
     mut backup: IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
     offer_view: u32,
 ) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
-    const OFFSETS: &[u8] = b"offsets";
     backup.set_runtime_options(TopicRuntimeOptions {
         durability: Durability::Replicated,
         ..TopicRuntimeOptions::default()
@@ -127,8 +134,8 @@ fn complete_pull(
         commit_op: LAGGING_COMMIT_MAX,
         offer_view,
         artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
-            entry: StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, OFFSETS),
-            buf: OFFSETS.to_vec(),
+            entry: pulled_artifact(),
+            buf: PULLED_OFFSETS.to_vec(),
         })],
         target_accepted: true,
         hash_seals: false,
@@ -744,6 +751,62 @@ async fn given_a_complete_pull_when_its_donor_refuses_or_swaps_the_offer_should_
             "{case}: (pull kept, re-arm scheduled)"
         );
     }
+}
+
+/// While the history writes of a partition are pending, a repeat of the
+/// accepted offer is settled at once. Held, it would take the place of a
+/// refusal from the same donor in the same view that waits already, and the
+/// pull would never see that refusal once the writes land.
+#[compio::test]
+async fn given_a_held_refusal_when_a_repeat_of_the_accepted_offer_arrives_should_keep_the_refusal()
+{
+    const REPLAYS_MAX: usize = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut backup = completed_pull(&owner, &bus, namespace, REPAIR_VIEW);
+    if let Some(TransferArtifact::Pending(progress)) =
+        backup.transfer_mut().unwrap().artifacts.first_mut()
+    {
+        progress.buf.clear();
+    }
+    backup.defer_view_transition(view_control_message(
+        namespace,
+        Command::StartViewChange,
+        REPAIR_VIEW + 1,
+        REPAIR_NEXT_PEER,
+    ));
+    assert!(backup.history_is_busy());
+    let (nonce, incarnation) = (backup.transfer().unwrap().nonce, backup.created_revision());
+    partitions.insert(namespace, backup);
+
+    for entries in [None, Some([pulled_artifact()])] {
+        owner
+            .on_message(MessageBag::StateTransferTarget(renewal_answer(
+                namespace,
+                nonce,
+                incarnation,
+                entries.as_ref().map(<[StateArtifact; 1]>::as_slice),
+            )))
+            .await;
+    }
+
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..REPLAYS_MAX {
+        let step = partition.resume_io(partitions.config()).await;
+        if let partitions::PartitionIoStep::Transition(MessageBag::StateTransferTarget(
+            descriptor,
+        )) = &step
+        {
+            held.push(descriptor.header().available);
+        } else if !matches!(step, partitions::PartitionIoStep::Transition(_)) {
+            break;
+        }
+    }
+    assert_eq!(held, vec![0], "`available` of each held descriptor");
 }
 
 /// A complete pull waits while the history writes of the partition are
