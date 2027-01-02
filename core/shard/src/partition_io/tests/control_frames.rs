@@ -2325,6 +2325,54 @@ async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_rel
     );
 }
 
+/// A build that fails for good, such as one of a copy without a partition
+/// directory, abandons the request. Nothing pulls after its refusal, so the
+/// lease that the request took goes with its build slot, or it would keep
+/// later writes in repair memory until it expires.
+#[compio::test]
+async fn given_a_transfer_request_when_its_offer_build_fails_for_good_should_release_its_lease() {
+    const NONCE: u128 = 1;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let partitions = owner.plane.partitions();
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    let requester = TransferPeer::Member(TRANSFER_REQUESTER);
+    assert!(
+        !partition.touch_transfer_tail(requester, NONCE, owner.ticks()),
+        "without repair memory every lease check answers true"
+    );
+
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+
+    assert_eq!(
+        (
+            targets.borrow().clone(),
+            owner
+                .partition_offer_builds
+                .borrow()
+                .contains_key(&namespace.inner()),
+            partition.touch_transfer_tail(requester, NONCE, owner.ticks()),
+        ),
+        (vec![(namespace.inner(), NONCE, (0, 0))], false, false),
+        "(answer to the request, build slot held, lease held)"
+    );
+}
+
 /// A requester that asks again under a new nonce before it pulled a chunk
 /// drops its offer, and a refusal of the new request then leaves the group
 /// without a served offer. The expiry sweep releases an offer cache and a

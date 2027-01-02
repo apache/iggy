@@ -503,12 +503,15 @@ where
                 // The slot survives ONLY a round the build resumes from (a
                 // pending flush or a spent hash budget); every other
                 // refusal abandons the build and must not keep the group
-                // admitted.
+                // admitted. Nothing pulls after such a refusal either, so the
+                // lease of the request goes too, or it would keep later
+                // writes in repair memory until it expires.
                 if !reason.resumable() {
                     let _: Option<u32> = self
                         .partition_offer_builds
                         .borrow_mut()
                         .remove(&header.group);
+                    partition.release_transfer_tail(requester, header.nonce);
                 }
                 let transient = reason.transient();
                 #[cfg(feature = "simulator")]
