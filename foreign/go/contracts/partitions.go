@@ -20,7 +20,9 @@ package iggcon
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
+	ierror "github.com/apache/iggy/foreign/go/errors"
 	"github.com/google/uuid"
 )
 
@@ -105,7 +107,40 @@ const (
 	Balanced        PartitioningKind = 1
 	PartitionIdKind PartitioningKind = 2
 	MessageKey      PartitioningKind = 3
+	// CustomKind is resolved on the client by the partitioner that the client
+	// was created with, and never sent. It lies outside the kinds of the
+	// server, so it cannot collide with a future one.
+	CustomKind PartitioningKind = -1
 )
+
+// PartitionerFunc picks one partition for a whole batch of SendMessages sent
+// with Custom partitioning.
+// messages holds at least one message. partitionsCount is never 0, and the
+// result must be in [0, partitionsCount); any other result fails the send with
+// ErrInvalidCommand. The count is the one that the client cached for the topic,
+// and it can be stale. The client reads it again, for example, after its own
+// change to streams or topics, on a new session, or when the server reports
+// that the partition does not exist, so partitions that another client adds
+// can stay unseen for a while.
+//
+// The client can call the function from every goroutine that shares it, and
+// twice for one send: after the server reports that the partition does not
+// exist, it reads the count again and calls the function once more. So it must
+// be safe for concurrent use, and it must not modify messages. The encoder can
+// set a zero message id between the two calls. An error from the function
+// fails the send and is returned as is.
+//
+// With an encryptor, as with the Rust producer, the client calls the function
+// after it encrypts the batch: the function receives encrypted payloads and
+// user headers, and the same content encrypts differently each time. Route on
+// Header.Id only when you set it with WithID, because the client gives a
+// random id to a message whose id is zero, or route on values known outside
+// the messages.
+type PartitionerFunc func(
+	streamId, topicId Identifier,
+	messages []IggyMessage,
+	partitionsCount uint32,
+) (uint32, error)
 
 type Partitioning struct {
 	Kind   PartitioningKind
@@ -116,6 +151,19 @@ type Partitioning struct {
 func None() Partitioning {
 	return Partitioning{
 		Kind:   Balanced,
+		Length: 0,
+		Value:  make([]byte, 0),
+	}
+}
+
+// Custom sends each batch to the partition that the partitioner of the
+// client picks, which client.WithPartitioner or tcp.WithPartitioner sets. A
+// client without one refuses the send with ierror.ErrInvalidCommand. To route
+// messages of one batch to different partitions, split the batch and send
+// each part on its own.
+func Custom() Partitioning {
+	return Partitioning{
+		Kind:   CustomKind,
 		Length: 0,
 		Value:  make([]byte, 0),
 	}
@@ -190,6 +238,10 @@ func (p Partitioning) MarshalBinary() ([]byte, error) {
 }
 
 func (p Partitioning) AppendBinary(b []byte) ([]byte, error) {
+	if p.Kind == CustomKind {
+		return b, fmt.Errorf("%w: a custom partitioning is resolved by the client and has no encoding",
+			ierror.ErrInvalidCommand)
+	}
 	b = append(b, byte(p.Kind), byte(p.Length))
 	return append(b, p.Value...), nil
 }

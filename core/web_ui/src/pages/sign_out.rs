@@ -29,7 +29,7 @@ pub fn SignOut() -> Element {
 
     let _: Effect = use_effect(move || {
         sign_out(session);
-        let _: Option<_> = navigator.replace(Route::SignIn {});
+        let _: Option<_> = navigator.replace(Route::SignIn { error: None });
     });
 
     rsx! {}

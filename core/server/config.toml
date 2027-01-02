@@ -176,6 +176,58 @@ use_base64_secret = false
 # audience = "iggy.apache.org"
 # username = "a2a-service"
 
+# Single sign-on (SSO) for the embedded Web UI through any OpenID Connect
+# provider. The provider only proves who signs in: the user must already exist
+# in iggy, be active and not be root, and permissions stay in iggy. Password
+# sign-in keeps working. It requires http.web_ui = true, a finite
+# http.jwt.access_token_expiry and an http.jwt.not_before of at most
+# http.jwt.clock_skew. In a cluster it also requires a shared JWT key
+# (see encoding_secret above).
+[http.oidc]
+# `true` serves the sign-in routes `/auth/login`, `/auth/callback` and
+# `/auth/session`.
+# `false` leaves them out (default).
+enabled = false
+
+# Name of the provider on the sign-in button, e.g. "Okta".
+display_name = "SSO"
+
+# Issuer URL of the provider, exactly as its discovery document
+# (`<issuer>/.well-known/openid-configuration`) gives it, including any
+# trailing slash. The server reads the endpoints from that document, and fetches
+# the signing keys separately from the `jwks_uri` that it names.
+issuer = ""
+
+# Client ID that the provider assigned to this server.
+client_id = ""
+
+# Client secret that the provider assigned. Leave it empty for a public client.
+# Prefer the environment variable IGGY_HTTP_OIDC_CLIENT_SECRET over this file.
+# The server sends it with client_secret_basic, or with client_secret_post when
+# the provider supports only that one of the two.
+client_secret = ""
+
+# Origin at which browsers reach this server, without a path. Register this
+# origin plus `/auth/callback` as the redirect URL at the provider, with a
+# lowercase host, no default port and no trailing slash.
+public_url = ""
+
+# Scopes to request. "openid" is required.
+scopes = ["openid", "email", "profile"]
+
+# Claim whose value is the iggy username. Usernames are case-sensitive and hold
+# 3 to 50 bytes. With "email", the provider must also send
+# `email_verified = true` in the same response. Choose a claim that users cannot
+# edit themselves.
+username_claim = "email"
+
+# Claims that must be present with the given value, for example
+# { hd = "acme.com" } for a Google Workspace domain. A list claim matches when
+# it contains the value. Write booleans and numbers as text, for example
+# { admin = "true" }. It cannot be set from the environment, and the server does
+# not start when a variable tries to.
+required_claims = {}
+
 # Metrics configuration for HTTP.
 [http.metrics]
 # Enable or disable the metrics endpoint.
