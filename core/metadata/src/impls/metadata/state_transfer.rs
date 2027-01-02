@@ -1393,19 +1393,23 @@ pub enum FloorEntry {
     Stays,
 }
 
-/// Retry the rewrite of [`IggyMetadata::install_state_transfer`] that an entry
-/// it keeps refused with `error`, and return how many entries went. `doomed`
-/// are the ops that the refused rewrite removed, `unvouched` those of them
-/// from the snapshot op up.
+/// Retry the rewrite of [`IggyMetadata::install_state_transfer`] that failed
+/// with `error`, and return how many entries went. `doomed` are the ops that
+/// the failed rewrite removed, `unvouched` those of them from the snapshot op
+/// up.
 ///
-/// A rewrite reads back every entry that it keeps. The checkpoint replaces each
-/// entry at or below the snapshot op, so one there that does not read back goes
-/// in the same rewrite. Only the commit walk after an install repairs a damaged
-/// entry above it. Without an entry to drop from the snapshot op up, the
-/// install then keeps the replaced entries for the next drain. With one it
-/// fails as a refusal of the snapshot, which charges the transfer, since the
-/// driver fetches the same snapshot again at once after an I/O error.
-async fn rewrite_around_unreadable<T>(
+/// A rewrite reads back every entry that it keeps, and reports one that does
+/// not read back as `InvalidData`. The checkpoint replaces each entry at or
+/// below the snapshot op, so one there that does not read back goes in the
+/// same rewrite. Only the commit walk after an install repairs a damaged
+/// entry above it. Any other error failed the write of the new WAL, which
+/// says nothing about the entries, so no read of each one holds up the
+/// install under its locks. Without an entry to drop from the snapshot op up,
+/// the install then keeps the replaced entries for the next drain. With one
+/// that a damaged entry blocks it fails as a refusal of the snapshot, which
+/// charges the transfer, since the driver fetches the same snapshot again at
+/// once after an I/O error.
+pub(super) async fn rewrite_around_unreadable<T>(
     journal: &T,
     snapshot_seq: u64,
     mut doomed: Vec<u64>,
@@ -1415,43 +1419,45 @@ async fn rewrite_around_unreadable<T>(
 where
     T: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
-    doomed.sort_unstable();
-    let head = journal.last_op().unwrap_or(0);
-    let mut unreadable_replaced = Vec::new();
     let mut unreadable_kept = false;
-    for op in journal.ops_below(head.saturating_add(1)) {
-        if doomed.binary_search(&op).is_ok() {
-            continue;
-        }
-        let Some(header) = usize::try_from(op)
-            .ok()
-            .and_then(|slot| journal.header(slot))
-            .map(|header| *header)
-        else {
-            continue;
-        };
-        if journal.entry(&header).await.is_some() {
-            continue;
-        }
-        if op <= snapshot_seq {
-            unreadable_replaced.push(op);
-        } else {
-            unreadable_kept = true;
-        }
-    }
-    if !unreadable_replaced.is_empty() {
-        tracing::warn!(
-            target: "metadata::impls::metadata",
-            snapshot_seq,
-            unreadable = ?unreadable_replaced,
-            "state transfer drops the unreadable journal entries that its checkpoint replaces"
-        );
-        doomed.extend(unreadable_replaced);
+    if error.kind() == io::ErrorKind::InvalidData {
         doomed.sort_unstable();
-        match journal.remove_ops(&doomed).await {
-            Ok(removed) => return Ok(removed),
-            Err(retried) if journal.poison_reason().is_none() => error = retried,
-            Err(retried) => return Err(SnapshotError::Io(retried)),
+        let head = journal.last_op().unwrap_or(0);
+        let mut unreadable_replaced = Vec::new();
+        for op in journal.ops_below(head.saturating_add(1)) {
+            if doomed.binary_search(&op).is_ok() {
+                continue;
+            }
+            let Some(header) = usize::try_from(op)
+                .ok()
+                .and_then(|slot| journal.header(slot))
+                .map(|header| *header)
+            else {
+                continue;
+            };
+            if journal.entry(&header).await.is_some() {
+                continue;
+            }
+            if op <= snapshot_seq {
+                unreadable_replaced.push(op);
+            } else {
+                unreadable_kept = true;
+            }
+        }
+        if !unreadable_replaced.is_empty() {
+            tracing::warn!(
+                target: "metadata::impls::metadata",
+                snapshot_seq,
+                unreadable = ?unreadable_replaced,
+                "state transfer drops the unreadable journal entries that its checkpoint replaces"
+            );
+            doomed.extend(unreadable_replaced);
+            doomed.sort_unstable();
+            match journal.remove_ops(&doomed).await {
+                Ok(removed) => return Ok(removed),
+                Err(retried) if journal.poison_reason().is_none() => error = retried,
+                Err(retried) => return Err(SnapshotError::Io(retried)),
+            }
         }
     }
     if unvouched.is_empty() {

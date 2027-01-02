@@ -124,14 +124,15 @@ pub trait Journal {
     /// View repair must preserve held entries on the other side of a gap.
     ///
     /// # Errors
-    /// I/O error if the rewrite fails.
+    /// I/O error if the rewrite fails, `InvalidData` when an entry that it
+    /// keeps does not read back.
     fn remove_range(&self, ops: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>>;
 
     /// Remove the listed operations in one rewrite without advancing the
     /// snapshot floor, preserving every other resident entry.
     ///
     /// # Errors
-    /// I/O error if the rewrite fails.
+    /// As [`Self::remove_range`].
     fn remove_ops(&self, ops: &[u64]) -> impl Future<Output = io::Result<usize>> {
         async move {
             let mut removed = 0;

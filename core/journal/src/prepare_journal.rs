@@ -1153,7 +1153,8 @@ where
     /// rewrite replaces the same WAL and rebuilds the index afterwards.
     ///
     /// A failure before the rename leaves the old WAL in place and removes the tmp
-    /// file. Cancellation schedules cleanup of this attempt's scratch path.
+    /// file, and is `InvalidData` only when a `live` entry does not read back.
+    /// Cancellation schedules cleanup of this attempt's scratch path.
     /// A failure at or after rename poisons the journal under the matching name in
     /// `stages`.
     async fn rewrite_wal(
@@ -1188,7 +1189,18 @@ where
                     count += 1;
                 }
                 let (extent, rest) = remaining.split_at(count);
-                let bytes = self.storage.read_at(*first_offset, size).await?;
+                // As bytes that fail verification: a caller tells an entry that
+                // does not read back from a failed write of the new WAL.
+                let bytes = self
+                    .storage
+                    .read_at(*first_offset, size)
+                    .await
+                    .map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("journal extent at offset {first_offset} does not read back: {error}"),
+                        )
+                    })?;
                 if bytes.len() != size {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

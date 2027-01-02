@@ -17,6 +17,7 @@
 
 use super::transfers::with_failed_wal_cut;
 use super::*;
+use crate::impls::metadata::state_transfer::rewrite_around_unreadable;
 use crate::impls::recovery::inspect_recovery;
 use iggy_binary_protocol::ConsensusHeader;
 use std::io::{Seek, SeekFrom, Write};
@@ -977,6 +978,41 @@ async fn given_an_unreadable_kept_entry_when_an_install_drops_the_entry_above_it
         "{installed:?}"
     );
     assert_eq!(journal.poison_reason(), None);
+}
+
+/// The rewrite of an install fails to write the new WAL, and an entry that
+/// the checkpoint replaces does not read back either. The failed write says
+/// nothing about the entries, so the retry reads none of them back under the
+/// install's locks and fails as I/O, which fetches the snapshot again.
+#[compio::test]
+async fn given_a_failed_write_of_the_new_wal_when_an_install_retries_its_rewrite_should_not_read_back_the_entries()
+ {
+    const DAMAGED: u64 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), false).await;
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    damage_entry_body(directory.path(), journal, DAMAGED);
+    let unvouched = [TRANSFER_RECEIVER_HEAD];
+    let write_failure = std::io::Error::from(std::io::ErrorKind::StorageFull);
+
+    let retried = rewrite_around_unreadable(
+        journal,
+        TRANSFER_FLOOR,
+        unvouched.to_vec(),
+        &unvouched,
+        write_failure,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            &retried,
+            Err(SnapshotError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull
+        ),
+        "{retried:?}"
+    );
+    assert!(journal.header(usize::try_from(DAMAGED).unwrap()).is_some());
+    assert_eq!(journal.last_op(), Some(TRANSFER_RECEIVER_HEAD));
 }
 
 /// The receiver adopted a `StartView`, whose record is not durable yet, and
