@@ -629,20 +629,15 @@ where
 }
 
 /// Drop an accepted pull whose offer a view older than this replica's view
-/// served, and pull again from `primary`, the primary of that view. Returns
-/// whether it dropped the pull.
+/// or vote served, and pull again from `primary`, the primary of this
+/// replica's view. Returns whether it dropped the pull.
 ///
-/// Under `replicated` durability a view change can discard ops that the old
-/// primary applied, and the offer holds every op through its `commit_op`.
-/// Installing it would bring back ops that the new view discards, and the
-/// replica would then refuse that view. The check runs on adoption and again
-/// before the install: a replica that voted for a newer view has not adopted
-/// it when a slow local write lets its complete pull install. An offer of the
-/// current view or a later one holds only ops that such a view committed, and
-/// a first offer behind the log view is refused on arrival for the same
-/// reason. The staged segments stay for the reuse scan of the next pull.
-/// Where every acknowledged prepare is on disk first, a committed op sits on
-/// the disk of a quorum and no view discards it, so the pull stays.
+/// The check runs on adoption and again before the install: a replica that
+/// voted for a newer view has not adopted it when a slow local write lets its
+/// complete pull install. An empty vote raises no view at all, and a late
+/// answer to the view probe can then start the older view. The staged
+/// segments stay for the reuse scan of the next pull. See
+/// [`offer_predates_view_or_vote`] for the rule.
 pub fn drop_transfer_of_older_view<B, SB>(
     shard: u16,
     partition: &mut IggyPartition<B, SB>,
@@ -652,17 +647,15 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    if partition.acknowledges_only_written_prepares() {
-        return false;
-    }
-    let view = partition.consensus().view();
     let Some((offer_view, commit_op)) = partition
         .transfer()
-        .filter(|session| session.target_accepted && session.offer_view < view)
+        .filter(|session| session.target_accepted)
         .map(|session| (session.offer_view, session.commit_op))
+        .filter(|&(offer_view, _)| offer_predates_view_or_vote(partition, offer_view))
     else {
         return false;
     };
+    let view = partition.consensus().view();
     tracing::info!(
         target: "shard",
         shard,
@@ -671,10 +664,35 @@ where
         view,
         commit_op,
         peer = primary,
-        "the accepted partition offer predates this replica's view; pulling again from its primary"
+        "the accepted partition offer predates this replica's view or vote; pulling again from \
+         its primary"
     );
     partition.schedule_transfer_rearm(primary, 0);
     true
+}
+
+/// Whether this replica must not install an offer that `offer_view` served:
+/// under `replicated` durability, the view of the offer is older than this
+/// replica's view or than a view it voted in.
+///
+/// A view change can then discard ops that the old primary applied, and the
+/// offer holds every op through its `commit_op`. Installing it would bring
+/// back ops that the new view discards, and the replica would then refuse
+/// that view. An offer of a view at or above both holds only ops that such a
+/// view committed. Where every acknowledged prepare is on disk first, a
+/// committed op sits on the disk of a quorum and no view discards it, so the
+/// rule never holds there.
+pub const fn offer_predates_view_or_vote<B, SB>(
+    partition: &IggyPartition<B, SB>,
+    offer_view: u32,
+) -> bool
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    let consensus = partition.consensus();
+    !partition.acknowledges_only_written_prepares()
+        && (offer_view < consensus.view() || consensus.acks_fenced_in(offer_view))
 }
 
 /// Whether a normal primary that heard its quorum refuses the vote of `voter`

@@ -224,19 +224,8 @@ async fn given_a_complete_pull_of_an_older_view_when_the_replica_voted_for_a_new
         .on_partition_transfer_progress(namespace.inner())
         .await;
 
-    // The install withdraws the retention start of this voter first.
-    let install_began = std::iter::from_fn(|| owner.inbox.try_recv().ok()).any(|frame| {
-        matches!(
-            frame,
-            ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
-                MetadataSubmit::ReportClusterTransition(
-                    ReportClusterTransitionRequest::RetentionStart { .. }
-                )
-            ))
-        )
-    });
     assert!(
-        !install_began,
+        !install_began(&owner),
         "the pull of view {REPAIR_VIEW} began its install"
     );
     let partition = partitions.get_by_ns(&namespace).unwrap();
@@ -247,6 +236,107 @@ async fn given_a_complete_pull_of_an_older_view_when_the_replica_voted_for_a_new
         rearm.retry_at <= owner.ticks() + 1,
         "the dropped pull charged a backoff"
     );
+}
+
+/// Under `replicated` durability a recovering replica answers a view change
+/// with an empty vote, which raises no view of its own, and a late answer to
+/// its view probe can then start the older view. A complete pull of an
+/// offer of that view must not install, with or without that answer: the
+/// view it voted for can discard ops of the offer.
+#[compio::test]
+async fn given_a_complete_pull_after_an_empty_vote_when_a_late_probe_reply_starts_the_offer_view_should_not_install()
+ {
+    /// Led by [`REPAIR_NEXT_PEER`].
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 2;
+    for late_probe_reply in [false, true] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let prepares = primary_prepares(&bus, namespace, LAGGING_COMMIT_MAX).await;
+        let head = *prepares.last().unwrap().header();
+        let partitions = owner.plane.partitions();
+        drop(partitions.remove(&namespace));
+        partitions.insert(
+            namespace,
+            completed_pull(&owner, &bus, namespace, REPAIR_VIEW),
+        );
+        cast_empty_vote(&owner, namespace, VOTE_VIEW).await;
+        if late_probe_reply {
+            owner
+                .on_start_view(start_view_suffix(
+                    namespace,
+                    REPAIR_VIEW,
+                    LAGGING_COMMIT_MAX,
+                    LAGGING_COMMIT_MAX,
+                    &[head],
+                ))
+                .await;
+            let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+            assert!(consensus.is_normal(), "the probe reply starts the view");
+            assert_eq!(consensus.view(), REPAIR_VIEW);
+        }
+        while owner.inbox.try_recv().is_ok() {}
+
+        owner
+            .on_partition_transfer_progress(namespace.inner())
+            .await;
+
+        assert!(
+            !install_began(&owner),
+            "late probe reply {late_probe_reply}: the pull of view {REPAIR_VIEW} began its install"
+        );
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        assert_eq!(
+            (
+                partition.transfer().is_none(),
+                partition.transfer_rearm.is_some()
+            ),
+            (true, true),
+            "late probe reply {late_probe_reply}: (pull dropped, re-arm scheduled)"
+        );
+    }
+}
+
+/// Makes the copy of `namespace` in [`REPAIR_VIEW`] a recovering replica
+/// whose log may lack acknowledged ops, and has it answer a view change to
+/// `view` with an empty vote.
+async fn cast_empty_vote(owner: &IoTestShard, namespace: IggyNamespace, view: u32) {
+    let partitions = owner.plane.partitions();
+    {
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        consensus.set_recovered_log_complete(false);
+        consensus.set_recovery_election_allowed(false);
+        consensus.begin_view_probe();
+    }
+    owner
+        .on_message(view_control_message(
+            namespace,
+            Command::StartViewChange,
+            view,
+            REPAIR_PRIMARY,
+        ))
+        .await;
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    assert_eq!(
+        (consensus.view(), consensus.acks_fenced_in(REPAIR_VIEW)),
+        (REPAIR_VIEW, true),
+        "(view, acks fenced in the offer view) after the empty vote"
+    );
+}
+
+/// Whether `owner` began an install since its inbox was last drained: the
+/// install withdraws the retention start of this voter first.
+fn install_began(owner: &IoTestShard) -> bool {
+    std::iter::from_fn(|| owner.inbox.try_recv().ok()).any(|frame| {
+        matches!(
+            frame,
+            ShardFrame::Lifecycle(LifecycleFrame::MetadataSubmit(
+                MetadataSubmit::ReportClusterTransition(
+                    ReportClusterTransitionRequest::RetentionStart { .. }
+                )
+            ))
+        )
+    })
 }
 
 /// A pull that holds every byte waits only for its install. The renewal of
