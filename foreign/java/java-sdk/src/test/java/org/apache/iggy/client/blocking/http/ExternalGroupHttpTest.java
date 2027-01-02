@@ -113,7 +113,17 @@ class ExternalGroupHttpTest {
     void shouldNameTheConsumerKindWhenAPlainConsumerReadsAnOffset() {
         client.consumerOffsets().getConsumerOffset(STREAM, TOPIC, Optional.of(2L), Consumer.of(7L));
 
-        assertThat(queries.get(0)).contains("consumer_kind=consumer").contains("consumer_id=7");
+        assertThat(queries.get(0))
+                .contains("consumer_kind=consumer")
+                .contains("consumer_id=7")
+                .contains("partition_id=2");
+    }
+
+    @Test
+    void shouldLeaveThePartitionOutOfAnOffsetQueryThatNamesNone() {
+        client.consumerOffsets().getConsumerOffset(STREAM, TOPIC, Optional.empty(), Consumer.of(7L));
+
+        assertThat(queries.get(0)).contains("consumer_kind=consumer").doesNotContain("partition_id");
     }
 
     @Test
