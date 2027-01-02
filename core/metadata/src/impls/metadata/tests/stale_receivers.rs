@@ -904,6 +904,81 @@ async fn given_a_lagging_voter_with_committed_entries_above_the_checkpoint_when_
     assert!(merged.commit_max >= TRANSFER_RECEIVER_HEAD);
 }
 
+/// A receiver without a snapshot coordinator keeps the WAL below the
+/// checkpoint, and one of those entries does not read back. The install
+/// drops entries above the checkpoint, so it rewrites the WAL, and the
+/// rewrite must not fail on the damaged entry, or the receiver fetches the
+/// same snapshot again at once without end.
+#[compio::test]
+async fn given_an_unreadable_entry_below_the_checkpoint_when_an_install_drops_unvouched_entries_should_drop_it_too()
+ {
+    const DAMAGED: u64 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), false).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    assert!(!consensus.history_certified());
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    damage_entry_body(directory.path(), journal, DAMAGED);
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            ADOPTED_VIEW,
+        )
+        .await;
+
+    assert!(installed.is_ok(), "{:?}", installed.err());
+    assert_eq!(consensus.commit_min(), TRANSFER_FLOOR);
+    assert!(journal.header(usize::try_from(DAMAGED).unwrap()).is_none());
+    assert!(journal.last_op().is_none_or(|op| op <= TRANSFER_FLOOR));
+    assert_eq!(journal.poison_reason(), None);
+}
+
+/// As above, but the entry that does not read back sits above the
+/// checkpoint, and the install keeps it while it drops the entry above. No
+/// rewrite gets past it until the commit walk repairs it, so the install
+/// refuses the snapshot, which charges the transfer, rather than fail as
+/// I/O, which fetches the same snapshot again at once.
+#[compio::test]
+async fn given_an_unreadable_kept_entry_when_an_install_drops_the_entry_above_it_should_refuse_the_snapshot()
+ {
+    const DAMAGED: u64 = TRANSFER_FLOOR + 1;
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = transfer_receiver(directory.path(), true).await;
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.set_log_view(CERTIFIED_VIEW);
+    consensus.advance_commit_max(DAMAGED);
+    let journal = metadata.journal.as_ref().unwrap().handle();
+    damage_entry_body(directory.path(), journal, DAMAGED);
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    let installed = metadata
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            ADOPTED_VIEW,
+        )
+        .await;
+
+    assert!(
+        matches!(installed, Err(SnapshotError::InvalidState(_))),
+        "{installed:?}"
+    );
+    assert_eq!(journal.poison_reason(), None);
+}
+
 /// The receiver adopted a `StartView`, whose record is not durable yet, and
 /// the view names every entry that the receiver holds, so the install drops
 /// none. A failed superblock write then only delays the pairing, as with no
@@ -945,6 +1020,26 @@ async fn given_an_adopted_view_when_an_install_that_drops_nothing_fails_its_supe
         metadata.journal.as_ref().unwrap().handle().last_op(),
         Some(TRANSFER_RECEIVER_HEAD)
     );
+}
+
+/// Flip the last byte of the body of the entry at `op` in the WAL under
+/// `data_dir`, so that it does not read back.
+fn damage_entry_body(data_dir: &Path, journal: &PrepareJournal, op: u64) {
+    let size_of_op =
+        |held: u64| u64::from(journal.header(usize::try_from(held).unwrap()).unwrap().size);
+    let offset: u64 = (1..op).map(size_of_op).sum();
+    let mut wal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(
+            data_dir
+                .join(crate::impls::METADATA_DIR)
+                .join("journal.wal"),
+        )
+        .unwrap();
+    wal.seek(SeekFrom::Start(offset + size_of_op(op) - 1))
+        .unwrap();
+    wal.write_all(&[0xAA]).unwrap();
+    wal.sync_all().unwrap();
 }
 
 /// The `DoViewChange` of `voter` as the shard builds it from `journal`, sent

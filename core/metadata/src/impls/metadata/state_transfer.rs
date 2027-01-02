@@ -1096,18 +1096,9 @@ where
             checkpoint_boundary(CheckpointBoundary::TransferPaired)?;
             let removed = match journal.remove_ops(&doomed).await {
                 Ok(removed) => removed,
-                // A damaged entry above the snapshot op refuses each rewrite
-                // that keeps it, and only the commit walk after this install
-                // repairs it. Entries that the checkpoint only replaces can
-                // wait for the next drain, which takes every op below it.
-                Err(error) if unvouched.is_empty() && journal.poison_reason().is_none() => {
-                    tracing::warn!(
-                        target: "metadata::impls::metadata",
-                        snapshot_seq,
-                        %error,
-                        "state transfer kept the journal entries below the checkpoint"
-                    );
-                    0
+                Err(error) if journal.poison_reason().is_none() => {
+                    rewrite_around_unreadable(journal, snapshot_seq, doomed, &unvouched, error)
+                        .await?
                 }
                 Err(error) => return Err(SnapshotError::Io(error)),
             };
@@ -1382,4 +1373,82 @@ where
             }
         }
     }
+}
+
+/// Retry the rewrite of [`IggyMetadata::install_state_transfer`] that an entry
+/// it keeps refused with `error`, and return how many entries went. `doomed`
+/// are the ops that the refused rewrite removed, `unvouched` those of them
+/// from the snapshot op up.
+///
+/// A rewrite reads back every entry that it keeps. The checkpoint replaces each
+/// entry at or below the snapshot op, so one there that does not read back goes
+/// in the same rewrite. Only the commit walk after an install repairs a damaged
+/// entry above it. Without an entry to drop from the snapshot op up, the
+/// install then keeps the replaced entries for the next drain. With one it
+/// fails as a refusal of the snapshot, which charges the transfer, since the
+/// driver fetches the same snapshot again at once after an I/O error.
+async fn rewrite_around_unreadable<T>(
+    journal: &T,
+    snapshot_seq: u64,
+    mut doomed: Vec<u64>,
+    unvouched: &[u64],
+    mut error: io::Error,
+) -> Result<usize, SnapshotError>
+where
+    T: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    doomed.sort_unstable();
+    let head = journal.last_op().unwrap_or(0);
+    let mut unreadable_replaced = Vec::new();
+    let mut unreadable_kept = false;
+    for op in journal.ops_below(head.saturating_add(1)) {
+        if doomed.binary_search(&op).is_ok() {
+            continue;
+        }
+        let Some(header) = usize::try_from(op)
+            .ok()
+            .and_then(|slot| journal.header(slot))
+            .map(|header| *header)
+        else {
+            continue;
+        };
+        if journal.entry(&header).await.is_some() {
+            continue;
+        }
+        if op <= snapshot_seq {
+            unreadable_replaced.push(op);
+        } else {
+            unreadable_kept = true;
+        }
+    }
+    if !unreadable_replaced.is_empty() {
+        tracing::warn!(
+            target: "metadata::impls::metadata",
+            snapshot_seq,
+            unreadable = ?unreadable_replaced,
+            "state transfer drops the unreadable journal entries that its checkpoint replaces"
+        );
+        doomed.extend(unreadable_replaced);
+        doomed.sort_unstable();
+        match journal.remove_ops(&doomed).await {
+            Ok(removed) => return Ok(removed),
+            Err(retried) if journal.poison_reason().is_none() => error = retried,
+            Err(retried) => return Err(SnapshotError::Io(retried)),
+        }
+    }
+    if unvouched.is_empty() {
+        tracing::warn!(
+            target: "metadata::impls::metadata",
+            snapshot_seq,
+            %error,
+            "state transfer kept the journal entries below the checkpoint"
+        );
+        return Ok(0);
+    }
+    if unreadable_kept {
+        return Err(SnapshotError::InvalidState(
+            "a journal entry that the state transfer keeps above its checkpoint does not read back",
+        ));
+    }
+    Err(SnapshotError::Io(error))
 }
