@@ -297,6 +297,55 @@ async fn given_a_complete_pull_after_an_empty_vote_when_a_late_probe_reply_start
     }
 }
 
+/// An offer of the view below the empty vote is refused on arrival, before
+/// the reuse scan, so the replica downloads nothing that its install would
+/// refuse.
+#[compio::test]
+async fn given_an_empty_vote_when_an_offer_of_an_older_view_arrives_should_refuse_it_before_the_reuse_scan()
+ {
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut backup = completed_pull(&owner, &bus, namespace, REPAIR_VIEW);
+    let session = backup.transfer_mut().unwrap();
+    session.target_accepted = false;
+    session.artifacts.clear();
+    let nonce = session.nonce;
+    backup
+        .consensus()
+        .set_state_transfer_stage(StateTransferStage::AwaitingTarget);
+    let incarnation = backup.created_revision();
+    partitions.insert(namespace, backup);
+    cast_empty_vote(&owner, namespace, VOTE_VIEW).await;
+    let offered = [StateArtifact::for_bytes(
+        artifact_kind::CONSUMER_OFFSETS,
+        0,
+        b"offsets",
+    )];
+
+    owner
+        .on_message(MessageBag::StateTransferTarget(renewal_answer(
+            namespace,
+            nonce,
+            incarnation,
+            Some(&offered),
+        )))
+        .await;
+
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert_eq!(
+        (
+            partition.transfer().is_none(),
+            partition.transfer_rearm.is_some()
+        ),
+        (true, true),
+        "(session dropped before the reuse scan, re-arm scheduled)"
+    );
+}
+
 /// Makes the copy of `namespace` in [`REPAIR_VIEW`] a recovering replica
 /// whose log may lack acknowledged ops, and has it answer a view change to
 /// `view` with an empty vote.

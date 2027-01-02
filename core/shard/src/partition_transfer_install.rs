@@ -29,7 +29,7 @@ use crate::prepare_repair::PreparesRequest;
 use crate::shards_table::ShardsTable;
 #[cfg(feature = "simulator")]
 use crate::transfer_history::InstallResult;
-use crate::view_changes::drop_transfer_of_older_view;
+use crate::view_changes::{drop_transfer_of_older_view, offer_predates_view_or_vote};
 use consensus::{
     ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer, StateArtifact,
     StateTransferStage,
@@ -857,8 +857,9 @@ where
     }
 
     /// Refuse an offer whose `commit_op` exceeds the sender's own commit
-    /// frontier, or that comes from a replica behind this one, and schedule
-    /// the re-arm. Returns `true` when it refused the offer.
+    /// frontier, that comes from a replica behind this one, or that the
+    /// install would refuse for its view, and schedule the re-arm. Returns
+    /// `true` when it refused the offer.
     async fn refuse_untrusted_partition_offer(
         &self,
         partition: &mut IggyPartition<B, SB>,
@@ -919,6 +920,23 @@ where
             );
             // ALWAYS rotate: this refusal is evidence about the peer, not about
             // its timing, so re-asking it is the one thing that cannot help.
+            self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
+                .await;
+            return true;
+        }
+        // The install would refuse it after the whole pull, so the reuse scan
+        // and the download never start.
+        if offer_predates_view_or_vote(partition, header.view) {
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = header.group,
+                peer = header.replica,
+                serving_view = header.view,
+                local_view,
+                "refusing a partition transfer offer that a view older than this replica's view \
+                 or vote served"
+            );
             self.rearm_partition_transfer_after_refusal(partition, header.replica, true)
                 .await;
             return true;
