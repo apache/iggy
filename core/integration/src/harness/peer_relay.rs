@@ -594,7 +594,11 @@ where
     W: AsyncWrite + Unpin,
 {
     while let Some((due, bytes, written, held)) = receiver.recv().await {
-        sleep_until(due).await;
+        // The timer rounds a deadline up to the next millisecond, so bytes
+        // that are due already would wait for it.
+        if due > Instant::now() {
+            sleep_until(due).await;
+        }
         writer.write_all(&bytes).await?;
         drop(held);
         if let Some(written) = written {
@@ -699,7 +703,7 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
@@ -709,7 +713,7 @@ mod tests {
 
     use super::{
         DELAYED_BYTES_MAX, DelayLine, FrameCounter, PREAMBLE_LEN, PeerFrameFilter, PeerRelays,
-        TrafficCounter, read_counted,
+        TrafficCounter, read_counted, write_delayed,
     };
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 
@@ -1102,5 +1106,41 @@ mod tests {
             "the frame is due {:?} after its header was read",
             due.saturating_duration_since(read_at)
         );
+    }
+
+    #[tokio::test]
+    async fn given_bytes_already_due_when_written_should_skip_the_timer_and_keep_the_queue_order() {
+        const LATER: Duration = Duration::from_millis(50);
+        let budget = Arc::new(Semaphore::new(DELAYED_BYTES_MAX));
+        let mut written = Vec::new();
+        {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let held = Arc::clone(&budget).acquire_many_owned(1).await.unwrap();
+            sender.send((Instant::now(), vec![1], None, held)).unwrap();
+            drop(sender);
+            let mut writing = std::pin::pin!(write_delayed(&mut written, receiver));
+            assert!(
+                matches!(
+                    writing
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(Ok(()))
+                ),
+                "bytes that are due already waited for the timer"
+            );
+        }
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        for (due, byte) in [(now + LATER, 2), (now, 3)] {
+            let held = Arc::clone(&budget).acquire_many_owned(1).await.unwrap();
+            sender.send((due, vec![byte], None, held)).unwrap();
+        }
+        drop(sender);
+
+        write_delayed(&mut written, receiver)
+            .await
+            .expect("write the queue");
+
+        assert_eq!(written, [1, 2, 3]);
     }
 }
