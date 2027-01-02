@@ -1072,6 +1072,49 @@ async fn given_empty_payloads_on_disk_when_polling_should_serve_each_frame() {
 }
 
 #[compio::test]
+async fn timestamp_poll_reads_all_batches_sharing_the_requested_stamp() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut log = Vec::new();
+    let mut index = Vec::new();
+    for offset in 0..2 {
+        let prepare = stamped_segment_prepare(offset + 1, 0, offset, b"message", 9_000);
+        index.extend(IggyIndexCache::serialize(&IggyIndex::new(
+            offset,
+            9_000,
+            log.len() as u64,
+        )));
+        log.extend_from_slice(prepare.body());
+    }
+    std::fs::write(directory.path().join("00000000000000000000.log"), &log).unwrap();
+    std::fs::write(directory.path().join("00000000000000000000.index"), index).unwrap();
+    let handle = SealedSegmentHandle::default();
+    for _ in 0..2 {
+        let mut plan = file_less_plan(log.len() as u64);
+        plan.partition_dir =
+            PartitionDirResolution::Resolved(directory.path().display().to_string());
+        plan.segments[0].sealed = true;
+        plan.segments[0].read_state = Rc::clone(&handle);
+        let result = plan
+            .read_disk(MessageLookup::Timestamp {
+                timestamp: 9_000,
+                first_offset: 0,
+                count: 2,
+                ceiling: 1,
+            })
+            .await;
+        assert!(matches!(
+            result,
+            DiskReadOutcome::Matched {
+                matched: 2,
+                last_matching_offset: Some(1),
+                faulted: false,
+                ..
+            }
+        ));
+    }
+}
+
+#[compio::test]
 async fn given_a_local_index_entry_that_names_a_later_batch_when_polling_should_refuse_it() {
     let (directory, mut partition) = Box::pin(partition_with_sealed_segments(&segment_records(
         RECEIVER_OPS,
@@ -1091,7 +1134,7 @@ async fn given_a_local_index_entry_that_names_a_later_batch_when_polling_should_
         (wrong_offset, PollingStrategy::offset(0)),
         (
             wrong_timestamp,
-            PollingStrategy::timestamp(IggyTimestamp::from(0)),
+            PollingStrategy::timestamp(IggyTimestamp::from(first.base_timestamp)),
         ),
     ];
     for (entry, strategy) in polls {
