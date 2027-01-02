@@ -24,8 +24,10 @@ use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest
 use iggy_binary_protocol::{AckLevel, WireConsumer, WireIdentifier};
 use journal::PartitionPrepareJournal;
 use journal::partition_journal::{FRONTIER_FILE_NAME, SegmentBodies};
+use partitions::release_activation::InitializedReleaseFloor;
 use partitions::segment_chain::{self, ChainRecord, HashSource, SegmentRecord};
 use partitions::{SegmentInspectionError, SegmentRepair};
+use server_common::disk_io::{DiskIo, direct_test_supported};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 
@@ -46,13 +48,24 @@ async fn load_replicas(
     runtime: TopicRuntimeOptions,
     replicas: u8,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
+    load_with_stats(config, runtime, replicas, Arc::default(), None).await
+}
+
+async fn load_with_stats(
+    config: &ServerConfig,
+    runtime: TopicRuntimeOptions,
+    replicas: u8,
+    partition_stats: Arc<PartitionStats>,
+    release_floor: Option<PartitionReleaseFloor>,
+) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
     let metadata = Partition::new(0, NAMESPACE.inner(), IggyTimestamp::now(), 0, 0);
     Box::pin(load_partition(
         PartitionLoad {
             config,
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace: NAMESPACE,
-            partition_stats: Arc::new(PartitionStats::default()),
+            partition_stats,
+            release_floor,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: runtime.into(),
@@ -312,12 +325,7 @@ async fn sealed_checkpoint_with_layout(
     .await
 }
 
-async fn sealed_checkpoint_with_options(
-    config: &ServerConfig,
-    seal: Seal,
-    replicas: u8,
-    runtime: TopicRuntimeOptions,
-) -> SealedCheckpoint {
+async fn fresh_wal(config: &ServerConfig, replicas: u8, runtime: TopicRuntimeOptions) -> PathBuf {
     let dates = StorageDates::read(&config.get_system_path()).await.unwrap();
     drop(
         Box::pin(build_partition_fresh(
@@ -341,8 +349,174 @@ async fn sealed_checkpoint_with_options(
         .await
         .unwrap(),
     );
+    Path::new(&config.get_partition_path(1, 1, 0)).join("prepares-0")
+}
+
+#[compio::test]
+async fn given_a_persisted_singleton_when_reopening_should_checkpoint_the_replayed_tail() {
+    for mode in [DiskIo::Buffered, DiskIo::Direct] {
+        Box::pin(check_recovered_tail(mode)).await;
+    }
+}
+
+async fn check_recovered_tail(mode: DiskIo) {
+    let root = tempfile::tempdir().unwrap();
+    if mode == DiskIo::Direct && !direct_test_supported(root.path()).await {
+        return;
+    }
+    let mut config = solo_config(&root);
+    config.partition.disk_io = mode;
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Persisted,
+        preallocate_segments: Some(false),
+        ..Default::default()
+    };
+    let wal = Box::pin(fresh_wal(&config, 1, runtime)).await;
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    let mut parent = 0;
+    for op in 1..=3 {
+        let prepare = send_prepare(&config, op, parent, op - 1);
+        expected.extend_from_slice(prepare.body());
+        parent = prepare.header().checksum;
+        journal.append(prepare.into_frozen()).await.unwrap();
+    }
+    assert_eq!(journal.checkpoint_op(), 0);
+    drop(journal);
+
+    let floor = PartitionReleaseFloor::Initialized(InitializedReleaseFloor {
+        generation: 1,
+        published_op: 2,
+        namespace: NAMESPACE.inner(),
+        incarnation: 0,
+        level: 2,
+    });
+    for _ in 0..2 {
+        let mut partition = Box::pin(load_with_stats(
+            &config,
+            runtime,
+            1,
+            Arc::default(),
+            Some(floor),
+        ))
+        .await
+        .unwrap();
+        partition.enforce_release_floor(floor);
+        assert!(!partition.requires_state_transfer(), "{mode:?}");
+        assert_eq!(partition.consensus().commit_min(), 3);
+        assert_eq!(partition.offset_frontier(), 3);
+        assert_eq!(partition.log.segments().len(), 1);
+        let mounted = solo_partitions(&config);
+        mounted.try_insert(NAMESPACE, partition).unwrap();
+        mounted.settle(&NAMESPACE, None);
+        assert_eq!(mounted.gauge_sums().poll_window_bytes, 0, "{mode:?}");
+        drop(mounted);
+        let journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+            .await
+            .unwrap();
+        assert_eq!(journal.checkpoint_op(), 3);
+        assert_eq!(journal.checkpoint_checksum(), Some(parent));
+        assert_eq!(journal.segment_checkpoint().unwrap().next_offset, 3);
+        assert_eq!(
+            std::fs::read(solo_partitions_config(&config).get_messages_path(1, 1, 0, 0)).unwrap(),
+            expected
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_failed_recovery_checkpoint_when_retrying_should_count_the_partition_once() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Persisted,
+        preallocate_segments: Some(false),
+        ..Default::default()
+    };
+    let wal = Box::pin(fresh_wal(&config, 1, runtime)).await;
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let prepare = send_prepare(&config, 1, 0, 0);
+    let bytes = prepare.body().len() as u64;
+    journal.append(prepare.into_frozen()).await.unwrap();
+    drop(journal);
+
+    // Fail the receipt rename after the recovered send has updated the counters.
+    let receipt = wal.join("receipts-1.checkpoint");
+    std::fs::create_dir(&receipt).unwrap();
+    let stats = Arc::new(PartitionStats::default());
+    let failed = Box::pin(load_with_stats(
+        &config,
+        runtime,
+        1,
+        Arc::clone(&stats),
+        None,
+    ))
+    .await;
+    assert!(
+        matches!(failed, Err(ServerError::Iggy(error)) if matches!(*error, IggyError::CannotSyncFile))
+    );
+    assert_eq!(stats.segments_count_inconsistent(), 0);
+    assert_eq!(stats.messages_count_inconsistent(), 0);
+    assert_eq!(stats.size_bytes_inconsistent(), 0);
+
+    std::fs::remove_dir(receipt).unwrap();
+    let loaded = Box::pin(load_with_stats(
+        &config,
+        runtime,
+        1,
+        Arc::clone(&stats),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(loaded.offset_frontier(), 1);
+    assert_eq!(stats.segments_count_inconsistent(), 1);
+    assert_eq!(stats.messages_count_inconsistent(), 1);
+    assert_eq!(stats.size_bytes_inconsistent(), bytes);
+}
+
+#[compio::test]
+async fn given_a_persisted_replica_when_reopening_should_leave_an_uncommitted_tail_rewindable() {
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Persisted,
+        ..Default::default()
+    };
+    let wal = Box::pin(fresh_wal(&config, REPLICAS, runtime)).await;
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let prepare = send_prepare(&config, 1, 0, 0);
+    journal.append(prepare.into_frozen()).await.unwrap();
+    drop(journal);
+    let partition = Box::pin(load_replicas(&config, runtime, REPLICAS))
+        .await
+        .unwrap();
+    assert_eq!(partition.consensus().commit_min(), 0);
+    drop(partition);
+
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 1);
+    assert_eq!(journal.checkpoint_op(), 0);
+    journal.truncate_from(1).await.unwrap();
+    assert_eq!(journal.head(), 0);
+}
+
+async fn sealed_checkpoint_with_options(
+    config: &ServerConfig,
+    seal: Seal,
+    replicas: u8,
+    runtime: TopicRuntimeOptions,
+) -> SealedCheckpoint {
+    let wal = Box::pin(fresh_wal(config, replicas, runtime)).await;
     let directory = config.get_partition_path(1, 1, 0);
-    let wal = Path::new(&directory).join("prepares-0");
     let prepare = send_prepare(config, 1, 0, 0);
     let body = prepare.body().to_vec();
     let checksum = prepare.header().checksum;
@@ -450,6 +624,7 @@ async fn inspect_sealed_checkpoint(
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace: NAMESPACE,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: runtime.into(),
@@ -715,7 +890,8 @@ async fn given_an_exact_checkpoint_with_a_bad_seal_when_reopening_should_refuse_
 }
 
 #[compio::test]
-async fn given_an_exact_seal_with_a_retained_roll_when_reopening_should_keep_the_replay_boundary() {
+async fn given_an_exact_seal_with_a_retained_roll_when_reopening_should_checkpoint_after_the_roll()
+{
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
     let fixture = Box::pin(sealed_checkpoint(&config, Seal::Local)).await;
@@ -730,15 +906,9 @@ async fn given_an_exact_seal_with_a_retained_roll_when_reopening_should_keep_the
     journal.append(next.into_frozen()).await.unwrap();
     drop(journal);
 
-    let mut loaded = Box::pin(load_solo(&config, fixture.runtime)).await.unwrap();
-    assert_eq!(loaded.offset_frontier(), 1);
-    assert!(loaded.log.active_segment().sealed);
+    let loaded = Box::pin(load_solo(&config, fixture.runtime)).await.unwrap();
+    assert_eq!(loaded.consensus().commit_min(), 3);
     let paths = solo_partitions_config(&config);
-    assert!(
-        Box::pin(loaded.flush_committed_messages(&paths))
-            .await
-            .unwrap()
-    );
     assert_eq!(loaded.log.segments().len(), 2);
     assert!(loaded.log.segments()[0].sealed);
     assert_eq!(loaded.log.active_segment().start_offset, 1);
@@ -756,9 +926,14 @@ async fn given_an_exact_seal_with_a_retained_roll_when_reopening_should_keep_the
         .await
         .unwrap();
     assert_eq!(journal.head(), 3);
-    assert_eq!(journal.segment_checkpoint(), Some(fixture.checkpoint));
+    assert_eq!(journal.checkpoint_op(), 3);
+    assert_eq!(journal.segment_checkpoint(), journal.segment_tail());
     let tail = journal.segment_tail().unwrap();
     assert_eq!((tail.start_offset, tail.next_offset), (1, 2));
+    drop(journal);
+    let reopened = Box::pin(load_solo(&config, fixture.runtime)).await.unwrap();
+    assert_eq!(reopened.offset_frontier(), 2);
+    assert_eq!(reopened.log.active_segment().start_offset, 1);
 }
 
 pub(super) fn control_prepare(
@@ -801,6 +976,60 @@ pub(super) fn store_offset_body() -> Vec<u8> {
     .to_vec();
     body.extend_from_slice(&0_u64.to_le_bytes());
     body
+}
+
+#[compio::test]
+async fn given_a_superblock_ahead_of_the_wal_when_replaying_an_offset_should_survive_two_restarts()
+{
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Persisted,
+        preallocate_segments: Some(false),
+        ..Default::default()
+    };
+    let wal = Box::pin(fresh_wal(&config, 1, runtime)).await;
+    let mut journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let send = send_prepare(&config, 1, 0, 0);
+    let offset = control_prepare(
+        &config,
+        2,
+        Operation::StoreConsumerOffset,
+        send.header().checksum,
+        &store_offset_body(),
+    );
+    journal.append(send.into_frozen()).await.unwrap();
+    write_receipt_checkpoint(&wal, &config, NAMESPACE, 1, 1);
+    journal.checkpoint(1).await.unwrap();
+    journal.append(offset.into_frozen()).await.unwrap();
+    assert_eq!(journal.segment_tail().unwrap().next_offset, 1);
+    drop(journal);
+
+    let directory = config.get_partition_path(1, 1, 0);
+    let (store, _) = open_partition_superblock(&directory, solo_identity(), 0)
+        .await
+        .unwrap();
+    let state = VsrState {
+        offset_frontier: 2,
+        ..reserved_solo_state(2)
+    };
+    store.write(&state.to_bytes()).await.unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let loaded = Box::pin(load_solo(&config, runtime)).await.unwrap();
+        assert_eq!(loaded.offset_frontier(), 2);
+        assert_eq!(loaded.consensus().commit_min(), 2);
+        assert!(loaded.consumer_offsets.borrow().contains_key(&1));
+        assert!(!loaded.needs_persistence_checkpoint());
+    }
+    let journal = PartitionPrepareJournal::open(&wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(journal.head(), 2);
 }
 
 #[compio::test]
@@ -856,6 +1085,7 @@ async fn given_an_underfilled_seal_with_a_retained_offset_when_reopening_should_
         fixture.checksum,
         &store_offset_body(),
     );
+    let checksum = prepare.header().checksum;
     let frame = prepare.as_slice().to_vec();
     journal.append(prepare.into_frozen()).await.unwrap();
     assert_eq!(journal.segment_tail(), Some(fixture.checkpoint));
@@ -866,8 +1096,7 @@ async fn given_an_underfilled_seal_with_a_retained_offset_when_reopening_should_
         .unwrap();
     assert!(repairs.contains(&SegmentRepair::MoveWalTail { from: 0, to: 1 }));
     let paths = solo_partitions_config(&config);
-    let mut loaded = Box::pin(load_solo(&config, fixture.runtime)).await.unwrap();
-    Box::pin(loaded.commit_journal(&paths)).await;
+    let loaded = Box::pin(load_solo(&config, fixture.runtime)).await.unwrap();
     assert_eq!(loaded.consensus().commit_min(), 2);
     assert_eq!(
         loaded
@@ -885,15 +1114,15 @@ async fn given_an_underfilled_seal_with_a_retained_offset_when_reopening_should_
     let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
         .await
         .unwrap();
-    assert_eq!(journal.checkpoint_op(), 1);
+    assert_eq!(journal.checkpoint_op(), 2);
     assert_eq!(
         journal.prepares().await.unwrap().last().unwrap().as_slice(),
         frame
     );
-    journal.truncate_from(2).await.unwrap();
-    let replacement = send_prepare(&config, 2, fixture.checksum, 1);
-    let body = replacement.body().to_vec();
-    journal.append(replacement.into_frozen()).await.unwrap();
+    assert!(journal.truncate_from(2).await.is_err());
+    let next = send_prepare(&config, 3, checksum, 1);
+    let body = next.body().to_vec();
+    journal.append(next.into_frozen()).await.unwrap();
     assert_eq!(
         std::fs::read(paths.get_messages_path(1, 1, 0, 0)).unwrap(),
         fixture.body
@@ -1030,6 +1259,7 @@ async fn assert_rewindable_roll_is_fenced(
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace: NAMESPACE,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: fixture.runtime.into(),

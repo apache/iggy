@@ -342,6 +342,18 @@ async fn wal_backpressure_preserves_replay_outcomes() {
             &replies[0].1.as_slice()[..size_of::<ReplyHeader>()],
         );
         assert_eq!(reply.status, expected_status);
+        let metrics = partition.take_persistence_metrics().unwrap();
+        assert_eq!(
+            metrics.backpressure_refusals,
+            u64::from(expected_status == IggyError::TransientNotAccepted.as_code())
+        );
+        assert_eq!(
+            partition
+                .take_persistence_metrics()
+                .unwrap()
+                .backpressure_refusals,
+            0
+        );
         if let Some(cached) = cached_reply {
             assert!(replies[0].1.shares_allocation(&cached));
         }

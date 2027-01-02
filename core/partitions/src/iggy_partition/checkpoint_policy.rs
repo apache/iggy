@@ -309,9 +309,18 @@ where
 
     /// Whether a checkpoint started now would cover a committed op.
     pub(crate) fn has_uncheckpointed_commits(&self) -> bool {
-        self.persistence
-            .as_ref()
-            .is_some_and(|persistence| self.consensus.commit_min() > persistence.checkpoint_op())
+        let Some(persistence) = &self.persistence else {
+            return false;
+        };
+        // A superblock can restore a higher frontier than the WAL. An offset-only
+        // commit cannot close that gap, and a receipt beyond the cursor cannot reopen.
+        self.consensus.commit_min() > persistence.checkpoint_op()
+            && (self.consensus.replica_count() != 1
+                || !self.durability().is_persisted()
+                || self.peer_log().is_some()
+                || persistence
+                    .segment_tail_next_offset()
+                    .is_none_or(|next| self.offset_frontier() <= next))
     }
 
     /// Settles the policy at a checkpoint start that covers `through_op`, and

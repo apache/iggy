@@ -307,6 +307,8 @@ pub struct PersistenceMetrics {
     pub completed_checkpoints: u64,
     /// Failures that fenced the WAL.
     pub failed_writes: u64,
+    /// Requests refused by the primary's WAL admission check.
+    pub backpressure_refusals: u64,
 }
 
 /// What the writer calls after it publishes progress, and after a failure
@@ -475,6 +477,7 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     group_commit_waits: Cell<u64>,
     completed_checkpoints: Cell<u64>,
     failed_writes: Cell<u64>,
+    backpressure_refusals: Cell<u64>,
     /// Fails a checkpoint after the data log published it and before the
     /// state-machine log did, as a crash between the two would leave them.
     #[cfg(test)]
@@ -871,6 +874,7 @@ enum Mutation<S: DurableStorage> {
 #[derive(Clone, Copy)]
 struct SegmentCheckpoint {
     position: Option<SegmentPosition>,
+    tail_next_offset: Option<u64>,
     full: bool,
     reserved: bool,
 }
@@ -1154,6 +1158,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             group_commit_waits: Cell::new(0),
             completed_checkpoints: Cell::new(0),
             failed_writes: Cell::new(0),
+            backpressure_refusals: Cell::new(0),
             #[cfg(test)]
             stop_between_checkpoints: Cell::new(false),
         });
@@ -1296,6 +1301,11 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get().position
     }
 
+    /// The written message cursor, also available while the writer owns the WAL.
+    pub(crate) const fn segment_tail_next_offset(&self) -> Option<u64> {
+        self.segment_checkpoint.get().tail_next_offset
+    }
+
     /// The append cursor of a WAL opened for recovery, before its writer starts.
     pub(crate) fn recovered_segment_tail(&self) -> Option<SegmentPosition> {
         self.journal.borrow().as_ref()?.data.segment_tail()
@@ -1317,9 +1327,10 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         self.segment_checkpoint.get().reserved
     }
 
-    const fn checkpoint_cursor(journal: &PartitionPrepareJournal<S>) -> SegmentCheckpoint {
+    fn checkpoint_cursor(journal: &PartitionPrepareJournal<S>) -> SegmentCheckpoint {
         SegmentCheckpoint {
             position: journal.segment_checkpoint(),
+            tail_next_offset: journal.segment_tail().map(|tail| tail.next_offset),
             full: journal.segment_checkpoint_is_full(),
             reserved: journal.segment_checkpoint_is_reserved(),
         }
@@ -1527,6 +1538,16 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     pub fn report_pending_bytes_to(&self, reserve: Option<&Arc<FreeSpaceReserve>>) {
         self.queued_bytes.report_to(reserve.cloned());
         self.in_flight_bytes.report_to(reserve.cloned());
+    }
+
+    /// Count admission decisions only. Repair and replication also probe capacity.
+    pub(crate) fn admit_request(&self, frame_bytes: usize) -> bool {
+        if self.has_capacity(frame_bytes) {
+            return true;
+        }
+        self.backpressure_refusals
+            .set(self.backpressure_refusals.get() + 1);
+        false
     }
 
     pub(crate) fn has_capacity(&self, frame_bytes: usize) -> bool {
@@ -2041,6 +2062,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             group_commit_waits: self.group_commit_waits.replace(0),
             completed_checkpoints: self.completed_checkpoints.replace(0),
             failed_writes: self.failed_writes.replace(0),
+            backpressure_refusals: self.backpressure_refusals.replace(0),
         }
     }
 

@@ -141,6 +141,7 @@ struct FaultyStorage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileStep {
+    Write(usize),
     AlignedWrite,
     Sync,
 }
@@ -337,7 +338,10 @@ impl DurableFile for SampledFile {
     }
 
     async fn write(&mut self, offset: u64, bytes: Vec<u8>) -> io::Result<()> {
-        self.file.write(offset, bytes).await
+        let length = bytes.len();
+        self.file.write(offset, bytes).await?;
+        self.record_step(FileStep::Write(length));
+        Ok(())
     }
 
     async fn write_frozen(&mut self, offset: u64, bytes: Frozen<4096>) -> io::Result<()> {

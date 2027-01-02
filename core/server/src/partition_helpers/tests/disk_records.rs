@@ -32,6 +32,7 @@ async fn given_a_local_wal_when_opening_should_distinguish_absent_unmarked_and_f
         limits: &config.partition,
         namespace,
         metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
+        release_floor: None,
         node: REPLICA,
         placement: ReplicaSet::all(REPLICAS).into(),
         first_initialization: false,

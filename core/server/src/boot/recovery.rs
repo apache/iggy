@@ -23,8 +23,8 @@ use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
 use crate::join::JoinError;
 use crate::partition_helpers::{
-    ChainRecovery, LoadedPartition, PartitionLoad, STORAGE_REVISION_PENDING, StorageDates,
-    load_partition_or_fence,
+    ChainRecovery, LoadedPartition, LocalPartitionBoot, PartitionLoad, STORAGE_REVISION_PENDING,
+    StorageDates, load_partition_or_fence,
 };
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
@@ -68,10 +68,13 @@ use shard::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
+
+const RECOVERY_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A partition this shard owns, with what building it needs from metadata.
 struct OwnedPartition {
@@ -467,6 +470,7 @@ async fn load_owned_partitions(
     // Partitions open once peers prove the metadata this disk recovered.
     let dates = StorageDates::read(&config.get_system_path()).await?;
     let storage_recovery_pending = dates.revision == Some(STORAGE_REVISION_PENDING);
+    let mut progress = RecoveryProgress::start(shard_id, owned.len());
     for OwnedPartition {
         stream_id,
         topic_id,
@@ -504,13 +508,18 @@ async fn load_owned_partitions(
             unbuilt.push(copy);
             continue;
         }
-        let loaded = load_partition_or_fence(
+        let load = load_partition_or_fence(
             PartitionLoad {
                 config,
                 dates,
                 namespace,
                 partition_stats,
                 partition_metadata: &partition_metadata,
+                release_floor: LocalPartitionBoot::published_floor(
+                    streams,
+                    namespace,
+                    &partition_metadata,
+                ),
                 topic_runtime,
                 peer_prefix: peer_log.as_ref().map(|(_, prefix)| *prefix),
                 cluster_id: topology.cluster_id,
@@ -520,8 +529,10 @@ async fn load_owned_partitions(
             Rc::clone(bus),
             &store.partitions,
             None,
-        )
-        .await;
+        );
+        let loaded = progress
+            .wait(load, namespace, &store.partitions, unbuilt.len())
+            .await;
         if let Ok((_, ChainRecovery::Refused)) = &loaded {
             metrics.record_chain_rebuild_refusal();
         }
@@ -545,7 +556,74 @@ async fn load_owned_partitions(
             PartitionLocation::new(ShardId::new(shard_id), partition_metadata.created_revision),
         );
     }
+    progress.finish(store.partitions.len(), unbuilt.len());
     Ok((unbuilt, chain_rebuilds))
+}
+
+struct RecoveryProgress {
+    shard_id: u16,
+    total: usize,
+    awaiting_metadata: usize,
+    started: Instant,
+    next: Instant,
+}
+
+impl RecoveryProgress {
+    fn start(shard_id: u16, total: usize) -> Self {
+        info!(target: "iggy.recovery", shard_id, total, "Starting partition recovery");
+        let started = Instant::now();
+        Self {
+            shard_id,
+            total,
+            awaiting_metadata: 0,
+            started,
+            next: started + RECOVERY_PROGRESS_INTERVAL,
+        }
+    }
+
+    const fn deferred(&self, unbuilt: usize) -> usize {
+        unbuilt + self.awaiting_metadata
+    }
+
+    fn finish(self, loaded: usize, unbuilt: usize) {
+        info!(
+            target: "iggy.recovery",
+            shard_id = self.shard_id, total = self.total, loaded, deferred = self.deferred(unbuilt),
+            elapsed_ms = self.started.elapsed().as_millis(),
+            "Finished partition recovery"
+        );
+    }
+
+    async fn wait(
+        &mut self,
+        load: impl Future<Output = Result<LoadedPartition, ServerError>>,
+        namespace: IggyNamespace,
+        partitions: &IggyPartitions<Rc<IggyMessageBus>>,
+        unbuilt: usize,
+    ) -> Result<LoadedPartition, ServerError> {
+        // A timeout drops only the borrow. Never restart a partially completed load.
+        let mut load = pin!(load);
+        loop {
+            if let Ok(result) = compio::time::timeout_at(self.next, load.as_mut()).await {
+                // A newer incarnation waits for metadata catch-up and must stay out of cleanup.
+                if matches!(result, Ok((None, _))) && !partitions.is_tombstoned(&namespace) {
+                    self.awaiting_metadata += 1;
+                }
+                return result;
+            }
+            let now = Instant::now();
+            info!(
+                target: "iggy.recovery",
+                shard_id = self.shard_id, total = self.total,
+                loaded = partitions.len(), deferred = self.deferred(unbuilt),
+                stream_id = namespace.stream_id(), topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                elapsed_secs = (now - self.started).as_secs(),
+                "Partition recovery in progress"
+            );
+            self.next = now + RECOVERY_PROGRESS_INTERVAL;
+        }
+    }
 }
 
 /// The partition a boot load produced, or `None` when boot leaves it out.

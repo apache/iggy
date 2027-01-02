@@ -19,6 +19,7 @@ use super::{
     CheckpointTrigger, IggyPartition, RepairAnchor, SuperblockIntent, checked_batch_last_offset,
     nth_oldest_sealed_end, prepare_body_length,
 };
+use crate::journal::RingShed;
 use crate::persistence::PartitionPersistence;
 use crate::segment_chain::EmptyFrontTrim;
 use crate::state_transfer::{ExpiryReservation, LocalExpiry};
@@ -36,6 +37,7 @@ use journal::durable_storage::DurableStorage;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
+use server_common::disk_io::DiskIo;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::{
     BatchHeader, decode_prepare_batch, decode_prepare_batch_trusted, decode_prepare_slice_trusted,
@@ -83,6 +85,69 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
+    /// Materialize a recovered singleton before loading the next partition.
+    /// A blocked commit leaves the WAL available for the normal shard tick.
+    ///
+    /// # Errors
+    /// Returns an error if committing, flushing or syncing the tail fails.
+    pub async fn checkpoint_recovered_tail(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<bool, IggyError> {
+        let Some(persistence) = self.persistence.as_ref().map(Rc::clone) else {
+            return Ok(true);
+        };
+        if self.durability().is_persisted() && persistence.checkpoint_op() == persistence.head() {
+            return Ok(true);
+        }
+        while self.consensus.commit_min() < self.consensus.commit_max() {
+            let before = self.consensus.commit_min();
+            self.commit_journal(config).await;
+            if self.fatal.is_some() || persistence.failure().is_some() {
+                return Err(IggyError::CannotSyncFile);
+            }
+            if self.consensus.commit_min() == before {
+                return Ok(false);
+            }
+        }
+        if !self.flush_committed_messages(config).await? {
+            return Ok(false);
+        }
+        persistence.request_checkpoint();
+        let _: Option<CheckpointTrigger> = self.checkpoint_persistence(config).await;
+        persistence
+            .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
+            .await
+            .map_err(|error| {
+                error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "failed to drain the recovered partition WAL");
+                IggyError::CannotSyncFile
+            })?;
+        if self.fatal.is_some() {
+            return Err(IggyError::CannotSyncFile);
+        }
+        // No shard handles completions yet. A late cleanup after mount could
+        // remove the next checkpoint's receipt before its WAL is published.
+        self.log
+            .journal()
+            .inner
+            .checkpoint_durable(persistence.checkpoint_op());
+        self.finish_retry_checkpoint().await;
+        if persistence.checkpoint_op() != persistence.head() {
+            return Ok(false);
+        }
+        if self.consensus.replica_count() == 1 {
+            let _: (usize, bool) = self.release_commands_for(usize::MAX);
+            if self.disk_io() == DiskIo::Direct {
+                let _: RingShed = self
+                    .log
+                    .journal()
+                    .inner
+                    .release_ring_bodies(usize::MAX, None);
+            }
+        }
+        Ok(true)
+    }
+
     /// Re-anchor the append point after boot re-seeded the offset counter above
     /// what the recovered segment chain holds.
     ///
@@ -109,28 +174,9 @@ where
         &mut self,
         config: &PartitionsConfig,
     ) -> Result<(), PartitionRecoveryError> {
-        if let Some(persistence) = self.persistence.as_ref().map(Rc::clone) {
-            // Retained WAL bodies still belong to the old chain. Materialize
-            // and checkpoint them before moving the append point past it.
-            while self.consensus.commit_min() < self.consensus.commit_max() {
-                let before = self.consensus.commit_min();
-                self.commit_journal(config).await;
-                if self.consensus.commit_min() == before {
-                    return Err(IggyError::CannotSyncFile.into());
-                }
-            }
-            if !self.flush_committed_messages(config).await? {
-                return Err(IggyError::CannotSyncFile.into());
-            }
-            persistence.request_checkpoint();
-            let _: Option<CheckpointTrigger> = self.checkpoint_persistence(config).await;
-            persistence
-                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
-                .await
-                .map_err(|_| IggyError::CannotSyncFile)?;
-            if self.fatal.is_some() || persistence.checkpoint_op() != persistence.head() {
-                return Err(IggyError::CannotSyncFile.into());
-            }
+        // Retained WAL bodies still belong to the old chain.
+        if !self.checkpoint_recovered_tail(config).await? {
+            return Err(IggyError::CannotSyncFile.into());
         }
         // Where the next append will land: the counter, or an armed mint floor
         // above it. The floor is the whole reason a hole can appear, so

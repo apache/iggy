@@ -352,7 +352,7 @@ where
         // Automatic commits bypass the request handler, so check journal
         // capacity here before queueing or assigning an operation.
         if self.persistence.as_ref().is_some_and(|persistence| {
-            !persistence.has_capacity(Self::prepared_request_size(&request))
+            !persistence.admit_request(Self::prepared_request_size(&request))
         }) {
             return Err(IggyError::TransientNotAccepted);
         }

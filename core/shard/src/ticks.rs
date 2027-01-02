@@ -749,6 +749,7 @@ where
             pass.persistence_metrics.group_commit_waits += metrics.group_commit_waits;
             pass.persistence_metrics.completed_checkpoints += metrics.completed_checkpoints;
             pass.persistence_metrics.failed_writes += metrics.failed_writes;
+            pass.persistence_metrics.backpressure_refusals += metrics.backpressure_refusals;
         }
     }
 

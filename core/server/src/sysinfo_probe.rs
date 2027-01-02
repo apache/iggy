@@ -23,13 +23,16 @@ use arc_swap::ArcSwap;
 use nix::sys::resource::{Resource, getrlimit};
 use partitions::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use server_common::DISK_USAGE;
-use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 use sysinfo::System as SysinfoSystem;
-use system_stats::{SystemProbe, count_open_files, count_open_files_without_scan};
+use system_stats::{
+    CgroupMemoryStats, SystemProbe, count_open_files, count_open_files_without_scan,
+};
+use tracing::level_filters::LevelFilter;
 use tracing::{error, info, warn};
 
 /// The last completed process-wide sample. CPU deltas cover the sampler interval.
@@ -42,6 +45,9 @@ pub struct SystemStats {
     pub memory_usage: u64,
     pub total_memory: u64,
     pub available_memory: u64,
+    pub cgroup: Option<CgroupMemoryStats>,
+    pub thp_enabled: Option<bool>,
+    pub anon_huge_pages: Option<u64>,
     pub run_time: u64,
     pub start_time: u64,
     pub read_bytes: u64,
@@ -81,6 +87,39 @@ impl HostIdentity {
 }
 
 static HOST_IDENTITY: OnceLock<HostIdentity> = OnceLock::new();
+
+static THP_ENABLED: LazyLock<Option<bool>> = LazyLock::new(|| {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("THP_enabled:"))?;
+    match value.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+});
+
+#[cfg(target_os = "linux")]
+fn host_thp_mode() -> Option<String> {
+    let modes = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").ok()?;
+    let (_, active) = modes.split_once('[')?;
+    Some(active.split_once(']')?.0.to_owned())
+}
+
+fn anon_huge_pages() -> Option<u64> {
+    let rollup = fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    let value = rollup
+        .lines()
+        .find_map(|line| line.strip_prefix("AnonHugePages:"))?;
+    value
+        .trim()
+        .strip_suffix(" kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
 
 /// Configured data directory, captured once at bootstrap so the sync stats
 /// read path can report disk usage of the volume that holds iggy data rather
@@ -130,6 +169,11 @@ pub fn transfer_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
     FREE_SPACE_RESERVE.get().cloned()
 }
 
+pub fn sysinfo_logging_enabled() -> bool {
+    // Idle OpenTelemetry layers veto tracing::enabled! queries even at INFO.
+    LevelFilter::current() >= LevelFilter::INFO
+}
+
 pub fn start_system_stats_sampler(sysinfo_print_interval: Duration) -> io::Result<()> {
     let scan_interval = if sysinfo_print_interval.is_zero() {
         OPEN_FILES_SCAN_INTERVAL
@@ -138,16 +182,39 @@ pub fn start_system_stats_sampler(sysinfo_print_interval: Duration) -> io::Resul
     };
     let mut system = SysinfoSystem::new().map_err(io::Error::other)?;
     let initial = SystemStats::capture(&mut system, 0, true);
+    #[cfg(target_os = "linux")]
+    info!(
+        thp_enabled = initial.thp_enabled.map(u64::from),
+        host_thp_mode = host_thp_mode().as_deref().unwrap_or("unknown"),
+        total_memory_bytes = initial.total_memory,
+        available_memory_bytes = initial.available_memory,
+        cgroup_limit_bytes = initial.cgroup.map(|group| group.limit),
+        cgroup_current_bytes = initial.cgroup.map(|group| group.current),
+        "Server memory at startup"
+    );
+    let sample_huge_pages = initial.thp_enabled == Some(true) && !sysinfo_print_interval.is_zero();
     let mut open_files_count = initial.open_files_count;
     PUBLISHED_STATS.store(Arc::new(initial));
     thread::Builder::new()
         .name("iggy-system-stats".to_owned())
         .spawn(move || {
             let mut last_scan = Instant::now();
+            let mut last_rollup = last_scan;
+            let mut huge_pages = None;
             loop {
                 thread::sleep(SYSTEM_STATS_INTERVAL);
                 let scan = last_scan.elapsed() >= scan_interval;
-                let sample = SystemStats::capture(&mut system, open_files_count, scan);
+                let mut sample = SystemStats::capture(&mut system, open_files_count, scan);
+                // smaps_rollup walks the page tables. Keep it off shard threads
+                // and sample it only at the logging interval.
+                if sample_huge_pages
+                    && last_rollup.elapsed() >= sysinfo_print_interval
+                    && sysinfo_logging_enabled()
+                {
+                    huge_pages = anon_huge_pages();
+                    last_rollup = Instant::now();
+                }
+                sample.anon_huge_pages = huge_pages;
                 open_files_count = sample.open_files_count;
                 if scan {
                     last_scan = Instant::now();
@@ -194,6 +261,9 @@ impl SystemStats {
             memory_usage: probe.memory_usage,
             total_memory: probe.total_memory,
             available_memory: probe.available_memory,
+            cgroup: probe.cgroup,
+            thp_enabled: *THP_ENABLED,
+            anon_huge_pages: None,
             // sysinfo reports whole seconds; the wire fields are micros (the
             // SDK decodes them via `IggyDuration` / `IggyTimestamp::from`, both
             // micro-based).

@@ -126,6 +126,7 @@ partitions = { workspace = true, features = ["test-fixtures"] }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 semver = { workspace = true }
+server_common = { workspace = true, features = ["direct-io-tests"] }
 # Reconciler tests need ShardMetrics snapshots and IggyShard::parked_frame_count.
 # A workspace build with --bin iggy-server can also enable this feature
 # through the simulator. The server still uses disk storage.

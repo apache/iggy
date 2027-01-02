@@ -718,6 +718,18 @@ where
             return;
         }
         self.drive_persistence().await;
+        self.finish_retry_checkpoint().await;
+        if self.consensus.is_normal()
+            && !self.consensus.is_transferring()
+            && self.consensus.commit_min() < self.consensus.commit_max()
+        {
+            self.commit_journal(config).await;
+        }
+        self.flush_held_by_checkpoint(config).await;
+        self.notify_io();
+    }
+
+    pub(super) async fn finish_retry_checkpoint(&mut self) {
         if self.fatal.is_none()
             && let Some(through_op) = self.pending_retry_checkpoint
             && let Some(persistence) = &self.persistence
@@ -729,14 +741,6 @@ where
                 warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
             }
         }
-        if self.consensus.is_normal()
-            && !self.consensus.is_transferring()
-            && self.consensus.commit_min() < self.consensus.commit_max()
-        {
-            self.commit_journal(config).await;
-        }
-        self.flush_held_by_checkpoint(config).await;
-        self.notify_io();
     }
 
     /// Whether a persistence checkpoint is due now.
@@ -770,7 +774,7 @@ where
                 || !self.materialization_overtook_checkpoint(through_op))
             && !self.checkpoint_waits_for_advances()
             && persistence.needs_checkpoint()
-            && through_op > persistence.checkpoint_op()
+            && self.has_uncheckpointed_commits()
             && through_op <= persistence.head())
         .then_some(through_op)
     }

@@ -59,6 +59,9 @@ pub const PARTITION_WAL_CAPACITY_MIN: u64 = 2 * (64 * 1024 * 1024 + 4096);
 pub const PARTITION_WAL_CAPACITY_MAX: u64 = 4 * 1024 * 1024 * 1024;
 // Bound the work between I/O completions. A larger inline record goes alone.
 const REWRITE_EXTENT_BYTES: usize = 256 * 1024;
+// Limit dirty page cache during buffered recovery. A larger inline WAL
+// record must still be written as a unit.
+const KEPT_TAIL_SYNC_BYTES: usize = 8 * 1024 * 1024;
 const RECORD_PREFIX: usize = 32;
 /// The published frontier. Rewritten IN PLACE, so anything that freezes a
 /// partition's files must copy this one rather than retain it by hard link.
