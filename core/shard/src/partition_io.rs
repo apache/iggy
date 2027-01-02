@@ -801,7 +801,12 @@ where
                 let _: bool = self.signal_reconcile_wake();
             }
             Err(error) => {
-                tracing::error!(namespace_raw = namespace.inner(), %error, "quarantine failed; retaining tombstone and files");
+                tracing::error!(
+                    namespace_raw = namespace.inner(),
+                    %error,
+                    "quarantine failed; asking reconciler to retry teardown"
+                );
+                self.note_quarantine_failed(namespace);
             }
         }
     }

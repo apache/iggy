@@ -131,6 +131,7 @@ async fn given_a_recorded_start_when_a_pulled_transfer_installs_should_retract_i
             target_accepted: true,
             hash_seals: false,
             idle_ticks: 0,
+            local_writer_wait_ticks: 0,
             spill: None,
             scan: None,
             seed: None,

@@ -220,7 +220,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             || self.recovered_log_complete.get()
             || self.recovery_election_allowed.get()
             || view < self.view.get()
-            || self.is_primary_for_view(view)
         {
             return None;
         }
@@ -489,6 +488,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if view > self.observed_newer_view.get() {
             self.observed_newer_view.set(view);
         }
+    }
+
+    /// The highest view seen on an out-of-band frame (such as a newer-view
+    /// repair prepare) that has not yet moved the local view.
+    #[must_use]
+    pub const fn observed_newer_view(&self) -> u32 {
+        self.observed_newer_view.get()
     }
 
     /// Record a frame from `replica` stamped with `view`, if `replica` is that

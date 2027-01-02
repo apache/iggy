@@ -875,7 +875,7 @@ async fn given_a_voter_missing_its_data_when_slots_fill_should_retry_without_ano
     );
 }
 
-fn learner_copy(
+pub(super) fn learner_copy(
     bus: &Rc<IggyMessageBus>,
     namespace: IggyNamespace,
 ) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
@@ -2341,7 +2341,10 @@ async fn floor_converted_backup(
 
 /// The answer of the transfer peer that it cannot serve the session
 /// `(peer, nonce)` yet.
-fn transient_transfer_refusal(namespace: IggyNamespace, (peer, nonce): (u8, u128)) -> MessageBag {
+pub(super) fn transient_transfer_refusal(
+    namespace: IggyNamespace,
+    (peer, nonce): (u8, u128),
+) -> MessageBag {
     MessageBag::StateTransferTarget(
         Message::<StateTransferTargetHeader>::new(size_of::<StateTransferTargetHeader>())
             .transmute_header(|_, header: &mut StateTransferTargetHeader| {

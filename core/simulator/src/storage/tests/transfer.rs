@@ -180,6 +180,206 @@ fn given_segment_cleanup_when_power_fails_should_defer_sync_only_for_backed_up_i
 }
 
 #[test]
+fn given_failed_directory_sync_clearing_missing_marker_when_retried_should_persist_removal() {
+    block_on(async {
+        let storage = storage_for_partition().await;
+        let backend = WalStorage::Injected(Rc::new(storage.clone()));
+        let marker = Path::new(DIRECTORY).join("materialization.missing");
+        partitions::write_revision_record_with_storage(
+            &backend,
+            DIRECTORY,
+            "materialization.missing",
+            REVISION,
+        )
+        .await
+        .unwrap();
+        assert!(storage.exists(&marker).await.unwrap());
+
+        storage
+            .fail_next(StorageOperation::DirectorySync, FaultMode::Before)
+            .unwrap();
+        assert!(
+            partitions::state_transfer::clear_missing_with_storage(&backend, DIRECTORY)
+                .await
+                .is_err()
+        );
+        partitions::state_transfer::clear_missing_with_storage(&backend, DIRECTORY)
+            .await
+            .unwrap();
+        storage.crash(Crash::PowerLoss);
+        assert!(
+            !storage.exists(&marker).await.unwrap(),
+            "recovery marker returned after power loss because retry skipped directory sync"
+        );
+    });
+}
+
+#[test]
+fn given_failed_finish_directory_sync_when_power_fails_later_should_keep_acknowledged_prepare() {
+    let mut executor = DetExecutor::new(0);
+    let bus = transfer_bus(&executor);
+    executor.spawn(async move {
+        let config = FileBackedConfig::default().partitions_config();
+        let (mut donor, _) = copy_at(&bus, &config, OFFERED_OP).await;
+        let offer = donor.state_transfer_offer(&config).await.unwrap();
+        let segment = &offer.segments[0];
+        let bytes =
+            load_verified_segment_artifact(&segment.log_path, &segment.entry, donor.storage())
+                .await
+                .unwrap();
+
+        let (probe, probe_storage) = copy_at(&bus, &config, LOCAL_OP).await;
+        probe_storage.clear_trace();
+        assert!(Box::pin(transfer(probe, &config, &offer, &bytes)).await);
+        let trace = probe_storage.trace();
+        let retire_rename = trace
+            .iter()
+            .rposition(|op| *op == StorageOperation::Rename)
+            .unwrap();
+        let retire_sync = trace[retire_rename + 1..]
+            .iter()
+            .position(|op| *op == StorageOperation::DirectorySync)
+            .map(|offset| retire_rename + 1 + offset)
+            .unwrap();
+
+        let (receiver, storage) = copy_at(&bus, &config, LOCAL_OP).await;
+        storage.clear_trace();
+        storage.fail_at(retire_sync, FaultMode::Before);
+        assert!(!Box::pin(transfer(receiver, &config, &offer, &bytes)).await);
+        storage.fail_writeback_keeping_cache();
+        storage.crash(Crash::Process);
+
+        let dir = PathBuf::from(config.get_partition_path(0, 0, PARTITION));
+        install_backup::recover_with_storage(&dir, &storage)
+            .await
+            .unwrap();
+        let group = IggyNamespace::new(0, 0, PARTITION).inner();
+        let wal = wal_path(&config);
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(&wal, group, REVISION, storage.clone())
+                .await
+                .unwrap();
+        let next_op = journal.head() + 1;
+        let parent = journal
+            .prepares()
+            .await
+            .unwrap()
+            .last()
+            .map(|entry| {
+                bytemuck::checked::from_bytes::<PrepareHeader>(
+                    &entry.as_slice()[..size_of::<PrepareHeader>()],
+                )
+                .checksum
+            })
+            .or_else(|| journal.checkpoint_checksum())
+            .unwrap_or(0);
+        let next = stamped_owned_prepare(next_op, parent, next_op - 1, next_op);
+        journal.append(next.into_frozen()).await.unwrap();
+        drop(journal);
+
+        storage.crash(Crash::PowerLoss);
+        install_backup::recover_with_storage(&dir, &storage)
+            .await
+            .unwrap();
+        let recovered =
+            PartitionPrepareJournal::open_with_storage(&wal, group, REVISION, storage.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            recovered.head(),
+            next_op,
+            "acknowledged prepare at op {next_op} was erased by rollback after power loss"
+        );
+    });
+    for _ in 0..MAX_TIMER_STEPS {
+        assert!(matches!(
+            executor.run_until_stalled(POLL_BUDGET),
+            RunOutcome::Quiescent { .. }
+        ));
+        if executor.live_tasks() == 0 {
+            break;
+        }
+        executor.advance_time(TIMER_STEP);
+    }
+    assert_eq!(executor.live_tasks(), 0);
+}
+
+#[test]
+fn given_failed_rollback_finish_directory_sync_when_power_fails_later_should_keep_acknowledged_prepare()
+ {
+    block_on(async {
+        let storage = storage_for_partition().await;
+        let dir = Path::new(DIRECTORY);
+        let wal = Path::new(WAL);
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(wal, 42, REVISION, storage.clone())
+                .await
+                .unwrap();
+        let first = stamped_owned_prepare(1, 0, 0, 1);
+        let first_checksum = first.header().checksum;
+        journal.append(first.into_frozen()).await.unwrap();
+        drop(journal);
+        install_backup::begin_with_storage(dir, &BTreeSet::new(), &storage)
+            .await
+            .unwrap();
+
+        let probe = storage.fork();
+        probe.clear_trace();
+        install_backup::recover_with_storage(dir, &probe)
+            .await
+            .unwrap();
+        let trace = probe.trace();
+        let retire_rename = trace
+            .iter()
+            .rposition(|op| *op == StorageOperation::Rename)
+            .unwrap();
+        let retire_sync = trace[retire_rename + 1..]
+            .iter()
+            .position(|op| *op == StorageOperation::DirectorySync)
+            .map(|offset| retire_rename + 1 + offset)
+            .unwrap();
+
+        storage.clear_trace();
+        storage.fail_at(retire_sync, FaultMode::Before);
+        assert!(
+            install_backup::recover_with_storage(dir, &storage)
+                .await
+                .is_err()
+        );
+        storage.fail_writeback_keeping_cache();
+        storage.crash(Crash::Process);
+
+        install_backup::recover_with_storage(dir, &storage)
+            .await
+            .unwrap();
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(wal, 42, REVISION, storage.clone())
+                .await
+                .unwrap();
+        // Rotate the WAL generation so new writes go into a fresh file rather than
+        // mutating the inode still linked inside `.install-backup`.
+        journal.checkpoint(1).await.unwrap();
+        let second = stamped_owned_prepare(2, first_checksum, 1, 2);
+        journal.append(second.into_frozen()).await.unwrap();
+        drop(journal);
+
+        storage.crash(Crash::PowerLoss);
+        install_backup::recover_with_storage(dir, &storage)
+            .await
+            .unwrap();
+        let recovered =
+            PartitionPrepareJournal::open_with_storage(wal, 42, REVISION, storage.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            recovered.head(),
+            2,
+            "acknowledged prepare after boot rollback was erased by power loss"
+        );
+    });
+}
+
+#[test]
 fn given_a_partition_transfer_when_each_io_fails_should_recover_one_complete_copy() {
     for mode in DISK_MODES {
         let mut executor = DetExecutor::new(0);

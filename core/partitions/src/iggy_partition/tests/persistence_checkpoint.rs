@@ -1413,3 +1413,30 @@ async fn given_advanced_view_when_persist_gate_runs_should_write_vsr_state_once(
         );
     }
 }
+
+#[compio::test]
+async fn given_higher_wal_reset_when_stale_checkpoint_enqueues_should_keep_dirty_offset_dirs() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut partition, _replies, config, _parent) =
+        partition_with_committed_send(root.path(), iggy_common::Durability::Persisted, 3).await;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    // Reset the WAL to a higher op (simulating a finished state transfer install),
+    // then mark an offset directory dirty from a post-install offset mutation.
+    persistence.reset(10, Some(1));
+    assert!(!persistence.accepts_checkpoint(1));
+    // Drain the reset's own dirty marks so only the post-install mutation is dirty.
+    let _ = persistence.take_dirty_files();
+    persistence.mark_offset_dirty(iggy_common::ConsumerKind::Consumer.index(), 7, false);
+
+    // Drive a stale PendingCheckpoint::Enqueue for an old pre-install op (1 <= 10).
+    partition.maintenance.checkpoint =
+        Some(crate::iggy_partition::PendingCheckpoint::Enqueue(1, None));
+    let step = partition.drive_checkpoint_io(&config).unwrap();
+    assert!(matches!(step, Some(crate::PartitionIoStep::Progress)));
+
+    let (_, _, dirty_dirs) = persistence.take_dirty_files();
+    assert!(
+        dirty_dirs[iggy_common::ConsumerKind::Consumer.index()],
+        "rejected stale checkpoint must not steal dirty offset directory marks"
+    );
+}

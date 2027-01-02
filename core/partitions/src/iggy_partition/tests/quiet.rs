@@ -207,6 +207,7 @@ async fn given_eviction_behind_a_retention_unlink_when_quiet_should_wake_at_the_
         segment: RemovingSegment::Retired(Segment::new(0, IggyByteSize::default())),
         paths: Arc::new([None, None, None]),
         trim: None,
+        retained_front: None,
         retry_at,
     });
     partition.maintenance.eviction = Some(1);

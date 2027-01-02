@@ -221,12 +221,63 @@ where
 
     /// Open a transfer session, or close the open one with `None`.
     pub fn set_transfer(&mut self, session: Option<PartitionTransferSession>) {
+        if let Some(preflight) = &self.transfer_preflight
+            && session
+                .as_ref()
+                .is_none_or(|candidate| candidate.nonce != preflight.nonce)
+        {
+            self.transfer_preflight = None;
+        }
         self.transfer = session.map(Box::new);
     }
 
     /// Close the transfer session and hand it to the caller.
     pub fn take_transfer(&mut self) -> Option<PartitionTransferSession> {
         self.transfer.take().map(|session| *session)
+    }
+
+    /// Drop any in-flight or cached remote replacement preflight for a closed session.
+    pub fn clear_transfer_preflight(&mut self) {
+        self.transfer_preflight = None;
+    }
+
+    /// A fixture that keeps a remote replacement preflight of the transfer
+    /// session `nonce` running until that session closes.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn hold_transfer_remote_preflight(&mut self, nonce: u128) {
+        let view = self.consensus().view();
+        let ready_state_key = self.remote_preflight_state_key(view, 0, None);
+        self.transfer_preflight = Some(Box::new(crate::state_transfer::TransferRemotePreflight {
+            nonce,
+            view,
+            last_remote_end: None,
+            work: Some(crate::state_transfer::LocalWork::default()),
+            validated: None,
+            scope: None,
+            ready: false,
+            ready_state_key,
+        }));
+    }
+
+    /// Whether a remote replacement preflight is running for the open transfer.
+    #[must_use]
+    pub fn transfer_remote_preflight_pending(&self) -> bool {
+        self.transfer_preflight
+            .as_ref()
+            .is_some_and(|preflight| preflight.work.is_some())
+    }
+
+    /// Whether an in-flight remote replacement preflight has completed, or was
+    /// started in an older view and needs to be cancelled and revalidated now.
+    #[must_use]
+    pub fn transfer_remote_preflight_landed(&self) -> bool {
+        self.transfer_preflight.as_ref().is_some_and(|preflight| {
+            preflight.view != self.consensus().view()
+                || preflight
+                    .work
+                    .as_ref()
+                    .is_some_and(crate::state_transfer::LocalWork::landed)
+        })
     }
 
     /// Burn one transfer stall round; `true` once the budget is exhausted.

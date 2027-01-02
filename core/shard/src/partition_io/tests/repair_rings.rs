@@ -506,6 +506,7 @@ async fn given_a_prefix_read_that_does_not_land_by_its_bound_when_it_lands_shoul
         target_accepted: true,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: None,
         seed: Some(PrefixSeed::Reading {
@@ -639,6 +640,7 @@ async fn given_a_landed_prefix_read_when_its_turn_resumes_the_pull_should_keep_t
         target_accepted: true,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: None,
         seed: Some(PrefixSeed::Reading {
@@ -924,6 +926,7 @@ async fn given_transfer_that_cannot_take_over_when_ring_is_spent_should_rotate_i
                 target_accepted: false,
                 hash_seals: false,
                 idle_ticks: 0,
+                local_writer_wait_ticks: 0,
                 spill: None,
                 scan: None,
                 seed: None,
@@ -1396,6 +1399,7 @@ fn scanning_receiver() -> ScanningReceiver {
         target_accepted: true,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: Some(LocalWork::default()),
         seed: None,

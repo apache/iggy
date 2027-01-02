@@ -670,7 +670,7 @@ pub async fn append_record(path: &str, at: u64, record: &ChainRecord) -> io::Res
     append_record_with_storage(&WalStorage::default(), path, at, record).await
 }
 
-async fn append_record_with_storage(
+pub(crate) async fn append_record_with_storage(
     storage: &WalStorage,
     path: &str,
     at: u64,

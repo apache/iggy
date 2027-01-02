@@ -23,13 +23,15 @@ use configs::partition::PartitionConfig;
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::channel::oneshot;
 use futures::executor::block_on;
-use iggy_common::{IggyByteSize, IggyDuration, PollingStrategy};
-use journal::durable_storage::DurableStorage;
+use iggy_binary_protocol::Operation;
+use iggy_common::{ConsumerKind, IggyByteSize, IggyDuration, PollingStrategy};
+use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
 use partitions::{
-    CREATED_REVISION_FILE, ChainLostReason, PartitionRecoveryError, PartitionRecoveryRefusal,
-    PollingArgs, PollingConsumer, ReleasedRead, WalStorage, write_revision_record_with_storage,
+    CREATED_REVISION_FILE, ChainLostReason, FatalCommit, PartitionRecoveryError,
+    PartitionRecoveryRefusal, PollingArgs, PollingConsumer, ReleasedRead, WalStorage,
+    write_revision_record_with_storage,
 };
 use server::server_error::ServerError;
 use server_common::disk_io::DiskIo;
@@ -41,7 +43,7 @@ use crate::partition_repair_driver_tests::{
     file_cluster, partition_copy, send_messages_to, sized_cluster, step_until_committed,
     step_until_true,
 };
-use crate::stale_prepare_commit_tests::polled;
+use crate::stale_prepare_commit_tests::{poll_once, polled};
 use crate::storage::{Crash, FaultMode, StorageOperation, StoragePhase};
 use crate::tests::{complete_metadata_op, complete_now, retained_prepare};
 use crate::{DISK_MODES, FileBackedConfig, SETUP_TOTAL_STEPS, SimReplica, Simulator};
@@ -241,11 +243,22 @@ fn given_a_seeded_partition_when_restart_io_fails_once_should_reopen_the_log() {
         let reply = send_messages_to(&mut sim, &client, 0, namespace, b"committed");
         assert_eq!(reply.header().status, 0);
         sim.replica_crash(0);
-        sim.storage_faults(0)
-            .fail_next(operation, FaultMode::Before)
-            .unwrap();
+        let faults = sim.storage_faults(0);
+        if operation == StorageOperation::Exists {
+            // Boot tolerates a failed `.removing` sweep, so fail the install backup probe after it.
+            faults.fail_at(1, FaultMode::Before).unwrap();
+        } else {
+            faults.fail_next(operation, FaultMode::Before).unwrap();
+        }
         sim.replica_restart(0);
         assert!(sim.partition_incarnation(0, namespace).is_none());
+        if operation == StorageOperation::Exists {
+            assert_eq!(
+                sim.replicas[0].partition_storage.trace(),
+                [StorageOperation::Exists, StorageOperation::Exists],
+                "restart must stop at the install backup probe"
+            );
+        }
         assert!(
             step_until_committed(&mut sim, 0, namespace, reply.header().op, SETUP_TOTAL_STEPS),
             "restart did not retry after {operation:?}"
@@ -255,6 +268,52 @@ fn given_a_seeded_partition_when_restart_io_fails_once_should_reopen_the_log() {
             [(0, "committed".to_owned())]
         );
     }
+}
+
+#[test]
+fn given_an_unremovable_removing_dir_when_restarting_should_open_the_log_at_once() {
+    let (mut sim, client, namespace) = cluster(1, DiskIo::Buffered);
+    let reply = send_messages_to(&mut sim, &client, 0, namespace, b"committed");
+    assert_eq!(reply.header().status, 0);
+    sim.replica_crash(0);
+    let replica = &sim.replicas[0];
+    let removing = format!("{}.removing", replica.partition_path(namespace));
+    block_on(
+        replica
+            .partition_storage
+            .create_directories(Path::new(&removing)),
+    )
+    .unwrap();
+    sim.storage_faults(0)
+        .fail_next(StorageOperation::RemoveTree, FaultMode::Before)
+        .unwrap();
+
+    sim.replica_restart(0);
+
+    assert!(
+        sim.partition_incarnation(0, namespace).is_some(),
+        "a failed sweep must not defer the partition"
+    );
+    assert!(
+        block_on(
+            sim.replicas[0]
+                .partition_storage
+                .exists(Path::new(&removing))
+        )
+        .unwrap(),
+        "the sweep must fail for the boot to continue past it"
+    );
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        namespace,
+        reply.header().op,
+        SETUP_TOTAL_STEPS
+    ));
+    assert_eq!(
+        polled(&mut sim, 0, namespace),
+        [(0, "committed".to_owned())]
+    );
 }
 
 #[test]
@@ -440,6 +499,133 @@ fn given_a_tiered_copy_without_chain_or_log_when_booting_should_refuse_before_wa
 }
 
 #[test]
+fn given_tiered_copy_without_chain_log_or_init_record_when_wal_has_head_should_refuse() {
+    let (mut sim, client, namespace) = cluster(1, DiskIo::Buffered);
+    let first = send_messages_to(&mut sim, &client, 0, namespace, FIRST);
+    assert_eq!(first.header().status, 0);
+    let second = send_messages_to(&mut sim, &client, 0, namespace, b"tail");
+    assert_eq!(second.header().status, 0);
+    let target_op = second.header().op;
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        partition_copy(sim, 0, namespace).simulated_checkpoint_op() >= target_op
+    }));
+
+    let replica = &sim.replicas[0];
+    let shard = replica.partition_shard(namespace);
+    let mut boot = super::prepare_partition(replica, namespace, sim.consumer_offsets_max)
+        .expect("recorded copy");
+    boot.materialisation.runtime.topic.tiered_storage = true;
+    // Simulate a lost initialization record (`first_initialization = true`).
+    boot.first_initialization = true;
+
+    let disk = replica.partition_storage.fork();
+    let directory = replica.partition_path(namespace);
+    let chain = partitions::segment_chain::chain_path(&directory);
+    let cfg = shard.plane.partitions().config();
+    for start in [0u64, 1] {
+        for path in [
+            cfg.get_messages_path(
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+                start,
+            ),
+            cfg.get_index_path(
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+                start,
+            ),
+        ] {
+            if block_on(disk.exists(Path::new(&path))).unwrap() {
+                block_on(disk.remove_file(Path::new(&path))).unwrap();
+            }
+        }
+    }
+    assert!(!block_on(disk.exists(Path::new(&chain))).unwrap());
+
+    let result = block_on(boot.open(
+        shard,
+        namespace,
+        WalStorage::Injected(Rc::new(disk.clone())),
+        &sim.file_backed,
+        false,
+    ));
+    assert!(
+        matches!(
+            result.map_err(|error| *error),
+            Err(ServerError::PartitionRecovery(
+                PartitionRecoveryError::Refused {
+                    reason: PartitionRecoveryRefusal::ChainLost {
+                        reason: ChainLostReason::NoLocalLog,
+                        ..
+                    },
+                    ..
+                }
+            ))
+        ),
+        "tiered copy with published WAL head must be refused even without initialization record"
+    );
+    for start in [0u64, 1] {
+        let log = cfg.get_messages_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+            start,
+        );
+        assert!(!block_on(disk.exists(Path::new(&log))).unwrap());
+    }
+}
+
+#[test]
+fn given_empty_tiered_copy_without_chain_log_or_init_record_when_wal_head_is_zero_should_load() {
+    let (sim, _client, namespace) = cluster(1, DiskIo::Buffered);
+    let replica = &sim.replicas[0];
+    let shard = replica.partition_shard(namespace);
+    let mut boot = super::prepare_partition(replica, namespace, sim.consumer_offsets_max)
+        .expect("recorded copy");
+    boot.materialisation.runtime.topic.tiered_storage = true;
+    boot.first_initialization = true;
+
+    let disk = replica.partition_storage.fork();
+    let directory = replica.partition_path(namespace);
+    let chain = partitions::segment_chain::chain_path(&directory);
+    let cfg = shard.plane.partitions().config();
+    for path in [
+        cfg.get_messages_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+            0,
+        ),
+        cfg.get_index_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+            0,
+        ),
+    ] {
+        if block_on(disk.exists(Path::new(&path))).unwrap() {
+            block_on(disk.remove_file(Path::new(&path))).unwrap();
+        }
+    }
+    assert!(!block_on(disk.exists(Path::new(&chain))).unwrap());
+
+    let result = block_on(boot.open(
+        shard,
+        namespace,
+        WalStorage::Injected(Rc::new(disk)),
+        &sim.file_backed,
+        false,
+    ));
+    assert!(
+        result.is_ok(),
+        "genuinely empty tiered copy with WAL head 0 must still load: {:?}",
+        result.err()
+    );
+}
+
+#[test]
 fn given_a_singleton_when_a_crash_interrupts_the_first_build_should_finish_on_restart() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let (mut baseline, _) = sized_cluster(SEED, 1, 1);
@@ -584,4 +770,326 @@ async fn check_files(replica: &SimReplica, namespace: IggyNamespace, epoch: u64)
             "{path} empty"
         );
     }
+}
+
+#[test]
+fn given_auto_commit_after_failed_writeback_and_restart_when_power_lost_should_keep_offset() {
+    const CONSUMER_ID: u32 = 1;
+    let (mut sim, client, namespace) = cluster(1, DiskIo::Buffered);
+    for _ in 0..4 {
+        let reply = send_messages_to(&mut sim, &client, 0, namespace, b"auto-commit-msg");
+        assert_eq!(reply.header().status, 0);
+    }
+    let consumer = PollingConsumer::Consumer(CONSUMER_ID as usize, 0);
+    let args = PollingArgs::new(PollingStrategy::next(), 2, true);
+    let first_poll = poll_once(&mut sim, 0, namespace, consumer, &args).unwrap();
+    assert_eq!(first_poll.len(), 2);
+    let first_commit_op = partition_copy(&sim, 0, namespace).consensus().commit_min();
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        partition_copy(sim, 0, namespace).simulated_checkpoint_op() >= first_commit_op
+    }));
+
+    let second_poll = poll_once(&mut sim, 0, namespace, consumer, &args).unwrap();
+    assert_eq!(second_poll.len(), 2);
+    let second_commit_op = partition_copy(&sim, 0, namespace).consensus().commit_min();
+    assert!(second_commit_op > first_commit_op);
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        namespace,
+        second_commit_op,
+        SETUP_TOTAL_STEPS
+    ));
+
+    sim.expect_partition_fault(
+        0,
+        FatalCommit {
+            namespace_raw: namespace.inner(),
+            op: second_commit_op,
+            operation: Some(Operation::SendMessages),
+        },
+        Crash::Process,
+    );
+    sim.replicas[0]
+        .partition_storage
+        .fail_writeback_keeping_cache();
+    assert!(
+        step_until_true(&mut sim, 60_000, |sim| sim.is_crashed(0)),
+        "failed offset writeback did not stop replica 0 on checkpoint"
+    );
+
+    sim.replica_restart(0);
+    assert!(
+        step_until_true(&mut sim, 60_000, |sim| {
+            partition_copy(sim, 0, namespace).simulated_checkpoint_op() >= second_commit_op
+        }),
+        "restarted replica never checkpointed past auto-commit op {second_commit_op}"
+    );
+    sim.replica_crash(0);
+    sim.replica_restart(0);
+    assert!(step_until_committed(
+        &mut sim,
+        0,
+        namespace,
+        second_commit_op,
+        SETUP_TOTAL_STEPS
+    ));
+
+    let stored = partition_copy(&sim, 0, namespace)
+        .retained_consumer_offsets(ConsumerKind::Consumer)
+        .into_iter()
+        .find_map(|(id, offset)| (id == CONSUMER_ID).then_some(offset));
+    assert_eq!(
+        stored,
+        Some(3),
+        "auto-committed offset regressed after failed writeback, restart, and power loss"
+    );
+    let after = poll_once(&mut sim, 0, namespace, consumer, &args).unwrap();
+    assert!(
+        after.is_empty(),
+        "next poll redelivered already auto-committed messages: {after:?}"
+    );
+}
+
+#[test]
+fn given_ordinary_copy_missing_first_of_two_segments_when_restarted_should_refuse() {
+    let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
+    let first = send_messages_to(&mut sim, &client, 0, namespace, FIRST);
+    assert_eq!(first.header().status, 0);
+    let second = send_messages_to(&mut sim, &client, 0, namespace, b"second");
+    assert_eq!(second.header().status, 0);
+    let op = second.header().op;
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        partition_copy(sim, BACKUP, namespace).simulated_checkpoint_op() >= op
+    }));
+    assert!(partition_copy(&sim, BACKUP, namespace).log.segments().len() >= 2);
+
+    sim.replica_crash(BACKUP);
+    let replica = &sim.replicas[usize::from(BACKUP)];
+    let dir = replica.partition_path(namespace);
+    let config = replica
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .config();
+    let stream = namespace.stream_id();
+    let topic = namespace.topic_id();
+    let partition = namespace.partition_id();
+    let log = config.get_messages_path(stream, topic, partition, 0);
+    let index = config.get_index_path(stream, topic, partition, 0);
+    block_on(async {
+        replica
+            .partition_storage
+            .remove_file(Path::new(&log))
+            .await
+            .unwrap();
+        replica
+            .partition_storage
+            .remove_file(Path::new(&index))
+            .await
+            .unwrap();
+        replica
+            .partition_storage
+            .sync_directory(Path::new(&dir))
+            .await
+            .unwrap();
+    });
+
+    sim.replica_restart(BACKUP);
+    assert!(
+        sim.partition_incarnation(usize::from(BACKUP), namespace)
+            .is_none(),
+        "copy missing its first segment must be refused instead of loading as healthy"
+    );
+}
+
+#[test]
+fn given_ordinary_copy_missing_only_full_segment_when_restarted_should_refuse() {
+    let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
+    let first = send_messages_to(&mut sim, &client, 0, namespace, FIRST);
+    assert_eq!(first.header().status, 0);
+    let op = first.header().op;
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        partition_copy(sim, BACKUP, namespace).simulated_checkpoint_op() >= op
+    }));
+
+    sim.replica_crash(BACKUP);
+    let replica = &sim.replicas[usize::from(BACKUP)];
+    let dir = replica.partition_path(namespace);
+    let config = replica
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .config();
+    let stream = namespace.stream_id();
+    let topic = namespace.topic_id();
+    let partition = namespace.partition_id();
+    let log = config.get_messages_path(stream, topic, partition, 0);
+    let index = config.get_index_path(stream, topic, partition, 0);
+    block_on(async {
+        replica
+            .partition_storage
+            .remove_file(Path::new(&log))
+            .await
+            .unwrap();
+        replica
+            .partition_storage
+            .remove_file(Path::new(&index))
+            .await
+            .unwrap();
+        replica
+            .partition_storage
+            .sync_directory(Path::new(&dir))
+            .await
+            .unwrap();
+    });
+
+    sim.replica_restart(BACKUP);
+    assert!(
+        sim.partition_incarnation(usize::from(BACKUP), namespace)
+            .is_none(),
+        "copy missing its only full segment must be refused instead of loading as empty"
+    );
+}
+
+#[test]
+fn given_corrupt_retained_front_when_first_segment_missing_should_refuse() {
+    for corrupt_kind in ["short_length", "bad_checksum"] {
+        let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
+        let first = send_messages_to(&mut sim, &client, 0, namespace, FIRST);
+        assert_eq!(first.header().status, 0);
+        let second = send_messages_to(&mut sim, &client, 0, namespace, b"second");
+        assert_eq!(second.header().status, 0);
+        let op = second.header().op;
+        assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            partition_copy(sim, BACKUP, namespace).simulated_checkpoint_op() >= op
+        }));
+        assert!(partition_copy(&sim, BACKUP, namespace).log.segments().len() >= 2);
+
+        sim.replica_crash(BACKUP);
+        let replica = &sim.replicas[usize::from(BACKUP)];
+        let dir = replica.partition_path(namespace);
+        let config = replica
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .config();
+        let stream = namespace.stream_id();
+        let topic = namespace.topic_id();
+        let partition = namespace.partition_id();
+        let log = config.get_messages_path(stream, topic, partition, 0);
+        let index = config.get_index_path(stream, topic, partition, 0);
+        let front = Path::new(&dir).join("retained.front");
+        block_on(async {
+            replica
+                .partition_storage
+                .remove_file(Path::new(&log))
+                .await
+                .unwrap();
+            replica
+                .partition_storage
+                .remove_file(Path::new(&index))
+                .await
+                .unwrap();
+            let mut file = replica
+                .partition_storage
+                .open(&front, OpenMode::ReadWrite)
+                .await
+                .unwrap();
+            if corrupt_kind == "short_length" {
+                file.truncate(12).await.unwrap();
+            } else {
+                let mut bytes = file.read(0, 40).await.unwrap();
+                bytes[39] ^= 0xff;
+                file.write(0, bytes).await.unwrap();
+            }
+            file.sync_all().await.unwrap();
+            replica
+                .partition_storage
+                .sync_directory(Path::new(&dir))
+                .await
+                .unwrap();
+        });
+
+        sim.replica_restart(BACKUP);
+        assert!(
+            sim.partition_incarnation(usize::from(BACKUP), namespace)
+                .is_none(),
+            "corrupt retained.front ({corrupt_kind}) must refuse recovery instead of serving shortened log"
+        );
+    }
+}
+
+#[test]
+fn given_ordinary_copy_missing_first_segment_when_rebuilt_from_peer_should_recover_all_messages() {
+    let (mut sim, client, namespace) = cluster(3, DiskIo::Buffered);
+    let first = send_messages_to(&mut sim, &client, 0, namespace, FIRST);
+    assert_eq!(first.header().status, 0);
+    let second = send_messages_to(&mut sim, &client, 0, namespace, b"second");
+    assert_eq!(second.header().status, 0);
+    let op = second.header().op;
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        partition_copy(sim, BACKUP, namespace).simulated_checkpoint_op() >= op
+    }));
+    assert!(partition_copy(&sim, BACKUP, namespace).log.segments().len() >= 2);
+
+    sim.replica_crash(BACKUP);
+    let replica = &sim.replicas[usize::from(BACKUP)];
+    let dir = replica.partition_path(namespace);
+    let config = replica
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .config();
+    let log = config.get_messages_path(
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+        0,
+    );
+    let index = config.get_index_path(
+        namespace.stream_id(),
+        namespace.topic_id(),
+        namespace.partition_id(),
+        0,
+    );
+    block_on(async {
+        replica
+            .partition_storage
+            .remove_file(Path::new(&log))
+            .await
+            .unwrap();
+        replica
+            .partition_storage
+            .remove_file(Path::new(&index))
+            .await
+            .unwrap();
+        replica
+            .partition_storage
+            .sync_directory(Path::new(&dir))
+            .await
+            .unwrap();
+    });
+
+    sim.replica_restart(BACKUP);
+    assert!(
+        sim.partition_incarnation(usize::from(BACKUP), namespace)
+            .is_none(),
+        "damaged copy must be refused before rebuild"
+    );
+    sim.replica_crash(BACKUP);
+    sim.replica_restart_losing_partitions(BACKUP, &[namespace]);
+    assert!(
+        step_until_true(&mut sim, 40_000, |sim| {
+            sim.partition_consensus_state(usize::from(BACKUP), namespace)
+                .is_some_and(|state| {
+                    state.status == consensus::Status::Normal && state.commit_min >= op
+                })
+                && !partition_copy(sim, BACKUP, namespace).requires_state_transfer()
+        }),
+        "rebuilt copy did not catch up from intact peers"
+    );
+    let recovered = crate::stale_prepare_commit_tests::polled(&mut sim, BACKUP, namespace);
+    let bodies: Vec<&str> = recovered.iter().map(|(_, body)| body.as_str()).collect();
+    assert_eq!(bodies, vec![std::str::from_utf8(FIRST).unwrap(), "second"]);
 }

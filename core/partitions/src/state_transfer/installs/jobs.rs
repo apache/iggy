@@ -218,6 +218,16 @@ where
                         }
                         None => InstallLocalExpiry::Clear,
                     },
+                    retained_front: (install.chain.is_none()
+                        && !self.runtime_options().keeps_long_term_log())
+                    .then(|| crate::state_transfer::RetainedFront {
+                        group: self.namespace().inner(),
+                        incarnation: self.created_revision(),
+                        first_offset: install
+                            .staged
+                            .first()
+                            .map_or_else(|| install.append_start(), |segment| segment.start_offset),
+                    }),
                 },
                 chain: install
                     .chain

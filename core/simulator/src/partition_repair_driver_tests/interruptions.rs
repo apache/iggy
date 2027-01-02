@@ -255,3 +255,115 @@ fn at_first_write() -> (Simulator, IggyNamespace, Acknowledged) {
         .clear_trace();
     (sim, namespace, sent)
 }
+
+#[test]
+fn given_partition_install_when_superblock_write_fails_transiently_should_retry_without_stopping_node()
+ {
+    const HICCUP_STEPS: usize = 500;
+    let lagging = IggyNamespace::new(1, 1, 0);
+    let other = IggyNamespace::new(1, 1, 1);
+    let (mut sim, client) = file_cluster(
+        SEED,
+        CLUSTER_REPLICAS,
+        lagging,
+        false,
+        FileBackedConfig {
+            messages_required_to_save: 1,
+            ..FileBackedConfig::default()
+        },
+    );
+    sim.init_partition(other);
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        (0..CLUSTER_REPLICAS).all(|node| sim.offsets(usize::from(node), other).is_some())
+    }));
+    sim.discover_partition_contexts(&client);
+
+    let sent = send_one(
+        &mut sim,
+        &client,
+        lagging,
+        Bytes::from_static(b"before-sb-fault"),
+        None,
+    );
+    let _: Acknowledged = send_one(
+        &mut sim,
+        &client,
+        other,
+        Bytes::from_static(b"other-before"),
+        None,
+    );
+
+    lose_copy_with_transfers_blocked(&mut sim, lagging);
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        !partition_copy(sim, LAGGING, lagging)
+            .consensus()
+            .awaits_recovery_view()
+    }));
+    // Pause at the backup link so the install reaches `Frontier` with a durable backup.
+    sim.storage_faults(LAGGING)
+        .pause_next(StorageOperation::Link, StoragePhase::BeforeEffect);
+    sim.network.heal();
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.storage_faults(LAGGING).is_paused()
+        }),
+        "install never reached its backup link"
+    );
+
+    let superblock = {
+        let stores = sim.replicas[usize::from(LAGGING)]
+            .partition_superblocks
+            .borrow();
+        Rc::clone(&stores.get(&lagging).expect("partition superblock").1)
+    };
+    superblock.set_fail_writes();
+    sim.storage_faults(LAGGING).resume();
+
+    for _ in 0..HICCUP_STEPS {
+        sim.step();
+    }
+    assert!(
+        !sim.is_crashed(LAGGING),
+        "transient superblock error during install must not stop the node"
+    );
+    assert!(
+        partition_copy(&sim, LAGGING, lagging).superblock_write_failures() >= 1,
+        "install frontier write never observed the superblock failure"
+    );
+
+    superblock.clear_fail_writes();
+    assert!(
+        step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+            sim.transfer_history
+                .partition_counts(lagging, LAGGING)
+                .nonempty_completions
+                >= 1
+                && !partition_copy(sim, LAGGING, lagging).requires_state_transfer()
+        }),
+        "install did not recover after superblock writes resumed"
+    );
+    assert_receiver_messages(&mut sim, lagging, &[sent]);
+
+    // With replica 1 gone, replica 2 must still be up to commit on the healthy partition.
+    sim.replica_kill(1);
+    let mut committed = false;
+    for _ in 0..10 {
+        let target = sim.primary_index(other).unwrap_or(0);
+        sim.discover_partition_contexts(&client);
+        let request = client.send_messages(other, &[Bytes::from_static(b"other-after")]);
+        let request_id = request.header().request;
+        sim.submit_request(CLIENT_ID, target, request.into_generic());
+        if (0..300).any(|_| {
+            sim.step()
+                .into_iter()
+                .any(|reply| reply.header().request == request_id && reply.header().status == 0)
+        }) {
+            committed = true;
+            break;
+        }
+    }
+    assert!(
+        committed,
+        "healthy partition could not commit with replica 1 down after replica 2 survived the fault"
+    );
+}

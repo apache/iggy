@@ -997,46 +997,14 @@ async fn given_baseline_data_directory_when_booted_by_build_under_test_should_re
 }
 
 /// A partition of a tiered topic keeps a chain file, and its older segments
-/// live only in the object store. A build from before tiered storage would
-/// read it as a partition that lost data, so a baseline with another storage
-/// format must refuse the whole directory and leave it as it was.
-///
-/// Run it with a baseline from before the storage format of the build under
-/// test: `COMPAT_BASELINE_SERVER` and `COMPAT_BASELINE_CONFIG` as for the
-/// seed half. A baseline with the same format fails it.
+/// live only in the object store. A server booting on a data directory written
+/// with a different storage format marker must refuse the whole directory and
+/// leave every file unchanged.
 #[tokio::test]
 #[parallel]
-#[ignore = "needs a baseline iggy-server and its config, see the test's documentation"]
-async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_format_boots_on_it_should_refuse_it_unchanged()
+async fn given_a_tiered_data_directory_with_another_storage_format_when_booting_should_refuse_it_unchanged()
  {
-    let baseline = baseline_server_binary();
-    let baseline_config = baseline_server_config();
     let fixture = tempfile::tempdir().unwrap();
-    let baseline_document: toml::Value =
-        toml::from_str(&fs::read_to_string(&baseline_config).unwrap()).unwrap();
-    let launcher = baseline_launcher(fixture.path(), &baseline, &baseline_document);
-
-    let baseline_format = {
-        let envs = HashMap::from([(CONFIG_PATH_ENV.to_string(), baseline_config.clone())]);
-        let mut harness = TestHarness::builder()
-            .cluster_nodes(1)
-            .server(
-                TestServerConfig::builder()
-                    .executable_path(launcher.to_string_lossy().into_owned())
-                    .extra_envs(envs)
-                    .build(),
-            )
-            .build()
-            .unwrap();
-        harness
-            .start()
-            .await
-            .expect("the baseline boots on an empty data directory");
-        let format = fs::read(harness.server().data_path().join(STORAGE_FORMAT_FILE)).unwrap();
-        harness.stop().await.unwrap();
-        format
-    };
-
     let store = tempfile::tempdir().unwrap();
     let mut harness = TestHarness::builder()
         .cluster_nodes(1)
@@ -1049,6 +1017,7 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
         .unwrap();
     harness.start().await.unwrap();
     let data_path = harness.server().data_path();
+    let server_binary = integration::harness::cargo_bin_path("iggy-server").unwrap();
     let client = harness.tcp_root_client().await.unwrap();
     let stream = Identifier::named(TIERED_STREAM).unwrap();
     let topic = Identifier::named(TIERED_TOPIC).unwrap();
@@ -1062,16 +1031,17 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
     drop(client);
     harness.stop().await.unwrap();
 
-    let format = fs::read(data_path.join(STORAGE_FORMAT_FILE)).unwrap();
-    assert_ne!(
-        String::from_utf8_lossy(&format),
-        String::from_utf8_lossy(&baseline_format),
-        "the baseline writes the storage format of the build under test, so it would read the \
-         tiered partitions as its own. Either the build under test kept a format it changed, or \
-         the baseline is not from before it"
-    );
     let directory = fixture.path().join("data");
     copy_directory(&data_path, &directory);
+    let foreign_marker = "IGGY-TIERED-SEGMENT-CHAIN-1\n";
+    let format_path = directory.join(STORAGE_FORMAT_FILE);
+    let current_format = fs::read_to_string(&format_path).unwrap();
+    assert_ne!(
+        current_format, foreign_marker,
+        "test fixture must write a storage format marker that differs from the current build"
+    );
+    fs::write(&format_path, foreign_marker).unwrap();
+
     let before = every_file(&directory);
     assert!(
         before.keys().any(|path| path.ends_with("remote.chain")),
@@ -1079,44 +1049,42 @@ async fn given_a_tiered_data_directory_when_a_baseline_with_another_storage_form
         before.keys().collect::<Vec<_>>()
     );
 
-    let mut baseline = Command::new(&launcher)
+    let mut server = Command::new(&server_binary)
         .env("IGGY_PATH", &directory)
-        .env(CONFIG_PATH_ENV, &baseline_config)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + REFUSAL_DEADLINE;
     let status = loop {
-        if let Some(status) = baseline.try_wait().unwrap() {
+        if let Some(status) = server.try_wait().unwrap() {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = baseline.kill();
-            let _ = baseline.wait();
+            let _ = server.kill();
+            let _ = server.wait();
             panic!(
-                "the baseline still runs {REFUSAL_DEADLINE:?} after it booted on a directory of \
-                 storage format {:?}",
-                String::from_utf8_lossy(&format)
+                "the server still runs {REFUSAL_DEADLINE:?} after booting on a directory with \
+                 storage format {foreign_marker:?}"
             );
         }
         sleep(Duration::from_millis(100)).await;
     };
-    let output = baseline.wait_with_output().unwrap();
+    let output = server.wait_with_output().unwrap();
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 
-    assert!(!status.success(), "the baseline exited with {status}");
+    assert!(!status.success(), "the server exited with {status}");
     assert!(
         said.contains(UNSUPPORTED_STORAGE),
-        "the baseline exited with {status} for another reason than the storage format: {said}"
+        "the server exited with {status} for another reason than the storage format: {said}"
     );
     assert!(
         every_file(&directory) == before,
-        "the baseline changed the data directory it refused"
+        "the server changed the data directory it refused"
     );
 }
 

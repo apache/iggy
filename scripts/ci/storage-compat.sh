@@ -23,17 +23,19 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/init.sh"
 
 # storage-compat.sh -- Prove HEAD still reads a data directory written by master.
 #
-# Runs the two halves of core/integration/tests/data_integrity/storage_compat.rs,
-# each from its own source tree, on one data directory:
-#   seed    the baseline's own seed test, run from a worktree of --baseline-ref
-#           against an iggy-server built from that worktree and copied aside.
-#           It writes the data directory and a JSON record of what the
-#           baseline served. Default baseline: on a pull_request run, the
-#           master tip under the checked-out merge ref, anywhere else,
-#           origin/master.
-#   verify  HEAD's verify test, run from this tree against an iggy-server
-#           restored from the CI runtime archive or built locally from HEAD.
-#           It boots on a copy of that directory and checks the record.
+# Runs the three #[ignore]d tests of core/integration/tests/data_integrity/storage_compat.rs
+# on one data directory:
+#   seed       the baseline's own seed test, run from a worktree of --baseline-ref
+#              against an iggy-server built from that worktree and copied aside.
+#              It writes the data directory and a JSON record of what the
+#              baseline served. Default baseline: on a pull_request run, the
+#              master tip under the checked-out merge ref, anywhere else,
+#              origin/master.
+#   verify     HEAD's verify test, run from this tree against an iggy-server
+#              restored from the CI runtime archive or built locally from HEAD.
+#              It boots on a copy of that directory and checks the record.
+#   preflight  HEAD's read-only storage preflight fixture test on a copy of
+#              that seeded directory.
 # The seed talks to the baseline through the baseline's own SDK, so a client
 # protocol change in HEAD cannot fail it. A baseline that predates this split
 # has no seed test, and the run stops before any build with a pointer to the
@@ -55,11 +57,12 @@ BASELINE_REF=""
 REBUILD_BASELINE=0
 RUNTIME_ARTIFACTS=""
 
-# The two #[ignore]d halves this script exists to drive. The integration crate
+# The three #[ignore]d tests this script exists to drive. The integration crate
 # is one binary built from tests/mod.rs, so tests are selected by module path.
-# Neither name contains the other, so each filter selects exactly one test.
+# None of the names contains another, so each filter selects exactly one test.
 SEED_TEST="given_baseline_server_when_seeding_data_directory_should_record_what_it_serves"
 VERIFY_TEST="given_baseline_data_directory_when_booted_by_build_under_test_should_read_back_the_record"
+PREFLIGHT_TEST="given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation"
 TEST_MODULE="data_integrity::storage_compat"
 
 while [[ $# -gt 0 ]]; do
@@ -228,7 +231,7 @@ fi
 SEED_DATA="${TARGET_DIR}/storage-compat/${BASELINE_SHA}/data"
 SEED_RECORD="${SEED_DATA}.json"
 
-# --run-ignored only: both halves are #[ignore]d, so the normal lanes skip them.
+# --run-ignored only: all three tests are #[ignore]d, so the normal lanes skip them.
 # --no-tests=fail: a filter matching nothing has to be an error here, unlike the
 # main lane's --no-tests=warn, which would report a typo'd filter as green.
 # --retries 0: a read-back that only fails sometimes is exactly the signal this
@@ -351,5 +354,9 @@ echo "Running the verify test of ${HEAD_SHA}..."
 COMPAT_BASELINE_CONFIG="${BASELINE_CONFIG}" \
   COMPAT_BASELINE_DATA="${SEED_DATA}" \
   cargo nextest run "${NEXTEST_ARGS[@]}" -E "test(${TEST_MODULE}::${VERIFY_TEST})"
+
+echo "Running the read-only storage preflight fixture test of ${HEAD_SHA}..."
+COMPAT_BASELINE_DATA="${SEED_DATA}" \
+  cargo nextest run "${NEXTEST_ARGS[@]}" -E "test(${TEST_MODULE}::${PREFLIGHT_TEST})"
 
 echo "Storage format compatible: ${BASELINE_SHA} -> ${HEAD_SHA}"

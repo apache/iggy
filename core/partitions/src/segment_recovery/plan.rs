@@ -47,6 +47,10 @@ pub(super) struct SegmentPlan {
     pub(super) scratch: ScanScratch,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "segment planning keeps the ordered Pass A validation checks in one sequence"
+)]
 pub(super) async fn plan_segments<S: DurableStorage>(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
@@ -143,9 +147,7 @@ pub(super) async fn plan_segments<S: DurableStorage>(
         None
     };
     check_planted_front(identity, trim_point, &planned, load.checkpoint)?;
-
-    // Pass B: the chain guard reads the planned bounds and, for a gap, the
-    // anchor beside it, so it can refuse BEFORE anything is truncated.
+    check_retained_front(files, identity, evidence, &planned, load.checkpoint).await?;
     ensure_contiguous_chain(identity, &planned).await?;
 
     start_offsets.truncate(first_live);
@@ -165,6 +167,48 @@ pub(super) async fn plan_segments<S: DurableStorage>(
         },
         scratch,
     })
+}
+
+async fn check_retained_front(
+    files: SegmentFiles,
+    identity: PartitionIdentity<'_>,
+    evidence: &WalRecoveryEvidence,
+    planned: &[PlannedSegment],
+    checkpoint: Option<SegmentPosition>,
+) -> Result<(), PartitionRecoveryError> {
+    if files != SegmentFiles::Logs || evidence.chain.is_some() {
+        return Ok(());
+    }
+    let Some(front) = evidence.retained_front(identity).await? else {
+        return Ok(());
+    };
+    let expiry = evidence.local_expiry(identity).await?;
+    let authorized = expiry
+        .filter(|proof| proof.start <= front.first_offset)
+        .map_or(front.first_offset, |proof| {
+            front.first_offset.max(proof.through.saturating_add(1))
+        });
+    if let Some(first) = planned.first()
+        && first.segment.start_offset > authorized
+    {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::MissingSealedSegment {
+                start_offset: authorized,
+            }),
+        );
+    }
+    if planned.is_empty()
+        && let Some(checkpoint) = checkpoint
+        && checkpoint.length > 0
+        && checkpoint.next_offset > authorized
+    {
+        return Err(
+            identity.refusal(PartitionRecoveryRefusal::MissingSealedSegment {
+                start_offset: checkpoint.start_offset,
+            }),
+        );
+    }
+    Ok(())
 }
 
 async fn collect_segment_files(

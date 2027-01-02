@@ -847,6 +847,7 @@ where
         let Some(partition) = partitions.get_by_ns(&namespace) else {
             if let Some(owner) = partitions.get_io_owner(&namespace) {
                 owner.cancel_retired_transfer();
+                self.exit_on_wedged_superblock(namespace, owner);
                 if sweep.fatal.is_none() {
                     sweep.fatal = owner.fatal().cloned();
                 }
@@ -977,7 +978,8 @@ where
         //
         // Ungated, this rebuilt a 128-entry window every 10 ms per advancing
         // partition: a linear `header_by_op` scan per entry plus 32 KiB.
-        if consensus.status() != Status::Normal {
+        let install_journal_cleared = partition.install_journal_cleared();
+        if consensus.status() != Status::Normal && !install_journal_cleared {
             refresh_partition_dvc_suffix(partition);
         }
         partition.ensure_materialization_recovery();
@@ -1022,7 +1024,13 @@ where
         // The tick emits view-scoped sends (heartbeats, view-change
         // retransmits), so it persists first like every dispatch site;
         // it is also what retries a persist an earlier site withheld on.
-        let (local_actions, wire_actions) = split_local_actions(actions);
+        let (local_actions, mut wire_actions) = split_local_actions(actions);
+        if install_journal_cleared {
+            // Resending DoViewChange while an install has emptied the journal
+            // would deny ops the install is about to commit. The next resend
+            // after `install_checkpoint` describes the installed log.
+            wire_actions.retain(|action| !matches!(action, VsrAction::SendDoViewChange { .. }));
+        }
         // Locals to the partition dispatcher only; see the view-change
         // sites for the rationale.
         dispatch_partition_journal_actions(consensus, partition, &local_actions).await;
@@ -1494,18 +1502,37 @@ where
         let mut reuse_scan_expired = false;
         let mut local_work_landed = false;
         let mut local_work_keepalive = None;
+        let mut local_writer_wait_expired = None;
         let transfer_stalled = {
             let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
                 return ControlFlow::Break(());
             };
+            let preflight_pending = partition.transfer_remote_preflight_pending();
+            let preflight_landed = partition.transfer_remote_preflight_landed();
+            let history_busy = partition.history_is_busy();
+            let all_chunks_received = partition
+                .transfer()
+                .is_some_and(partitions::state_transfer::PartitionTransferSession::fully_received);
+            // The progress replies of a member renew its repair tail on the
+            // donor. A learner sends none, so only its requests renew it.
+            let renews_received_offer = all_chunks_received && partition.consensus().is_learner();
+            let waiting_for_local_writer =
+                all_chunks_received && !preflight_pending && history_busy;
+            let ready_to_install = all_chunks_received && !preflight_pending && !history_busy;
+            if waiting_for_local_writer {
+                partition.notify_io();
+            }
             partition.transfer_mut().and_then(|session| {
                 session.idle_ticks += 1;
                 // A nonce-preserving retry renews the same pinned offer
-                // while this node validates or syncs its local files.
+                // while this node validates or syncs its local files. Once all
+                // chunks are local, a learner still needs the repair tail that
+                // the donor leases to it, and a member needs nothing more.
                 if session.target_accepted
                     && (session.scan.is_some()
                         || session.spill.is_some()
-                        || matches!(session.seed, Some(PrefixSeed::Reading { .. })))
+                        || matches!(session.seed, Some(PrefixSeed::Reading { .. }))
+                        || renews_received_offer)
                     && session
                         .idle_ticks
                         .is_multiple_of(sweep.repair_retry_ticks.max(1))
@@ -1520,6 +1547,7 @@ where
                 // stopped reuse scan leaves the rest to the pull. Work that
                 // landed resumes the pull here when no I/O turn did.
                 if let Some(scan) = &session.scan {
+                    session.local_writer_wait_ticks = 0;
                     if scan.landed() {
                         local_work_landed = true;
                     } else if session.idle_ticks >= sweep.local_work_ticks_max && scan.stop() {
@@ -1528,9 +1556,27 @@ where
                     return None;
                 }
                 if let Some(spill) = &session.spill {
+                    session.local_writer_wait_ticks = 0;
                     local_work_landed = spill.work.landed();
                     return None;
                 }
+                if preflight_pending {
+                    session.local_writer_wait_ticks = 0;
+                    local_work_landed = preflight_landed;
+                    return None;
+                }
+                if waiting_for_local_writer {
+                    session.local_writer_wait_ticks += 1;
+                    if session.local_writer_wait_ticks >= sweep.local_work_ticks_max {
+                        local_writer_wait_expired = Some(session.peer);
+                    }
+                    return None;
+                }
+                if ready_to_install {
+                    local_work_landed = true;
+                    return None;
+                }
+                session.local_writer_wait_ticks = 0;
                 if let Some(PrefixSeed::Reading { read, .. }) = &session.seed {
                     if read.landed() {
                         local_work_landed = true;
@@ -1551,8 +1597,39 @@ where
             reuse_scan_expired,
             local_work_landed,
             local_work_keepalive,
+            local_writer_wait_expired,
             transfer_stalled,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tick_transfer_local_writer_wait_for_test(
+        &self,
+        namespace: IggyNamespace,
+        repair_retry_ticks: u32,
+        local_work_ticks_max: u32,
+    ) -> Option<u8> {
+        let sweep = GroupSweep {
+            repair_retry_ticks,
+            gap_debounce_ticks: 1,
+            local_work_ticks_max,
+            view_changes_inflight: 0,
+            repair_arms: 0,
+            votes: HeartbeatBudget {
+                skip: 0,
+                ordinary: 0,
+                priority: 0,
+            },
+            held_by_sweep: 0,
+            held_by_inflight: 0,
+            walks: 0,
+            walk_cursor: None,
+            fatal: None,
+        };
+        match self.tick_transfer_session(namespace, &sweep) {
+            ControlFlow::Continue(tick) => tick.local_writer_wait_expired,
+            ControlFlow::Break(()) => None,
+        }
     }
 
     /// Transfer stall retry, second part: log the local work that outlived
@@ -1570,6 +1647,7 @@ where
             reuse_scan_expired,
             local_work_landed,
             local_work_keepalive,
+            local_writer_wait_expired,
             transfer_stalled,
         } = transfer;
         if reuse_scan_expired {
@@ -1598,6 +1676,22 @@ where
         }
         if local_work_landed {
             self.on_partition_transfer_progress(namespace.inner()).await;
+        }
+        if let Some(peer) = local_writer_wait_expired {
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                peer,
+                "partition state transfer waited past its local work bound for history to go idle; \
+                 abandoning with a backed-off re-arm"
+            );
+            self.abandon_or_rearm_partition_transfer(partition, peer)
+                .await;
+            return ControlFlow::Continue(());
         }
         if let Some((peer, nonce, target_accepted)) = transfer_stalled {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
@@ -1883,6 +1977,9 @@ struct TransferTick {
     /// The peer and nonce of an accepted offer to renew while local work
     /// holds the pull.
     local_work_keepalive: Option<(u8, u128)>,
+    /// The peer of a pulled transfer whose wait for local history to go idle
+    /// outlived `local_work_ticks_max`.
+    local_writer_wait_expired: Option<u8>,
     /// The peer, nonce and accepted-target flag of a session that stalled
     /// past its retry interval.
     transfer_stalled: Option<(u8, u128, bool)>,

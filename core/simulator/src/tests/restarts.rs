@@ -1130,3 +1130,141 @@ fn shell_detects_partition_borrow_held_across_await() {
         "correct with_partition read must leave the concurrent remove sound"
     );
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end failover, idle checkpoint, and restart scenario"
+)]
+#[test]
+fn given_persisted_replicas_with_idle_checkpoint_before_uncommitted_send_when_restarting_should_not_refuse()
+ {
+    let (mut sim, client) = cluster(0x5EED_1697);
+    sim.register_client_with_primary(&client);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let primary = start_partition(&mut sim, namespace, iggy_common::Durability::Persisted);
+    sim.discover_partition_contexts(&client);
+
+    // 1. Send an initial message and checkpoint everywhere.
+    let first = submit_and_wait_for_reply(
+        &mut sim,
+        client.client_id(),
+        primary,
+        client.send_messages(namespace, &[Bytes::from_static(b"initial")]),
+    );
+    assert_eq!(first.header().status, 0);
+    wait_for_checkpoints(&mut sim, namespace, first.header().op);
+
+    // 2. Store a consumer offset, then send one more message and wait until all replicas apply both.
+    let store = submit_and_wait_for_reply(
+        &mut sim,
+        client.client_id(),
+        primary,
+        client.store_consumer_offset(
+            namespace,
+            iggy_common::ConsumerKind::Consumer.as_code(),
+            1,
+            0,
+            iggy_binary_protocol::AckLevel::Quorum,
+        ),
+    );
+    assert_eq!(store.header().status, 0);
+    let offset_op = store.header().op;
+
+    let last = submit_and_wait_for_reply(
+        &mut sim,
+        client.client_id(),
+        primary,
+        client.send_messages(namespace, &[Bytes::from_static(b"after-offset")]),
+    );
+    assert_eq!(last.header().status, 0);
+    let last_op = last.header().op;
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        (0..3u8).all(|replica| {
+            partition_copy(sim, replica, namespace)
+                .consensus()
+                .commit_min()
+                >= last_op
+        })
+    }));
+
+    // 3. Kill primary (0); wait for view change so replicas 1 and 2 persist the higher message
+    //    count in their superblocks; then kill replicas 1 and 2 before a new WAL checkpoint.
+    sim.replica_kill(primary);
+    let next_primary = (0..SETUP_TOTAL_STEPS)
+        .find_map(|_| {
+            sim.step();
+            (0..3u8).find(|&replica| {
+                replica != primary
+                    && sim
+                        .partition_consensus_state(usize::from(replica), namespace)
+                        .is_some_and(|state| state.status == Status::Normal && state.is_primary)
+            })
+        })
+        .expect("survivors must elect a new primary");
+    let others: Vec<u8> = (0..3u8).filter(|&replica| replica != primary).collect();
+    assert!(others.contains(&next_primary));
+    for &replica in &others {
+        assert!(
+            partition_copy(&sim, replica, namespace).simulated_checkpoint_op() < offset_op,
+            "checkpoint must not yet cover the offset op before the crash"
+        );
+        sim.replica_kill(replica);
+    }
+
+    // 4. Cut all links before restarting all three, wait for idle checkpoints covering offset_op.
+    for from in 0..3u8 {
+        for to in 0..3u8 {
+            if from != to {
+                sim.network.set_link_filter(
+                    ProcessId::Replica(from),
+                    ProcessId::Replica(to),
+                    false,
+                );
+            }
+        }
+    }
+    for replica in 0..3u8 {
+        sim.replica_restart(replica);
+    }
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        (0..3u8).all(|replica| {
+            partition_copy(sim, replica, namespace)
+                .consensus()
+                .commit_min()
+                >= offset_op
+        })
+    }));
+    wait_for_checkpoints(&mut sim, namespace, offset_op);
+
+    // 5. Kill all three, heal links, restart all three. Every copy must mount cleanly and commit.
+    for replica in 0..3u8 {
+        sim.replica_kill(replica);
+    }
+    sim.network.heal();
+    for replica in 0..3u8 {
+        sim.replica_restart(replica);
+    }
+    for replica in 0..3u8 {
+        assert!(
+            sim.partition_consensus_state(usize::from(replica), namespace)
+                .is_some(),
+            "replica {replica} refused its intact copy after an idle checkpoint"
+        );
+    }
+    let leader = (0..SETUP_TOTAL_STEPS)
+        .find_map(|_| {
+            sim.step();
+            (0..3u8).find(|&replica| {
+                sim.partition_consensus_state(usize::from(replica), namespace)
+                    .is_some_and(|state| state.status == Status::Normal && state.is_primary)
+                    && partition_copy(&sim, replica, namespace)
+                        .consensus()
+                        .commit_min()
+                        >= last_op
+            })
+        })
+        .expect("partition must elect a primary after restart");
+    sim.discover_partition_contexts(&client);
+    let followup = send_messages_to(&mut sim, &client, leader, namespace, b"after-restart");
+    assert_eq!(followup.header().status, 0);
+}

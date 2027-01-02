@@ -54,6 +54,7 @@ async fn sweep(
         crate::io::InstallProofs {
             anchors: anchors.to_vec(),
             local_expiry: crate::io::InstallLocalExpiry::Clear,
+            retained_front: None,
         },
         sync_directory,
     )

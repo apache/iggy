@@ -37,6 +37,7 @@ local_data/
                     └── {partition_id}/
                         ├── superblock.a                  # Partition consensus superblock pair
                         ├── superblock.b
+                        ├── retained.front                # Ordinary partitions: durable first-offset lower bound
                         ├── prepares-{created_revision}/  # Partition prepare WAL
                         ├── offsets/
                         │   ├── consumers/                # Stored offsets of individual consumers
@@ -169,6 +170,10 @@ Each shard loads existing copies one at a time during initial startup. During th
 
 A missing or torn sparse index can be rebuilt from valid log data. An incomplete tail can be truncated, but an interior gap, intact records after damage, or a contradiction with durable history can require recovery refusal. Recovery does not blindly truncate at the first invalid batch.
 
+Ordinary local-only partitions also maintain a `retained.front` file recording the lowest offset the surviving log may legally start at. Recovery refuses an ordinary copy whose first surviving segment starts past that bound, or whose `retained.front` file is corrupt.
+
+Include `retained.front` in every consistent backup alongside the segment files. Older backups taken before `retained.front` existed lack that record, so a clean scan alone cannot rule out a missing first segment. On first writable boot after upgrade, the server persists a baseline once the starting offset is verified (offset zero, or explained by committed truncation or local expiry proof).
+
 A crash after a tiered partition records a trim can leave retired segment files on disk. Recovery checks that the trim covers the whole log and that the retained segments agree with the WAL checkpoint. It removes the retired files only after opening the live chain. A log that crosses the trim boundary stays on disk for inspection.
 
 When a prepare WAL exists, recovery reconciles it with materialized segment and offset state. Unrecoverable partition data is fenced and repaired from peers when available. It must not be replaced by an empty healthy partition. A singleton has no peer copy to fetch.
@@ -222,9 +227,13 @@ The replica checks the segment again once the tiered floor moves, or otherwise a
 
 ### Trim point when tiering turns on
 
-Before a topic is tiered, retention trims each replica on its own and commits no truncation. When tiering turns on, each replica records the offset before its first segment as its trim point, and the primary commits its trim point as a truncation of every replica. A replica of a replicated partition whose `remote.chain` file is missing or records no trim point, while its log starts above the first offset that the committed truncation kept and nothing shows an eviction, cannot tell retention from a loss. Every replica that restarts after the tiering update and before its first chain write is in this state. Such a replica serves its log from where it starts and keeps the trim point out of its chain. While it is the primary, it commits no truncation and sends no floor advance, since an advance would declare offsets that its peers may still hold as stored, so it uploads nothing. It keeps this state across restarts and leaves it once a committed truncation or the tiered floor covers the offsets before its first segment. While a replica that is not in this state leads, uploads run as usual.
+Before a topic is tiered, retention trims each replica on its own and commits no truncation until metadata collects matching retention starts from every voter. When tiering turns on, a replica of a replicated partition whose `remote.chain` file is missing or records no trim point, while its log starts above the first offset that the committed truncation kept and nothing shows an eviction, cannot tell retention from a loss.
 
-If every replica is in this state, or the one that leads stays in it, uploads wait until retention of the topic commits a truncation that covers the offsets before the leader's first segment, as when that segment expires. To resume them sooner, run `iggy segment delete <stream> <topic> <partition> 1`. It deletes the oldest sealed segment of the primary on every replica, and the truncation it commits reaches past the primary's first segment. A replica whose log starts above that truncation stops the uploads again whenever it leads, until another truncation covers the offsets before its first segment.
+Such a replica serves its log from where it starts and keeps the trim point out of its chain. While it is the primary, it commits no truncation and sends no floor advance, since an advance would declare offsets that its peers may still hold as stored, so it uploads nothing.
+
+While its trim point is withheld, each voter keeps repeating its verified pre-tiering retention start to metadata (a later local eviction cannot prove deletion). Once every voter reports a start at or above the common trimmed prefix, metadata commits the common deletion watermark, the withheld guard clears, and uploads proceed automatically.
+
+If an intact peer still holds earlier offsets, metadata keeps the deletion watermark below them so the short replica cannot truncate those messages. In that case, switching primary to the node with the lowest `.log` start lets it upload the intact range. Only run `iggy segment delete <stream> <topic> <partition> 1` to advance past a stalled front if the lowest `.log` file name of the partition is the same on every node; otherwise it deletes messages that only some nodes still hold.
 
 ## Metadata plane
 

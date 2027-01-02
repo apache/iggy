@@ -663,6 +663,7 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
         target_accepted: true,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         scan: Some(scan),
         spill: None,
         seed: None,
@@ -694,7 +695,7 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
 async fn given_a_partial_reuse_scan_when_an_offer_advances_should_keep_verified_files() {
     for spill_other in [false, true] {
         let records = segment_records(ORIGIN_OPS + 1);
-        let (_origin_directory, mut origin) =
+        let (origin_directory, mut origin) =
             Box::pin(partition_with_sealed_segments(&records)).await;
         let (directory, mut receiver) = Box::pin(partition_with_sealed_segments(
             &records[..usize::try_from(RECEIVER_OPS).unwrap()],
@@ -741,9 +742,12 @@ async fn given_a_partial_reuse_scan_when_an_offer_advances_should_keep_verified_
         );
         drop(index);
         Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+        let mut expected = offered_segment_bytes(&offer);
+        expected.push(Vec::new());
+        assert_eq!(segment_file_bytes(directory.path()), expected);
         assert_eq!(
             segment_file_bytes(directory.path()),
-            offered_segment_bytes(&offer)
+            segment_file_bytes(origin_directory.path())
         );
     }
 }
@@ -1035,4 +1039,33 @@ async fn given_a_donor_that_died_mid_pull_when_another_replica_serves_the_transf
     );
     assert_eq!(receiver.consensus().commit_min(), live_offer.commit_op);
     assert_eq!(receiver.offset_frontier(), live.offset_frontier());
+}
+
+#[compio::test]
+async fn given_remote_preflight_state_key_when_live_prepares_arrive_above_chain_should_stay_unchanged()
+ {
+    let origin_ops = usize::try_from(ORIGIN_OPS).unwrap();
+    let records = segment_records(ORIGIN_OPS + 1);
+    let (_directory, mut partition) =
+        Box::pin(partition_with_sealed_segments(&records[..origin_ops])).await;
+    let first_end = partition.log.segments()[0].end_offset;
+    let commit_op = partition.consensus().commit_min();
+    let view = partition.consensus().view();
+    let key_before = partition.remote_preflight_state_key(view, commit_op, Some(first_end));
+
+    // Journal a live prepare strictly above `(commit_op, first_end)` while
+    // waiting to install.
+    let next_op = commit_op + 1;
+    journal_send_record(&mut partition, next_op, &records[origin_ops]).await;
+
+    let key_after = partition.remote_preflight_state_key(view, commit_op, Some(first_end));
+    assert_eq!(
+        key_after, key_before,
+        "live prepares above the offered chain must not invalidate the remote preflight cache"
+    );
+    assert_ne!(
+        partition.remote_preflight_state_key(view + 1, commit_op, Some(first_end)),
+        key_before,
+        "view changes must invalidate the remote preflight cache"
+    );
 }

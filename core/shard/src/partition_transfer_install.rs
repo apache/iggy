@@ -149,20 +149,9 @@ where
         partition.transfer_rearm = None;
         partition.set_repair(None);
         partition.restart_repair_budget();
-        partition.set_transfer(Some(partitions::state_transfer::PartitionTransferSession {
-            nonce,
-            peer,
-            commit_op: 0,
-            artifacts: Vec::new(),
-            target_accepted: false,
-            hash_seals: false,
-            idle_ticks: 0,
-            spill: None,
-            scan: None,
-            seed: None,
-            pulled_len: 0,
-            slot,
-        }));
+        partition.set_transfer(Some(
+            partitions::state_transfer::PartitionTransferSession::new(nonce, peer, slot),
+        ));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
     }
@@ -641,10 +630,15 @@ where
         }
         // Ahead of the deferral, which cancels a planned primary transfer: a
         // descriptor of no session changes nothing.
-        let session_matches = partition
+        let Some(answered) = partition
             .transfer()
-            .is_some_and(|session| session.nonce == header.nonce);
-        if !session_matches {
+            .filter(|session| session.nonce == header.nonce)
+        else {
+            return;
+        };
+        // The answer to a renewal after the last chunk. The install needs
+        // nothing more from the peer, so not even a refusal ends the session.
+        if answered.fully_received() {
             return;
         }
         if partition.history_is_busy() {
@@ -1062,6 +1056,13 @@ where
             return;
         }
 
+        if !self
+            .drive_partition_remote_preflight(partition, namespace)
+            .await
+        {
+            return;
+        }
+
         if partition.history_is_busy() {
             partition.notify_io();
             return;
@@ -1069,6 +1070,36 @@ where
 
         self.install_pulled_partition_transfer(partition, namespace, &config)
             .await;
+    }
+
+    async fn drive_partition_remote_preflight(
+        &self,
+        partition: &mut IggyPartition<B, SB>,
+        namespace: u64,
+    ) -> bool
+    where
+        B: MessageBus + 'static,
+        T: ShardsTable,
+    {
+        let Some(peer) = partition.transfer().map(|session| session.peer) else {
+            return false;
+        };
+        match partition.drive_transfer_remote_preflight() {
+            partitions::state_transfer::TransferPreflightStep::Running => false,
+            partitions::state_transfer::TransferPreflightStep::Refused(start_offset) => {
+                tracing::warn!(
+                    target: "shard",
+                    shard = self.id,
+                    namespace_raw = namespace,
+                    start_offset,
+                    "partition transfer remote replacement preflight refused"
+                );
+                self.abandon_or_rearm_partition_transfer(partition, peer)
+                    .await;
+                false
+            }
+            partitions::state_transfer::TransferPreflightStep::Ready => true,
+        }
     }
 
     /// Apply the result of a segment spill that finished: stage the verified
@@ -1455,6 +1486,7 @@ where
             );
         }
         let previous = if !rotate && refusals > 1 {
+            partition.clear_transfer_preflight();
             partition.take_transfer().map(|session| session.slot)
         } else {
             None

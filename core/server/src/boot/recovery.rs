@@ -56,6 +56,7 @@ use partitions::{
 };
 use server_common::PartitionRuntimeOptions;
 use server_common::disk_io::DiskIo;
+use server_common::fatal::is_descriptor_exhaustion;
 use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use shard::builder::IggyShardBuilder;
 use shard::config::DeferredPollConfig;
@@ -669,6 +670,21 @@ fn keep_loaded_partition(
                 %error,
                 "skipping this partition at boot; the reconciler retries its first \
                  offset reservation claim"
+            );
+            unbuilt.push(copy);
+            Ok(None)
+        }
+        Err(ServerError::PartitionSuperblockIo { dir, source })
+            if !is_descriptor_exhaustion(&source) =>
+        {
+            error!(
+                stream_id,
+                topic_id,
+                partition_id,
+                dir = %dir.display(),
+                %source,
+                "skipping this partition at boot; the reconciler retries the rollback \
+                 of its interrupted install"
             );
             unbuilt.push(copy);
             Ok(None)
@@ -1541,6 +1557,47 @@ mod tests {
             assert!(consensus.is_learner());
             assert_eq!(consensus.entry_fenced(), fenced);
         }
+    }
+
+    #[test]
+    fn given_superblock_io_error_when_loading_at_boot_should_defer_only_non_descriptor_errors() {
+        let namespace = IggyNamespace::new(1, 2, 3);
+        let copy = (namespace, 7);
+        let dir = std::path::PathBuf::from("/tmp/partition-boot-test");
+
+        let mut unbuilt = Vec::new();
+        let mut chain_rebuilds = Vec::new();
+        let io_err: Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> =
+            keep_loaded_partition(
+                Err(ServerError::PartitionSuperblockIo {
+                    dir: dir.clone(),
+                    source: std::io::Error::from_raw_os_error(nix::errno::Errno::EIO as i32),
+                }),
+                copy,
+                &mut unbuilt,
+                &mut chain_rebuilds,
+            );
+        assert!(
+            matches!(io_err, Ok(None)),
+            "EIO during install rollback must defer the partition instead of failing boot: {io_err:?}"
+        );
+        assert_eq!(unbuilt, vec![copy]);
+
+        let mut unbuilt_emfile = Vec::new();
+        let emfile_err = keep_loaded_partition(
+            Err(ServerError::PartitionSuperblockIo {
+                dir,
+                source: std::io::Error::from_raw_os_error(nix::errno::Errno::EMFILE as i32),
+            }),
+            copy,
+            &mut unbuilt_emfile,
+            &mut chain_rebuilds,
+        );
+        assert!(
+            matches!(emfile_err, Err(ServerError::PartitionSuperblockIo { .. })),
+            "EMFILE must still fail boot: {emfile_err:?}"
+        );
+        assert_eq!(unbuilt_emfile, Vec::new());
     }
 
     #[test]

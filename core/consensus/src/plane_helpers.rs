@@ -878,12 +878,10 @@ where
         return false;
     }
 
-    assert!(
-        header.view <= consensus.view(),
-        "send_prepare_ok: prepare view {} > our view {}",
-        header.view,
-        consensus.view()
-    );
+    if header.view > consensus.view() {
+        consensus.observe_newer_view(header.view);
+        return false;
+    }
 
     if header.op > consensus.sequencer().current_sequence() {
         return false;

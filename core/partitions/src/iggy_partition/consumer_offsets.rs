@@ -57,7 +57,7 @@ where
         committed_offset: u64,
         persisted_high_water: u64,
     ) {
-        let _: bool = self.durable_consumer_offsets.record_explicit(
+        let _: bool = self.durable_consumer_offsets.record_recovered(
             kind,
             consumer_id,
             committed_offset,
@@ -434,8 +434,8 @@ where
                         consumer_offset_effect(pending, tracked, offset).state,
                     )
                 } else if pending.auto_commit
-                    && let Some(state) =
-                        tracked.filter(|state| offset <= state.persisted_high_water)
+                    && let Some(state) = tracked
+                        .filter(|state| !state.recovered && offset <= state.persisted_high_water)
                 {
                     ConsumerOffsetAction::Ready(
                         consumer_offset_effect(pending, tracked, state.persisted_high_water).state,

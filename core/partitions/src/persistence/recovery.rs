@@ -15,13 +15,46 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{Logs, STATE_MACHINE_LOG_DIRECTORY};
+use super::{Logs, PartitionPersistence, STATE_MACHINE_LOG_DIRECTORY};
 use futures::TryStreamExt;
 use iggy_binary_protocol::PrepareHeader;
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
+use journal::partition_journal::PARTITION_WAL_CAPACITY_MIN;
 use server_common::Message;
+use server_common::iobuf::Frozen;
 use std::io;
 use std::path::Path;
+
+/// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
+/// Spread so equally loaded partitions do not stall every shard at once, and
+/// drawn again at each checkpoint so no partition keeps a low mark. The top
+/// stays at least one maximum-size prepare below `capacity`, so an append that
+/// does not fit always finds a checkpoint due. Under about 171 MiB that lowers
+/// the top, to half at the minimum budget, and the draw narrows with it.
+pub(super) fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
+    // The minimum budget is two records of the largest prepare.
+    let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
+    let lowest = capacity / 8 * 3;
+    let highest = (capacity / 8 * 5).min(capacity.saturating_sub(largest_record));
+    let span = highest.saturating_sub(lowest) + 1;
+    lowest + splitmix64(splitmix64(group) ^ checkpoint_op) % span
+}
+
+/// Mixes every input bit, so nearby groups and ops get unrelated marks.
+const fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+pub(super) fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
+    let bytes = prepare
+        .as_slice()
+        .get(..size_of::<PrepareHeader>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short prepare"))?;
+    bytemuck::checked::try_from_bytes(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid prepare"))
+}
 
 pub(super) async fn cached_data_files(
     storage: &impl DurableStorage,
@@ -146,4 +179,51 @@ pub(super) async fn merge_recovered_logs<S: DurableStorage>(
         }
     }
     Ok(merged)
+}
+
+impl<S: DurableStorage> PartitionPersistence<S> {
+    /// The certified log view covering `self.head()`: either a full
+    /// certificate or a prefix certificate whose `through` covers the head.
+    pub fn certified_head_view(&self) -> Option<u32> {
+        self.certified_log_view().or_else(|| {
+            self.certified_prefix()
+                .and_then(|(view, through)| (through >= self.head()).then_some(view))
+        })
+    }
+
+    /// The certified prefix `(view, through)` that recovery can safely
+    /// truncate back to when an uncertified higher-view suffix remains above
+    /// `through` without crossing the checkpoint or any committed op.
+    pub fn truncatable_certified_prefix(
+        &self,
+        prepares: &[Message<PrepareHeader>],
+        replicas: u8,
+        durable_commit: u64,
+    ) -> Option<(u32, u64)> {
+        if self.certified_log_view().is_some() {
+            return None;
+        }
+        let (view, through) = self.certified_prefix()?;
+        let committed = self
+            .replay_commit(prepares, replicas)
+            .max(durable_commit)
+            .max(self.checkpoint_op());
+        (through < self.head() && through >= committed).then_some((view, through))
+    }
+
+    /// The certified view that recovery and preflight observe for this WAL: a
+    /// full certificate, a prefix certificate covering `self.head()`, or a
+    /// truncatable certified prefix when an uncertified higher-view suffix sits
+    /// above `through` without crossing the checkpoint or any committed op.
+    pub fn recovery_certified_view(
+        &self,
+        prepares: &[Message<PrepareHeader>],
+        replicas: u8,
+        durable_commit: u64,
+    ) -> Option<u32> {
+        self.certified_head_view().or_else(|| {
+            self.truncatable_certified_prefix(prepares, replicas, durable_commit)
+                .map(|(view, _)| view)
+        })
+    }
 }

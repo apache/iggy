@@ -596,6 +596,10 @@ Follow the [revision 32 backup and storage preflight procedure](/docs/server/upg
 
 [Revision 36](/docs/server/upgrading#upgrade-from-replica-wire-revision-35-to-36) refuses replica links from revisions 17 through 35. Verify that the target image reports server `0.10.1-edge.20` and replica wire revision `36` with `iggy-server --build-identity`. With the revision 36 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. To roll back, restore the coordinated backup.
 
+## Upgrade a cluster to replica wire revision 37
+
+[Revision 37](/docs/server/upgrading#upgrade-from-replica-wire-revision-36-to-37) refuses replica links from revisions 17 through 36 and writes `retained.front` on first writable boot of ordinary partitions. Verify that the target image reports server `0.10.1-edge.20` and replica wire revision `37` with `iggy-server --build-identity`. With the revision 37 image, use the [StatefulSet](#stop-and-restart-all-voters) or [Deployment](#upgrade-a-cluster-to-replica-wire-revision-17) restart procedure. Do not reopen a disk touched by revision 37 with an older image; to roll back, restore the coordinated backup.
+
 ## Kafka gateway
 
 Use the gateway chart in your Iggy checkout. For a published release, unpack the gateway chart in the same directory as the server chart.

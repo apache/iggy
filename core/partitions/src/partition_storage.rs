@@ -33,7 +33,7 @@ use crate::segment_chain::ChainError;
 use crate::segment_recovery::{
     PartitionRecoveryError, PartitionRecoveryRefusal, RecoveredLog, RecoveredSegment,
 };
-use crate::state_transfer::OFFSET_PERSIST_CONCURRENCY;
+use crate::state_transfer::{LocalExpiry, OFFSET_PERSIST_CONCURRENCY, RetainedFront};
 use crate::{
     ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, LinkGeneration,
     MessagesWriter, PartitionsConfig, Segment,
@@ -45,11 +45,11 @@ use message_bus::MessageBus;
 use server_common::SegmentStorage;
 use server_common::disk_io::DiskIo;
 use server_common::fatal::NoteDescriptorExhaustion;
-use server_common::fs_utils::walk_dir;
+use server_common::fs_utils::remove_dir_all;
 use server_common::sharding::IggyNamespace;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error, warn};
 
 /// Create the on-disk directory hierarchy for a partition.
@@ -93,6 +93,16 @@ pub async fn create_partition_file_hierarchy_with_storage(
     config: &PartitionsConfig,
 ) -> Result<(), IggyError> {
     let partition_path = config.get_partition_path(stream_id, topic_id, partition_id);
+    if let Err(error) = sweep_removing_partition_dir_with_storage(storage, &partition_path).await {
+        tracing::warn!(
+            stream_id,
+            topic_id,
+            partition_id,
+            partition_dir = %partition_path,
+            %error,
+            "failed to sweep leftover .removing partition directory; continuing create"
+        );
+    }
     if storage
         .create_directories(Path::new(&partition_path))
         .await
@@ -129,10 +139,11 @@ pub async fn create_partition_file_hierarchy_with_storage(
 /// belongs to: the partition's `created_revision`, as a revision record
 /// ([`write_revision_record`]).
 ///
-/// Ids are reused after a delete, and a delete that did not finish before a
-/// restart leaves the directory behind, so the path alone does not say whose
-/// segments it holds. The file is written before any other content and removed
-/// after all of it ([`delete_partitions_from_disk`]).
+/// Ids are reused after a delete, and an interrupted delete from an older
+/// build can leave the directory behind, so the path alone does not say whose
+/// segments it holds. The file is written before any other content, and
+/// [`delete_partitions_from_disk`] renames the directory aside to `.removing`
+/// and syncs its parent before unlinking any inner entry.
 pub const CREATED_REVISION_FILE: &str = "created.revision";
 
 /// Durably record that `partition_dir` belongs to the incarnation created at
@@ -806,6 +817,7 @@ pub async fn ensure_initial_segment_with_storage<B: MessageBus, SB: SuperblockSt
         {
             partition.rotate_segment(config).await?;
         }
+        ensure_recovered_retained_front(backend, partition, namespace).await?;
         return Ok(());
     }
     // A simulator copy has no legacy segment writer, even before its first checkpoint.
@@ -885,34 +897,193 @@ pub async fn ensure_initial_segment_with_storage<B: MessageBus, SB: SuperblockSt
             })?,
         ))
     };
+    let index_writer = open_initial_index_writer(
+        backend,
+        namespace,
+        &index_path,
+        index_size_counter,
+        persisted,
+    )
+    .await?;
+    let fallback_dir = messages_writer.as_ref().and_then(|_| {
+        Path::new(&messages_path)
+            .parent()
+            .map(|dir| dir.to_string_lossy().into_owned())
+    });
+    ensure_initial_retained_front(backend, partition, namespace, start_offset, fallback_dir)
+        .await?;
     partition.log.add_persisted_segment(
         Segment::new(start_offset, segment_size),
         storage,
         messages_writer,
-        Some(Rc::new(
-            IggyIndexWriter::new_with_storage(
-                backend,
-                &index_path,
-                index_size_counter,
-                persisted,
-                false,
-            )
-            .await
-            .inspect_err(|source| {
-                error!(
-                    stream_id,
-                    topic_id,
-                    partition_id,
-                    path = %index_path,
-                    error = %source,
-                    "failed to initialize initial sparse index writer"
-                );
-            })?,
-        )),
+        Some(index_writer),
     );
     partition.stats.increment_segments_count(1);
 
     Ok(())
+}
+
+async fn open_initial_index_writer(
+    backend: &crate::WalStorage,
+    namespace: IggyNamespace,
+    index_path: &str,
+    index_size_counter: Rc<AtomicU64>,
+    persisted: bool,
+) -> Result<Rc<IggyIndexWriter>, PartitionRecoveryError> {
+    let writer = IggyIndexWriter::new_with_storage(
+        backend,
+        index_path,
+        index_size_counter,
+        persisted,
+        false,
+    )
+    .await
+    .inspect_err(|source| {
+        error!(
+            stream_id = namespace.stream_id(),
+            topic_id = namespace.topic_id(),
+            partition_id = namespace.partition_id(),
+            path = %index_path,
+            error = %source,
+            "failed to initialize initial sparse index writer"
+        );
+    })?;
+    Ok(Rc::new(writer))
+}
+
+async fn ensure_initial_retained_front<B: MessageBus, SB: SuperblockStore>(
+    backend: &crate::WalStorage,
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+    start_offset: u64,
+    fallback_dir: Option<String>,
+) -> Result<(), PartitionRecoveryError> {
+    if !partition.tracks_retained_front() {
+        return Ok(());
+    }
+    let Some(dir) = partition.partition_dir().or(fallback_dir) else {
+        return Ok(());
+    };
+    let front = RetainedFront {
+        group: namespace.inner(),
+        incarnation: partition.created_revision(),
+        first_offset: start_offset,
+    };
+    front
+        .ensure_initial_with_storage(backend, &dir)
+        .await
+        .map_err(|source| {
+            error!(
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                partition_dir = %dir,
+                error = %source,
+                "failed to persist initial retained front"
+            );
+            IggyError::CannotSyncFile.into()
+        })
+}
+
+async fn ensure_recovered_retained_front<B: MessageBus, SB: SuperblockStore>(
+    backend: &crate::WalStorage,
+    partition: &IggyPartition<B, SB>,
+    namespace: IggyNamespace,
+) -> Result<(), PartitionRecoveryError> {
+    if !partition.tracks_retained_front() || partition.requires_state_transfer() {
+        return Ok(());
+    }
+    let Some(dir) = partition.partition_dir() else {
+        return Ok(());
+    };
+    let Some(first_offset) = partition
+        .log
+        .segments()
+        .first()
+        .map(|segment| segment.start_offset)
+    else {
+        return Ok(());
+    };
+    let front = RetainedFront {
+        group: namespace.inner(),
+        incarnation: partition.created_revision(),
+        first_offset,
+    };
+    let existing = RetainedFront::read_with_storage(backend, &dir)
+        .await
+        .map_err(|source| {
+            error!(
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                partition_dir = %dir,
+                error = %source,
+                "failed to read retained front during writable boot"
+            );
+            IggyError::CannotReadFile
+        })?;
+    if existing.is_some_and(|existing| front.same_partition(existing)) {
+        backend
+            .sync_directory(Path::new(&dir))
+            .await
+            .map_err(|source| {
+                error!(
+                    stream_id = namespace.stream_id(),
+                    topic_id = namespace.topic_id(),
+                    partition_id = namespace.partition_id(),
+                    partition_dir = %dir,
+                    error = %source,
+                    "failed to sync existing retained front"
+                );
+                IggyError::CannotSyncFile
+            })?;
+        return Ok(());
+    }
+    let verified = if first_offset == 0
+        || partition
+            .committed_truncation()
+            .is_some_and(|watermark| watermark.saturating_add(1) >= first_offset)
+    {
+        true
+    } else {
+        LocalExpiry::read_with_storage(backend, &dir)
+            .await
+            .map_err(|source| {
+                error!(
+                    stream_id = namespace.stream_id(),
+                    topic_id = namespace.topic_id(),
+                    partition_id = namespace.partition_id(),
+                    partition_dir = %dir,
+                    error = %source,
+                    "failed to read local expiry while verifying retained front baseline"
+                );
+                IggyError::CannotReadFile
+            })?
+            .is_some_and(|expiry| {
+                expiry.group == namespace.inner()
+                    && expiry.incarnation == partition.created_revision()
+                    && expiry.start == 0
+                    && expiry.through.saturating_add(1) >= first_offset
+            })
+    };
+    if !verified {
+        return Ok(());
+    }
+    front
+        .replace_and_sync_with_storage(backend, &dir)
+        .await
+        .map_err(|source| {
+            error!(
+                stream_id = namespace.stream_id(),
+                topic_id = namespace.topic_id(),
+                partition_id = namespace.partition_id(),
+                partition_dir = %dir,
+                first_offset,
+                error = %source,
+                "failed to persist verified retained front baseline"
+            );
+            IggyError::CannotSyncFile.into()
+        })
 }
 
 pub async fn wal_segment_storage(
@@ -1009,9 +1180,9 @@ async fn reserve_direct_segment(
 /// Recursive delete of partition root. Idempotent: `NotFound` is treated
 /// as success so a prior crashed pass cannot arm perpetual backoff.
 ///
-/// The [`CREATED_REVISION_FILE`] goes last, so a delete cut short by a crash
-/// leaves a directory the loader still knows as a dead incarnation, never
-/// unmarked segments that the next incarnation with the same ids would adopt.
+/// Moves the partition root to a sibling `<partition>.removing` directory and
+/// syncs its parent before unlinking any inner file, so a delete cut short by
+/// a crash never leaves a half-deleted copy visible at the live path.
 ///
 /// # Errors
 ///
@@ -1064,41 +1235,115 @@ pub async fn delete_partitions_from_disk(
     }
 }
 
-async fn remove_partition_dir(partition_path: &str) -> std::io::Result<()> {
-    let directory = Path::new(partition_path);
-    let result = async {
-        let marker = directory.join(CREATED_REVISION_FILE);
-        for entry in walk_dir(directory).await? {
-            if entry.path == marker || entry.path == directory {
-                continue;
-            }
-            if entry.is_dir {
-                compio::fs::remove_dir(&entry.path).await?;
-            } else {
-                compio::fs::remove_file(&entry.path).await?;
-            }
-        }
-        // The removals above must be durable before the marker's own is.
-        DiskStorage::default().sync_directory(directory).await?;
-        DiskStorage::default().remove_tree(directory).await
-    }
-    .await;
-    if let Err(error) = &result
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return result;
-    }
+/// Remove a partition directory so an interrupted delete can never leave a
+/// half-deleted copy visible at `partition_path`.
+///
+/// Renames `partition_path` to a sibling `.removing` directory and syncs the
+/// parent before unlinking any inner entry, so a crash mid-delete leaves the
+/// live path absent.
+///
+/// # Errors
+/// Returns [`std::io::ErrorKind::NotFound`] when `partition_path` is already
+/// absent (after finishing any leftover `.removing` sibling and syncing the
+/// nearest surviving ancestor), or the first underlying filesystem error.
+pub async fn remove_partition_dir_with_storage<S: DurableStorage>(
+    storage: &S,
+    partition_path: &str,
+) -> std::io::Result<()> {
+    remove_partition_dir_inner(storage, partition_path, |dir| {
+        Box::pin(async move { storage.remove_tree(&dir).await })
+    })
+    .await
+}
 
-    // Retrying an interrupted delete can find the root or its parent already gone.
-    // Sync the nearest surviving ancestor before acknowledging that absence.
+async fn remove_partition_dir(partition_path: &str) -> std::io::Result<()> {
+    let storage = DiskStorage::default();
+    remove_partition_dir_inner(&storage, partition_path, |dir| {
+        Box::pin(async move { remove_dir_all(&dir).await })
+    })
+    .await
+}
+
+async fn remove_partition_dir_inner<'a, S, F>(
+    storage: &'a S,
+    partition_path: &str,
+    remove_staged: F,
+) -> std::io::Result<()>
+where
+    S: DurableStorage,
+    F: Fn(
+        std::path::PathBuf,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + 'a>>,
+{
+    let directory = Path::new(partition_path);
+    let removing = removing_partition_dir(partition_path);
+
+    if storage.exists(directory).await? {
+        if storage.exists(&removing).await? {
+            // A prior pass may have renamed a directory into `.removing`
+            // without syncing the parent. Flush the parent before unlinking.
+            sync_nearest_ancestor(storage, &removing).await?;
+            remove_staged(removing.clone()).await?;
+            sync_nearest_ancestor(storage, &removing).await?;
+        }
+        storage.rename(directory, &removing).await?;
+        // Make the live directory's disappearance durable before unlinking any
+        // segment or WAL file inside it.
+        sync_nearest_ancestor(storage, directory).await?;
+        remove_staged(removing).await?;
+        sync_nearest_ancestor(storage, directory).await?;
+        Ok(())
+    } else {
+        if storage.exists(&removing).await? {
+            // Retry after a failed parent sync must make the rename durable
+            // before unlinking files inside `.removing`, or a crash can
+            // expose a partially deleted live partition.
+            sync_nearest_ancestor(storage, &removing).await?;
+            remove_staged(removing).await?;
+        }
+        sync_nearest_ancestor(storage, directory).await?;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("partition directory {partition_path} not found"),
+        ))
+    }
+}
+
+/// Remove any leftover `<partition_path>.removing` sibling from a crashed
+/// delete, syncing the parent before unlinking so the prior rename is durable.
+///
+/// # Errors
+/// Returns the first underlying filesystem error if the leftover sibling
+/// cannot be synced or removed.
+pub async fn sweep_removing_partition_dir_with_storage<S: DurableStorage>(
+    storage: &S,
+    partition_path: &str,
+) -> std::io::Result<()> {
+    let removing = removing_partition_dir(partition_path);
+    if !storage.exists(&removing).await? {
+        return Ok(());
+    }
+    sync_nearest_ancestor(storage, &removing).await?;
+    storage.remove_tree(&removing).await?;
+    sync_nearest_ancestor(storage, &removing).await
+}
+
+fn removing_partition_dir(partition_path: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{partition_path}.removing"))
+}
+
+async fn sync_nearest_ancestor<S: DurableStorage>(
+    storage: &S,
+    directory: &Path,
+) -> std::io::Result<()> {
     let current_directory = Path::new(".");
     let mut parent = directory
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(current_directory);
     loop {
-        match DiskStorage::default().sync_directory(parent).await {
-            Ok(()) => return result,
+        match storage.sync_directory(parent).await {
+            Ok(()) => return Ok(()),
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound && parent != current_directory =>
             {
@@ -1572,20 +1817,32 @@ mod tests {
         }
 
         let result = remove_partition_dir(partition_dir).await;
-        std::fs::set_permissions(&offsets, Permissions::from_mode(mode)).unwrap();
+        let removing = removing_partition_dir(partition_dir);
+        let moved_offsets = removing.join("offsets");
+        std::fs::set_permissions(&moved_offsets, Permissions::from_mode(mode)).unwrap();
 
         assert_eq!(
             result.unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
         );
         assert!(
-            !segment.exists(),
-            "the walk reached the inner entry after the top-level files"
+            !Path::new(partition_dir).exists(),
+            "a delete cut short must already have moved the live directory aside"
         );
         assert_eq!(
             read_created_revision(partition_dir).await.unwrap(),
-            Some(CREATED_REVISION),
-            "a delete cut short must leave a directory the loader still knows as dead"
+            None,
+            "the loader must not observe a half-deleted copy at the live path"
         );
+        assert!(removing.exists());
+        assert_eq!(
+            remove_partition_dir(partition_dir)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+            "a retry sweeps the leftover .removing sibling and reports the live path gone"
+        );
+        assert!(!removing.exists());
     }
 }

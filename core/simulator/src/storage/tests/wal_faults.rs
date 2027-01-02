@@ -501,6 +501,123 @@ fn interrupted_rollback_can_itself_restart_at_every_io_boundary() {
     });
 }
 
+async fn assert_materialized_copy_complete(storage: &SimStorage, label: &str) {
+    let mut seen = None;
+    for path in MATERIALIZED_FILES {
+        assert!(
+            storage.exists(Path::new(path)).await.unwrap(),
+            "{label}: missing materialized file {path}"
+        );
+        let bytes = storage
+            .open(Path::new(path), OpenMode::Read)
+            .await
+            .unwrap()
+            .read(0, 3)
+            .await
+            .unwrap();
+        assert!(
+            bytes == b"old" || bytes == b"new",
+            "{label}: unexpected contents {bytes:?} at {path}"
+        );
+        if let Some(expected) = &seen {
+            assert_eq!(&bytes, expected, "{label}: mixed copy at {path}");
+        } else {
+            seen = Some(bytes);
+        }
+    }
+}
+
+#[test]
+fn given_unsynced_install_rename_when_recovery_crashes_before_dir_sync_should_keep_complete_copy() {
+    block_on(async {
+        // Case 1: rename to `.install-backup` took effect in cache without directory sync.
+        let (probe, _) = baseline().await;
+        probe.clear_trace();
+        install_backup::begin_with_storage(Path::new(DIRECTORY), &BTreeSet::new(), &probe)
+            .await
+            .unwrap();
+        let begin_rename = probe
+            .trace()
+            .iter()
+            .rposition(|op| *op == StorageOperation::Rename)
+            .unwrap();
+        let make_unsynced_backup = || async move {
+            let (storage, _journal) = baseline().await;
+            storage.clear_trace();
+            storage.fail_at(begin_rename, FaultMode::After);
+            let _ = install_backup::begin_with_storage(
+                Path::new(DIRECTORY),
+                &BTreeSet::new(),
+                &storage,
+            )
+            .await;
+            storage.crash(Crash::Process);
+            storage
+        };
+        let trace_storage = make_unsynced_backup().await;
+        trace_storage.clear_trace();
+        install_backup::recover_with_storage(Path::new(DIRECTORY), &trace_storage)
+            .await
+            .unwrap();
+        for cut in 0..trace_storage.trace().len() {
+            let storage = make_unsynced_backup().await;
+            storage.clear_trace();
+            storage.fail_at(cut, FaultMode::After);
+            let _ = install_backup::recover_with_storage(Path::new(DIRECTORY), &storage).await;
+            let consumers_dir = Path::new("/partition/offsets/consumers");
+            if storage.exists(consumers_dir).await.unwrap() {
+                storage.sync_directory(consumers_dir).await.unwrap();
+            }
+            storage.crash(Crash::PowerLoss);
+            install_backup::recover_with_storage(Path::new(DIRECTORY), &storage)
+                .await
+                .unwrap();
+            assert_materialized_copy_complete(&storage, &format!("unsynced-backup cut={cut}"))
+                .await;
+        }
+
+        // Case 2: rename to `.install-retired` took effect in cache without directory sync.
+        let (probe, mut probe_journal) = baseline().await;
+        probe.clear_trace();
+        install(&probe, &mut probe_journal).await.unwrap();
+        let finish_rename = probe
+            .trace()
+            .iter()
+            .rposition(|op| *op == StorageOperation::Rename)
+            .unwrap();
+        let make_unsynced_retired = || async move {
+            let (storage, mut journal) = baseline().await;
+            storage.clear_trace();
+            storage.fail_at(finish_rename, FaultMode::After);
+            let _ = install(&storage, &mut journal).await;
+            drop(journal);
+            storage.crash(Crash::Process);
+            storage
+        };
+        let trace_storage = make_unsynced_retired().await;
+        trace_storage.clear_trace();
+        install_backup::recover_with_storage(Path::new(DIRECTORY), &trace_storage)
+            .await
+            .unwrap();
+        for cut in 0..trace_storage.trace().len() {
+            let storage = make_unsynced_retired().await;
+            storage.clear_trace();
+            storage.fail_at(cut, FaultMode::After);
+            let _ = install_backup::recover_with_storage(Path::new(DIRECTORY), &storage).await;
+            let retired_consumers = Path::new("/partition/.install-retired/offsets/consumers");
+            if storage.exists(retired_consumers).await.unwrap() {
+                storage.sync_directory(retired_consumers).await.unwrap();
+            }
+            storage.crash(Crash::PowerLoss);
+            install_backup::recover_with_storage(Path::new(DIRECTORY), &storage)
+                .await
+                .unwrap();
+            assert_materialized_copy_complete(&storage, &format!("unsynced-retired cut={cut}"))
+                .await;
+        }
+    });
+}
+
 #[test]
 fn failed_durable_completion_never_releases_a_prepare_ack() {
     block_on(async {
@@ -1079,4 +1196,256 @@ async fn first_failure(mutation: Mutation, cut: usize, mode: FaultMode) -> (SimS
     drop(journal);
     storage.crash(Crash::PowerLoss);
     (storage, completed)
+}
+
+#[test]
+fn given_directory_writeback_failure_when_syncing_existing_handle_should_report_error_once() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let dir = Path::new("/dir-writeback");
+        storage.create_directories(dir).await.unwrap();
+        storage.sync_directory(Path::new("/")).await.unwrap();
+        let handle = storage.open(dir, OpenMode::Read).await.unwrap();
+        let mut child = storage
+            .open(&dir.join("entry"), OpenMode::Create)
+            .await
+            .unwrap();
+        child.write(0, b"data".to_vec()).await.unwrap();
+        storage.fail_writeback_keeping_cache();
+        assert!(
+            handle.sync_all().await.is_err(),
+            "existing directory handle must report the writeback error once"
+        );
+        assert!(
+            handle.sync_all().await.is_ok(),
+            "subsequent sync on the same handle must not re-report the consumed error"
+        );
+    });
+}
+
+#[test]
+fn given_post_rename_install_crash_and_writeback_failure_when_appending_and_losing_power_should_keep_append()
+ {
+    block_on(async {
+        let (probe, mut probe_journal) = baseline().await;
+        probe.clear_trace();
+        install(&probe, &mut probe_journal).await.unwrap();
+        let finish_rename = probe
+            .trace()
+            .iter()
+            .rposition(|op| *op == StorageOperation::Rename)
+            .unwrap();
+
+        let (storage, mut journal) = baseline().await;
+        storage.clear_trace();
+        storage.fail_at(finish_rename, FaultMode::After);
+        let _ = install(&storage, &mut journal).await;
+        drop(journal);
+        // Simulate process crash right after `rename(.install-backup, .install-retired)`
+        // (bypassing the restore branch), paired with a directory writeback failure
+        // that leaves `.install-retired` only in cache while `.install-backup` stays on disk.
+        storage.crash(Crash::Process);
+        storage.fail_writeback_keeping_cache();
+
+        // Recovery must NOT trust the cached retirement without durable evidence.
+        install_backup::recover_with_storage(Path::new(DIRECTORY), &storage)
+            .await
+            .unwrap();
+
+        // Now perform a new acknowledged append and suffer sudden power loss.
+        let append_path = Path::new("/partition/state");
+        replace(&storage, append_path, b"acked-append")
+            .await
+            .unwrap();
+        storage.sync_directory(Path::new(DIRECTORY)).await.unwrap();
+        storage.crash(Crash::PowerLoss);
+
+        // On reboot from stable storage, recovery must NOT restore the stale backup
+        // over the acknowledged append.
+        install_backup::recover_with_storage(Path::new(DIRECTORY), &storage)
+            .await
+            .unwrap();
+        let state = storage.open(append_path, OpenMode::Read).await.unwrap();
+        let len = usize::try_from(state.length().await.unwrap()).unwrap();
+        assert_eq!(
+            state.read(0, len).await.unwrap(),
+            b"acked-append",
+            "stale install backup rolled back an acknowledged append after power loss"
+        );
+    });
+}
+
+#[test]
+fn given_failed_parent_sync_during_partition_removal_when_retried_and_losing_power_should_never_expose_partial_dir()
+ {
+    block_on(async {
+        let storage = SimStorage::default();
+        let dir = Path::new("/partitions/0");
+        storage.create_directories(dir).await.unwrap();
+        let seg0 = dir.join("00000000000000000000.log");
+        let seg1 = dir.join("00000000000000000005.log");
+        replace(&storage, &seg0, b"first").await.unwrap();
+        replace(&storage, &seg1, b"second").await.unwrap();
+        storage.sync_directory(dir).await.unwrap();
+        storage
+            .sync_directory(Path::new("/partitions"))
+            .await
+            .unwrap();
+
+        // First attempt renames `/partitions/0` -> `/partitions/0.removing`,
+        // then fails the parent directory sync before unlinking any inner file.
+        storage
+            .fail_next(StorageOperation::DirectorySync, FaultMode::Before)
+            .unwrap();
+        assert!(
+            partitions::remove_partition_dir_with_storage(&storage, "/partitions/0")
+                .await
+                .is_err()
+        );
+
+        // Retry after the failed parent sync: pause after the first RemoveTree
+        // (which only lists children), then fail the second RemoveTree (which
+        // unlinks one inner segment) with FaultMode::After. Syncing the
+        // `.removing` directory inode simulates the OS flushing the inner
+        // unlink before `/partitions` was synced: without the parent sync
+        // barrier before unlinking, power loss would resurrect `/partitions/0`
+        // missing one of its segment files.
+        let removing = Path::new("/partitions/0.removing");
+        storage.pause_next(StorageOperation::RemoveTree, StoragePhase::BeforeCompletion);
+        let mut retry = Box::pin(partitions::remove_partition_dir_with_storage(
+            &storage,
+            "/partitions/0",
+        ));
+        assert!(
+            futures::poll!(&mut retry).is_pending(),
+            "first RemoveTree step should pause before listing completes"
+        );
+        storage
+            .fail_next(StorageOperation::RemoveTree, FaultMode::After)
+            .unwrap();
+        storage.resume();
+        assert!(retry.await.is_err());
+        let rem0 = removing.join("00000000000000000000.log");
+        let rem1 = removing.join("00000000000000000005.log");
+        assert!(
+            storage.exists(&rem0).await.unwrap() != storage.exists(&rem1).await.unwrap(),
+            "second RemoveTree step must have unlinked exactly one segment inside .removing"
+        );
+        storage.sync_directory(removing).await.unwrap();
+        storage.crash(Crash::PowerLoss);
+
+        if storage.exists(dir).await.unwrap() {
+            assert!(
+                storage.exists(&seg0).await.unwrap() && storage.exists(&seg1).await.unwrap(),
+                "power loss exposed a partially deleted live partition directory"
+            );
+        }
+    });
+}
+
+#[test]
+fn given_sparse_wal_with_buffered_append_when_truncating_above_head_should_survive_power_loss() {
+    block_on(async {
+        const OTHER_LOG_CHECKSUM: u128 = 0x51a7_4000;
+        let storage = storage_for_partition().await;
+        let options = journal::partition_journal::WalOpenOptions {
+            sparse: true,
+            ..journal::partition_journal::WalOpenOptions::default()
+        };
+        let mut journal = PartitionPrepareJournal::open_with_options(
+            Path::new(WAL),
+            42,
+            7,
+            storage.clone(),
+            options,
+        )
+        .await
+        .unwrap();
+        let first = prepare(1, 0);
+        let second = prepare(2, first.header().checksum);
+        let third = prepare(3, second.header().checksum);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal
+            .certify_log_view(3, 4, OTHER_LOG_CHECKSUM)
+            .await
+            .unwrap();
+        journal.append_buffered(second.into_frozen()).await.unwrap();
+        assert_eq!(journal.durable_op(), 1);
+
+        journal.truncate_from(4).await.unwrap();
+        assert_eq!(journal.durable_op(), 2);
+        assert_eq!(journal.certified_prefix(), Some((3, 3)));
+        drop(journal);
+
+        storage.crash(Crash::PowerLoss);
+        let mut reopened = PartitionPrepareJournal::open_with_options(
+            Path::new(WAL),
+            42,
+            7,
+            storage.clone(),
+            options,
+        )
+        .await
+        .expect("frontier published by sparse truncate_from must survive power loss");
+        assert_eq!(reopened.head(), 2);
+        assert_eq!(reopened.durable_op(), 2);
+        assert_eq!(reopened.certified_prefix(), Some((3, 3)));
+        assert_eq!(reopened.take_recovered_prepares().len(), 2);
+
+        // Also verify discard_unacknowledged_tail syncs buffered records before
+        // publishing a capped prefix certificate.
+        reopened
+            .certify_log_view(4, 6, OTHER_LOG_CHECKSUM)
+            .await
+            .unwrap();
+        reopened.truncate_from(6).await.unwrap();
+        assert_eq!(reopened.certified_prefix(), Some((4, 5)));
+        reopened.append_buffered(third.into_frozen()).await.unwrap();
+        assert_eq!(reopened.durable_op(), 2);
+        reopened.discard_unacknowledged_tail(5).await.unwrap();
+        assert_eq!(reopened.durable_op(), 3);
+        assert_eq!(reopened.certified_prefix(), Some((4, 4)));
+        drop(reopened);
+
+        storage.crash(Crash::PowerLoss);
+        let mut reopened =
+            PartitionPrepareJournal::open_with_options(Path::new(WAL), 42, 7, storage, options)
+                .await
+                .expect(
+                    "frontier published by discard_unacknowledged_tail must survive power loss",
+                );
+        assert_eq!(reopened.head(), 3);
+        assert_eq!(reopened.durable_op(), 3);
+        assert_eq!(reopened.certified_prefix(), Some((4, 4)));
+        assert_eq!(reopened.take_recovered_prepares().len(), 3);
+    });
+}
+
+#[test]
+fn given_unremovable_removing_dir_when_creating_partition_hierarchy_should_log_and_continue() {
+    block_on(async {
+        let storage = SimStorage::default();
+        let config = crate::FileBackedConfig::default().partitions_config();
+        let live_path = config.get_partition_path(1, 1, 0);
+        let removing_path = format!("{live_path}.removing");
+        storage
+            .create_directories(Path::new(&removing_path))
+            .await
+            .unwrap();
+        replace(
+            &storage,
+            &Path::new(&removing_path).join("stale.log"),
+            b"stale",
+        )
+        .await
+        .unwrap();
+
+        storage
+            .fail_next(StorageOperation::RemoveTree, FaultMode::Before)
+            .unwrap();
+        partitions::create_partition_file_hierarchy_with_storage(&storage, 1, 1, 0, &config)
+            .await
+            .expect("failed .removing sweep must not abort live partition creation");
+        assert!(storage.exists(Path::new(&live_path)).await.unwrap());
+    });
 }

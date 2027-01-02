@@ -489,8 +489,8 @@ class RuntimeSelection(unittest.TestCase):
             "core/sdk/src/session_owner.rs",
             "core/object_store/src/lib.rs",
             "core/upgrade/src/catalog.rs",
-            "core/integration/tests/cluster/release_chain.rs",
-            "core/integration/tests/cluster/release_chain/ledger.rs",
+            "core/integration/tests/cluster/partition_move_storage.rs",
+            "core/integration/tests/cluster/release_compatibility.rs",
         ):
             with self.subTest(path=path):
                 plan = json.loads(self.select([path])["rust_plan"])

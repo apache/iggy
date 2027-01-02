@@ -1025,6 +1025,7 @@ async fn given_stopping_owner_when_transfer_work_arrives_should_preserve_pending
                 target_accepted: true,
                 hash_seals: false,
                 idle_ticks: 0,
+                local_writer_wait_ticks: 0,
                 spill: None,
                 scan: None,
                 seed: None,
@@ -1053,6 +1054,60 @@ async fn given_stopping_owner_when_transfer_work_arrives_should_preserve_pending
             assert!(!partition.read_history_is_changing());
         }
     }
+}
+
+#[compio::test]
+async fn given_slow_remote_preflight_when_local_writer_is_busy_should_count_only_writer_wait() {
+    let store = Rc::new(HeldSuperblock {
+        entered: RefCell::new(None),
+        held: RefCell::new(None),
+    });
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut owner, _) = test_owner(&bus, Some(&store));
+    owner.partition_io = super::super::PartitionIoLane::new(
+        super::super::PartitionIoLimits::new(1, None).unwrap(),
+        &owner.metrics,
+    );
+    let namespace = IggyNamespace::new(0, 0, 0);
+
+    // Hold a superblock write so `history_is_busy()` stays true.
+    let (_slot, _captured) = capture_first_write(&owner).await;
+    {
+        let partitions = owner.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.history_is_busy());
+        // Simulate a completed transfer whose final spill or slow remote
+        // preflight already ran past `local_work_ticks_max` (idle_ticks = 20).
+        partition.set_transfer(Some(PartitionTransferSession {
+            nonce: 77,
+            peer: 1,
+            commit_op: 1,
+            artifacts: Vec::new(),
+            target_accepted: true,
+            hash_seals: false,
+            idle_ticks: 20,
+            local_writer_wait_ticks: 0,
+            spill: None,
+            scan: None,
+            seed: None,
+            pulled_len: 0,
+            slot: partitions.transfer_slot(),
+        }));
+    }
+
+    let bound = 4;
+    for tick in 1..bound {
+        assert_eq!(
+            owner.tick_transfer_local_writer_wait_for_test(namespace, 2, bound),
+            None,
+            "local writer wait must not expire on busy tick {tick} despite prior idle_ticks"
+        );
+    }
+    assert_eq!(
+        owner.tick_transfer_local_writer_wait_for_test(namespace, 2, bound),
+        Some(1),
+        "local writer wait should expire once it reaches local_work_ticks_max"
+    );
 }
 
 #[compio::test]

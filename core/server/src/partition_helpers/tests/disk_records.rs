@@ -38,11 +38,16 @@ async fn given_a_local_wal_when_opening_should_distinguish_absent_unmarked_and_f
         first_initialization: false,
         runtime: TopicRuntimeOptions::default(),
     };
-    assert!(boot.open_wal(&bus, 0).await.unwrap().is_none());
+    assert!(boot.open_wal(&bus, None).await.unwrap().is_none());
     drop(build_incarnation(&config, REVISION, 0).await);
     let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
     std::fs::remove_file(marker).unwrap();
-    let (writer, _) = boot.open_wal(&bus, 0).await.unwrap().unwrap().persistence;
+    let (writer, _) = boot
+        .open_wal(&bus, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .persistence;
     assert!(writer.recovered_frontier());
     drop(writer);
     assert_eq!(
@@ -54,7 +59,7 @@ async fn given_a_local_wal_when_opening_should_distinguish_absent_unmarked_and_f
         .await
         .unwrap();
     assert!(matches!(
-        boot.open_wal(&bus, 0).await,
+        boot.open_wal(&bus, None).await,
         Err(ServerError::PartitionCreatedRevisionIo { .. })
     ));
     assert_eq!(

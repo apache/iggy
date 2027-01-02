@@ -1287,6 +1287,54 @@ async fn assert_rewindable_roll_is_fenced(
     );
 }
 
+/// Only the uncertified record proves that the roll is committed. Boot plans
+/// the segments before it drops that record, so the offline check must too.
+#[compio::test]
+async fn given_an_uncertified_record_that_commits_the_roll_when_inspecting_should_agree_with_boot()
+{
+    const CERTIFIED_THROUGH: u64 = 2;
+    let root = tempfile::tempdir().unwrap();
+    let config = solo_config(&root);
+    let fixture = Box::pin(sealed_checkpoint_with_layout(&config, Seal::Local, 3, None)).await;
+    let mut journal = PartitionPrepareJournal::open(&fixture.wal, NAMESPACE.inner(), 0)
+        .await
+        .unwrap();
+    let roll = control_prepare(
+        &config,
+        CERTIFIED_THROUGH,
+        Operation::RollSegment,
+        fixture.checksum,
+        &[],
+    );
+    let parent = roll.header().checksum;
+    journal.append(roll.into_frozen()).await.unwrap();
+    let uncertified = send_prepare(&config, CERTIFIED_THROUGH + 1, parent, 1).transmute_header(
+        |original, header: &mut PrepareHeader| {
+            *header = original;
+            header.view = 1;
+            header.commit = CERTIFIED_THROUGH;
+            header.checksum = header.identity_checksum();
+        },
+    );
+    journal.append(uncertified.into_frozen()).await.unwrap();
+    assert_eq!(journal.certified_log_view(), None);
+    assert_eq!(journal.certified_prefix(), Some((0, CERTIFIED_THROUGH)));
+    drop(journal);
+
+    let inspected = Box::pin(inspect_sealed_checkpoint(&config, fixture.runtime, 3)).await;
+    let loaded = Box::pin(load_replicas(&config, fixture.runtime, 3))
+        .await
+        .expect("boot serves the copy through its certified prefix");
+
+    assert_eq!(
+        loaded.consensus().sequencer().current_sequence(),
+        CERTIFIED_THROUGH
+    );
+    let (_, committed_end) = inspected.expect("the offline check must accept what boot serves");
+    assert_eq!(committed_end, Some(fixture.checkpoint.next_offset));
+    assert_eq!(loaded.offset_frontier(), fixture.checkpoint.next_offset);
+}
+
 #[compio::test]
 async fn given_an_underfilled_seal_with_a_committed_roll_when_replicated_should_replay_it() {
     let root = tempfile::tempdir().unwrap();

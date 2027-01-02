@@ -361,13 +361,16 @@ where
             // deletes the last key it holds, even one stored after the boot.
             // A receiver that missed that delete then drops the lost keys too.
             // A non-empty offer from that donor already drops them the same way.
-            plan.emptied_at = (emptied_at == 0
-                && tracked.is_some()
-                && pending.offset_count == 1
-                && ConsumerKind::ALL
-                    .into_iter()
-                    .all(|kind| self.consumer_offset_capacity_for(kind).stranded_count() == 0))
-            .then_some(header.op);
+            let no_stranded = ConsumerKind::ALL
+                .into_iter()
+                .all(|kind| self.consumer_offset_capacity_for(kind).stranded_count() == 0);
+            let empties_table = emptied_at == 0 && tracked.is_some() && pending.offset_count == 1;
+            let raises_marker = emptied_at != 0
+                && emptied_at < header.op
+                && tracked.is_none()
+                && pending.offset_count == 0;
+            plan.emptied_at =
+                ((empties_table || raises_marker) && no_stranded).then_some(header.op);
         }
         Ok(plan)
     }

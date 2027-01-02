@@ -367,7 +367,9 @@ where
             .map_or(journal, |persistence| journal.max(persistence.head()))
     }
 
-    pub(crate) fn checkpoint_in_progress(&self) -> bool {
+    /// Whether a persistence checkpoint is currently staged or running.
+    #[must_use]
+    pub fn checkpoint_in_progress(&self) -> bool {
         self.maintenance.checkpoint.is_some() || self.persistence_checkpoint_pending()
     }
 }

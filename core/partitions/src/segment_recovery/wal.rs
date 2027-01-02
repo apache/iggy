@@ -296,6 +296,34 @@ impl WalRecoveryEvidence {
             })
     }
 
+    pub(super) async fn retained_front(
+        &self,
+        identity: PartitionIdentity<'_>,
+    ) -> Result<Option<crate::state_transfer::RetainedFront>, PartitionRecoveryError> {
+        let Some(revision) = self.created_revision else {
+            return Ok(None);
+        };
+        let namespace =
+            IggyNamespace::new(identity.stream_id, identity.topic_id, identity.partition_id);
+        let directory = identity.partition_path;
+        let front = match crate::state_transfer::RetainedFront::read_with_storage(
+            identity.storage,
+            directory,
+        )
+        .await
+        {
+            Ok(front) => front,
+            Err(source) if source.kind() == io::ErrorKind::InvalidData => {
+                return Err(identity.refusal(PartitionRecoveryRefusal::CorruptRetainedFront));
+            }
+            Err(source) => {
+                error!(directory, %source, "failed to read the retained front during recovery");
+                return Err(IggyError::CannotReadFile.into());
+            }
+        };
+        Ok(front.filter(|front| front.group == namespace.inner() && front.incarnation == revision))
+    }
+
     /// Check an initialized directory that lost both its chain and its last public log.
     /// WAL open can recreate a public name, so inspect a private overlay before writable
     /// recovery. An interrupted sweep of an unowned empty successor leaves the WAL tail

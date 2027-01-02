@@ -56,7 +56,7 @@ async fn given_buffered_appends_past_the_frontier_when_reopened_should_keep_and_
         assert_eq!(journal.file.length().await.unwrap(), journal.size_bytes());
         let (published, _) = JournalState::decode(&published_frontier(directory.path())).unwrap();
         assert_eq!(published.head, 3);
-        assert_eq!(published.certified_log_view, Some(0));
+        assert_eq!(published.certified_log_view(), Some(0));
     }
 }
 
@@ -680,6 +680,69 @@ async fn given_a_certified_wal_when_discarding_an_unacknowledged_tail_should_kee
     assert_eq!(journal.certified_log_view(), Some(3));
     journal.truncate_from(1).await.unwrap();
     assert_eq!(journal.certified_log_view(), None);
+}
+
+#[compio::test]
+async fn given_sparse_wal_certificate_when_truncating_or_discarding_above_head_should_cap_and_sync_prefix()
+ {
+    const OTHER_LOG_CHECKSUM: u128 = 0x51a7_3000;
+    let directory = tempdir().unwrap();
+    let options = WalOpenOptions {
+        sparse: true,
+        ..WalOpenOptions::default()
+    };
+    let mut journal = PartitionPrepareJournal::open_with_options(
+        directory.path(),
+        42,
+        7,
+        test_storage(),
+        options,
+    )
+    .await
+    .unwrap();
+    let first = prepare(1, 0);
+    let second = prepare(2, first.header().checksum);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal
+        .certify_log_view(3, 4, OTHER_LOG_CHECKSUM)
+        .await
+        .unwrap();
+    journal.append_buffered(second.into_frozen()).await.unwrap();
+    assert_eq!(journal.durable_op(), 1);
+    assert_eq!(journal.head(), 2);
+
+    // Truncating above head on a sparse log downgrades Full(3) to Prefix(3, 3)
+    // and syncs the buffered append before publishing the frontier.
+    journal.truncate_from(4).await.unwrap();
+    assert_eq!(journal.durable_op(), 2);
+    assert_eq!(journal.certified_log_view(), None);
+    assert_eq!(journal.certified_prefix(), Some((3, 3)));
+
+    // Discarding an unacknowledged tail above head caps the prefix certificate.
+    journal.discard_unacknowledged_tail(3).await.unwrap();
+    assert_eq!(journal.certified_prefix(), Some((3, 2)));
+    drop(journal);
+
+    let mut reopened = PartitionPrepareJournal::open_with_options(
+        directory.path(),
+        42,
+        7,
+        test_storage(),
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.head(), 2);
+    assert_eq!(reopened.durable_op(), 2);
+    assert_eq!(reopened.certified_prefix(), Some((3, 2)));
+
+    // Capping at or below head also truncates and caps the prefix certificate.
+    reopened.discard_unacknowledged_tail(2).await.unwrap();
+    assert_eq!(reopened.head(), 1);
+    assert_eq!(reopened.certified_prefix(), Some((3, 1)));
+    reopened.discard_unacknowledged_tail(1).await.unwrap();
+    assert_eq!(reopened.head(), 0);
+    assert_eq!(reopened.certified_prefix(), None);
 }
 
 /// A WAL created mid-view publishes its first frontier at that view, so a

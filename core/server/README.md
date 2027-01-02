@@ -145,6 +145,8 @@ Revision 35 branches from revision 34. It lets each voter report the first offse
 
 Revision 36 ties learner readiness to the active partition move. The learner echoes the move ID and nonce from the source primary's probe and withdraws its report if it loses readiness. Revision 35 and 36 replicas cannot connect to each other. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36).
 
+Revision 37 adds `ICO1` version 19 to mark a sealed last segment on ordinary partition transfers and writes `retained.front` on first writable boot of ordinary partitions to guard against silent front-segment loss. Revision 36 cannot decode `ICO1` version 19 or link with revision 37, and must not reopen a disk that revision 37 opened writable. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-36-to-37).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -821,19 +823,18 @@ commits no truncation and sends no floor advance, which would declare those
 offsets stored, and uploads nothing. It keeps that state across restarts and
 leaves it once a committed truncation or the tiered floor covers the offsets
 before its first segment. While a replica that is not in that state leads,
-uploads run as usual and their floor advances apply here. When every replica
-is in that state, or the one that leads stays in it, uploads wait until
-retention of the tiered topic commits a truncation past that front, as when
-the first segment expires. An operator can commit one at once with
-`iggy segment delete <stream> <topic> <partition> 1`, which deletes the
-oldest sealed segment of the primary on every replica.
+uploads run as usual and their floor advances apply here.
 
-Nothing compares a replica's front with the other replicas when its topic
-turns tiering on. A replica that lost its first segments before then starts
-a chain whose trim point is the offset before its first `.log`, and as the
-primary it commits that trim point as a truncation, which removes the same
-offsets from every replica. Before tiering is turned on for a topic, check
-that the replicas of each partition start at the same offset.
+While the guard is active, each voter repeats its verified pre-tiering
+retention start to metadata (a later local eviction cannot prove deletion).
+Once every voter reports a start at or above the trimmed prefix, metadata
+commits the common watermark and uploads resume. If an intact peer still
+holds earlier offsets, metadata keeps the watermark below them, and making
+the node with the lowest `.log` file name the primary (for example with
+`iggy cluster move`) lets it upload those messages. Run
+`iggy segment delete <stream> <topic> <partition> 1` only if the lowest
+`.log` file name of the partition is the same on every node; otherwise it
+deletes messages that only some nodes still have.
 
 The primary of each partition of a tiered topic checks once a day that the
 store still holds the segments its chain records as stored, and once more each
@@ -1884,7 +1885,7 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 36 when connecting to peers. To upgrade from revisions 17 through 35, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36) for all voters and learners.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 37 when connecting to peers. To upgrade between incompatible builds, follow the [coordinated restart procedure](../../docs/server/upgrading.mdx#coordinated-restart) for all voters and learners.
 
 Back up all stopped replicas and object-store roots together before starting the target build.
 
@@ -1901,6 +1902,10 @@ Those clusters and clusters on revisions 23 through 33 can also reuse them in a 
 Those clusters and clusters on revisions 23 through 34 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
 
 Revision 36 keeps the storage formats of revision 35. Clusters that can reuse their directories on revision 35 can also reuse them on revision 36 after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a manual coordinated restart.
+
+Revision 37 adds `ICO1` version 19 for sealed-tail ordinary transfers and persists `retained.front` on first writable boot of ordinary partitions. Do not start revision 36 or earlier on a disk revision 37 opened writable; roll back by restoring the consistent backup.
+
+A cluster without geo peers that runs server 0.10.1-edge.20 with revision 35 at activation level 1 can upgrade to revision 37 with `iggy-upgrade restart`, as described in [supervised coordinated restart](../../docs/server/upgrading.mdx#supervised-coordinated-restart). Every other cluster, including one on revision 36 or at activation level 2, uses [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a [manual coordinated restart](../../docs/server/upgrading.mdx#manual-coordinated-restart).
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 

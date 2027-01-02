@@ -41,10 +41,12 @@
 //! with reads. This mirrors the legacy server's `MessagesCleaner` ->
 //! message-pump `CleanTopicMessages` path.
 
-use crate::shell::ServerShard;
+use crate::shell::{ServerShard, ShellBus, ShellShard};
 use consensus::{Consensus, MetadataHandle, PartitionsHandle};
-use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, RoutedRequestHeader};
+use iggy_binary_protocol::{Command, HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
 use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp, MaxTopicSize};
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
 use partitions::{LocalEnvelope, PartitionSizeBudget, partition_size_budget};
@@ -117,8 +119,32 @@ pub struct CleanerMemory {
 /// reporting or from enforcing their retention. After the first refused
 /// report the rest wait for the next pass, and a pass after the inbox refused
 /// an upload pass reports after its upload passes.
-pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemory) {
-    let now = IggyTimestamp::now();
+pub fn stage_owned_partitions<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    memory: &mut CleanerMemory,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    stage_owned_partitions_at(shard, memory, IggyTimestamp::now());
+}
+
+/// Runs one segment-cleaner staging pass for all partitions owned by `shard`
+/// using an explicit timestamp `now`.
+pub fn stage_owned_partitions_at<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    memory: &mut CleanerMemory,
+    now: IggyTimestamp,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let namespaces = memory.pass_order(shard.plane.partitions().namespaces().copied().collect());
     let mut reports = Reports::new(std::mem::take(&mut memory.uploads_first));
     let streams = shard.plane.metadata().mux_stm.streams();
@@ -182,6 +208,9 @@ pub fn stage_owned_partitions(shard: &Rc<ServerShard>, memory: &mut CleanerMemor
             tiered.extend(stage_tiered_passes(
                 shard, streams, memory, namespace, now, retention,
             ));
+            if long_term.is_none() {
+                reports.report(shard, memory, namespace);
+            }
             continue;
         }
         if !has_expiry && budget.is_none() {
@@ -239,12 +268,18 @@ impl Reports {
 
     /// Report the retained start of `namespace` now, or after the upload
     /// passes.
-    fn report(
+    fn report<B, MJ, S, SB>(
         &mut self,
-        shard: &ServerShard,
+        shard: &ShellShard<B, MJ, S, SB>,
         memory: &mut CleanerMemory,
         namespace: IggyNamespace,
-    ) {
+    ) where
+        B: ShellBus,
+        MJ: JournalHandle + 'static,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        S: 'static,
+        SB: SuperblockStore + 'static,
+    {
         if self.after_uploads {
             self.held.push(namespace);
         } else if !self.refused {
@@ -255,7 +290,14 @@ impl Reports {
     }
 
     /// Report the starts held for after the upload passes.
-    fn release(mut self, shard: &ServerShard, memory: &mut CleanerMemory) {
+    fn release<B, MJ, S, SB>(mut self, shard: &ShellShard<B, MJ, S, SB>, memory: &mut CleanerMemory)
+    where
+        B: ShellBus,
+        MJ: JournalHandle + 'static,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        S: 'static,
+        SB: SuperblockStore + 'static,
+    {
         self.after_uploads = false;
         for namespace in std::mem::take(&mut self.held) {
             self.report(shard, memory, namespace);
@@ -291,14 +333,21 @@ impl CleanerMemory {
 /// committed incarnation, and return its timed upload pass. `retention` is
 /// the topic's expiry and the partition's byte budget, `None` when the topic
 /// has no policy. `None` when no incarnation of the partition is committed.
-fn stage_tiered_passes(
-    shard: &ServerShard,
+fn stage_tiered_passes<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
     streams: &Streams,
     memory: &mut CleanerMemory,
     namespace: IggyNamespace,
     now: IggyTimestamp,
     retention: Option<(IggyExpiry, Option<u64>)>,
-) -> Option<(IggyNamespace, u64, Option<u64>)> {
+) -> Option<(IggyNamespace, u64, Option<u64>)>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     // One lookup, so every pass names the incarnation the watermark was
     // read for.
     let (created_revision, committed_up_to) = streams
@@ -333,13 +382,20 @@ fn stage_tiered_passes(
 /// `message_expiry` and `max_bytes`, unless its topic is a `geo_link` topic
 /// of this cluster, whose primary decides it. Returns `false` when this
 /// shard's inbox refused the pass.
-fn stage_local_retention(
-    shard: &Rc<ServerShard>,
+fn stage_local_retention<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
     streams: &Streams,
     namespace: IggyNamespace,
     now: IggyTimestamp,
     (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
-) -> bool {
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     stage_active_segment_roll(shard, namespace, now, message_expiry);
     stage_link_origin(shard, streams, namespace, now, (message_expiry, max_bytes))
         .unwrap_or_else(|| shard.request_clean_partition(namespace, now, message_expiry, max_bytes))
@@ -349,11 +405,18 @@ fn stage_local_retention(
 /// origin retired: the topic's expiry in the peer, and its size shared
 /// evenly between its partitions. `None` when it is not one, and otherwise
 /// whether this shard's inbox took the pass.
-fn stage_retired_peer(
-    shard: &ServerShard,
+fn stage_retired_peer<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
     namespace: IggyNamespace,
     now: IggyTimestamp,
-) -> Option<bool> {
+) -> Option<bool>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let streams = shard.plane.metadata().mux_stm.streams();
     let (created_revision, retention, partition_count) =
         streams.retired_shadow_retention(namespace)?;
@@ -377,7 +440,17 @@ fn stage_retired_peer(
 /// The incarnation of the partition of `namespace` when it is on this shard
 /// and keeps the long-term log, which is what its long-term passes are
 /// staged for.
-fn placing_incarnation(shard: &ServerShard, namespace: IggyNamespace) -> Option<u64> {
+fn placing_incarnation<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
+    namespace: IggyNamespace,
+) -> Option<u64>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     if !shard.plane.partitions().keeps_long_term_log(&namespace) {
         return None;
     }
@@ -393,13 +466,20 @@ fn placing_incarnation(shard: &ServerShard, namespace: IggyNamespace) -> Option<
 /// topic of this cluster that does not tier. Its peers hold its retention, so
 /// its primary decides it, as for a tiered one. `None` when it is not one,
 /// and otherwise whether this shard's inbox took the pass.
-fn stage_link_origin(
-    shard: &ServerShard,
+fn stage_link_origin<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
     streams: &Streams,
     namespace: IggyNamespace,
     now: IggyTimestamp,
     (message_expiry, max_bytes): (IggyExpiry, Option<u64>),
-) -> Option<bool> {
+) -> Option<bool>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let (created_revision, committed_up_to) = link_origin(streams, namespace)?;
     Some(shard.request_retain_partition(
         namespace,
@@ -426,12 +506,18 @@ fn link_origin(streams: &Streams, namespace: IggyNamespace) -> Option<(u64, Opti
 }
 
 /// Say that `budget` enforces more than the topic's cap gives a partition.
-fn report_floored_budget(
-    shard: &ServerShard,
+fn report_floored_budget<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
     namespace: IggyNamespace,
     partition_count: usize,
     budget: PartitionSizeBudget,
-) {
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     warn!(
         shard = shard.id,
         stream_id = namespace.stream_id(),
@@ -455,14 +541,21 @@ fn report_floored_budget(
 /// The retention pass is staged whatever the policy, so a replica follows a
 /// trim that committed before the policy was taken away. Returns `false`
 /// when this shard's inbox refused the retention pass.
-fn stage_long_term_passes(
-    shard: &ServerShard,
+fn stage_long_term_passes<B, MJ, S, SB>(
+    shard: &ShellShard<B, MJ, S, SB>,
     namespace: IggyNamespace,
     created_revision: u64,
     now: IggyTimestamp,
     retention: (IggyExpiry, Option<u64>),
     local: Option<LocalEnvelope>,
-) -> bool {
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     shard.request_rewrite_segments(namespace, created_revision);
     let (message_expiry, max_bytes) = retention;
     let taken = local.map_or_else(
@@ -530,18 +623,26 @@ fn local_envelope(age: IggyExpiry, size: MaxTopicSize, partition_count: usize) -
     LocalEnvelope { age, size }
 }
 
-fn should_roll_active_segment(
-    shard: &Rc<ServerShard>,
+fn should_roll_active_segment<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
     now: IggyTimestamp,
     message_expiry: IggyExpiry,
-) -> Option<u64> {
+) -> Option<u64>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     shard
         .plane
         .partitions()
         .with_partition(&namespace, |partition| {
             (partition.consensus().is_primary()
                 && partition.consensus().is_normal()
+                && !partition.consensus().is_transferring()
                 && partition.retention_roll_needed(now, message_expiry)
                 && !partition.roll_segment_pending())
             .then_some(partition.created_revision())
@@ -549,12 +650,18 @@ fn should_roll_active_segment(
         .flatten()
 }
 
-fn stage_active_segment_roll(
-    shard: &Rc<ServerShard>,
+fn stage_active_segment_roll<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
     namespace: IggyNamespace,
     now: IggyTimestamp,
     message_expiry: IggyExpiry,
-) {
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let Some(incarnation) = should_roll_active_segment(shard, namespace, now, message_expiry)
     else {
         return;

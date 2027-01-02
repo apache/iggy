@@ -495,6 +495,24 @@ where
             // No anchor: with nothing before it the plant leaves no gap, so the
             // chain guard has no pair to judge.
             None => {
+                if self.tracks_retained_front()
+                    && let Some(dir) = self.partition_dir()
+                {
+                    let front = crate::state_transfer::RetainedFront {
+                        group: namespace.inner(),
+                        incarnation: self.created_revision(),
+                        first_offset: frontier,
+                    };
+                    if let Err(error) = front.advance_with_storage(&self.storage(), &dir).await {
+                        error!(
+                            namespace_raw = namespace.inner(),
+                            partition_dir = %dir,
+                            %error,
+                            "failed to advance retained front before re-anchoring empty chain"
+                        );
+                        return Err(IggyError::CannotSyncFile);
+                    }
+                }
                 self.install_empty_segment(config, frontier).await?;
                 self.stats.increment_segments_count(1);
                 tracing::info!(
@@ -790,6 +808,10 @@ where
             evidence
         };
         if header.op > session.commit_to_op && !named {
+            return RepairIngest::Handled;
+        }
+        if header.op > session.commit_to_op && header.view > consensus.view() {
+            consensus.observe_newer_view(header.view);
             return RepairIngest::Handled;
         }
         // An unproven frame may wait for `view_log_proof` or an active view

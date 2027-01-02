@@ -165,14 +165,13 @@ async fn given_an_interrupted_singleton_move_when_reloading_should_stage_until_t
             )
             .await
             .unwrap();
-            if reopened.is_some_and(|(pending, nonempty)| !pending || nonempty) {
-                assert!(partitions.is_tombstoned(&namespace));
-                assert!(loaded.is_none());
-                continue;
-            }
             assert!(!partitions.is_tombstoned(&namespace));
             let learner = loaded.expect("staging learner");
             assert!(learner.consensus().is_learner());
+            if reopened.is_some_and(|(pending, nonempty)| !pending || nonempty) {
+                assert!(learner.requires_state_transfer());
+                continue;
+            }
             assert_eq!(
                 learner.consensus().state_transfer_stage(),
                 consensus::StateTransferStage::AwaitingTarget
@@ -523,6 +522,271 @@ async fn given_an_unbuilt_incoming_copy_when_reloading_under_partial_cut_committ
         !consensus.history_gone(),
         "an unbuilt incoming copy reloading under CutCommitted must not be marked Gone"
     );
+}
+
+#[compio::test]
+async fn given_refused_staged_singleton_copy_when_reloading_should_rebuild_only_before_entering_target()
+ {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    for (cut_committed, enter_target) in [(false, false), (true, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let partitions = solo_partitions(&config);
+        let directory = config.get_partition_path(1, 1, 0);
+        std::fs::create_dir_all(&directory).unwrap();
+        record_created_revision(&directory, metadata.created_revision)
+            .await
+            .unwrap();
+        record_partition_initialization(&config, namespace, metadata.created_revision)
+            .await
+            .unwrap();
+        // Plant a missing-segment hole over populated messages so recovery refuses the chain.
+        let pcfg = partitions.config();
+        let seg0 = pcfg.get_messages_path(1, 1, 0, 0);
+        let idx0 = pcfg.get_index_path(1, 1, 0, 0);
+        let seg5 = pcfg.get_messages_path(1, 1, 0, 5);
+        let idx5 = pcfg.get_index_path(1, 1, 0, 5);
+        let batch0 = send_prepare(&config, 1, 0, 0);
+        let batch5 = send_prepare(&config, 2, 0, 5);
+        std::fs::write(&seg0, &batch0.as_slice()[size_of::<PrepareHeader>()..]).unwrap();
+        std::fs::write(&idx0, [0u8; 24]).unwrap();
+        std::fs::write(&seg5, &batch5.as_slice()[size_of::<PrepareHeader>()..]).unwrap();
+        std::fs::write(&idx5, [0u8; 24]).unwrap();
+
+        let placement = singleton_move(cut_committed);
+        if enter_target {
+            let (superblock, _) =
+                journal::superblock::PingPongSuperblock::open_with_latest(Path::new(&directory))
+                    .await
+                    .unwrap();
+            let target = placement.transition.expect("move transition").0.target;
+            let state = consensus::VsrState {
+                replica_count: target.members().len(),
+                configuration: Some(Box::new(consensus::RecordedConfiguration {
+                    group: namespace.inner(),
+                    partition_incarnation: metadata.created_revision,
+                    configuration: target,
+                })),
+                ..recorded_state(TARGET_VIEW, TARGET_VIEW)
+            };
+            superblock.write(&state.to_bytes()).await.unwrap();
+        }
+
+        let (loaded, _) = load_partition_or_fence(
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates {
+                    revision: Some(9),
+                    birth: Some(9),
+                    incarnation: Some(incarnation(REPLICA)),
+                    ..StorageDates::default()
+                },
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &metadata,
+                release_floor: None,
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
+            placement,
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        )
+        .await
+        .unwrap();
+
+        if enter_target {
+            assert!(
+                partitions.is_tombstoned(&namespace) && loaded.is_none(),
+                "a copy whose superblock already entered the target configuration must stay refused"
+            );
+        } else {
+            assert!(
+                !partitions.is_tombstoned(&namespace),
+                "cut_committed={cut_committed}: staged singleton copy must rebuild instead of tombstoning"
+            );
+            let learner = loaded.expect("rebuilt staging learner");
+            assert!(learner.consensus().is_learner());
+            assert!(learner.requires_state_transfer());
+        }
+    }
+}
+
+#[compio::test]
+async fn given_unreadable_superblock_for_staged_singleton_when_reloading_should_return_io_error_without_tombstoning()
+ {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    for cut_committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let partitions = solo_partitions(&config);
+        let directory = config.get_partition_path(1, 1, 0);
+        let superblock_dir = Path::new(&directory).join("superblock.a");
+        std::fs::create_dir_all(&superblock_dir).unwrap();
+        std::fs::write(superblock_dir.join("entry"), b"x").unwrap();
+        record_created_revision(&directory, metadata.created_revision)
+            .await
+            .unwrap();
+        record_partition_initialization(&config, namespace, metadata.created_revision)
+            .await
+            .unwrap();
+
+        let result = load_partition_or_fence(
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates {
+                    revision: Some(9),
+                    birth: Some(9),
+                    incarnation: Some(incarnation(REPLICA)),
+                    ..StorageDates::default()
+                },
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &metadata,
+                release_floor: None,
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
+            singleton_move(cut_committed),
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(ServerError::PartitionSuperblockIo { .. })),
+            "cut_committed={cut_committed}: expected PartitionSuperblockIo, got {result:?}"
+        );
+        assert!(
+            !partitions.is_tombstoned(&namespace),
+            "cut_committed={cut_committed}: unreadable superblock on a staged singleton must not tombstone"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_leftover_removing_dir_next_to_live_copy_when_loading_should_sweep_and_load() {
+    let root = tempfile::tempdir().unwrap();
+    let removing = Box::pin(load_next_to_removing_dir(&root, |_| {})).await;
+    assert!(
+        !removing.exists(),
+        "loading the live copy should sweep the leftover .removing directory"
+    );
+}
+
+#[compio::test]
+async fn given_unremovable_removing_dir_next_to_live_copy_when_loading_should_keep_it_and_load() {
+    const NO_REMOVALS: u32 = 0o500;
+    let root = tempfile::tempdir().unwrap();
+    // Root ignores the mode, so nothing would fail the sweep.
+    let probe = root.path().join("probe");
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::write(probe.join("file"), b"probe").unwrap();
+    std::fs::set_permissions(&probe, Permissions::from_mode(NO_REMOVALS)).unwrap();
+    let blocked = std::fs::remove_file(probe.join("file")).is_err();
+    std::fs::set_permissions(&probe, Permissions::from_mode(0o700)).unwrap();
+    if !blocked {
+        return;
+    }
+
+    let removing = Box::pin(load_next_to_removing_dir(&root, |removing| {
+        std::fs::set_permissions(removing, Permissions::from_mode(NO_REMOVALS)).unwrap();
+    }))
+    .await;
+    let kept = removing.join("stale.log").exists();
+    std::fs::set_permissions(&removing, Permissions::from_mode(0o700)).unwrap();
+    assert!(kept, "the sweep must fail for the load to continue past it");
+}
+
+/// Load a live copy next to a leftover `.removing` directory that `prepare`
+/// saw last. Returns the path of that directory.
+async fn load_next_to_removing_dir(
+    root: &tempfile::TempDir,
+    prepare: impl FnOnce(&Path),
+) -> PathBuf {
+    let config = solo_config(root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    let dates = StorageDates {
+        revision: Some(5),
+        birth: Some(5),
+        incarnation: Some(incarnation(0)),
+        ..StorageDates::default()
+    };
+    let placement = GroupPlacement::from(ReplicaSet::all(1));
+
+    // Build a real live copy on disk first.
+    let built = build_partition_fresh(
+        &config,
+        dates,
+        &solo_partitions_config(&config),
+        FreshPartition {
+            namespace,
+            stats: Arc::new(PartitionStats::default()),
+            created_revision: metadata.created_revision,
+            created_op: metadata.created_op,
+            created_at_us: 0,
+            runtime_options: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        placement,
+        0,
+        Rc::new(IggyMessageBus::new(0)),
+    )
+    .await
+    .expect("initial partition build");
+    drop(built);
+
+    // Plant a leftover `.removing` sibling next to the live copy and reload.
+    let directory = config.get_partition_path(1, 1, 0);
+    let removing = PathBuf::from(format!("{directory}.removing"));
+    std::fs::create_dir_all(&removing).unwrap();
+    std::fs::write(removing.join("stale.log"), b"leftover").unwrap();
+    prepare(&removing);
+
+    let reloaded_partitions = solo_partitions(&config);
+    let (loaded, _) = load_partition_or_fence(
+        PartitionLoad {
+            config: &config,
+            dates,
+            namespace,
+            partition_stats: Arc::new(PartitionStats::default()),
+            partition_metadata: &metadata,
+            release_floor: None,
+            peer_prefix: None,
+            topic_runtime: TopicRuntimeOptions::default().into(),
+            cluster_id: CLUSTER,
+            self_replica_id: 0,
+        },
+        placement,
+        Rc::new(IggyMessageBus::new(0)),
+        &reloaded_partitions,
+        None,
+    )
+    .await
+    .expect("live partition copy must load cleanly alongside a leftover .removing directory");
+
+    assert!(loaded.is_some());
+    assert!(!reloaded_partitions.is_tombstoned(&namespace));
+    removing
 }
 
 /// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.

@@ -628,3 +628,46 @@ async fn given_a_last_batch_older_than_an_earlier_one_when_recovering_every_batc
         assert_eq!(rebuilt, index.is_empty(), "{walk} walk");
     }
 }
+
+#[compio::test]
+async fn given_geo_either_shape_when_local_front_evicted_should_ignore_ordinary_retained_front() {
+    let tmp = tempdir().expect("tempdir");
+    let config = test_config(&tmp);
+    prepare_partition_dir(&config);
+    let log = encoded_batch_at(5, FIXTURE_TIMESTAMP);
+    drop(write_segment(&config, 5, &log, &[]));
+    let dir = config.get_partition_path(STREAM_ID, TOPIC_ID, PARTITION_ID);
+    let namespace = IggyNamespace::new(STREAM_ID, TOPIC_ID, PARTITION_ID);
+    let storage = crate::WalStorage::default();
+    crate::partition_storage::write_created_revision(&dir, 7)
+        .await
+        .unwrap();
+    // Even if a retained.front at offset 0 were present, EitherShape (geo
+    // long-term log) must not apply the ordinary local-only front check.
+    crate::state_transfer::RetainedFront {
+        group: namespace.inner(),
+        incarnation: 7,
+        first_offset: 0,
+    }
+    .replace_and_sync_with_storage(&storage, &dir)
+    .await
+    .unwrap();
+
+    let stats = PartitionStats::default();
+    let recovered = crate::segment_recovery::recover_segments(
+        &config,
+        namespace,
+        IggyByteSize::from(1024 * 1024_u64),
+        true,
+        &stats,
+        crate::segment_recovery::RecoveryCheckpoint::Position(None, None),
+        crate::segment_recovery::RecoverySource {
+            storage: &storage,
+            files: crate::segment_recovery::SegmentFiles::EitherShape,
+        },
+    )
+    .await
+    .expect("geo partition with evicted local front must recover cleanly");
+    assert_eq!(recovered.segments.len(), 1);
+    assert_eq!(recovered.segments[0].segment.start_offset, 5);
+}

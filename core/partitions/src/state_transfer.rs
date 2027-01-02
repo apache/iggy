@@ -99,11 +99,15 @@ pub use retry_checkpoints::{
 pub(crate) use retry_checkpoints::{reclaim_retry_checkpoint_files, write_retry_checkpoint};
 
 mod installs;
+pub use installs::TransferPreflightStep;
+pub(crate) use installs::{TransferRemotePreflight, ValidatedReplacements};
 mod local_expiry;
 pub use local_expiry::LocalExpiry;
 pub(crate) use local_expiry::{EXPIRY_RESERVATION_FILE, ExpiryReservation, LOCAL_EXPIRY_FILE};
 mod offers;
 mod offsets_wire;
+mod retained_front;
+pub(crate) use retained_front::{RETAINED_FRONT_FILE, RetainedFront};
 mod segment_files;
 pub use segment_files::InstallSidecarSweep;
 #[cfg(test)]
@@ -143,6 +147,10 @@ pub const CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION: u8 = 17;
 /// A checkpoint that carries none keeps the versions above, and a retry
 /// checkpoint never carries one.
 pub const CONSUMER_OFFSETS_LINKED_VERSION: u8 = 18;
+/// Transfer wrapper marking that the donor's last offered segment on an
+/// ordinary (non-tiered) topic is already sealed, so the receiver must keep it
+/// sealed and plant an empty active segment after it.
+pub const CONSUMER_OFFSETS_SEALED_TAIL_VERSION: u8 = 19;
 /// The oldest version that `ConsumerOffsetsWire::decode` reads. Version 8
 /// builds kept no producers, so its artifact reads as an empty producer table.
 pub const CONSUMER_OFFSETS_VERSION_MIN: u8 = 8;
@@ -228,6 +236,9 @@ pub struct PartitionTransferSession {
     /// configured repair-retry threshold, the missing piece is requested
     /// again.
     pub idle_ticks: u32,
+    /// Ticks spent waiting for local history writers to go idle after all
+    /// chunks, spills, and remote preflight checks have completed.
+    pub local_writer_wait_ticks: u32,
     /// The reuse scan of the accepted manifest. The pull waits for it,
     /// because the scan writes the staging names that the pull spills to.
     pub scan: Option<LocalWork<ReuseScanned>>,
@@ -243,6 +254,40 @@ pub struct PartitionTransferSession {
 }
 
 impl PartitionTransferSession {
+    /// Start a new transfer session awaiting an offer from `peer`.
+    #[must_use]
+    pub const fn new(nonce: u128, peer: u8, slot: TransferSlot) -> Self {
+        Self {
+            nonce,
+            peer,
+            commit_op: 0,
+            artifacts: Vec::new(),
+            target_accepted: false,
+            hash_seals: false,
+            idle_ticks: 0,
+            local_writer_wait_ticks: 0,
+            scan: None,
+            spill: None,
+            seed: None,
+            pulled_len: 0,
+            slot,
+        }
+    }
+
+    /// Whether every artifact of the accepted offer is local, so the session
+    /// needs nothing more from its peer.
+    #[must_use]
+    pub fn fully_received(&self) -> bool {
+        self.target_accepted
+            && self.scan.is_none()
+            && self.spill.is_none()
+            && self.seed.is_none()
+            && self
+                .artifacts
+                .iter()
+                .all(consensus::ChunkProgress::complete)
+    }
+
     /// Reserve staging room for the artifacts still to pull, `false` when this node lacks it.
     #[must_use]
     pub fn reserve_missing(&self, buffer_limit: u64) -> bool {
@@ -909,7 +954,7 @@ impl fmt::Display for ConsumerOffsetsWireError {
                 f,
                 "consumer-offsets artifact version {version} is not understood \
                  (this build reads {CONSUMER_OFFSETS_VERSION_MIN} to \
-                 {CONSUMER_OFFSETS_LINKED_VERSION})"
+                 {CONSUMER_OFFSETS_SEALED_TAIL_VERSION})"
             ),
             Self::ChecksumMismatch { expected, actual } => write!(
                 f,
@@ -1389,6 +1434,9 @@ pub(crate) struct TransferPlan {
     expiry_read: RefCell<Option<LocalExpiryRead>>,
     /// The chain as of `commit_op`, `None` for a partition without one.
     chain: Option<Chain>,
+    /// True when `chain` is absent and the last offered segment is sealed on
+    /// the donor, so the receiver plants an empty active tail after it.
+    sealed_tail: bool,
     offsets: ConsumerOffsetsWire,
 }
 
@@ -2168,10 +2216,11 @@ pub async fn clear_missing_with_storage(
         .remove_file(&Path::new(directory).join(MATERIALIZATION_MISSING))
         .await
     {
-        Ok(()) => storage.sync_directory(Path::new(directory)).await,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    storage.sync_directory(Path::new(directory)).await
 }
 
 /// After draining every WAL and offset writer, quarantine the divergent
@@ -2209,10 +2258,12 @@ pub(crate) async fn quarantine_materialization(
 /// subdirectory is not one).
 ///
 /// # Errors
-/// The underlying `std::io::Error`. A failure is NOT recoverable by rebuilding:
-/// the rebuild plants segment 0 with `file_exists = false` and truncates
-/// whatever the failed quarantine left, so callers tombstone the partition and
-/// leave the bytes for an operator.
+/// The underlying `std::io::Error`. A failed quarantine must not be followed
+/// immediately by a rebuild, because rebuilding plants segment 0 with
+/// `file_exists = false` and would overwrite whatever files stayed behind. The
+/// boot caller tombstones the partition on failure to preserve the bytes for an
+/// operator, while the live shard caller asks the reconciler to retry teardown
+/// and quarantine before rebuilding.
 pub async fn quarantine_partition_files(
     partition_dir: &str,
     wal_revision: Option<u64>,
@@ -2355,6 +2406,7 @@ pub(crate) fn is_partition_artifact(path: &Path) -> bool {
             CHAIN_FILE,
             LOCAL_EXPIRY_FILE,
             EXPIRY_RESERVATION_FILE,
+            RETAINED_FRONT_FILE,
         ]
         .iter()
         .any(|suffix| path.ends_with(suffix))
@@ -2426,6 +2478,7 @@ pub(crate) type InlineInstallJob =
 struct TransferProofs {
     anchors: Vec<SegmentAnchor>,
     local_expiry: Option<LocalExpiry>,
+    sealed_tail: bool,
 }
 
 #[expect(
@@ -2439,6 +2492,10 @@ pub(crate) struct PendingInstall {
     pub(crate) last_progress_micros: u64,
     commit_op: u64,
     cleared_journal_head: u64,
+    /// Set once the install empties the journal and cleared when the installed
+    /// commit point is published, so view-change resends cannot vote from the
+    /// empty journal in between.
+    pub(crate) journal_cleared: bool,
     peer: u8,
     isolated: bool,
     partition_dir: String,
@@ -2522,13 +2579,6 @@ struct TransferredChain {
         reason = "share the existing buffer without allocating and copying all records into an Rc slice"
     )]
     remote: Rc<Vec<SegmentRecord>>,
-}
-
-struct ValidatedReplacements {
-    prefix: ObjectPrefix,
-    store: Rc<crate::RemoteSegments>,
-    first_offset: u64,
-    versions: Vec<crate::remote_segments::ReplacementVersion>,
 }
 
 struct RemoteInstallCheck<T> {

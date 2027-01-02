@@ -70,6 +70,7 @@ async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle
         target_accepted: false,
         hash_seals: false,
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         scan: None,
         spill: None,
         seed: None,

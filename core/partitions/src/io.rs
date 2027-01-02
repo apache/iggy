@@ -171,6 +171,7 @@ pub struct RetentionIoJob {
     pub(crate) paths: Arc<[Option<String>; 3]>,
     pub(crate) trim: Option<crate::segment_chain::ChainAppend>,
     pub(crate) expiry: Option<ExpiringSegment>,
+    pub(crate) retained_front: Option<(String, crate::state_transfer::RetainedFront)>,
     pub(crate) index_publication: Option<crate::remote_segments::IndexPublication>,
 }
 
@@ -866,6 +867,7 @@ impl SealSuccessorBarrier {
 pub struct RetiredSegmentFiles {
     pub(crate) paths: [Option<String>; 3],
     pub(crate) directory: Option<String>,
+    pub(crate) retained_front: Option<crate::state_transfer::RetainedFront>,
 }
 
 impl RetiredSegmentFiles {
@@ -873,6 +875,16 @@ impl RetiredSegmentFiles {
     /// with another one after it, so the names must be gone before the
     /// planted segment can be read as part of the log.
     async fn remove(&self, storage: &WalStorage) -> Result<(), IggyError> {
+        if let (Some(directory), Some(front)) = (&self.directory, self.retained_front)
+            && let Err(error) = front.advance_with_storage(storage, directory).await
+        {
+            warn!(
+                directory,
+                %error,
+                "cannot persist retained front before unlinking an empty segment below a gap"
+            );
+            return Err(IggyError::CannotSyncFile);
+        }
         for path in self.paths.iter().flatten() {
             if let Err(error) = remove_if_present(storage, Path::new(path)).await {
                 warn!(path, %error, "cannot unlink an empty segment below a gap");
@@ -913,6 +925,7 @@ pub enum InstallLocalExpiry {
 pub struct InstallProofs {
     pub(crate) anchors: Vec<crate::segment_anchor::SegmentAnchor>,
     pub(crate) local_expiry: InstallLocalExpiry,
+    pub(crate) retained_front: Option<crate::state_transfer::RetainedFront>,
 }
 
 impl InstallLocalExpiry {
@@ -1555,6 +1568,29 @@ impl RetentionIoJob {
             warn!(namespace_raw = self.namespace.inner(), path = trim.path, %error, "cannot append the trim point before retention unlinks a segment");
             return RetentionIoResult::TrimFailed;
         }
+        if let Some((directory, front)) = self.retained_front
+            && let Err(error) = front.advance_with_storage(storage, &directory).await
+        {
+            warn!(
+                namespace_raw = self.namespace.inner(),
+                %directory,
+                %error,
+                "cannot persist retained front before retention unlinks a segment"
+            );
+            return match self.expiry {
+                Some(_) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    RetentionIoResult::ExpiryRemovalFailed(IggyError::CannotReadFile)
+                }
+                Some(expiry) => match expiry.cleanup {
+                    Some((proof, stage)) => RetentionIoResult::ExpiryCleanupPending(proof, stage),
+                    None => RetentionIoResult::ExpiryFailed(IggyError::CannotSyncFile),
+                },
+                None if error.kind() == std::io::ErrorKind::InvalidData => {
+                    RetentionIoResult::TrimFailed
+                }
+                None => RetentionIoResult::LogPending,
+            };
+        }
         if let Some(expiry) = self.expiry {
             return expiry
                 .remove(storage, &self.paths, async |path: &str| {
@@ -1877,6 +1913,16 @@ impl TransferFileJob {
             )
             .await?;
             proofs.local_expiry.install(storage, &directory).await?;
+            match proofs.retained_front {
+                Some(front) => front.replace_with_storage(storage, &directory).await?,
+                None => {
+                    remove_if_present(
+                        storage,
+                        &Path::new(&directory).join(crate::state_transfer::RETAINED_FRONT_FILE),
+                    )
+                    .await?;
+                }
+            }
             if !proofs.anchors.is_empty() {
                 for anchor in proofs.anchors {
                     crate::segment_anchor::replace_anchor(storage, &directory, anchor).await?;
@@ -2457,6 +2503,7 @@ impl OffsetDirectoriesIoJob {
             }
             let synced = match storage.sync_directory(Path::new(parent)).await {
                 Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
                 Err(error) => {
                     warn!(%error, path = parent, "consumer offset parent directory sync failed");
                     false

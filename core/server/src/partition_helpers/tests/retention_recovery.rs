@@ -710,6 +710,7 @@ async fn install_learner_offer(
         target_accepted: true,
         hash_seals: offer.chain.is_some(),
         idle_ticks: 0,
+        local_writer_wait_ticks: 0,
         spill: None,
         scan: None,
         seed: None,
@@ -1837,6 +1838,16 @@ fn replace_trailer(bytes: &mut [u8]) {
     trailer.copy_from_slice(&state_artifact_checksum(body).to_le_bytes());
 }
 
+fn write_retained_front(dir: &str, namespace: IggyNamespace, incarnation: u64, first_offset: u64) {
+    let mut bytes = Vec::with_capacity(40);
+    bytes.extend_from_slice(b"IGGYFRNT");
+    bytes.extend_from_slice(&namespace.inner().to_le_bytes());
+    bytes.extend_from_slice(&incarnation.to_le_bytes());
+    bytes.extend_from_slice(&first_offset.to_le_bytes());
+    bytes.extend_from_slice(&state_artifact_checksum(&bytes).to_le_bytes());
+    std::fs::write(Path::new(dir).join("retained.front"), bytes).unwrap();
+}
+
 #[compio::test]
 async fn offering_a_reserved_singleton_requires_the_predecessor_anchor_on_disk() {
     let root = tempfile::tempdir().unwrap();
@@ -2009,7 +2020,7 @@ async fn loading_with_a_read_only_trim_preserves_the_old_empty_segment() {
     let root = tempfile::tempdir().unwrap();
     let config = solo_config(&root);
     let dir = config.get_partition_path(1, 1, 0);
-    let checkpoint = prepare_trimmed_empty_partition(&config, false).await;
+    let checkpoint = prepare_trimmed_empty_partition(&config, true).await;
     let paths = solo_partitions_config(&config);
     std::fs::remove_file(paths.get_messages_path(1, 1, 0, 0)).unwrap();
     let chain_path = segment_chain::chain_path(&dir);
@@ -2027,7 +2038,9 @@ async fn loading_with_a_read_only_trim_preserves_the_old_empty_segment() {
     }
     assert!(matches!(
         result,
-        Err(ServerError::Iggy(error)) if *error == IggyError::CannotWriteToFile
+        Err(ServerError::PartitionRecovery(
+            PartitionRecoveryError::Iggy(IggyError::CannotSyncFile)
+        ))
     ));
     let old_empty = paths.get_messages_path(1, 1, 0, OLD_EMPTY_START);
     assert_eq!(std::fs::metadata(old_empty).unwrap().len(), 0);
@@ -2068,12 +2081,17 @@ async fn loading_with_a_visible_trim_requires_sync_before_publishing_the_reancho
         return;
     }
     assert!(
-        matches!(result, Err(ServerError::Iggy(error)) if *error == IggyError::CannotSyncFile),
+        matches!(
+            result,
+            Err(ServerError::PartitionRecovery(
+                PartitionRecoveryError::Iggy(IggyError::CannotSyncFile)
+            ))
+        ),
         "the old WAL cursor must not move without the trim sync"
     );
     assert_eq!(published_checkpoint(&dir), Some(checkpoint));
     let old = paths.get_messages_path(1, 1, 0, OLD_EMPTY_START);
-    assert_eq!(std::fs::metadata(old).unwrap().len(), 0);
+    assert!(!Path::new(&old).exists());
     let planted = paths.get_messages_path(1, 1, 0, RESERVED_START);
     assert!(!Path::new(&planted).exists());
     assert_empty_partition_reopens_at_reservation(&config).await;
@@ -2237,6 +2255,7 @@ async fn loading_after_retention_plants_the_empty_chain_at_the_checkpoint_when_t
     journal.checkpoint(1).await.unwrap();
     drop(journal);
     let partitions_config = solo_partitions_config(&config);
+    write_retained_front(&config.get_partition_path(1, 1, 0), namespace, 0, 1);
     std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
     std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
     let (store, _) =
@@ -2355,6 +2374,7 @@ async fn loading_removes_unowned_empty_segment_files_inside_the_wal_tail() {
     drop(journal);
 
     let partitions_config = solo_partitions_config(&config);
+    write_retained_front(&config.get_partition_path(1, 1, 0), namespace, 0, 2);
     std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
     std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
     let stray_log = partitions_config.get_messages_path(1, 1, 0, 3);
@@ -2497,6 +2517,7 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
     journal.checkpoint(1).await.unwrap();
     drop(journal);
     let partitions_config = solo_partitions_config(&config);
+    write_retained_front(&config.get_partition_path(1, 1, 0), namespace, 0, 1);
     std::fs::remove_file(partitions_config.get_messages_path(1, 1, 0, 0)).unwrap();
     std::fs::remove_file(partitions_config.get_index_path(1, 1, 0, 0)).unwrap();
     let partitions = solo_partitions(&config);
@@ -2539,4 +2560,55 @@ async fn loading_after_retention_preserves_the_wal_owned_tail_when_the_logical_c
         recovered.prepares().await.unwrap()[1].as_slice()[size_of::<PrepareHeader>()..],
         tail_body
     );
+}
+
+#[compio::test]
+async fn given_replicated_singleton_learner_with_adopted_view_when_reopened_should_load() {
+    let source_root = tempfile::tempdir().unwrap();
+    let learner_root = tempfile::tempdir().unwrap();
+    let source_config = solo_config(&source_root);
+    let learner_config = solo_config(&learner_root);
+    let runtime = TopicRuntimeOptions {
+        durability: iggy_common::Durability::Replicated,
+        consumer_offset_durability: iggy_common::Durability::Replicated,
+        ..TopicRuntimeOptions::default()
+    };
+    let source_dates = StorageDates::read(&source_config.get_system_path())
+        .await
+        .unwrap();
+    let (learner_dates, placement) = singleton_move_to(&ReplicaSet::all(1).into(), 1);
+
+    let source = Box::pin(fresh_copy(
+        &source_config,
+        source_dates,
+        &GroupPlacement::from(ReplicaSet::all(1)),
+        0,
+        runtime,
+    ))
+    .await;
+    source.consensus().sequencer().set_sequence(1);
+    source.consensus().advance_commit_max(1);
+
+    let learner = Box::pin(fresh_copy(
+        &learner_config,
+        learner_dates,
+        &placement,
+        1,
+        runtime,
+    ))
+    .await;
+    adopt_source_view(&learner, &source);
+    assert!(learner.persist_superblock_if_needed().await);
+    drop(learner);
+
+    let reopened = Box::pin(reopen_copy(
+        &learner_config,
+        learner_dates,
+        &placement,
+        1,
+        runtime,
+    ))
+    .await;
+    assert!(reopened.consensus().is_learner());
+    assert!(reopened.requires_state_transfer());
 }

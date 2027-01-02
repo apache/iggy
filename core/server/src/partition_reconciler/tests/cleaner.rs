@@ -1262,3 +1262,53 @@ async fn given_a_corrupt_operation_byte_when_dispatched_should_account_an_unpars
         "corruption must not tell an operator to upgrade the node"
     );
 }
+
+#[compio::test]
+async fn given_primary_installing_with_empty_log_when_cleaner_runs_should_not_panic() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "clean-stream");
+    seed_topic(&mux, 2, 0, "clean-topic", vec![assignment(0, 1)]);
+    let explicit: ResourceOptions = std::iter::once((
+        HeaderKey::from(OptionKey::MessageExpiry),
+        OptionValue::explicit(HeaderValue::from(1_000_000u64)),
+    ))
+    .collect();
+    let update = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&explicit, OptionsProvenance::All)
+            .expect("options fit the wire"),
+        derived_options: WireOptions::empty(),
+    };
+    mux.update(build_prepare(3, Operation::UpdateTopicResolved, &update))
+        .expect("UpdateTopic apply succeeds");
+
+    let (shard, _lanes) = build_test_shard_with_inbox(0, &config, mux, 16);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    reconcile_pass(&ctx).await;
+    reconcile_pass(&ctx).await;
+
+    let namespace = IggyNamespace::new(0, 0, 0);
+    {
+        let partitions = shard.plane.partitions();
+        let partition = partitions
+            .get_mut_by_ns(&namespace)
+            .expect("partition is mounted");
+        partition
+            .consensus()
+            .set_state_transfer_stage(consensus::StateTransferStage::AwaitingTarget);
+        partition
+            .consensus()
+            .set_state_transfer_stage(consensus::StateTransferStage::Fetching);
+        partition
+            .consensus()
+            .set_state_transfer_stage(consensus::StateTransferStage::Installing);
+        while partition.log.retire_front().is_some() {}
+        assert!(partition.log.segments().is_empty());
+    }
+
+    crate::segment_cleaner::stage_owned_partitions(&shard, &mut CleanerMemory::default());
+}

@@ -393,7 +393,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
         self.file.sync().await?;
         // Upgrade before any uncommitted body reaches an offset-named file.
-        self.publish(state).await?;
+        self.publish(&state).await?;
         self.state = state;
         self.durable_head = state.head;
         self.poisoned = false;
@@ -427,7 +427,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // The frontier names the records, so they go to disk first.
         self.sync_segment_files().await?;
         self.file.sync().await?;
-        self.publish(state).await?;
+        self.publish(&state).await?;
         self.state = state;
         self.durable_head = state.head;
         self.poisoned = false;
@@ -560,7 +560,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if !self.segment_checkpoint_is_reserved() {
             segments.reserved_generation = Some(segments.checkpoint.generation);
             self.poisoned = true;
-            self.replace_frontier(JournalState {
+            self.replace_frontier(&JournalState {
                 segment_storage: Some(segments),
                 ..self.state
             })
@@ -872,7 +872,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         // A pin adds no prepare that could reconstruct it from the previous
         // slot. Replace both atomically so even a crash before sealing cannot
         // leave a rebooted writer with a fallback cursor behind a future seal.
-        self.replace_frontier(state).await?;
+        self.replace_frontier(&state).await?;
         if let Some(op) = gap_op {
             // Roll records store no offset. Match what an open will derive
             // from the new checkpoint if a rewrite runs before the next open.
@@ -1043,7 +1043,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             self.preallocate_segments.then_some(segments.max_size),
         )
         .await?;
-        self.publish(state).await?;
+        self.publish(&state).await?;
         self.state = state;
         self.retain_active_segment_file();
         self.poisoned = false;
@@ -1206,7 +1206,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.state.segment_storage = Some(segments);
         self.state.checkpoint = op;
         self.state.anchor_known = checksum.is_some();
-        self.state.certified_log_view = None;
+        self.state.clear_certificate();
         self.rewrite(op, checksum.unwrap_or(0), Some(0), checkpoint_prepare)
             .await
     }
@@ -2160,7 +2160,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// records unlink it again unless they reopened a segment there.
     pub(super) async fn unlink_name_kept_tail_passed(
         &mut self,
-        published: JournalState,
+        published: &JournalState,
     ) -> io::Result<()> {
         let (Some(published), Some(kept)) = (published.segment_storage, self.state.segment_storage)
         else {

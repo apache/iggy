@@ -973,3 +973,304 @@ fn lead_view_2_with_an_op_nobody_else_gets(sim: &mut Simulator, client: &SimClie
         sim.partition_journaled_header(2, namespace(), 4).is_some()
     });
 }
+
+#[test]
+fn given_retired_lost_voter_when_next_view_belongs_to_barred_replica_should_still_elect_healthy_primary()
+ {
+    let (mut sim, client) = partition_cluster(3, false);
+    sim.replica_crash(0);
+    step_until(&mut sim, "replica 1 never led view 1", |sim| {
+        group(sim, 1)
+            .is_some_and(|group| group.status == Status::Normal && group.primary && group.view == 1)
+    });
+    sim.replica_restart(0);
+    step_until(&mut sim, "all three never joined view 1", |sim| {
+        (0..3).all(|replica| {
+            group(sim, replica)
+                .is_some_and(|group| group.status == Status::Normal && group.view == 1)
+        })
+    });
+    commit_a_message(&mut sim, &client, 1, 3);
+
+    // Replica 2 loses its copy and stays barred from electing; replica 1 is retired as lost.
+    // The next view after view 1 is view 2, which belongs to replica 2.
+    block_transfers_to(&mut sim, 2);
+    sim.replica_crash(2);
+    sim.replica_restart_losing_partitions(2, &[namespace()]);
+    sim.replica_crash(1);
+    sim.replica_crash(2);
+    sim.replica_restart_retiring(2, &[1]);
+    step_until(
+        &mut sim,
+        "replica 2 never cleared awaits_recovery_view",
+        |sim| group(sim, 2).is_some_and(|group| !group.awaits_recovery_view),
+    );
+    sim.network.heal();
+
+    step_until(
+        &mut sim,
+        "replica 0 never became primary past the barred replica's view",
+        |sim| group(sim, 0).is_some_and(|group| group.status == Status::Normal && group.primary),
+    );
+    let reply = submit_and_wait_for_reply(
+        &mut sim,
+        CLIENT,
+        0,
+        client.send_messages(namespace(), &[Bytes::from_static(b"after-lost-voter")]),
+    );
+    assert_eq!(reply.header().status, 0);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end multi-view repair scenario"
+)]
+#[test]
+fn given_elected_primary_when_receiving_repaired_op_from_newer_view_should_not_panic() {
+    let options = packet::PacketSimulatorOptions {
+        node_count: 5,
+        client_count: 4,
+        seed: 0x5EED_1698,
+        ordered: false,
+        ..packet::PacketSimulatorOptions::default()
+    };
+    let mut sim = Simulator::new(
+        5,
+        [CLIENT, SECOND_CLIENT, THIRD_CLIENT, FOURTH_CLIENT].into_iter(),
+        options,
+    );
+    let client = SimClient::new(CLIENT);
+    let second = SimClient::new(SECOND_CLIENT);
+    let third = SimClient::new(THIRD_CLIENT);
+    sim.register_client_with_primary(&client);
+    sim.register_client_with_primary(&second);
+    sim.register_client_with_primary(&third);
+    sim.set_partition_durability(namespace(), iggy_common::Durability::Persisted);
+    sim.seed_stream_topic_partition(namespace());
+    for replica in &sim.replicas {
+        materialise_partition(replica, namespace(), sim.consumer_offsets_max);
+    }
+    step_until(&mut sim, "replica 0 never led view 0", |sim| {
+        group(sim, 0).is_some_and(|group| group.status == Status::Normal && group.primary)
+    });
+    commit_a_message(&mut sim, &client, 0, 5);
+    sim.discover_partition_contexts(&second);
+    sim.discover_partition_contexts(&third);
+
+    // Block Prepare to replica 1 so replica 1 misses op2 and op3 while
+    // replicas 0, 2, 3, 4 commit op2 in view 0.
+    let [r0, r1, r2, r3, r4] = [0, 1, 2, 3, 4].map(ProcessId::Replica);
+    for peer in [r0, r2, r3, r4] {
+        sim.network
+            .link_filter_mut(peer, r1)
+            .remove(Command::Prepare);
+    }
+    let op2_req = client.send_messages(namespace(), &[Bytes::from_static(b"op2")]);
+    let op2_reply = submit_and_wait_for_reply(&mut sim, CLIENT, 0, op2_req);
+    assert_eq!(op2_reply.header().status, 0);
+    let op2 = op2_reply.header().op;
+    step_until(&mut sim, "replicas 2, 3, 4 never committed op2", |sim| {
+        [2, 3, 4]
+            .into_iter()
+            .all(|replica| group(sim, replica).is_some_and(|state| state.commit >= op2))
+    });
+
+    // Block Prepare from replica 0 to all peers so ONLY replica 0 journals op3 in view 0.
+    for peer in [r1, r2, r3, r4] {
+        sim.network
+            .link_filter_mut(r0, peer)
+            .remove(Command::Prepare);
+    }
+    let op3_req = second.send_messages(namespace(), &[Bytes::from_static(b"op3-v0")]);
+    sim.submit_request(SECOND_CLIENT, 0, op3_req.into_generic());
+    let op3 = op2 + 1;
+    step_until(&mut sim, "replica 0 never journaled op3", |sim| {
+        sim.partition_journaled_header(0, namespace(), op3)
+            .is_some()
+    });
+    for replica in [1, 2, 3, 4] {
+        assert!(
+            sim.partition_journaled_header(replica, namespace(), op3)
+                .is_none()
+        );
+    }
+
+    // Partition {0, 1, 2} from {3, 4} so {0, 1, 2} elect view 1 (led by replica 1)
+    // using replica 0's DVC (which names view-0 op3). Hold repair replies to replica 1
+    // so replica 1 stays parked in ViewChange at view 1 with an unproven log.
+    for left in [r0, r1, r2] {
+        for right in [r3, r4] {
+            sim.network.set_link_filter(left, right, false);
+            sim.network.set_link_filter(right, left, false);
+        }
+    }
+    for peer in [r0, r2] {
+        sim.network
+            .link_filter_mut(peer, r1)
+            .remove(Command::RepairPrepare);
+        sim.network
+            .link_filter_mut(peer, r1)
+            .remove(Command::RepairDone);
+        sim.network
+            .link_filter_mut(peer, r1)
+            .remove(Command::Prepare);
+        sim.network
+            .link_filter_mut(peer, r1)
+            .remove(Command::Commit);
+    }
+    // Block Commit and Prepare between r0 and r2 so r0 steps down and r2
+    // starts view 1, while {r0, r1, r2} still exchange StartViewChange and DVC.
+    sim.network.link_filter_mut(r0, r2).remove(Command::Commit);
+    sim.network.link_filter_mut(r0, r2).remove(Command::Prepare);
+    sim.network
+        .link_filter_mut(r2, r0)
+        .remove(Command::PrepareOk);
+    step_until(&mut sim, "replica 1 never parked pending view 1", |sim| {
+        group(sim, 1).is_some_and(|group| group.view == 1 && group.status == Status::ViewChange)
+            && sim.replicas[1]
+                .partition_shard(namespace())
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .is_some_and(|partition| partition.consensus().view_log_unproven())
+    });
+
+    // Now isolate {0, 1} and reconnect {2, 3, 4} (NONE of whom hold view-0's op3!)
+    // so {2, 3, 4} elect view >= 2 and commit a brand-new op3 stamped with view >= 2.
+    for peer in [r0, r1] {
+        for member in [r2, r3, r4] {
+            sim.network.set_link_filter(peer, member, false);
+            sim.network.set_link_filter(member, peer, false);
+        }
+    }
+    for source in [r2, r3, r4] {
+        for target in [r2, r3, r4] {
+            if source != target {
+                sim.network.set_link_filter(source, target, true);
+            }
+        }
+    }
+    // Allow only repair replies from r2 to r1 (no StartView/SVC/DVC to r1).
+    sim.network
+        .link_filter_mut(r1, r2)
+        .insert(Command::RequestPrepares);
+    sim.network
+        .link_filter_mut(r2, r1)
+        .insert(Command::RepairPrepare);
+    sim.network
+        .link_filter_mut(r2, r1)
+        .insert(Command::RepairDone);
+
+    step_until(&mut sim, "replicas 2, 3, 4 never formed view >= 2", |sim| {
+        [2u8, 3, 4].into_iter().any(|replica| {
+            group(sim, replica).is_some_and(|state| {
+                state.status == Status::Normal && state.primary && state.view >= 2
+            })
+        }) && [2u8, 3, 4].into_iter().all(|replica| {
+            group(sim, replica)
+                .is_some_and(|state| state.status == Status::Normal && state.view >= 2)
+        })
+    });
+    let newer_leader = [2u8, 3, 4]
+        .into_iter()
+        .find(|&replica| group(&sim, replica).is_some_and(|state| state.primary))
+        .expect("view >= 2 leader");
+    let newer_view = group(&sim, newer_leader).unwrap().view;
+    let op3_v2_req = third.send_messages(namespace(), &[Bytes::from_static(b"op3-newer-view")]);
+    let op3_v2_reply = submit_and_wait_for_reply(&mut sim, THIRD_CLIENT, newer_leader, op3_v2_req);
+    assert_eq!(op3_v2_reply.header().status, 0);
+    assert_eq!(op3_v2_reply.header().op, op3);
+    step_until(
+        &mut sim,
+        "replica 2 never committed newer-view op3",
+        |sim| group(sim, 2).is_some_and(|group| group.commit >= op3),
+    );
+    let op3_on_2 = sim
+        .partition_journaled_header(2, namespace(), op3)
+        .expect("replica 2 must hold op3");
+    assert!(
+        op3_on_2.view >= newer_view && op3_on_2.view > 1,
+        "op3 on replica 2 must carry newer view > 1: {op3_on_2:?}"
+    );
+
+    // Have replica 2 serve replica 1's active view-1 repair session with op3
+    // (carrying newer_view > 1) while replica 1 is still parked on view 1, and
+    // assert replica 1 observes the newer view BEFORE links heal.
+    assert!(
+        group(&sim, 1).is_some_and(|group| group.view == 1 && group.status == Status::ViewChange),
+        "replica 1 left view 1 before newer-view repair could arrive: {:?}",
+        group(&sim, 1)
+    );
+    let (nonce, has_repair) = {
+        let shard1 = sim.replicas[1].partition_shard(namespace());
+        let partition1 = shard1
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .expect("replica 1 hosts partition");
+        (
+            partition1.repair().map_or(1, |session| session.nonce),
+            partition1.repair().is_some(),
+        )
+    };
+    assert!(
+        has_repair,
+        "replica 1 must have an open repair session on view 1"
+    );
+    let request = {
+        let shard1 = sim.replicas[1].partition_shard(namespace());
+        let partition1 = shard1
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .expect("replica 1 hosts partition");
+        let consensus = partition1.consensus();
+        let size = size_of::<iggy_binary_protocol::RequestPreparesHeader>();
+        server_common::Message::<iggy_binary_protocol::RequestPreparesHeader>::new(size)
+            .transmute_header(
+                |_, header: &mut iggy_binary_protocol::RequestPreparesHeader| {
+                    header.command = Command::RequestPrepares;
+                    header.cluster = consensus.cluster();
+                    header.replica = consensus.replica();
+                    header.view = consensus.view();
+                    header.nonce = nonce;
+                    header.from_op = op2;
+                    header.to_op = op3;
+                    header.group = namespace().inner();
+                    header.partition_incarnation = partition1.created_revision();
+                    header.configuration_epoch = consensus.configuration_epoch();
+                    header.size = u32::try_from(size).expect("header fits");
+                    header.seal();
+                },
+            )
+    };
+    futures::executor::block_on(
+        sim.replicas[2]
+            .partition_shard(namespace())
+            .on_message(server_common::MessageBag::RequestPrepares(request)),
+    );
+    step_until(
+        &mut sim,
+        "replica 1 never received newer-view repair from replica 2 before heal",
+        |sim| {
+            sim.replicas[1]
+                .partition_shard(namespace())
+                .plane
+                .partitions()
+                .get_by_ns(&namespace())
+                .is_some_and(|partition| {
+                    partition.consensus().observed_newer_view() >= op3_on_2.view
+                })
+        },
+    );
+    sim.network.heal();
+    step_until(
+        &mut sim,
+        "replica 1 never joined newer view after heal",
+        |sim| {
+            group(sim, 1).is_some_and(|group| {
+                group.status == Status::Normal && group.view >= newer_view && group.commit >= op3
+            })
+        },
+    );
+}

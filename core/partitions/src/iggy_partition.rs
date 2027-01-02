@@ -326,6 +326,7 @@ where
     pending_retry_checkpoint: Option<u64>,
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
+    recovered_superblock_commit: u64,
     /// How far the WAL certificate restores the views of consensus, set from
     /// the superblock record that boot attached.
     wal_view_bound: persistence_state::WalViewBound,
@@ -551,6 +552,7 @@ where
     checkpoint_policy: CheckpointPolicy,
     /// In-flight state transfer session. Boxed for the same reason as `repair`.
     transfer: Option<Box<PartitionTransferSession>>,
+    pub(crate) transfer_preflight: Option<Box<crate::state_transfer::TransferRemotePreflight>>,
     /// Consecutive transfer stall rounds WITHIN one recovery attempt. NOT in the
     /// session: three of four metadata arming sites re-minted their session, so
     /// a per-session counter bounded nothing and a permanent failure cycled
@@ -619,13 +621,13 @@ where
         RefCell<std::collections::HashMap<u64, crate::state_transfer::SegmentChecksumMemo>>,
     /// Verified staging files retained across partial scans and advancing offers.
     /// See [`crate::state_transfer::ReuseScanMemo`].
-    pub(crate) reuse_scan_memo: RefCell<Option<crate::state_transfer::ReuseScanMemo>>,
+    pub(crate) reuse_scan_memo: RefCell<Option<Box<crate::state_transfer::ReuseScanMemo>>>,
     /// Resolves when the last staging writer ends. Reuse scans and spills wait
     /// for it so abandoned tasks cannot race a new session on the same paths.
     pub(crate) staging_work_ended: Option<futures::channel::oneshot::Receiver<()>>,
     /// The checksum state of the last segment that a transfer spilled. The
     /// install keeps it as the memo of the segment it opens as active.
-    pub(crate) spilled_hasher: RefCell<Option<crate::state_transfer::SpilledHasher>>,
+    pub(crate) spilled_hasher: RefCell<Option<Box<crate::state_transfer::SpilledHasher>>>,
     /// Serving-side offer cache, keyed by the `commit_op` it was built at, so
     /// simultaneous rejoiners share one manifest instead of re-reading every
     /// segment per requester. Invalidated by segment removal (same commit
@@ -650,6 +652,9 @@ const BOXED_FIELD_BYTES: usize = size_of::<usize>();
 const _: () = {
     assert!(field_size(|partition: &IggyPartition| &partition.repair) == BOXED_FIELD_BYTES);
     assert!(field_size(|partition: &IggyPartition| &partition.transfer) == BOXED_FIELD_BYTES);
+    assert!(
+        field_size(|partition: &IggyPartition| &partition.transfer_preflight) == BOXED_FIELD_BYTES
+    );
     assert!(
         field_size(|partition: &IggyPartition| &partition.materialization) == BOXED_FIELD_BYTES
     );
@@ -1047,6 +1052,8 @@ struct PendingSegmentRemoval {
     paths: Arc<[Option<String>; 3]>,
     /// The trim point until its durable completion is accepted.
     trim: Option<u64>,
+    /// The next retained front for an ordinary partition, persisted before unlink.
+    retained_front: Option<(String, crate::state_transfer::RetainedFront)>,
     /// Zero until the first accepted cleanup leaves the local log pending.
     retry_at: u64,
 }
@@ -1703,12 +1710,14 @@ fn consumer_offset_effect(
                     state.persisted_high_water.max(persisted_high_water)
                 }),
                 generation,
+                recovered: false,
             })
         }
         PendingConsumerOffsetMutation::Upsert(offset) => Some(DurableOffsetState {
             committed_offset: offset,
             persisted_high_water,
             generation,
+            recovered: false,
         }),
         PendingConsumerOffsetMutation::Delete => None,
     };

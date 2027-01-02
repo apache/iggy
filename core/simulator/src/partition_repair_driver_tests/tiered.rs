@@ -31,9 +31,9 @@ use crate::bucket::{BucketFaults, ClusterId, SimBucket};
 use crate::geo::SimGeo;
 use crate::workload::state_checker::assert_applied_data_agrees;
 
-const OWNER: ClusterId = ClusterId(0);
+pub(super) const OWNER: ClusterId = ClusterId(0);
 const SEED: u64 = 0x5EED_0238;
-const TAIL_OFFSET: u64 = 2;
+pub(super) const TAIL_OFFSET: u64 = 2;
 
 #[test]
 fn given_a_tiered_partition_when_a_backup_loses_its_files_should_fetch_the_stored_front_from_the_bucket_after_install_and_restart()
@@ -142,7 +142,7 @@ fn upload_front(
     (sent, primary, key)
 }
 
-fn tiered_cluster(disk_io: DiskIo) -> (Simulator, SimClient, IggyNamespace, SimBucket) {
+pub(super) fn tiered_cluster(disk_io: DiskIo) -> (Simulator, SimClient, IggyNamespace, SimBucket) {
     const STREAM: &str = "tiered";
     const TOPIC: &str = "stored";
     let mut config = FileBackedConfig::default();

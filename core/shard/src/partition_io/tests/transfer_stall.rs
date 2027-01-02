@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::transfer_rearm::{learner_copy, transient_transfer_refusal};
 use super::*;
+
+const RECEIVED_NONCE: u128 = 77;
 
 /// The donor dies with an artifact half pulled. The pull stalls through its
 /// retry budget and is abandoned: nothing of it is installed, its slot and
@@ -136,4 +139,102 @@ async fn given_a_donor_that_died_mid_pull_when_the_stall_budget_runs_out_should_
     let next_peer = next_peer.expect("the re-arm pulls again");
     assert_ne!(next_peer, REPAIR_PRIMARY);
     assert_eq!(node.free_bytes(), free_bytes);
+}
+
+/// A learner sends no progress replies, so its requests alone keep the repair
+/// tail that the donor leases to it.
+#[compio::test]
+async fn given_a_received_transfer_when_its_preflight_outlives_the_donor_lease_should_renew_only_for_a_learner()
+ {
+    const RETRY_TICKS: u32 = 2;
+    const ROUNDS: u32 = 2 * RETRY_TICKS * crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE;
+    for learner in [true, false] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&requests);
+        bus.set_replica_forward_fn(Box::new(move |peer, _, frame| {
+            if let Ok(request) = Message::<RequestStateTransferHeader>::try_from(
+                Owned::copy_from_slice(frame.as_slice()),
+            ) {
+                captured.borrow_mut().push((peer, request.header().nonce));
+            }
+            Ok(())
+        }));
+        connect_replica_on(&bus, REPAIR_PRIMARY, 1);
+        let (owner, _sender) = test_owner(&bus, None);
+        owner.set_repair_retry_ticks(RETRY_TICKS);
+        let partitions = owner.plane.partitions();
+        let namespace = IggyNamespace::new(0, 0, 3);
+        let mut copy = if learner {
+            learner_copy(&bus, namespace)
+        } else {
+            repairing_backup(&bus, namespace, 0, 0)
+        };
+        copy.set_repair(None);
+        copy.set_transfer(Some(received_transfer(partitions.transfer_slot())));
+        copy.hold_transfer_remote_preflight(RECEIVED_NONCE);
+        partitions.insert(namespace, copy);
+
+        stall_rounds(&owner, namespace, ROUNDS as usize).await;
+
+        let renewals = if learner { ROUNDS / RETRY_TICKS } else { 0 };
+        assert_eq!(
+            *requests.borrow(),
+            vec![(REPAIR_PRIMARY, RECEIVED_NONCE); renewals as usize],
+            "learner={learner}"
+        );
+        let copy = partitions.get_by_ns(&namespace).expect("the copy");
+        assert!(copy.transfer_remote_preflight_pending());
+        assert_eq!(copy.transfer_attempts(), 0);
+    }
+}
+
+#[compio::test]
+async fn given_a_received_transfer_when_the_peer_refuses_its_renewal_should_keep_the_session() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let namespace = IggyNamespace::new(0, 0, 3);
+    let mut learner = learner_copy(&bus, namespace);
+    learner.set_transfer(Some(received_transfer(partitions.transfer_slot())));
+    learner.hold_transfer_remote_preflight(RECEIVED_NONCE);
+    partitions.insert(namespace, learner);
+
+    owner
+        .on_message(transient_transfer_refusal(
+            namespace,
+            (REPAIR_PRIMARY, RECEIVED_NONCE),
+        ))
+        .await;
+
+    let learner = partitions.get_by_ns(&namespace).expect("the copy");
+    assert_eq!(
+        learner.transfer().map(|session| session.nonce),
+        Some(RECEIVED_NONCE)
+    );
+    assert!(learner.transfer_remote_preflight_pending());
+    assert!(learner.transfer_rearm.is_none());
+}
+
+/// An accepted session that holds every byte of its only artifact.
+fn received_transfer(slot: partitions::state_transfer::TransferSlot) -> PartitionTransferSession {
+    const OFFSETS: &[u8] = b"offsets";
+    PartitionTransferSession {
+        nonce: RECEIVED_NONCE,
+        peer: REPAIR_PRIMARY,
+        commit_op: 0,
+        artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
+            entry: StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, OFFSETS),
+            buf: OFFSETS.to_vec(),
+        })],
+        target_accepted: true,
+        hash_seals: false,
+        idle_ticks: 0,
+        local_writer_wait_ticks: 0,
+        spill: None,
+        scan: None,
+        seed: None,
+        pulled_len: OFFSETS.len() as u64,
+        slot,
+    }
 }

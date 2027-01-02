@@ -1053,13 +1053,15 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
         let Some((revision, incarnation)) =
             partitions.peek_by_ns(&namespace).and_then(|partition| {
                 (partition.requires_state_transfer()
-                    && partition.consensus().roster_holds_no_history())
-                .then(|| {
-                    (
-                        partition.created_revision(),
-                        partition.consensus().incarnation(),
-                    )
-                })
+                    && partition.consensus().roster_holds_no_history()
+                    && partition.consensus().state_transfer_stage()
+                        != consensus::StateTransferStage::Installing)
+                    .then(|| {
+                        (
+                            partition.created_revision(),
+                            partition.consensus().incarnation(),
+                        )
+                    })
             })
         else {
             continue;
@@ -1965,6 +1967,10 @@ async fn reconcile_mounted(
     // ConfirmRemove in flight" signal (see
     // [`ReconcilerCtx::has_failure`]).
     if partitions.is_tombstoned(&ns) {
+        if ctx.shard.take_quarantine_failed(ns) {
+            ctx.shard.metrics().record_partition_reconcile_failure();
+            ctx.record_failure(ns, FailureCause::Unmount, Instant::now());
+        }
         let failed = [PartitionFiles::Delete, PartitionFiles::Keep]
             .into_iter()
             .find(|files| ctx.has_failure(ns, files.failure_cause()));

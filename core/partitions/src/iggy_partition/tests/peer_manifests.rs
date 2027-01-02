@@ -269,7 +269,7 @@ fn given_a_committed_manifest_when_snapshotted_should_restore_the_same_manifest(
     machine.snapshot_into(&mut snapshot);
     assert_eq!(
         (iggy_binary_protocol::REPLICA_WIRE_REVISION, &snapshot[..8]),
-        (36, b"IGGYMAN2".as_slice())
+        (37, b"IGGYMAN2".as_slice())
     );
 
     let mut restored = PeerManifests::default();
@@ -1669,7 +1669,7 @@ fn given_a_committed_rewind_when_snapshotted_should_keep_the_end_before_it() {
             &snapshot[16..24],
         ),
         (
-            36,
+            37,
             b"IGGYPMR1".as_slice(),
             30_u64.to_le_bytes().as_slice(),
             b"IGGYMAN2".as_slice()

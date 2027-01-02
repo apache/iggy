@@ -201,7 +201,7 @@ fn same_build_restart(world: &World) -> (Digest, CoordinatedPlan) {
         slot.executable = build.digest;
     }
     let digest = assess(
-        &compiled_matrix().expect("matrix"),
+        &qualified_history_test_matrix(),
         &inputs.request,
         &inputs.observation,
         &inputs.control,

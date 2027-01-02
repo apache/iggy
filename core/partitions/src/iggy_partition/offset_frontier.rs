@@ -620,7 +620,10 @@ where
     /// record of this group. The fence goes first, so a restart reads the same
     /// answer. No-op unless the materialization is missing.
     pub fn install_empty_history(&mut self) {
-        if self.materialization_missing && self.consensus.roster_holds_no_history() {
+        if self.materialization_missing
+            && self.consensus.roster_holds_no_history()
+            && self.consensus.state_transfer_stage() != consensus::StateTransferStage::Installing
+        {
             self.install_history_at_op_zero();
         }
     }
@@ -631,6 +634,7 @@ where
         self.materialization_missing = false;
         self.refresh_recovered_log_complete();
         self.consensus().set_recovery_election_allowed(true);
+        self.clear_transfer_preflight();
         let _: Option<crate::state_transfer::PartitionTransferSession> = self.take_transfer();
         if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
             self.consensus()

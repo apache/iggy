@@ -60,37 +60,12 @@ pub const CANDIDATE_CHECKPOINTS: CheckpointFormats = CheckpointFormats {
 /// The release level this build activates.
 pub const CANDIDATE_ACTIVATION_LEVEL: ActivationLevel = ActivationLevel(2);
 
-/// The test that restarts one stopped three-voter history through every adjacent revision.
-pub const STOPPED_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_when_restarting_through_each_adjacent_revision_should_keep_every_record";
 /// Preflight and restart of three stopped voters on the selected destination build.
 pub const STOPPED_VOTERS_EVIDENCE: &str = "cluster::partition_move_storage::given_stopped_voters_when_preflighting_should_reopen_all_three_disks";
-/// The test that restarts stopped revision 10 voters on a later build.
-pub const STOPPED_REVISION_10_EVIDENCE: &str =
-    "cluster::partition_move_storage::audit_stopped_three_voter_cluster";
-/// The client protocol change on wire 18 rules out rolling even between two wire-18 builds.
-pub const PROTOCOL_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_wire_18_voters_on_edge_11_when_restarting_on_edge_12_should_reopen_all_three_disks";
-const EDGE_4_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_11_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_11_wire_18_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_12_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_13_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_14_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_14_wire_20_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_15_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_16_wire_23_should_reopen_all_three_disks";
-const EDGE_16_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks";
-/// The test that restarts one stopped history through revision 17 on the candidate.
-pub const CANDIDATE_CHAIN_EVIDENCE: &str = "cluster::release_chain::given_one_history_through_revision_17_when_restarting_on_the_candidate_should_keep_every_record";
-const EDGE_4_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_4_wire_17_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
-const EDGE_11_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_11_wire_18_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
-const EDGE_12_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_12_wire_18_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
-const EDGE_13_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_13_wire_19_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
-const EDGE_14_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_14_wire_20_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
-const EDGE_15_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_15_wire_21_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
-const EDGE_16_TO_EDGE_20_RESTART_EVIDENCE: &str = "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_20_wire_35_should_reopen_all_three_disks";
 /// The test that rolls three voters of one build through the supervisor.
 pub const SAME_BUILD_ROLL_EVIDENCE: &str = "cluster::rolling::given_three_voters_of_one_build_when_rolling_every_order_should_return_each_to_service";
 /// The test that restarts three voters of one build together through the supervisor.
 pub const SAME_BUILD_RESTART_EVIDENCE: &str = "upgrade::restart::given_three_voters_of_one_build_when_restarting_together_should_back_up_rehearse_select_and_verify";
-/// The test that restarts revision 15 voters onto 16 together and restores the 15 backup.
-pub const COORDINATED_RESTORE_EVIDENCE: &str = "upgrade::restart::given_revision_15_voters_when_moving_to_16_should_refuse_rolling_restart_together_and_restore_the_backup";
 /// The test that hands one cluster's application state to an independent cluster.
 pub const ONLINE_TRANSFER_EVIDENCE: &str =
     "cluster::migration::given_two_clusters_when_handing_over_should_open_the_destination_once";
@@ -212,6 +187,7 @@ pub fn historical_identities() -> Result<Vec<ReleaseIdentity>, semver::Error> {
         linking(EDGE_18_SERVER_RELEASE, 33),
         linking(EDGE_19_SERVER_RELEASE, 34),
         linking(EDGE_20_SERVER_RELEASE, 35),
+        linking(EDGE_20_SERVER_RELEASE, 36),
     ]
     .into_iter()
     .collect()
@@ -229,36 +205,31 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
     steps.extend(edge_20_wire_35_restarts()?);
     for identity in &historical {
         let from = &identity.key;
-        let (next, evidence): (Option<u32>, &[&str]) = match from.wire {
-            WireRevision(10) => (Some(12), &[STOPPED_REVISION_10_EVIDENCE]),
-            WireRevision(12) => (Some(13), &[]),
-            WireRevision(13) => (Some(14), &[]),
-            WireRevision(15) => (
-                Some(16),
-                &[
-                    STOPPED_CHAIN_EVIDENCE,
-                    STOPPED_VOTERS_EVIDENCE,
-                    COORDINATED_RESTORE_EVIDENCE,
-                ],
-            ),
-            WireRevision(14..=16) => (
-                Some(from.wire.0 + 1),
-                &[STOPPED_CHAIN_EVIDENCE, STOPPED_VOTERS_EVIDENCE],
-            ),
-            _ => (None, &[]),
+        // Pre-0.11 edge transitions are retained in the catalog as unqualified
+        // historical records because CI no longer runs edge-to-edge evidence.
+        let next = match from.wire {
+            WireRevision(10) => Some(12),
+            WireRevision(12) => Some(13),
+            WireRevision(13) => Some(14),
+            WireRevision(14..=16) => Some(from.wire.0 + 1),
+            _ => None,
         };
         if let Some(revision) = next
             && let Some(to) = historical
                 .iter()
                 .find(|build| build.key.wire == WireRevision(revision))
         {
-            steps.push(coordinated_restart(
-                from.clone(),
-                to.key.clone(),
-                1,
-                evidence,
-            ));
+            steps.push(coordinated_restart(from.clone(), to.key.clone(), 1, &[]));
         }
+    }
+    let edge_20_wire_35 = ReleaseKey::parse(EDGE_20_SERVER_RELEASE, 35)?;
+    if edge_20_wire_35 != candidate_key {
+        steps.push(coordinated_restart(
+            edge_20_wire_35,
+            candidate_key.clone(),
+            1,
+            &[STOPPED_VOTERS_EVIDENCE],
+        ));
     }
     steps.push(coordinated_restart(
         candidate_key.clone(),
@@ -288,74 +259,67 @@ pub fn compiled_matrix() -> Result<SupportMatrix, MatrixError> {
 }
 
 fn migration_restarts() -> Result<Vec<MigrationStep>, MatrixError> {
-    // Each restart test pins both binaries, even after the candidate changes.
+    // Pre-0.11 edge restarts are recorded as unqualified steps since CI no
+    // longer executes historical edge-to-edge compatibility evidence.
     let wire_23 = ReleaseKey::parse(EDGE_16_SERVER_RELEASE, 23)?;
     let mut steps = vec![coordinated_restart(
         ReleaseKey::parse("0.10.1-edge.11", 18)?,
         ReleaseKey::parse("0.10.1-edge.12", 18)?,
         1,
-        &[PROTOCOL_RESTART_EVIDENCE],
+        &[],
     )];
-    let stopped_restarts: &[(&str, u32, &[&str])] = &[
-        ("0.10.1-edge.3", 10, &[STOPPED_REVISION_10_EVIDENCE]),
-        ("0.10.1-edge.4", 12, &[STOPPED_VOTERS_EVIDENCE]),
-        (
-            "0.10.1-edge.4",
-            17,
-            &[STOPPED_CHAIN_EVIDENCE, EDGE_4_RESTART_EVIDENCE],
-        ),
-        ("0.10.1-edge.9", 17, &[STOPPED_VOTERS_EVIDENCE]),
-        ("0.10.1-edge.10", 17, &[STOPPED_VOTERS_EVIDENCE]),
-        ("0.10.1-edge.11", 18, &[EDGE_11_RESTART_EVIDENCE]),
-        ("0.10.1-edge.12", 18, &[EDGE_12_RESTART_EVIDENCE]),
-        ("0.10.1-edge.13", 19, &[EDGE_13_RESTART_EVIDENCE]),
-        ("0.10.1-edge.14", 20, &[EDGE_14_RESTART_EVIDENCE]),
-        ("0.10.1-edge.15", 21, &[EDGE_15_RESTART_EVIDENCE]),
+    let stopped_restarts: &[(&str, u32)] = &[
+        ("0.10.1-edge.3", 10),
+        ("0.10.1-edge.4", 12),
+        ("0.10.1-edge.4", 17),
+        ("0.10.1-edge.9", 17),
+        ("0.10.1-edge.10", 17),
+        ("0.10.1-edge.11", 18),
+        ("0.10.1-edge.12", 18),
+        ("0.10.1-edge.13", 19),
+        ("0.10.1-edge.14", 20),
+        ("0.10.1-edge.15", 21),
     ];
-    for &(server, wire, evidence) in stopped_restarts {
+    for &(server, wire) in stopped_restarts {
         steps.push(coordinated_restart(
             ReleaseKey::parse(server, wire)?,
             wire_23.clone(),
             1,
-            evidence,
+            &[],
         ));
     }
     steps.push(coordinated_restart(
         ReleaseKey::parse(EDGE_16_SERVER_RELEASE, 22)?,
         ReleaseKey::parse(EDGE_17_SERVER_RELEASE, 28)?,
         1,
-        &[EDGE_16_RESTART_EVIDENCE],
+        &[],
     ));
     Ok(steps)
 }
 
-/// The coordinated restarts from published builds to edge.20 at wire 35, each
-/// qualified by the restart of that source build on edge.20 at wire 35.
+/// Historical coordinated restarts from pre-0.11 edge builds to edge.20 at wire
+/// 35, kept unqualified now that pre-0.11 edge evidence is retired from CI.
 fn edge_20_wire_35_restarts() -> Result<Vec<MigrationStep>, MatrixError> {
     let target = ReleaseKey::parse(EDGE_20_SERVER_RELEASE, 35)?;
-    let published: &[(&str, u32, &[&str])] = &[
-        ("0.10.1-edge.4", 17, &[EDGE_4_TO_EDGE_20_RESTART_EVIDENCE]),
-        ("0.10.1-edge.9", 17, &[STOPPED_VOTERS_EVIDENCE]),
-        ("0.10.1-edge.10", 17, &[STOPPED_VOTERS_EVIDENCE]),
-        ("0.10.1-edge.11", 18, &[EDGE_11_TO_EDGE_20_RESTART_EVIDENCE]),
-        ("0.10.1-edge.12", 18, &[EDGE_12_TO_EDGE_20_RESTART_EVIDENCE]),
-        ("0.10.1-edge.13", 19, &[EDGE_13_TO_EDGE_20_RESTART_EVIDENCE]),
-        ("0.10.1-edge.14", 20, &[EDGE_14_TO_EDGE_20_RESTART_EVIDENCE]),
-        ("0.10.1-edge.15", 21, &[EDGE_15_TO_EDGE_20_RESTART_EVIDENCE]),
-        (
-            EDGE_16_SERVER_RELEASE,
-            22,
-            &[EDGE_16_TO_EDGE_20_RESTART_EVIDENCE],
-        ),
+    let published: &[(&str, u32)] = &[
+        ("0.10.1-edge.4", 17),
+        ("0.10.1-edge.9", 17),
+        ("0.10.1-edge.10", 17),
+        ("0.10.1-edge.11", 18),
+        ("0.10.1-edge.12", 18),
+        ("0.10.1-edge.13", 19),
+        ("0.10.1-edge.14", 20),
+        ("0.10.1-edge.15", 21),
+        (EDGE_16_SERVER_RELEASE, 22),
     ];
     published
         .iter()
-        .map(|&(server, wire, evidence)| {
+        .map(|&(server, wire)| {
             Ok(coordinated_restart(
                 ReleaseKey::parse(server, wire)?,
                 target.clone(),
                 1,
-                evidence,
+                &[],
             ))
         })
         .collect()
@@ -403,4 +367,31 @@ fn online_transfer(candidate_key: ReleaseKey) -> MigrationStep {
             evidence: vec![ONLINE_TRANSFER_EVIDENCE.to_owned()],
         },
     }
+}
+
+/// Test fixture copy of [`compiled_matrix`] that qualifies historical
+/// coordinated-restart steps so supervisor and assessment unit tests can
+/// exercise cross-revision planning without marking pre-0.11 edge steps
+/// qualified in production.
+#[cfg(test)]
+pub(crate) fn qualified_history_test_matrix() -> SupportMatrix {
+    let base = compiled_matrix().expect("catalog");
+    let steps = base
+        .steps()
+        .iter()
+        .cloned()
+        .map(|mut step| {
+            if step.qualification == Qualification::Unqualified {
+                step.qualification = Qualification::Qualified {
+                    evidence: vec!["test-fixture".to_owned()],
+                };
+            }
+            step
+        })
+        .collect();
+    let candidate = candidate_identity().expect("candidate");
+    let mut identities = historical_identities().expect("historical");
+    identities.retain(|identity| identity.key != candidate.key);
+    identities.push(candidate);
+    SupportMatrix::new(steps, identities).expect("test matrix")
 }

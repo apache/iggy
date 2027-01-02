@@ -18,6 +18,8 @@
 use super::*;
 use crate::partition_repair_driver_tests::{step_until_committed, wait_for_install_on};
 use crate::stale_prepare_commit_tests::polled;
+use crate::storage::{StorageOperation, StoragePhase};
+use consensus::StateTransferStage;
 
 /// Crashing the primary in a 5-node cluster: 4 survivors detect via
 /// heartbeat timeout and elect a new primary via view change.
@@ -876,4 +878,159 @@ fn packet_loss_resends_and_drains() {
 
 fn workload_hash_for_seed(seed: u64) -> u64 {
     workload_hash(seed, 1).0
+}
+
+fn pause_follower_empty_install(
+    sim: &mut Simulator,
+    follower: u8,
+    namespace: IggyNamespace,
+    steps: usize,
+) {
+    let mut armed = false;
+    let mut paused_installing = false;
+    for _ in 0..steps {
+        let stage = sim.replicas[usize::from(follower)]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .expect("follower hosts partition")
+            .consensus()
+            .state_transfer_stage();
+        if !armed && stage == StateTransferStage::Fetching {
+            armed = true;
+            sim.storage_faults(follower)
+                .pause_next(StorageOperation::DirectorySync, StoragePhase::BeforeEffect);
+        }
+        sim.step();
+        let stage = sim.replicas[usize::from(follower)]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .expect("follower hosts partition")
+            .consensus()
+            .state_transfer_stage();
+        if stage == StateTransferStage::Installing && sim.storage_faults(follower).is_paused() {
+            paused_installing = true;
+            break;
+        }
+    }
+    assert!(
+        paused_installing,
+        "follower never paused inside Installing while history reconciliation was held"
+    );
+}
+
+#[test]
+fn given_empty_history_install_when_reconciler_runs_should_not_panic() {
+    const CLIENT_ID: u128 = 1;
+    const PROGRESS_STEPS: usize = 4_000;
+    let mut sim = Simulator::with_file_backed_partitions(
+        3,
+        1,
+        std::iter::once(CLIENT_ID),
+        PacketSimulatorOptions {
+            node_count: 3,
+            client_count: 1,
+            seed: 0x5EED_1638,
+            ..PacketSimulatorOptions::default()
+        },
+        false,
+        FileBackedConfig::default(),
+    );
+    let client = SimClient::new(CLIENT_ID);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    sim.register_client_with_primary(&client);
+    complete_metadata_op(&mut sim, &client, client.create_stream("late"));
+    complete_metadata_op(&mut sim, &client, client.create_topic("late", "empty", 1));
+    complete_metadata_op(&mut sim, &client, client.create_stream("replay-fence"));
+
+    for replica in 0..sim.replica_count {
+        sim.replica_crash(replica);
+    }
+    // Replica 1 does not lead view 0 after the restart, so hold its empty-history
+    // reconciliation until its transfer enters Installing.
+    let follower = 1u8;
+    sim.hold_partition_history_reconcile(follower, true);
+    for replica in 0..sim.replica_count {
+        sim.replica_restart(replica);
+    }
+    assert!(
+        (0..PROGRESS_STEPS).any(|_| {
+            sim.step();
+            sim.init_partition(namespace);
+            (0..sim.replica_count)
+                .all(|replica| sim.offsets(usize::from(replica), namespace).is_some())
+        }),
+        "not every replica hosted the unmaterialized partition"
+    );
+
+    pause_follower_empty_install(&mut sim, follower, namespace, PROGRESS_STEPS);
+
+    // Exercise the partition-level guard directly while the install is paused,
+    // then run the empty-history reconciler and let the install finish.
+    {
+        let shard = sim.replicas[usize::from(follower)].partition_shard(namespace);
+        let partitions = shard.plane.partitions();
+        let copy = partitions
+            .get_mut_by_ns(&namespace)
+            .expect("follower hosts partition");
+        assert!(copy.consensus().roster_holds_no_history());
+        assert_eq!(
+            copy.consensus().state_transfer_stage(),
+            StateTransferStage::Installing
+        );
+        copy.install_empty_history();
+        assert!(
+            copy.requires_state_transfer(),
+            "install_empty_history must be a no-op while an install is running"
+        );
+        assert_eq!(
+            copy.consensus().state_transfer_stage(),
+            StateTransferStage::Installing
+        );
+    }
+    sim.hold_partition_history_reconcile(follower, false);
+    sim.step();
+    sim.storage_faults(follower).resume();
+
+    assert!(
+        (0..PROGRESS_STEPS).any(|_| {
+            sim.step();
+            sim.replicas[usize::from(follower)]
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .get_by_ns(&namespace)
+                .is_some_and(|copy| {
+                    copy.consensus().state_transfer_stage() == StateTransferStage::Idle
+                        && !copy.requires_state_transfer()
+                })
+        }),
+        "follower did not finish its install cleanly"
+    );
+
+    sim.register_client_with_primary(&client);
+    sim.discover_partition_contexts(&client);
+    let primary = (0..PROGRESS_STEPS)
+        .find_map(|_| {
+            sim.step();
+            sim.primary_index(namespace)
+        })
+        .expect("partition has a primary");
+    let request = client.send_messages(namespace, &[bytes::Bytes::from_static(b"after-install")]);
+    let reply = submit_and_wait_for_reply(&mut sim, CLIENT_ID, primary, request);
+    assert_eq!(reply.header().status, 0, "send after install must commit");
+    let commit_op = reply.header().op;
+    assert!(
+        (0..PROGRESS_STEPS).any(|_| {
+            sim.step();
+            (0..sim.replica_count).all(|replica| {
+                sim.partition_consensus_state(usize::from(replica), namespace)
+                    .is_some_and(|state| state.commit_min >= commit_op)
+            })
+        }),
+        "all replicas did not commit op {commit_op}"
+    );
 }

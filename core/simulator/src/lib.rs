@@ -381,6 +381,9 @@ pub struct Simulator {
     pub outboxes: Vec<Rc<SimOutbox>>,
     /// Currently-crashed replica ids. Dispatch and outbox drain skip these.
     pub crashed: HashSet<u8>,
+    /// Replicas whose empty-history reconciliation stand-in is held back in tests.
+    #[cfg(test)]
+    history_reconcile_held: HashSet<u8>,
     /// The links between replicas and clients. It carries every packet and
     /// injects the network faults: loss, partitions and clogs.
     pub network: Network,
@@ -667,6 +670,8 @@ impl Simulator {
             replicas: Vec::with_capacity(replica_count),
             outboxes: Vec::with_capacity(replica_count),
             crashed: HashSet::new(),
+            #[cfg(test)]
+            history_reconcile_held: HashSet::new(),
             network,
             replica_count: 0,
             initial_voters: rc,
@@ -1579,10 +1584,44 @@ impl Simulator {
         }
     }
 
+    /// Hold or release the simulated empty-history reconciliation pass for `replica`.
+    #[cfg(test)]
+    pub(crate) fn hold_partition_history_reconcile(&mut self, replica: u8, hold: bool) {
+        if hold {
+            let _: bool = self.history_reconcile_held.insert(replica);
+        } else {
+            let _: bool = self.history_reconcile_held.remove(&replica);
+        }
+    }
+
+    /// Run one segment-cleaner pass across every shard of every live replica
+    /// using the simulator's current realtime clock.
+    #[cfg(test)]
+    pub(crate) fn run_segment_cleaner(&self) {
+        let now = iggy_common::IggyTimestamp::from(self.realtime_micros());
+        for (index, replica) in self.replicas.iter().enumerate() {
+            let member = u8::try_from(index).expect("replica id fits u8");
+            if self.crashed.contains(&member) {
+                continue;
+            }
+            for shard in &replica.shards {
+                server::stage_owned_partitions_at(
+                    shard,
+                    &mut server::CleanerMemory::default(),
+                    now,
+                );
+            }
+        }
+    }
+
     fn reconcile_partition_history(&self) {
         for (index, replica) in self.replicas.iter().enumerate() {
             let member = u8::try_from(index).expect("replica id fits u8");
             if self.crashed.contains(&member) {
+                continue;
+            }
+            #[cfg(test)]
+            if self.history_reconcile_held.contains(&member) {
                 continue;
             }
             let namespaces: Vec<IggyNamespace> = replica
@@ -1611,7 +1650,10 @@ impl Simulator {
                     }
                     continue;
                 }
-                if copy.consensus().roster_holds_no_history() {
+                if copy.consensus().roster_holds_no_history()
+                    && copy.consensus().state_transfer_stage()
+                        != consensus::StateTransferStage::Installing
+                {
                     if !replica.clear_empty_history_fence(namespace) {
                         continue;
                     }
@@ -1681,8 +1723,13 @@ impl Simulator {
                 );
             }
             for (namespace, materialise_unhosted) in targets {
+                let shard = replica.partition_shard(namespace);
+                if shard.take_quarantine_failed(namespace) {
+                    shard.enqueue_reconcile_op(shard::ReconcileOp::ConfirmRemove { namespace });
+                    continue;
+                }
                 let incarnation = streams.created_revision_for_namespace(namespace);
-                let partitions = replica.partition_shard(namespace).plane.partitions();
+                let partitions = shard.plane.partitions();
                 match partitions
                     .peek_by_ns(&namespace)
                     .map(IggyPartition::created_revision)
@@ -2931,6 +2978,9 @@ mod primary_transfer_crash_tests;
 
 #[cfg(test)]
 mod unsynced_power_loss_tests;
+
+#[cfg(test)]
+mod install_dvc_resend_tests;
 
 #[cfg(test)]
 mod heartbeat_schedule_sim_tests;

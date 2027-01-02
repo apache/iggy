@@ -1495,6 +1495,7 @@ async fn given_session_remint_when_attempts_burned_should_survive_on_partition()
             target_accepted: false,
             hash_seals: false,
             idle_ticks: 0,
+            local_writer_wait_ticks: 0,
             spill: None,
             scan: None,
             seed: None,

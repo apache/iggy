@@ -103,9 +103,21 @@ impl LocalPartitionBoot<'_> {
     pub async fn open_wal(
         &self,
         bus: &impl MessageBus,
-        committed_frontier: u64,
+        recovered: Option<&VsrState>,
     ) -> Result<Option<RecoveredPartitionWal>, ServerError> {
         let directory = self.directory();
+        if let Err(error) =
+            partitions::sweep_removing_partition_dir_with_storage(self.storage, &directory).await
+        {
+            tracing::warn!(
+                stream_id = self.namespace.stream_id(),
+                topic_id = self.namespace.topic_id(),
+                partition_id = self.namespace.partition_id(),
+                partition_dir = %directory,
+                %error,
+                "failed to sweep leftover .removing partition directory; continuing boot"
+            );
+        }
         recover_install(self.storage, &directory).await?;
         let wal = self.wal_directory(&directory);
         let revision_error = |source| ServerError::PartitionCreatedRevisionIo {
@@ -145,7 +157,7 @@ impl LocalPartitionBoot<'_> {
                 .is_none_or(|head| head == 0);
         self.check_chain_history(&directory, unbuilt_learner)
             .await?;
-        self.open_verified_wal(&directory, &wal, bus, committed_frontier)
+        self.open_verified_wal(&directory, &wal, bus, recovered)
             .await
             .map(Some)
     }
@@ -182,9 +194,11 @@ impl LocalPartitionBoot<'_> {
         directory: &str,
         wal: &Path,
         bus: &impl MessageBus,
-        committed_frontier: u64,
+        recovered_state: Option<&VsrState>,
     ) -> Result<RecoveredPartitionWal, ServerError> {
         let wal_error = |source| prepare_wal_error(directory, self.namespace, wal, source);
+        let committed_frontier = recovered_state.map_or(0, |state| state.offset_frontier);
+        let durable_commit = recovered_state.map_or(0, |state| state.commit_max);
         let evidence = WalRecoveryEvidence::read_with_storage(
             self.storage,
             directory,
@@ -229,7 +243,12 @@ impl LocalPartitionBoot<'_> {
         )
         .await
         .map_err(wal_error)?;
-        if let Some(log_view) = recovered.0.certified_log_view()
+        let certified_view = recovered.0.recovery_certified_view(
+            &recovered.1,
+            self.placement.replica_count(),
+            durable_commit,
+        );
+        if let Some(log_view) = certified_view
             && log_view != 0
             && log_view < self.metadata.created_view
         {
@@ -310,6 +329,7 @@ impl LocalPartitionBoot<'_> {
             }
             _ => false,
         };
+        partition.note_committed_truncation(self.metadata.delete_watermark());
         ensure_initial_segment_with_storage(
             self.storage,
             partition,
@@ -319,7 +339,12 @@ impl LocalPartitionBoot<'_> {
             None,
         )
         .await?;
-        if peer_end.is_none() && partition.consensus().replica_count() == 1 {
+        // A learner cannot commit before its transfer, so it has nothing to
+        // checkpoint or re-anchor.
+        if peer_end.is_none()
+            && partition.consensus().replica_count() == 1
+            && !partition.consensus().is_learner()
+        {
             self.checkpoint_singleton(partition)
                 .await
                 .inspect_err(|_| partition.stats.zero_out_all())?;
@@ -362,8 +387,7 @@ impl LocalPartitionBoot<'_> {
                 .await
                 .map_err(reanchor_load_error);
         }
-        if !partition.consensus().is_learner()
-            && !partition.requires_state_transfer()
+        if !partition.requires_state_transfer()
             && !partition.checkpoint_recovered_tail(self.config).await?
         {
             warn!(
@@ -403,7 +427,7 @@ impl LocalPartitionBoot<'_> {
         unbuilt_learner: bool,
     ) -> Result<(), ServerError> {
         if keeps_chain(self.runtime)
-            && !self.first_initialization
+            && (!self.first_initialization || self.wal_proves_history(directory).await?)
             && !unbuilt_learner
             && holds_neither_chain_nor_log_with_storage(self.storage, self.config, self.namespace)
                 .await?
@@ -437,6 +461,15 @@ impl LocalPartitionBoot<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn wal_proves_history(&self, directory: &str) -> Result<bool, ServerError> {
+        let wal_dir = self.wal_directory(directory);
+        let head =
+            journal::PartitionPrepareJournal::published_head_with_storage(self.storage, &wal_dir)
+                .await
+                .map_err(|source| prepare_wal_error(directory, self.namespace, &wal_dir, source))?;
+        Ok(head.is_some_and(|head| head > 0))
     }
 
     fn directory(&self) -> String {

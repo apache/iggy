@@ -273,7 +273,8 @@ pub use partition_storage::{
     delete_partitions_from_disk, ensure_initial_segment, ensure_initial_segment_with_storage,
     hydrate_partition_log, hydrate_partition_log_with_storage, read_created_revision,
     read_revision_record, read_revision_record_with_storage, recover_consumer_offsets,
-    recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
+    recover_consumer_offsets_with_storage, remove_partition_dir_with_storage,
+    sweep_removing_partition_dir_with_storage, write_created_revision, write_revision_record,
     write_revision_record_with_storage,
 };
 pub use poll_plan::{

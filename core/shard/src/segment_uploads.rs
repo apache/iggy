@@ -238,7 +238,10 @@ where
     ///
     /// The same offset is handed over on every timed pass until a pass
     /// comes with a watermark that covers it.
-    fn commit_trim_point(&self, namespace: IggyNamespace, committed_up_to: Option<u64>) {
+    fn commit_trim_point(&self, namespace: IggyNamespace, committed_up_to: Option<u64>)
+    where
+        M: metadata::impls::metadata::StreamsFrontend,
+    {
         if self.segment_uploader.borrow().is_none() {
             return;
         }
@@ -246,6 +249,9 @@ where
             return;
         };
         partition.note_committed_truncation(committed_up_to);
+        if partition.withheld_trim_point().is_some() {
+            self.report_retention_start(namespace, partition);
+        }
         if let Some(up_to_offset) = partition.trim_point_to_commit(committed_up_to) {
             self.forward_metadata_submit(MetadataSubmit::RetentionTruncate {
                 namespace,

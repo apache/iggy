@@ -21,14 +21,16 @@
 
 use super::*;
 use crate::partition_repair_driver_tests::{
-    partition_copy, register_boot, step_until_true, wait_for_install_on,
+    partition_copy, register_boot, send_messages_to, sized_cluster, step_until_true,
+    wait_for_install_on,
 };
 use crate::stale_prepare_commit_tests::polled;
+use crate::storage::{FaultMode, StorageOperation, StoragePhase};
 use crate::workload::oracle::partition_view_is_settled;
 use bytes::Bytes;
 use consensus::{StateTransferStage, Status};
 use iggy_binary_protocol::{
-    ConsensusHeader, DoViewChangeHeader, StartViewHeader, StateTransferTargetHeader,
+    AckLevel, ConsensusHeader, DoViewChangeHeader, StartViewHeader, StateTransferTargetHeader,
 };
 use partitions::state_transfer::PartitionTransferSession;
 use server_common::MessageBag;
@@ -272,6 +274,7 @@ fn given_contradicting_view_offered_while_transfer_fetching_when_transfer_refuse
             target_accepted: false,
             hash_seals: false,
             idle_ticks: 0,
+            local_writer_wait_ticks: 0,
             spill: None,
             scan: None,
             seed: None,
@@ -375,4 +378,294 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
     assert!(futures::executor::block_on(shard.tick_partitions(&mut namespace_scratch)).is_none());
 
     assert_resynced(&mut sim, namespace, live_frontier - 1);
+}
+
+const QUARANTINE_SHARED_SENDS: u64 = 4;
+const QUARANTINE_SHORT: u8 = 2;
+
+fn settled_leader(sim: &Simulator, namespace: IggyNamespace, members: &[u8]) -> Option<u8> {
+    let states = members
+        .iter()
+        .map(|&replica| sim.partition_consensus_state(usize::from(replica), namespace))
+        .collect::<Option<Vec<_>>>()?;
+    let settled = states
+        .iter()
+        .all(|state| state.status == Status::Normal && state.view == states[0].view);
+    let index = states.iter().position(|state| state.is_primary)?;
+    settled.then(|| members[index])
+}
+
+fn commit_on_members(
+    sim: &mut Simulator,
+    client: &SimClient,
+    namespace: IggyNamespace,
+    members: &[u8],
+    build: impl Fn(&SimClient) -> Message<iggy_binary_protocol::RoutedRequestHeader>,
+) -> Option<u64> {
+    for _ in 0..8 {
+        if !step_until_true(sim, 4_000, |sim| {
+            settled_leader(sim, namespace, members).is_some()
+        }) {
+            return None;
+        }
+        let primary = settled_leader(sim, namespace, members)?;
+        sim.discover_partition_contexts(client);
+        let request = build(client);
+        let id = request.header().request;
+        sim.submit_request(client.client_id(), primary, request.into_generic());
+        if let Some(reply) = (0..2_000).find_map(|_| {
+            sim.step()
+                .into_iter()
+                .find(|reply| reply.header().request == id)
+        }) && reply.header().status == 0
+        {
+            return Some(reply.header().op);
+        }
+    }
+    None
+}
+
+fn build_persisted_history(sends: bool) -> (Simulator, SimClient, IggyNamespace) {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let (mut sim, client) = sized_cluster(0x5EED_1626, 3, 1);
+    sim.set_partition_durability(namespace, Durability::Persisted);
+    sim.init_partition(namespace);
+    sim.register_client_with_primary(&client);
+    for _ in 0..QUARANTINE_SHARED_SENDS {
+        let reply = send_messages_to(&mut sim, &client, 0, namespace, b"shared");
+        assert_eq!(reply.header().status, 0);
+    }
+    for index in 0..2 {
+        let op = commit_on_members(&mut sim, &client, namespace, &[0, 1, 2], |client| {
+            if sends {
+                client.send_messages(namespace, &[Bytes::from_static(b"divergent")])
+            } else {
+                client.store_consumer_offset(namespace, 1, 7, index, AckLevel::Quorum)
+            }
+        });
+        assert_eq!(op, Some(QUARANTINE_SHARED_SENDS + 1 + index));
+    }
+    assert!(step_until_true(&mut sim, 4_000, |sim| {
+        (0..3).all(|replica| {
+            sim.partition_consensus_state(replica, namespace)
+                .is_some_and(|state| state.commit_min == QUARANTINE_SHARED_SENDS + 2)
+        })
+    }));
+    sim.replica_kill(0);
+    assert!(step_until_true(&mut sim, 8_000, |sim| {
+        settled_leader(sim, namespace, &[DIVERGED, QUARANTINE_SHORT]).is_some()
+    }));
+    sim.replica_restart(0);
+    assert!(step_until_true(&mut sim, 8_000, |sim| {
+        settled_leader(sim, namespace, &[0, 1, 2]).is_some()
+    }));
+    for replica in &sim.replicas {
+        replica.partition_storage.writeback();
+    }
+    (sim, client, namespace)
+}
+
+#[test]
+fn given_persisted_durability_when_quarantine_frontier_write_fails_should_retry_and_rejoin() {
+    const IDLE_STEPS: u32 = 12_000;
+
+    let (mut other, _, namespace) = build_persisted_history(true);
+    other.replica_kill(DIVERGED);
+    let (mut sim, client, _) = build_persisted_history(false);
+    sim.replica_kill(DIVERGED);
+    assert!(step_until_true(&mut sim, 8_000, |sim| {
+        settled_leader(sim, namespace, &[0, QUARANTINE_SHORT]).is_some()
+    }));
+
+    sim.replicas[usize::from(DIVERGED)].partition_storage = other.replicas[usize::from(DIVERGED)]
+        .partition_storage
+        .fork();
+    let other_record = other.replicas[usize::from(DIVERGED)]
+        .partition_superblocks
+        .borrow()
+        .get(&namespace)
+        .expect("other superblock")
+        .1
+        .read_latest_sync();
+    let faulted = Rc::clone(
+        &sim.replicas[usize::from(DIVERGED)]
+            .partition_superblocks
+            .borrow()
+            .get(&namespace)
+            .expect("sim superblock")
+            .1,
+    );
+    if let Some(record) = other_record {
+        faulted.write_sync(record);
+    }
+
+    sim.replica_restart(DIVERGED);
+    let mut armed = false;
+    let mut observed_failure = false;
+    for _ in 0..8_000 {
+        sim.step();
+        let divergences = sim.replicas[usize::from(DIVERGED)]
+            .partition_shard(namespace)
+            .metrics()
+            .partition_applied_divergences_value();
+        if divergences > 0 {
+            if !armed {
+                armed = true;
+                faulted.set_fail_writes();
+            }
+            if faulted.failed_writes() >= 1 {
+                observed_failure = true;
+                break;
+            }
+        }
+    }
+    assert!(armed, "replica 1 never detected applied divergence");
+    assert!(
+        observed_failure,
+        "simulator never observed a failed superblock write while fault was armed"
+    );
+    faulted.clear_fail_writes();
+
+    let joined = step_until_true(&mut sim, IDLE_STEPS, |sim| {
+        settled_leader(sim, namespace, &[0, 1, 2]).is_some()
+            && (0..3)
+                .all(|replica| !partition_copy(sim, replica, namespace).requires_state_transfer())
+            && partition_copy(sim, DIVERGED, namespace).superblock_write_failures() == 0
+            && sim.offsets(0, namespace) == sim.offsets(usize::from(DIVERGED), namespace)
+    });
+    assert!(
+        joined,
+        "rebuilt persisted copy stayed stuck refusing offers after failed quarantine frontier write"
+    );
+
+    let primary = settled_leader(&sim, namespace, &[0, QUARANTINE_SHORT]).expect("pair leads");
+    sim.replica_crash(if primary == 0 { QUARANTINE_SHORT } else { 0 });
+    let pair = [primary.min(DIVERGED), primary.max(DIVERGED)];
+    let committed = commit_on_members(&mut sim, &client, namespace, &pair, |client| {
+        client.send_messages(namespace, &[Bytes::from_static(b"post-quarantine")])
+    });
+    assert!(
+        committed.is_some(),
+        "group could not commit with the other backup down after quarantine recovery"
+    );
+}
+
+#[test]
+fn given_quarantine_io_failure_when_disk_recovers_should_retry_and_rebuild_copy() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let mut sim = applied_sends(namespace);
+    let forged = forged_suffix(&sim, namespace, SENDS);
+    sim.storage_faults(DIVERGED)
+        .fail_next(StorageOperation::CreateDirectory, FaultMode::Before)
+        .unwrap();
+
+    let shard = sim.replicas[usize::from(DIVERGED)].partition_shard(namespace);
+    futures::executor::block_on(
+        shard.on_message(MessageBag::StartView(start_view(&sim, namespace, &forged))),
+    );
+
+    assert!(
+        step_until_true(&mut sim, 8_000, |sim| {
+            partition_view_is_settled(sim, namespace)
+                && sim
+                    .partition_consensus_state(usize::from(DIVERGED), namespace)
+                    .is_some_and(|state| state.commit_min == SENDS)
+                && !partition_copy(sim, DIVERGED, namespace).requires_state_transfer()
+        }),
+        "partition stayed stuck after a single quarantine I/O error"
+    );
+    let expected: Vec<_> = (0..SENDS)
+        .map(|index| (index, format!("applied-{index}")))
+        .collect();
+    assert_eq!(polled(&mut sim, DIVERGED, namespace), expected);
+}
+
+#[test]
+fn given_quarantine_fails_after_moving_some_files_when_disk_recovers_should_retry_and_rebuild_copy()
+{
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let mut sim = applied_sends(namespace);
+    let forged = forged_suffix(&sim, namespace, SENDS);
+
+    // First rename publishes `materialization.missing`; second rename moves the
+    // first partition file into `.fenced.*`. Pause after that file move so the
+    // injected failure genuinely hits a partial quarantine.
+    let mut moved_to_fenced = false;
+    let partition_dir =
+        std::path::PathBuf::from(sim.replicas[usize::from(DIVERGED)].partition_path(namespace));
+    let parent_dir = partition_dir
+        .parent()
+        .expect("partition parent")
+        .to_path_buf();
+    let base_name = partition_dir
+        .file_name()
+        .expect("partition dir name")
+        .to_string_lossy()
+        .into_owned();
+    let fenced_prefix = format!("{base_name}.fenced.");
+    let storage = sim.replicas[usize::from(DIVERGED)]
+        .partition_storage
+        .clone();
+
+    sim.storage_faults(DIVERGED)
+        .pause_next(StorageOperation::Rename, StoragePhase::BeforeCompletion);
+
+    let shard = sim.replicas[usize::from(DIVERGED)].partition_shard(namespace);
+    futures::executor::block_on(
+        shard.on_message(MessageBag::StartView(start_view(&sim, namespace, &forged))),
+    );
+
+    for _ in 0..8 {
+        assert!(
+            step_until_true(&mut sim, 4_000, |sim| {
+                sim.storage_faults(DIVERGED).is_paused()
+            }),
+            "quarantine never reached rename before partial move"
+        );
+        let fenced_entries = futures::executor::block_on(async {
+            let Ok(siblings) = storage.entries(&parent_dir).await else {
+                return 0usize;
+            };
+            let mut count = 0usize;
+            for entry in siblings {
+                if entry.directory
+                    && entry.name.to_string_lossy().starts_with(&fenced_prefix)
+                    && let Ok(inner) = storage.entries(&parent_dir.join(&entry.name)).await
+                {
+                    count += inner.len();
+                }
+            }
+            count
+        });
+        if fenced_entries > 0 {
+            moved_to_fenced = true;
+            break;
+        }
+        sim.storage_faults(DIVERGED).resume();
+        sim.storage_faults(DIVERGED)
+            .pause_next(StorageOperation::Rename, StoragePhase::BeforeCompletion);
+    }
+    assert!(
+        moved_to_fenced,
+        "quarantine never moved a partition file into the fenced directory before failing"
+    );
+    sim.storage_faults(DIVERGED)
+        .fail_next(StorageOperation::Rename, FaultMode::Before)
+        .unwrap();
+    sim.storage_faults(DIVERGED).resume();
+
+    assert!(
+        step_until_true(&mut sim, 8_000, |sim| {
+            partition_view_is_settled(sim, namespace)
+                && sim
+                    .partition_consensus_state(usize::from(DIVERGED), namespace)
+                    .is_some_and(|state| state.commit_min == SENDS)
+                && !partition_copy(sim, DIVERGED, namespace).requires_state_transfer()
+        }),
+        "partition stayed stuck after a mid-move quarantine I/O error"
+    );
+    let expected: Vec<_> = (0..SENDS)
+        .map(|index| (index, format!("applied-{index}")))
+        .collect();
+    assert_eq!(polled(&mut sim, DIVERGED, namespace), expected);
 }

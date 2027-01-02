@@ -1597,10 +1597,10 @@ fn given_untrusted_candidate_when_a_peer_do_view_change_brings_it_into_the_view_
     );
 }
 
-/// A barred replica votes only for a view it has not moved past and does
-/// not lead.
+/// A barred replica rejects older views and votes for its own view and
+/// newer views so recovery elections remain live.
 #[test]
-fn given_barred_replica_when_a_view_change_is_older_or_its_own_should_send_no_empty_vote() {
+fn given_barred_replica_when_view_change_arrives_should_reject_older_and_accept_own_view() {
     let plane = PlaneKind::Partitions;
     let barred = barred(SURVIVOR, COMMITTED);
     let older = OLD_VIEW - 2;
@@ -1611,7 +1611,7 @@ fn given_barred_replica_when_a_view_change_is_older_or_its_own_should_send_no_em
         (older, false),
         (OLD_VIEW, true),
         (OLD_VIEW + 1, true),
-        (led, false),
+        (led, true),
     ] {
         let svc = message(0, |header: &mut StartViewChangeHeader| {
             header.command = Command::StartViewChange;

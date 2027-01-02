@@ -20,7 +20,7 @@ use crate::assessment::{
     GroupEvidence, GroupRevision, SlotHealth, SlotObservation, SlotRole, Supervision,
     VolumeCapacity,
 };
-use crate::catalog::{compiled_matrix, historical_identities};
+use crate::catalog::{historical_identities, qualified_history_test_matrix};
 use crate::cluster_control::ReleaseState;
 use crate::ids::{ClusterLifetime, DiskIncarnation};
 use crate::matrix::DeploymentProfile;
@@ -1068,14 +1068,14 @@ fn controller_over(world: &World, directory: &Path) -> CoordinatedRestart<FakeEx
         FakeExecutor {
             world: world.clone(),
         },
-        compiled_matrix().expect("matrix"),
+        qualified_history_test_matrix(),
     )
 }
 
 fn restart_digest() -> Digest {
     let inputs = restart_inputs();
     assess(
-        &compiled_matrix().unwrap(),
+        &qualified_history_test_matrix(),
         &inputs.request,
         &inputs.observation,
         &inputs.control,
@@ -2376,7 +2376,7 @@ fn given_oversized_assessment_when_replaying_should_verify_payload_before_and_af
     let mut inputs = restart_inputs();
     inputs.observation.volumes[0].volume = "v".repeat(crate::journal::MAX_FRAME_BYTES);
     let digest = assess(
-        &compiled_matrix().unwrap(),
+        &qualified_history_test_matrix(),
         &inputs.request,
         &inputs.observation,
         &inputs.control,
@@ -2477,7 +2477,7 @@ async fn given_missing_history_on_all_copies_when_restarting_should_refuse_selec
         .insert(group.namespace, group.revision);
     inputs.observation.groups.push(group);
     let digest = assess(
-        &compiled_matrix().unwrap(),
+        &qualified_history_test_matrix(),
         &inputs.request,
         &inputs.observation,
         &inputs.control,

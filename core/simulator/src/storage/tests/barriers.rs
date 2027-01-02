@@ -732,9 +732,14 @@ fn given_synced_install_file_when_power_loss_interrupts_install_should_restore_b
         install_backup::begin_with_storage(Path::new(DIRECTORY), &synced_files, &storage)
             .await
             .unwrap();
-        assert!(
-            !storage.trace().contains(&StorageOperation::FileSync),
-            "the backup synced a hard link whose original writer had passed its barrier"
+        let file_syncs = storage
+            .trace()
+            .iter()
+            .filter(|operation| **operation == StorageOperation::FileSync)
+            .count();
+        assert_eq!(
+            file_syncs, 1,
+            "the backup should sync only its rollback-intent marker and skip a hard link whose original writer had passed its barrier"
         );
         replace(&storage, path, b"new").await.unwrap();
 

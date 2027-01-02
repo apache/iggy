@@ -72,6 +72,13 @@ impl ShardMetrics {
         let _: u64 = self.partitions_reconcile_failures_total.inc();
     }
 
+    /// Test-only read of `partitions_reconcile_failures_total`.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_reconcile_failures_value(&self) -> u64 {
+        self.partitions_reconcile_failures_total.get()
+    }
+
     /// Bumped when the reconciler's repair changes a partition that no
     /// committed change and no local record announced. The reconciler's
     /// change sources should make this unreachable, so a non-zero value is a

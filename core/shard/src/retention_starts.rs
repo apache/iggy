@@ -208,7 +208,15 @@ where
         let _: Option<FloorCandidate> = queue.candidates.remove(&key);
         Some(floor.up_to_offset)
     }
+}
 
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    SB: SuperblockStore,
+    M: metadata::impls::metadata::StreamsFrontend,
+    T: ShardsTable,
+{
     /// Report this voter's first retained offset to the metadata primary when
     /// local retention has trimmed past the committed deletion floor, so the
     /// primary can raise the floor to the prefix every voter already dropped.

@@ -19,7 +19,6 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::Path;
 use std::rc::Rc;
 
 use consensus::{MetadataHandle, PartitionsHandle, VsrState};
@@ -27,7 +26,6 @@ use futures::channel::oneshot;
 use futures::executor::block_on;
 use iggy_common::IggyError;
 use iggy_object_store::{ObjectPrefix, TierScope};
-use journal::durable_storage::DurableStorage;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Partition;
@@ -168,16 +166,13 @@ fn retryable_open(error: &ServerError) -> bool {
 impl SimReplica {
     pub(crate) fn remove_partition_files(&self, namespace: IggyNamespace) {
         let path = self.partition_path(namespace);
-        let directory = Path::new(&path);
         let storage = self.partition_storage.for_lifecycle();
         block_on(async {
-            if storage.exists(directory).await? {
-                storage.remove_tree(directory).await?;
-                if let Some(parent) = directory.parent() {
-                    storage.sync_directory(parent).await?;
-                }
+            match partitions::remove_partition_dir_with_storage(&storage, &path).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
             }
-            Ok::<_, std::io::Error>(())
         })
         .expect("remove the simulated partition directory durably");
     }
@@ -354,9 +349,7 @@ impl PartitionBoot {
     ) -> BuildResult {
         let namespace = load.namespace;
         let state = self.recovered_state.as_ref();
-        let recovered = load
-            .open_wal(&shard.bus, state.map_or(0, |state| state.offset_frontier))
-            .await?;
+        let recovered = load.open_wal(&shard.bus, state).await?;
         let mut materialisation = self.materialisation.clone();
         if let Some(mut group) = self.group.clone() {
             if let Some(recovered) = &recovered {

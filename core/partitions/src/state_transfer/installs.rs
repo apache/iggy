@@ -17,13 +17,16 @@
 
 mod chain_validation;
 mod jobs;
+mod remote_preflight;
+
+pub use remote_preflight::{TransferPreflightStep, TransferRemotePreflight, ValidatedReplacements};
 
 use super::{
     ConsumerOffsetsWire, ConsumerOffsetsWireError, InstallDisposition, InstallFilePhase,
     InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError, PartitionInstallOutcome,
     PartitionStateTransferOffer, PendingInstall, RemoteInstallCheck, RemoteReplacementProof,
     ReuseScanMemo, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
-    TransferredChain, ValidatedReplacements, checked_retry_table, retry_checkpoint_bytes,
+    TransferredChain, checked_retry_table, retry_checkpoint_bytes,
 };
 use crate::consumer_offset_capacity::DurableOffsetState;
 use crate::iggy_partition::{
@@ -491,6 +494,16 @@ where
         }
     }
 
+    /// Whether an active install has emptied the in-memory journal and not yet
+    /// published the installed commit point.
+    #[must_use]
+    pub fn install_journal_cleared(&self) -> bool {
+        matches!(
+            &self.transition,
+            Some(PendingPartitionTransition::Install(install)) if install.journal_cleared
+        )
+    }
+
     /// Once the drain owns the old log, only Publish may advance its mirror.
     pub(crate) fn install_owns_peer_log(&self) -> bool {
         matches!(&self.transition, Some(PendingPartitionTransition::Install(install))
@@ -537,7 +550,11 @@ where
         // The lane has finished selected commits and materialization. Recheck
         // each new offer even when it inherits the previous WAL drain.
         if let Some(chain) = &install.chain {
-            install.remote_replacements = self.remote_replacements(install, &chain.remote);
+            install.remote_replacements = self.remote_replacements_for(
+                install.commit_op,
+                &install.offsets_wire,
+                &chain.remote,
+            );
         }
         install.phase = InstallPhase::Drain;
     }
@@ -604,25 +621,50 @@ where
         if matches!(install.phase, InstallPhase::Preflight(None)) {
             let replacements = std::mem::take(&mut install.remote_replacements);
             let (Some(&first), Some(chain)) = (replacements.first(), &install.chain) else {
+                install.validated_replacements = None;
                 install.phase = InstallPhase::Frontier;
                 return crate::PartitionIoStep::Progress;
             };
-            let first_offset = chain.remote[first].start_offset;
+            let prefix = chain.chain.prefix;
+            let needed: Vec<_> = replacements
+                .into_iter()
+                .map(|index| chain.remote[index])
+                .collect();
+            let (reused, missing) = install.validated_replacements.take().map_or_else(
+                || (Vec::new(), needed.clone()),
+                |validated| validated.partition_for(prefix, &needed),
+            );
             let Some(store) = self.remote_segments().cloned() else {
+                let first_offset = missing
+                    .first()
+                    .map_or(chain.remote[first].start_offset, |record| {
+                        record.start_offset
+                    });
                 return Self::refuse_remote_replacement(install, first_offset);
             };
-            let prefix = chain.chain.prefix;
-            let remote = Rc::clone(&chain.remote);
+            if missing.is_empty() {
+                install.validated_replacements = Some(ValidatedReplacements::from_pairs(
+                    prefix,
+                    store,
+                    &needed,
+                    reused,
+                    Vec::new(),
+                ));
+                install.phase = InstallPhase::Frontier;
+                return crate::PartitionIoStep::Progress;
+            }
+            let first_offset = missing[0].start_offset;
             install.phase =
                 InstallPhase::Preflight(Some(self.spawn_remote_check(first_offset, async move {
-                    let records = replacements.into_iter().map(|i| &remote[i]);
-                    let versions = store.validate_replacements(prefix, records).await?;
-                    Ok(ValidatedReplacements {
+                    let versions = store.validate_replacements(prefix, missing.iter()).await?;
+                    let newly_validated = missing.into_iter().zip(versions).collect();
+                    Ok(ValidatedReplacements::from_pairs(
                         prefix,
                         store,
-                        first_offset,
-                        versions,
-                    })
+                        &needed,
+                        reused,
+                        newly_validated,
+                    ))
                 })));
         }
         let InstallPhase::Preflight(Some(check)) = &mut install.phase else {
@@ -672,6 +714,7 @@ where
             store,
             first_offset,
             versions,
+            ..
         }) = install.validated_replacements.take()
         {
             *pending = Some(self.spawn_remote_check(first_offset, async move {
@@ -702,9 +745,10 @@ where
         crate::PartitionIoStep::Progress
     }
 
-    fn remote_replacements(
+    pub(super) fn remote_replacements_for(
         &self,
-        install: &PendingInstall,
+        commit_op: u64,
+        offsets_wire: &ConsumerOffsetsWire,
         remote: &[SegmentRecord],
     ) -> Vec<usize> {
         let Some(last_remote) = remote.last() else {
@@ -722,7 +766,7 @@ where
 
         let journal = &self.log.journal().inner;
         let floor = self.fence_floor();
-        let resident = if install.commit_op != 0
+        let resident = if commit_op != 0
             && journal
                 .oldest_resident_offset()
                 .is_some_and(|offset| offset <= last_remote.end_offset)
@@ -739,11 +783,10 @@ where
             if resident.is_empty() && unreplayed.as_deref().is_none_or(<[_]>::is_empty) {
                 BTreeMap::new()
             } else {
-                self.offer_history(&install.offsets_wire, floor)
+                self.offer_history(offsets_wire, floor)
             };
-        let belongs_to_offer = |op, checksum| {
-            batch_belongs_to_offer(op, checksum, install.commit_op, floor, &offer_history)
-        };
+        let belongs_to_offer =
+            |op, checksum| batch_belongs_to_offer(op, checksum, commit_op, floor, &offer_history);
         let resident_ranges = resident.iter().filter_map(|entry| {
             let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
                 entry.as_slice().get(..size_of::<PrepareHeader>())?,
@@ -886,6 +929,9 @@ where
                 InstallPhase::ClearMissing
             };
         } else if verdict == crate::PartitionIoVerdict::Failed {
+            if self.has_io_dispatcher() {
+                return crate::PartitionIoStep::Pending;
+            }
             self.fail_install(
                 install,
                 PartitionInstallError::FrontierNotDurable {
@@ -942,7 +988,7 @@ where
         self.invalidate_segment_reads();
         self.segment_checksum_cache.borrow_mut().clear();
         self.drop_segment_chain();
-        let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
+        let _: Option<Box<ReuseScanMemo>> = self.reuse_scan_memo.borrow_mut().take();
         if let Some(persistence) = &self.persistence {
             persistence.retire_offset_files();
         }
@@ -1123,8 +1169,9 @@ where
     }
 
     pub(crate) fn accept_install_io(&mut self, result: crate::PartitionIoResult) {
-        let Some(crate::iggy_partition::PendingPartitionTransition::Install(mut install)) =
-            self.transition.take()
+        let Some(PendingPartitionTransition::Install(mut install)) = self
+            .transition
+            .take_if(|transition| matches!(transition, PendingPartitionTransition::Install(_)))
         else {
             return;
         };
@@ -1496,6 +1543,7 @@ where
             }
         }
         journal.clear_all();
+        install.journal_cleared = true;
         self.retain_discarded_install_op(protected);
         self.reset_proof_walk_memory();
         self.log.journal_mut().info = crate::log::JournalInfo::default();
@@ -1554,6 +1602,7 @@ where
                 committed_offset: value,
                 persisted_high_water: value,
                 generation,
+                recovered: false,
             },
         );
         self.consumer_offset_capacity_for(kind).clear_stranded(id);
@@ -1679,6 +1728,17 @@ where
                 "cannot keep the transferred segment chain"
             );
         }
+        let front = self
+            .log
+            .segments()
+            .first()
+            .map(|segment| segment.start_offset);
+        let front_gap_start = install
+            .staged
+            .first()
+            .filter(|meta| Some(meta.start_offset) == front)
+            .and_then(|meta| meta.gap_start);
+        self.update_installed_trim_point(front, front_gap_start);
         self.stats.zero_out_all();
         self.forget_evicted_copies();
         #[expect(
@@ -1725,6 +1785,7 @@ where
         self.recover_install_tail(install, install.commit_op);
         self.consensus()
             .install_checkpoint(install.commit_op, install.offsets_wire.prepare_checksum);
+        install.journal_cleared = false;
         self.observe_restored_timestamp(install.commit_op);
         // The cleared journal and pipeline held any unapplied install, and the
         // checkpoint already carries every owner installed up to commit_op.
@@ -1791,7 +1852,7 @@ where
         }
         self.segment_checksum_cache.borrow_mut().clear();
         self.drop_segment_chain();
-        let _: Option<ReuseScanMemo> = self.reuse_scan_memo.borrow_mut().take();
+        let _: Option<Box<ReuseScanMemo>> = self.reuse_scan_memo.borrow_mut().take();
         let frontier = install.recovery.established.next_offset;
         let end = frontier.saturating_sub(1);
         self.offset.store(end, Ordering::Release);
@@ -2051,6 +2112,7 @@ where
             last_progress_micros: queued_at_micros,
             commit_op,
             cleared_journal_head: 0,
+            journal_cleared: false,
             peer,
             isolated: isolated_retry,
             partition_dir,
@@ -2059,7 +2121,7 @@ where
             size_bytes,
             chain,
             remote_replacements: Vec::new(),
-            validated_replacements: None,
+            validated_replacements: self.take_validated_replacements(),
             remote_proof: None,
             plant_empty_tail,
             offsets_wire,
@@ -2075,13 +2137,25 @@ where
             drain: None,
             synced_files: BTreeSet::new(),
             directory_handle: None,
-            offset_dirs_changed: [false; ConsumerKind::COUNT],
+            offset_dirs_changed: self.initial_offset_dirs_changed(),
             retry_table: Some(retry_table),
             retry_checkpoint,
             failure: None,
             recovery: super::InstallRecovery::default(),
             rewinds_peer,
         })
+    }
+
+    fn take_validated_replacements(&mut self) -> Option<ValidatedReplacements> {
+        self.transfer_preflight
+            .take()
+            .filter(|preflight| preflight.view == self.consensus().view())
+            .and_then(|preflight| preflight.validated)
+    }
+
+    fn initial_offset_dirs_changed(&self) -> [bool; ConsumerKind::COUNT] {
+        ConsumerKind::ALL
+            .map(|kind| self.persistence.is_some() && self.consumer_offsets_dir(kind).is_some())
     }
 
     fn install_retry_checkpoint(
@@ -2445,6 +2519,7 @@ where
             // be reused and the retry must take its own.
             pending.recovery = previous.recovery;
             pending.cleared_journal_head = previous.cleared_journal_head;
+            pending.journal_cleared = previous.journal_cleared;
             // A rescan cannot rediscover files the old attempt unlinked.
             pending.offset_dirs_changed = previous.offset_dirs_changed;
             // A rename may have landed before the cancelled install opened

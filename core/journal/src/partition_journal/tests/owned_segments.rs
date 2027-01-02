@@ -2034,7 +2034,7 @@ async fn owned_segments_refuse_invalid_boundaries_and_preserve_recoverable_histo
         .checkpoint
         .position
         .next_offset = 3;
-    assert!(journal.publish(invalid_state).await.is_err());
+    assert!(journal.publish(&invalid_state).await.is_err());
     assert_eq!(std::fs::read(directory.join("frontier")).unwrap(), frontier);
     journal.checkpoint(2).await.unwrap();
     drop(journal);

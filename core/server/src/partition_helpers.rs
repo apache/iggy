@@ -653,11 +653,20 @@ impl LoadScope<'_> {
         let created_revision = partition_metadata.created_revision;
         let stream_id = namespace.stream_id();
         let topic_id = namespace.topic_id();
-        recovery::recover_install(
-            &WalStorage::new(self.load.config.partition.disk_io),
-            partition_path,
-        )
-        .await?;
+        let storage = WalStorage::new(self.load.config.partition.disk_io);
+        if let Err(error) =
+            partitions::sweep_removing_partition_dir_with_storage(&storage, partition_path).await
+        {
+            warn!(
+                stream_id,
+                topic_id,
+                partition_id = partition_metadata.id,
+                partition_dir = partition_path,
+                %error,
+                "failed to sweep leftover .removing partition directory; continuing load"
+            );
+        }
+        recovery::recover_install(&storage, partition_path).await?;
         let revision_io = |source| ServerError::PartitionCreatedRevisionIo {
             dir: PathBuf::from(partition_path),
             source,
@@ -680,12 +689,13 @@ impl LoadScope<'_> {
             Ok(marker)
         });
         match marker {
-            // A delete that did not finish before a restart left this directory,
-            // and a later create reused its ids. Nothing in it belongs to the
-            // committed partition, so it goes, marker last. The load below then
-            // joins as a probing backup like any other load, not as the `Init`
-            // member of a fresh build, which counts toward quorums at once and is
-            // safe only if this replica never served the group.
+            // A previous incarnation was left at the live path (for example
+            // from an older build or before deletion ran), and a later create
+            // reused its ids. Delete it via the atomic `.removing` rename
+            // protocol so nothing from the old incarnation survives. The load
+            // below then joins as a probing backup like any other load, not as
+            // the `Init` member of a fresh build, which counts toward quorums
+            // at once and is safe only if this replica never served the group.
             Ok(Some(recorded)) if recorded.revision < created_revision => {
                 warn!(
                     stream_id,
@@ -981,7 +991,9 @@ impl LoadScope<'_> {
             {
                 Err(ServerError::PartitionSuperblockIo { dir, source })
             }
-            Err(error @ ServerError::PartitionSuperblockIo { .. }) if replica_count == 1 => {
+            Err(error @ ServerError::PartitionSuperblockIo { .. })
+                if replica_count == 1 && !self.placement.stages(self.load.self_replica_id) =>
+            {
                 error!(%error, stream_id, topic_id, partition_id = partition_metadata.id, "Cannot read singleton partition superblock, tombstoning partition");
                 self.load.partition_stats.zero_out_all();
                 self.refuse().await?;
@@ -989,6 +1001,39 @@ impl LoadScope<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn staged_singleton_entered_target(
+        &self,
+        partition_dir: &str,
+        replica_count: u8,
+    ) -> Result<bool, ServerError> {
+        if replica_count != 1 || !self.placement.stages(self.load.self_replica_id) {
+            return Ok(false);
+        }
+        let latest = PingPongSuperblock::inspect(Path::new(partition_dir))
+            .await
+            .map_err(|source| ServerError::PartitionSuperblockIo {
+                dir: PathBuf::from(partition_dir),
+                source,
+            })?;
+        let Ok(state) = decode_partition_superblock(
+            latest,
+            partition_dir,
+            ReplicaIdentity {
+                cluster: self.load.cluster_id,
+                replica_id: self.load.self_replica_id,
+                replica_count,
+            },
+            self.load.partition_metadata.created_view,
+        ) else {
+            return Ok(true);
+        };
+        Ok(state.is_some_and(|state| {
+            state.configuration.as_ref().is_some_and(|record| {
+                record.configuration.epoch() > self.placement.committed.epoch()
+            })
+        }))
     }
 
     /// Fence the refused segment chain in `dir` aside and rebuild the copy
@@ -1017,7 +1062,12 @@ impl LoadScope<'_> {
             *chain = ChainRecovery::Refused;
         }
         let partition_dir = dir.to_string_lossy().into_owned();
-        let rebuild_for_rejoin = replica_count > 1
+        let entered_target = self
+            .staged_singleton_entered_target(&partition_dir, replica_count)
+            .await?;
+        let peer_can_restore = replica_count > 1
+            || (self.placement.stages(self.load.self_replica_id) && !entered_target);
+        let rebuild_for_rejoin = peer_can_restore
             || matches!(
                 reason,
                 PartitionRecoveryRefusal::Hole {
@@ -1074,7 +1124,7 @@ impl LoadScope<'_> {
             self.refuse().await?;
             return Ok(None);
         }
-        if replica_count > 1 {
+        if peer_can_restore {
             partitions::state_transfer::mark_materialization_missing(
                 &partition_dir,
                 partition_metadata.created_revision,
@@ -1087,7 +1137,7 @@ impl LoadScope<'_> {
         }
         match partitions::state_transfer::quarantine_partition_files(
             &partition_dir,
-            (replica_count > 1).then_some(partition_metadata.created_revision),
+            peer_can_restore.then_some(partition_metadata.created_revision),
         )
         .await
         {
@@ -1396,12 +1446,7 @@ async fn load_consensus(
     )
     .await?;
     let recovered = boot
-        .open_verified_wal(
-            partition_dir,
-            wal_directory,
-            &bus,
-            recovered_state.as_ref().map_or(0, |s| s.offset_frontier),
-        )
+        .open_verified_wal(partition_dir, wal_directory, &bus, recovered_state.as_ref())
         .await?;
     let (resolved, durable_view) =
         placement.restored_group(resolved, &recovered.persistence.0, recovered_state.as_ref());

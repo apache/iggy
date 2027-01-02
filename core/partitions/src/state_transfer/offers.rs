@@ -431,7 +431,13 @@ where
         plan: &TransferPlan,
     ) -> Result<(consensus::StateArtifact, Rc<Vec<u8>>), PartitionTransferUnavailable> {
         let bytes = Rc::new(self.offered_local_expiry(plan).await?.map_or_else(
-            || plan.offsets.encode_with_anchors(&plan.gaps),
+            || {
+                if plan.sealed_tail {
+                    plan.offsets.encode_with_sealed_tail(&plan.gaps)
+                } else {
+                    plan.offsets.encode_with_anchors(&plan.gaps)
+                }
+            },
             |expiry| plan.offsets.encode_with_expiry(expiry),
         ));
         let entry = consensus::StateArtifact::for_bytes(
@@ -732,12 +738,14 @@ where
                 expected_expiry: None,
                 expiry_read: RefCell::default(),
                 chain: None,
+                sealed_tail: false,
                 offsets,
             });
         }
         let memos = self.segment_checksum_cache.borrow();
         let check = self.stored_front_check.borrow();
         let mut segments = Vec::with_capacity(self.log.segments().len());
+        let mut last_offered_sealed = false;
         let mut without_log = Vec::new();
         // The receiver takes its remote segments as the front of its log, so
         // only an unbroken run from the front may travel without bytes.
@@ -764,6 +772,7 @@ where
                     source: std::io::Error::other("segment holds bytes but no backing file"),
                 });
             };
+            last_offered_sealed = segment.sealed;
             segments.push(PlannedSegment {
                 start_offset: segment.start_offset,
                 len: size,
@@ -798,22 +807,9 @@ where
             None
         };
         let mut chain = self.segment_chain_snapshot(&without_log, offsets.next_offset);
-        if offsets
-            .reserved_append_offset
-            .is_some_and(|reserved| reserved.sealed_start.is_none())
-            && let Some(chain) = &mut chain
-        {
-            chain.records.retain_mut(|record| {
-                let ChainRecord::TrimPoint(trim) = record else {
-                    return true;
-                };
-                let Some(last_committed) = offsets.next_offset.checked_sub(1) else {
-                    return false;
-                };
-                *trim = (*trim).min(last_committed);
-                true
-            });
-        }
+        clamp_reserved_chain_trim(&mut chain, &offsets);
+        let sealed_tail =
+            chain.is_none() && last_offered_sealed && offsets.reserved_append_offset.is_none();
         Ok(TransferPlan {
             gaps: self.transfer_segment_gaps()?,
             checked_anchors: Cell::new(0),
@@ -821,9 +817,8 @@ where
             expiry_read: RefCell::default(),
             commit_op: self.consensus().commit_min(),
             segments,
-            // The same pass decides which segments send bytes and which the
-            // chain marks remote, so the two never name one segment twice.
             chain,
+            sealed_tail,
             offsets,
         })
     }
@@ -1224,9 +1219,9 @@ where
         })?;
         // Durable state is the only store of external offsets, so no live map can disagree.
         let external_groups = self.snapshot_offset_kind(ConsumerKind::ExternalGroup, |_| true)?;
-        let next_offset = self.snapshot_message_frontier();
-        let dedup = self.dedup().watermarks_sorted();
         let commit_op = self.consensus().commit_min();
+        let next_offset = self.snapshot_message_frontier(commit_op);
+        let dedup = self.dedup().watermarks_sorted();
         let prepare_checksum = self.committed_prepare_checksum(commit_op);
         let checkpoint_prepare = self
             .log
@@ -1352,5 +1347,27 @@ impl RemoteSegments {
             versions: Some(versions),
             rechecked: None,
         }
+    }
+}
+
+fn clamp_reserved_chain_trim(
+    chain: &mut Option<crate::segment_chain::Chain>,
+    offsets: &ConsumerOffsetsWire,
+) {
+    if offsets
+        .reserved_append_offset
+        .is_some_and(|reserved| reserved.sealed_start.is_none())
+        && let Some(chain) = chain
+    {
+        chain.records.retain_mut(|record| {
+            let ChainRecord::TrimPoint(trim) = record else {
+                return true;
+            };
+            let Some(last_committed) = offsets.next_offset.checked_sub(1) else {
+                return false;
+            };
+            *trim = (*trim).min(last_committed);
+            true
+        });
     }
 }

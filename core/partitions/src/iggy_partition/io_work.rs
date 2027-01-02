@@ -347,6 +347,7 @@ where
             return;
         }
         self.transfer_rearm = None;
+        self.transfer_preflight = None;
         if self.io_active.has_work() {
             if let Some(session) = self.transfer_mut() {
                 session.scan = None;
@@ -536,6 +537,12 @@ where
         actions: Vec<consensus::VsrAction>,
         peer: Option<u8>,
     ) {
+        if matches!(
+            self.transition,
+            Some(PendingPartitionTransition::Install(_))
+        ) {
+            return;
+        }
         self.cancel_primary_transfer(TransferCancel::ViewTruncation);
         self.transition = Some(PendingPartitionTransition::Truncate {
             ops,
@@ -658,6 +665,9 @@ where
                 )
             {
                 if self.superblock_intent.get().is_some() {
+                    if self.superblock_write_is_backed_off() {
+                        return Ok(crate::PartitionIoStep::Pending);
+                    }
                     return self.io_plan(crate::PartitionIoContinuation::Superblock);
                 }
                 return Ok(self.drive_quarantine_io().await);

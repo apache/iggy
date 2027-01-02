@@ -207,16 +207,20 @@ where
                 .await
             {
                 crate::PartitionIoVerdict::Pending => step = crate::PartitionIoStep::Pending,
-                verdict
-                @ (crate::PartitionIoVerdict::Ready | crate::PartitionIoVerdict::Failed) => {
-                    if verdict == crate::PartitionIoVerdict::Failed {
+                crate::PartitionIoVerdict::Ready => phase = QuarantinePhase::Files,
+                crate::PartitionIoVerdict::Failed => {
+                    if self.has_io_dispatcher() {
+                        step = crate::PartitionIoStep::Pending;
+                    } else {
                         error!(
                             target: "partitions::iggy_partition",
                             namespace_raw = self.namespace().inner(),
-                            "quarantine frontier write failed; retaining the last durable record"
+                            "quarantine frontier write failed; refusing to move files with a stale frontier"
                         );
+                        phase = QuarantinePhase::Done(Err(std::io::Error::other(
+                            "quarantine frontier write failed",
+                        )));
                     }
-                    phase = QuarantinePhase::Files;
                 }
             },
             QuarantinePhase::Files => {
@@ -366,7 +370,7 @@ where
         })?;
         self.ensure_materialization_recovery();
         let restore_receipts = recovered.is_none();
-        let (persistence, prepares) = if let Some(recovered) = recovered {
+        let (persistence, mut prepares) = if let Some(recovered) = recovered {
             recovered
         } else {
             PartitionPersistence::open_with_timer(
@@ -400,9 +404,7 @@ where
                 })?;
         }
         self.enable_segment_persistence(&persistence).await?;
-        let epoch = self.consensus.configuration_epoch();
-        let epoch_view = top_view_in_epoch(prepares.iter().map(Message::header).copied(), epoch);
-        self.restore_certified_log_view(&persistence, epoch_view)
+        self.restore_certified_log_view(&persistence, &mut prepares)
             .await?;
         if !self.materialization_missing && persistence.recovered_frontier() {
             self.consensus.set_recovery_election_allowed(true);
@@ -576,7 +578,7 @@ where
     async fn restore_certified_log_view(
         &mut self,
         persistence: &Rc<PartitionPersistence>,
-        epoch_view: Option<u32>,
+        prepares: &mut Vec<Message<PrepareHeader>>,
     ) -> Result<(), IggyError> {
         // New empty WALs carry view zero; positive certificates belong to recovered history.
         if !self.materialization_missing
@@ -595,6 +597,37 @@ where
                 .await
                 .map_err(|_| IggyError::CannotSyncFile)?;
         }
+        // Drop any uncertified higher-view tail above a preserved prefix
+        // certificate directly on the reopened WAL before restoring `log_view`,
+        // so no unacknowledged op of a newer view remains above the certified
+        // view.
+        let durable_commit = self
+            .consensus
+            .commit_min()
+            .max(self.consensus.commit_max())
+            .max(self.recovered_superblock_commit);
+        if !self.materialization_missing
+            && let Some((_, through)) = persistence.truncatable_certified_prefix(
+                prepares,
+                self.consensus.replica_count(),
+                durable_commit,
+            )
+            && let Some(from_op) = through.checked_add(1)
+        {
+            persistence.truncate_from(from_op);
+            if persistence.start() {
+                self.consensus
+                    .message_bus()
+                    .spawn(Rc::clone(persistence).run());
+            }
+            persistence
+                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
+                .await
+                .map_err(|_| IggyError::CannotSyncFile)?;
+            prepares.retain(|message| message.header().op <= through);
+        }
+        let epoch = self.consensus.configuration_epoch();
+        let epoch_view = top_view_in_epoch(prepares.iter().map(Message::header).copied(), epoch);
         self.restore_recovered_log_view(persistence, !self.materialization_missing, epoch_view);
         Ok(())
     }
@@ -609,7 +642,8 @@ where
         epoch_view: Option<u32>,
     ) {
         if restore_certificate {
-            let certified = persistence.certified_log_view().map(|view| {
+            let wal_view = persistence.certified_head_view();
+            let certified = wal_view.map(|view| {
                 self.wal_view_bound
                     .restores(view, persistence.head(), epoch_view)
             });
@@ -727,6 +761,10 @@ where
         let persistence = self.persistence.as_ref()?;
         let through_op = self.consensus.commit_min();
         (self.fatal.is_none()
+            && !matches!(
+                self.transition,
+                Some(PendingPartitionTransition::Install(_))
+            )
             // A local expiry can have unlinked a dirty front that is still live in memory.
             && !self.local_expiry_pending()
             && (self.maintenance.shutdown.is_none() || self.holds_shutdown_for_checkpoint())
@@ -995,14 +1033,20 @@ where
                 }
             }
             PendingCheckpoint::Enqueue(through, ref synced_index) => {
-                let barriers = synced_index
-                    .iter()
-                    .map(FileSyncBarrier::already_synced)
-                    .collect();
-                let (files, directories) = self.persistence_checkpoint_files(config);
-                if let Some(persistence) = &self.persistence {
-                    persistence.checkpoint_files(through, files, directories, barriers);
-                    self.start_persistence();
+                if self
+                    .persistence
+                    .as_ref()
+                    .is_some_and(|persistence| persistence.accepts_checkpoint(through))
+                {
+                    let barriers = synced_index
+                        .iter()
+                        .map(FileSyncBarrier::already_synced)
+                        .collect();
+                    let (files, directories) = self.persistence_checkpoint_files(config);
+                    if let Some(persistence) = &self.persistence {
+                        persistence.checkpoint_files(through, files, directories, barriers);
+                        self.start_persistence();
+                    }
                 }
                 self.maintenance.checkpoint = Some(PendingCheckpoint::Wal(through));
                 Ok(Some(crate::PartitionIoStep::Progress))
@@ -1588,6 +1632,7 @@ where
         SB: 'static,
     {
         self.recovered_log_view = recovered.map(|state| state.log_view);
+        self.recovered_superblock_commit = recovered.map_or(0, |state| state.commit_max);
         let installed_epoch = self.consensus.configuration_epoch();
         let installed =
             recovered.filter(|state| u64::from(state.configuration_epoch()) == installed_epoch);
