@@ -255,31 +255,22 @@ fn run_post_install_offset_change(delete_case: bool) {
             .monotonic_now();
         now.saturating_duration_since(paused_at) >= Duration::from_millis(1_500)
     }));
+    // The checkpoint delay expired while Installing was held; Installing must
+    // refuse to stage a stale pre-install checkpoint.
+    assert!(
+        !partition_copy(&sim, LAGGING, namespace).checkpoint_in_progress(),
+        "stale checkpoint was staged while partition install was in progress"
+    );
     sim.storage_faults(LAGGING).resume();
-    // Resume each Create owned by the install itself; stop at the first Create
-    // right after install finishes (the stale checkpoint staged mid-install).
-    let mut paused_old_checkpoint = false;
-    for _ in 0..16 {
-        sim.storage_faults(LAGGING)
-            .pause_next(StorageOperation::Create, StoragePhase::BeforeEffect);
-        let hit = step_until_true(&mut sim, 2_000, |sim| {
-            sim.storage_faults(LAGGING).is_paused()
-        });
-        let installed = sim
-            .transfer_history
-            .partition(namespace, LAGGING)
-            .iter()
-            .any(|record| matches!(record.install, Some(InstallResult::Installed)));
-        if installed {
-            paused_old_checkpoint = hit;
-            break;
-        }
-        assert!(hit, "install stalled before finishing");
-        sim.storage_faults(LAGGING).resume();
-    }
-    if !paused_old_checkpoint {
-        sim.storage_faults(LAGGING).resume();
-    }
+    assert!(
+        step_until_true(&mut sim, 20_000, |sim| {
+            sim.transfer_history
+                .partition(namespace, LAGGING)
+                .iter()
+                .any(|record| matches!(record.install, Some(InstallResult::Installed)))
+        }),
+        "lagging replica never finished install after resuming Unlink"
+    );
     let change_req = if delete_case {
         client.delete_consumer_offset(namespace, KIND_CONSUMER, CONSUMER_TARGET, AckLevel::Quorum)
     } else {
@@ -303,12 +294,6 @@ fn run_post_install_offset_change(delete_case: bool) {
         "lagging replica never received committed offset change op {change_op}: r2={:?}",
         group_state(&sim, LAGGING, namespace)
     );
-    // Let the backup select `change_op` into `pending_commit` while the old
-    // checkpoint's Create is still paused.
-    for _ in 0..20 {
-        sim.step();
-    }
-    sim.storage_faults(LAGGING).resume();
     assert!(
         step_until_true(&mut sim, 40_000, |sim| {
             partition_copy(sim, LAGGING, namespace).simulated_checkpoint_op() >= change_op

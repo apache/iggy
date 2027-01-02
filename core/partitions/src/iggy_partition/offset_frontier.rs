@@ -634,6 +634,7 @@ where
         self.materialization_missing = false;
         self.refresh_recovered_log_complete();
         self.consensus().set_recovery_election_allowed(true);
+        self.clear_transfer_preflight();
         let _: Option<crate::state_transfer::PartitionTransferSession> = self.take_transfer();
         if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
             self.consensus()

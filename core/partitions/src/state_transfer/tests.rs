@@ -1281,6 +1281,73 @@ fn given_segment_anchors_when_the_layout_selector_is_invalid_should_reject() {
 }
 
 #[test]
+fn given_sealed_tail_version_19_when_decoded_should_round_trip_with_anchors_and_reject_invalid_inner_versions()
+ {
+    let anchors = [gap(0, 0, 12), gap(12, 29, 40)];
+    let wire = ConsumerOffsetsWire {
+        required_metadata_frontier: 2,
+        ..table()
+    };
+    let encoded_with_anchors = wire.encode_with_sealed_tail(&anchors);
+    assert_eq!(
+        encoded_with_anchors[4],
+        CONSUMER_OFFSETS_SEALED_TAIL_VERSION
+    );
+    assert_eq!(
+        encoded_with_anchors[5],
+        CONSUMER_OFFSETS_SEGMENT_ANCHORS_VERSION
+    );
+    assert_eq!(encoded_with_anchors[6], CONSUMER_OFFSETS_VERSION);
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&encoded_with_anchors),
+        Ok((
+            wire.clone(),
+            TransferProofs {
+                anchors: anchors.to_vec(),
+                local_expiry: None,
+                sealed_tail: true,
+            }
+        ))
+    );
+
+    let encoded_plain = wire.encode_with_sealed_tail(&[]);
+    assert_eq!(encoded_plain[4], CONSUMER_OFFSETS_SEALED_TAIL_VERSION);
+    assert_eq!(encoded_plain[5], CONSUMER_OFFSETS_VERSION);
+    assert_eq!(
+        ConsumerOffsetsWire::decode_with_proofs(&encoded_plain),
+        Ok((
+            wire,
+            TransferProofs {
+                anchors: Vec::new(),
+                local_expiry: None,
+                sealed_tail: true,
+            }
+        ))
+    );
+
+    let legacy = table().encode();
+    let body = &legacy[5..legacy.len() - size_of::<u64>()];
+    for inner in [
+        CONSUMER_OFFSETS_LOCAL_EXPIRY_VERSION,
+        CONSUMER_OFFSETS_EXPIRY_RANGE_VERSION,
+        CONSUMER_OFFSETS_SEALED_TAIL_VERSION,
+    ] {
+        let mut bytes = Vec::with_capacity(6 + body.len() + size_of::<u64>());
+        bytes.extend_from_slice(&CONSUMER_OFFSETS_MAGIC);
+        bytes.push(CONSUMER_OFFSETS_SEALED_TAIL_VERSION);
+        bytes.push(inner);
+        bytes.extend_from_slice(body);
+        let checksum = state_artifact_checksum(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        assert_eq!(
+            ConsumerOffsetsWire::decode_with_proofs(&bytes),
+            Err(ConsumerOffsetsWireError::UnsupportedVersion { version: inner }),
+            "19|{inner} must be rejected"
+        );
+    }
+}
+
+#[test]
 fn given_unknown_version_when_decoded_should_reject() {
     for version in [
         CONSUMER_OFFSETS_VERSION_MIN - 1,

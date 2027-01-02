@@ -1165,7 +1165,7 @@ fn shell_detects_partition_borrow_held_across_await() {
     reason = "end-to-end failover, idle checkpoint, and restart scenario"
 )]
 #[test]
-fn given_restarted_persisted_replicas_with_idle_checkpoint_before_uncommitted_send_should_not_refuse()
+fn given_persisted_replicas_with_idle_checkpoint_before_uncommitted_send_when_restarting_should_not_refuse()
  {
     let (mut sim, client) = cluster(0x5EED_1697);
     sim.register_client_with_primary(&client);

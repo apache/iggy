@@ -19,6 +19,7 @@
 //! that deletes intact messages on peer replicas.
 
 use std::path::Path;
+use std::time::Duration;
 
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::{Operation, WireEncode, WireIdentifier, WireName};
@@ -133,7 +134,7 @@ fn given_damaged_tiered_leader_sending_transfer_when_receiver_leads_should_withh
     assert!(
         step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
             sim.partition_consensus_state(0, namespace)
-                .is_some_and(|s| s.status == Status::Normal && s.ready_voter)
+                .is_some_and(|state| state.status == Status::Normal && state.ready_voter)
         }),
         "damaged replica A did not rejoin Normal"
     );
@@ -312,7 +313,7 @@ fn given_short_ordinary_leader_when_enabling_tiering_should_not_delete_peer_mess
         }
     }
 
-    for peer in (0..CLUSTER_REPLICAS).filter(|&r| r != primary) {
+    for peer in (0..CLUSTER_REPLICAS).filter(|&replica| replica != primary) {
         let msgs = polled(&mut sim, peer, namespace);
         assert_eq!(
             msgs.len(),
@@ -329,8 +330,6 @@ fn given_short_ordinary_leader_when_enabling_tiering_should_not_delete_peer_mess
 )]
 #[test]
 fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_primary_and_serve() {
-    use std::time::Duration;
-
     let mut config = FileBackedConfig::default();
     config.partition.disk_io = DiskIo::Buffered;
     config.partition.evicted_ring_capacity = 1;
@@ -409,10 +408,10 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
         None,
     ));
     let seg0_op = sent.last().unwrap().op;
-    for r in 0..CLUSTER_REPLICAS {
+    for replica in 0..CLUSTER_REPLICAS {
         assert!(step_until_committed(
             &mut sim,
-            r,
+            replica,
             namespace,
             seg0_op,
             SETUP_TOTAL_STEPS
@@ -421,12 +420,12 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
 
     // Isolate LAGGING (2) while 0 and 1 upload segment 0 and advance past the repair ring.
     crate::stale_prepare_commit_tests::isolate(&mut sim, LAGGING, true);
-    for i in 0..4u8 {
+    for index in 0..4u8 {
         sent.push(send_one(
             &mut sim,
             &client,
             namespace,
-            Bytes::from(vec![b'c' + i; half]),
+            Bytes::from(vec![b'c' + index; half]),
             None,
         ));
     }
@@ -469,7 +468,7 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
     // Crash the primary and keep it down so the remaining non-lagging voter
     // MUST obtain LAGGING's vote while the remote validation answer is held.
     let other_voter = (0..CLUSTER_REPLICAS)
-        .find(|&r| r != primary && r != LAGGING)
+        .find(|&replica| replica != primary && replica != LAGGING)
         .expect("other voter");
     sim.replica_crash(primary);
 
@@ -478,7 +477,7 @@ fn given_slow_remote_replacement_check_when_primary_crashes_should_elect_new_pri
     assert!(
         step_until_true(&mut sim, 20_000, |sim| {
             sim.partition_consensus_state(usize::from(other_voter), namespace)
-                .is_some_and(|s| s.status == Status::Normal && s.is_primary)
+                .is_some_and(|state| state.status == Status::Normal && state.is_primary)
         }),
         "partition must elect {other_voter} with LAGGING's vote while remote validation is held"
     );
@@ -505,6 +504,7 @@ fn given_live_tiering_enablement_and_short_chain_transfer_when_receiver_leads_sh
         messages_required_to_save: 1,
         ..FileBackedConfig::default()
     };
+    config.partition.evicted_ring_capacity = 1;
     config.partition.repair_memory_bytes_max = IggyByteSize::from(1u64);
     let mut sim = Simulator::with_file_backed_partitions(
         usize::from(CLUSTER_REPLICAS),
@@ -627,7 +627,7 @@ fn given_live_tiering_enablement_and_short_chain_transfer_when_receiver_leads_sh
             .enqueue_reconcile_op(shard::ReconcileOp::RefreshTopicOptions { namespace, epoch });
     }
     assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
-        (0..CLUSTER_REPLICAS).all(|r| partition_copy(sim, r, namespace).is_tiered())
+        (0..CLUSTER_REPLICAS).all(|replica| partition_copy(sim, replica, namespace).is_tiered())
     }));
     assert!(
         partition_copy(&sim, 0, namespace)
@@ -635,15 +635,41 @@ fn given_live_tiering_enablement_and_short_chain_transfer_when_receiver_leads_sh
             .is_some()
     );
 
-    // Promote replica 0 as primary, crash LAGGING (2) losing its partition
-    // files, and let it install replica 0's short chain.
+    // Promote replica 0 as primary and isolate LAGGING (2) WITHOUT restarting
+    // it so its mounted `runtime_options.tiered_storage` stays `false` while 0
+    // and 1 advance past the repair window. When LAGGING reconnects it must
+    // install replica 0's short chain via state transfer.
     grant_primary(&sim, namespace, 0);
     wait_for_primary(&mut sim, namespace, 0, seg1.op);
-    sim.replica_crash(LAGGING);
-    sim.replica_restart_losing_partitions(LAGGING, &[namespace]);
+    crate::stale_prepare_commit_tests::isolate(&mut sim, LAGGING, true);
+    let mut head = seg1.op;
+    for byte in *b"defg" {
+        let extra = send_one(
+            &mut sim,
+            &client,
+            namespace,
+            Bytes::from(vec![byte; half]),
+            None,
+        );
+        head = extra.op;
+    }
+    for replica in [0, 1] {
+        assert!(step_until_committed(
+            &mut sim,
+            replica,
+            namespace,
+            head,
+            SETUP_TOTAL_STEPS
+        ));
+    }
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        [0, 1].into_iter().all(|replica| {
+            partition_copy(sim, replica, namespace).simulated_checkpoint_op() >= head
+        })
+    }));
+    crate::stale_prepare_commit_tests::isolate(&mut sim, LAGGING, false);
     let installed = wait_for_install_on(&mut sim, namespace, LAGGING);
     assert_eq!(installed.donor, 0);
-    let head = seg1.op;
 
     // After installing replica 0's short chain following live tiering enablement,
     // LAGGING must STILL withhold its trim point and must NOT delete replica 1's
@@ -654,7 +680,30 @@ fn given_live_tiering_enablement_and_short_chain_transfer_when_receiver_leads_sh
             .is_some(),
         "LAGGING cleared withheld trim point after transfer following live tiering enablement"
     );
-    grant_primary(&sim, namespace, LAGGING);
+    assert!(step_until_committed(
+        &mut sim,
+        LAGGING,
+        namespace,
+        head,
+        SETUP_TOTAL_STEPS
+    ));
+    assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
+        sim.partition_consensus_state(usize::from(LAGGING), namespace)
+            .is_some_and(|state| state.status == Status::Normal && state.ready_voter)
+    }));
+    // Retry the primary handoff grant until LAGGING's post-isolation probation clears.
+    assert!(
+        (0..20).any(|_| {
+            if sim.primary_index(namespace) == Some(LAGGING) {
+                return true;
+            }
+            grant_primary(&sim, namespace, LAGGING);
+            step_until_true(&mut sim, 2_000, |sim| {
+                sim.primary_index(namespace) == Some(LAGGING)
+            })
+        }),
+        "LAGGING never became primary after short-chain install"
+    );
     wait_for_primary(&mut sim, namespace, LAGGING, head);
     bucket.set_down(false);
     let now = IggyTimestamp::now();
@@ -826,7 +875,7 @@ fn given_all_voters_trimmed_before_tiering_when_tiering_starts_should_commit_wat
             .enqueue_reconcile_op(shard::ReconcileOp::RefreshTopicOptions { namespace, epoch });
     }
     assert!(step_until_true(&mut sim, SETUP_TOTAL_STEPS, |sim| {
-        (0..CLUSTER_REPLICAS).all(|r| partition_copy(sim, r, namespace).is_tiered())
+        (0..CLUSTER_REPLICAS).all(|replica| partition_copy(sim, replica, namespace).is_tiered())
     }));
 
     // Drive cleaner retention-start reports and timed upload passes across all

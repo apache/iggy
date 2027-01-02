@@ -66,7 +66,8 @@ fn persisted_file_cluster(
     reason = "end-to-end double view-truncation crash recovery scenario"
 )]
 #[test]
-fn given_two_replicas_crashing_after_view_truncation_should_still_elect_primary_and_commit() {
+fn given_two_replicas_after_view_truncation_when_crashing_before_certification_should_elect_primary_and_commit()
+ {
     let (mut sim, client, extra_a, extra_b, namespace) = persisted_file_cluster(0x5EED_1696);
     let primary = sim.primary_index(namespace).unwrap();
     assert_eq!(primary, 0);
@@ -111,7 +112,7 @@ fn given_two_replicas_crashing_after_view_truncation_should_still_elect_primary_
     // it a divergent uncommitted prepare.
     assert!(step_until_true(&mut sim, TRUNCATION_STEPS, |sim| {
         sim.partition_consensus_state(1, namespace)
-            .is_some_and(|s| s.status == Status::Normal && s.is_primary)
+            .is_some_and(|state| state.status == Status::Normal && state.is_primary)
     }));
     let second = send_messages_to(&mut sim, &client, 1, namespace, b"committed-v1");
     assert_eq!(second.header().status, 0);
@@ -209,7 +210,7 @@ fn given_two_replicas_crashing_after_view_truncation_should_still_elect_primary_
             sim.step();
             (0..3u8).find(|&replica| {
                 sim.partition_consensus_state(usize::from(replica), namespace)
-                    .is_some_and(|s| s.status == Status::Normal && s.is_primary)
+                    .is_some_and(|state| state.status == Status::Normal && state.is_primary)
                     && partition_copy(&sim, replica, namespace)
                         .consensus()
                         .applied_view_start()
@@ -240,7 +241,8 @@ fn given_two_replicas_crashing_after_view_truncation_should_still_elect_primary_
     reason = "end-to-end crash, view-truncation, and surviving-log preservation scenario"
 )]
 #[test]
-fn given_restarted_replica_holding_acked_op_after_truncation_should_not_lose_it_via_install() {
+fn given_replica_holding_acked_op_after_truncation_when_restarting_should_not_lose_it_via_install()
+{
     let (mut sim, client, extra_a, _extra_b, namespace) = persisted_file_cluster(0x5EED_1693);
     let primary = sim.primary_index(namespace).unwrap();
     assert_eq!(primary, 0);
@@ -248,10 +250,10 @@ fn given_restarted_replica_holding_acked_op_after_truncation_should_not_lose_it_
     let base = send_messages_to(&mut sim, &client, 0, namespace, b"base");
     assert_eq!(base.header().status, 0);
     let base_op = base.header().op;
-    for r in 0..3u8 {
+    for replica in 0..3u8 {
         assert!(step_until_committed(
             &mut sim,
-            r,
+            replica,
             namespace,
             base_op,
             SETUP_TOTAL_STEPS
@@ -288,7 +290,7 @@ fn given_restarted_replica_holding_acked_op_after_truncation_should_not_lose_it_
     // Keep Prepare and RepairPrepare from A to C blocked so C stays behind acked_op while A wins the new view.
     assert!(step_until_true(&mut sim, TRUNCATION_STEPS, |sim| {
         sim.partition_consensus_state(1, namespace)
-            .is_some_and(|s| s.status == Status::Normal && s.is_primary)
+            .is_some_and(|state| state.status == Status::Normal && state.is_primary)
     }));
     assert!(
         sim.partition_journaled_header(2, namespace, acked_op)
@@ -330,9 +332,9 @@ fn given_restarted_replica_holding_acked_op_after_truncation_should_not_lose_it_
     let mut elected_leader = None;
     for _ in 0..TRUNCATION_STEPS {
         sim.step();
-        if let Some(leader) = (0..3u8).find(|&r| {
-            sim.partition_consensus_state(usize::from(r), namespace)
-                .is_some_and(|s| s.status == Status::Normal && s.is_primary)
+        if let Some(leader) = (0..3u8).find(|&replica| {
+            sim.partition_consensus_state(usize::from(replica), namespace)
+                .is_some_and(|state| state.status == Status::Normal && state.is_primary)
         }) {
             elected_leader = Some(leader);
             break;

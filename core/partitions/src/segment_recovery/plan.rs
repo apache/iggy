@@ -131,7 +131,7 @@ pub(super) async fn plan_segments<S: DurableStorage>(
     let recorded_tiering = evidence
         .chain
         .as_ref()
-        .is_some_and(|c| !c.records.is_empty());
+        .is_some_and(|chain| !chain.records.is_empty());
     let replay_front = if tiered_logs || recorded_tiering {
         verify_tiered_checkpoint(
             load,

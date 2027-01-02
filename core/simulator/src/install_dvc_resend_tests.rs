@@ -283,7 +283,7 @@ fn pull_while_holding_checkpoint(
 }
 
 #[test]
-fn given_dvc_resend_while_install_emptied_journal_should_keep_acknowledged_message() {
+fn given_install_emptying_journal_when_dvc_resends_should_keep_acknowledged_message() {
     let namespace = IggyNamespace::new(1, 1, 0);
     WATCH_NAMESPACE.store(namespace.inner(), Ordering::Relaxed);
     DENIED_TARGET_OP.store(false, Ordering::Relaxed);
@@ -291,6 +291,12 @@ fn given_dvc_resend_while_install_emptied_journal_should_keep_acknowledged_messa
     DROP_COMMIT_HEARTBEAT.store(false, Ordering::Relaxed);
 
     let (mut sim, client) = setup_restarted_follower(namespace);
+    // The test artificially pauses replica 2's local checkpoint across the
+    // crash, restart, and view-change timeout of replicas 0 and 1, so keep
+    // replica 2's local-work wait bound above that artificial hold.
+    sim.replicas[2]
+        .partition_shard(namespace)
+        .set_repair_retry_ticks(200);
     pull_while_holding_checkpoint(&mut sim, &client, namespace);
 
     DROP_COMMIT_HEARTBEAT.store(false, Ordering::Relaxed);

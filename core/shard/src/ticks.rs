@@ -1495,6 +1495,7 @@ where
         let mut reuse_scan_expired = false;
         let mut local_work_landed = false;
         let mut local_work_keepalive = None;
+        let mut local_writer_wait_expired = None;
         let transfer_stalled = {
             let Some(partition) = self.plane.partitions().get_mut_by_ns(&namespace) else {
                 return ControlFlow::Break(());
@@ -1561,6 +1562,9 @@ where
                     return None;
                 }
                 if waiting_for_local_writer {
+                    if session.idle_ticks >= sweep.local_work_ticks_max {
+                        local_writer_wait_expired = Some(session.peer);
+                    }
                     return None;
                 }
                 if ready_to_install {
@@ -1587,6 +1591,7 @@ where
             reuse_scan_expired,
             local_work_landed,
             local_work_keepalive,
+            local_writer_wait_expired,
             transfer_stalled,
         })
     }
@@ -1606,6 +1611,7 @@ where
             reuse_scan_expired,
             local_work_landed,
             local_work_keepalive,
+            local_writer_wait_expired,
             transfer_stalled,
         } = transfer;
         if reuse_scan_expired {
@@ -1634,6 +1640,22 @@ where
         }
         if local_work_landed {
             self.on_partition_transfer_progress(namespace.inner()).await;
+        }
+        if let Some(peer) = local_writer_wait_expired {
+            let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
+                return ControlFlow::Break(());
+            };
+            tracing::warn!(
+                target: "shard",
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                peer,
+                "partition state transfer waited past its local work bound for history to go idle; \
+                 abandoning with a backed-off re-arm"
+            );
+            self.abandon_or_rearm_partition_transfer(partition, peer)
+                .await;
+            return ControlFlow::Continue(());
         }
         if let Some((peer, nonce, target_accepted)) = transfer_stalled {
             let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
@@ -1919,6 +1941,9 @@ struct TransferTick {
     /// The peer and nonce of an accepted offer to renew while local work
     /// holds the pull.
     local_work_keepalive: Option<(u8, u128)>,
+    /// The peer of a pulled transfer whose wait for local history to go idle
+    /// outlived `local_work_ticks_max`.
+    local_writer_wait_expired: Option<u8>,
     /// The peer, nonce and accepted-target flag of a session that stalled
     /// past its retry interval.
     transfer_stalled: Option<(u8, u128, bool)>,

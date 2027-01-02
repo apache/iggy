@@ -1303,14 +1303,35 @@ fn given_failed_parent_sync_during_partition_removal_when_retried_and_losing_pow
                 .is_err()
         );
 
-        // Retry after the failed parent sync: pause on the first RemoveTree
-        // inside `.removing` and suffer power loss. Because the retry must sync
-        // the parent BEFORE unlinking anything inside `.removing`, power loss
-        // cannot resurrect a partially deleted live `/partitions/0`.
+        // Retry after the failed parent sync: pause after the first RemoveTree
+        // (which only lists children), then fail the second RemoveTree (which
+        // unlinks one inner segment) with FaultMode::After. Syncing the
+        // `.removing` directory inode simulates the OS flushing the inner
+        // unlink before `/partitions` was synced: without the parent sync
+        // barrier before unlinking, power loss would resurrect `/partitions/0`
+        // missing one of its segment files.
+        let removing = Path::new("/partitions/0.removing");
+        storage.pause_next(StorageOperation::RemoveTree, StoragePhase::BeforeCompletion);
+        let mut retry = Box::pin(partitions::remove_partition_dir_with_storage(
+            &storage,
+            "/partitions/0",
+        ));
+        assert!(
+            futures::poll!(&mut retry).is_pending(),
+            "first RemoveTree step should pause before listing completes"
+        );
         storage
             .fail_next(StorageOperation::RemoveTree, FaultMode::After)
             .unwrap();
-        let _ = partitions::remove_partition_dir_with_storage(&storage, "/partitions/0").await;
+        storage.resume();
+        assert!(retry.await.is_err());
+        let rem0 = removing.join("00000000000000000000.log");
+        let rem1 = removing.join("00000000000000000005.log");
+        assert!(
+            storage.exists(&rem0).await.unwrap() != storage.exists(&rem1).await.unwrap(),
+            "second RemoveTree step must have unlinked exactly one segment inside .removing"
+        );
+        storage.sync_directory(removing).await.unwrap();
         storage.crash(Crash::PowerLoss);
 
         if storage.exists(dir).await.unwrap() {

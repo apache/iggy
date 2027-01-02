@@ -79,8 +79,6 @@ catalog_test() {
   ' "$repo/core/upgrade/src/catalog.rs"
 }
 
-storage=data_integrity::storage_compat
-preflight="$storage::given_a_stopped_current_replica_when_preflighting_should_detect_damage_and_preserve_its_files"
 links=cluster::release_compatibility::given_authenticated_replica_links_when_revisions_differ_should_reject_both_slot_assignments
 retired=cluster::metadata_membership::given_a_removed_voter_disk_when_returning_after_a_release_restart_should_be_refused
 cut=cluster::partition_move::given_a_committed_partition_cut_when_restarting_on_another_build_should_complete_the_original_move
@@ -352,7 +350,6 @@ use_pair() {
 }
 
 if [[ "$partition" != upgrade ]]; then
-  candidate_case 'Read-only storage preflight' "$preflight" active
   use_pair 13 candidate
   candidate_case 'Revision 13 and candidate authenticated replica links' "$links"
   candidate_case 'Candidate preflight and restart of stopped revision 13 voters' "$stopped_voters"
@@ -383,11 +380,11 @@ if [[ "$partition" != upgrade ]]; then
 
   wait_for_cases
 
-  if [[ $passed_cases != 17 ]]; then
-    echo "Incomplete storage matrix: $passed_cases of 17 passed" >&2
+  if [[ $passed_cases != 16 ]]; then
+    echo "Incomplete storage matrix: $passed_cases of 16 passed" >&2
     exit 1
   fi
-  report 'Storage compatibility passed (17 focused candidate test executions).'
+  report 'Storage compatibility passed (16 focused candidate test executions).'
 fi
 
 if [[ "$partition" == storage ]]; then

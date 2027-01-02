@@ -465,7 +465,7 @@ fn build_persisted_history(sends: bool) -> (Simulator, SimClient, IggyNamespace)
 }
 
 #[test]
-fn given_failed_quarantine_frontier_write_with_persisted_durability_should_retry_and_rejoin() {
+fn given_persisted_durability_when_quarantine_frontier_write_fails_should_retry_and_rejoin() {
     const IDLE_STEPS: u32 = 12_000;
 
     let (mut other, _, namespace) = build_persisted_history(true);

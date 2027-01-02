@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{Logs, STATE_MACHINE_LOG_DIRECTORY};
+use super::{Logs, PartitionPersistence, STATE_MACHINE_LOG_DIRECTORY};
 use futures::TryStreamExt;
 use iggy_binary_protocol::PrepareHeader;
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
@@ -179,4 +179,51 @@ pub(super) async fn merge_recovered_logs<S: DurableStorage>(
         }
     }
     Ok(merged)
+}
+
+impl<S: DurableStorage> PartitionPersistence<S> {
+    /// The certified log view covering `self.head()`: either a full
+    /// certificate or a prefix certificate whose `through` covers the head.
+    pub fn certified_head_view(&self) -> Option<u32> {
+        self.certified_log_view().or_else(|| {
+            self.certified_prefix()
+                .and_then(|(view, through)| (through >= self.head()).then_some(view))
+        })
+    }
+
+    /// The certified prefix `(view, through)` that recovery can safely
+    /// truncate back to when an uncertified higher-view suffix remains above
+    /// `through` without crossing the checkpoint or any committed op.
+    pub fn truncatable_certified_prefix(
+        &self,
+        prepares: &[Message<PrepareHeader>],
+        replicas: u8,
+        durable_commit: u64,
+    ) -> Option<(u32, u64)> {
+        if self.certified_log_view().is_some() {
+            return None;
+        }
+        let (view, through) = self.certified_prefix()?;
+        let committed = self
+            .replay_commit(prepares, replicas)
+            .max(durable_commit)
+            .max(self.checkpoint_op());
+        (through < self.head() && through >= committed).then_some((view, through))
+    }
+
+    /// The certified view that recovery and preflight observe for this WAL: a
+    /// full certificate, a prefix certificate covering `self.head()`, or a
+    /// truncatable certified prefix when an uncertified higher-view suffix sits
+    /// above `through` without crossing the checkpoint or any committed op.
+    pub fn recovery_certified_view(
+        &self,
+        prepares: &[Message<PrepareHeader>],
+        replicas: u8,
+        durable_commit: u64,
+    ) -> Option<u32> {
+        self.certified_head_view().or_else(|| {
+            self.truncatable_certified_prefix(prepares, replicas, durable_commit)
+                .map(|(view, _)| view)
+        })
+    }
 }

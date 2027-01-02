@@ -1415,7 +1415,7 @@ async fn given_advanced_view_when_persist_gate_runs_should_write_vsr_state_once(
 }
 
 #[compio::test]
-async fn given_stale_checkpoint_enqueue_after_higher_wal_reset_should_keep_dirty_offset_dirs() {
+async fn given_higher_wal_reset_when_stale_checkpoint_enqueues_should_keep_dirty_offset_dirs() {
     let root = tempfile::tempdir().unwrap();
     let (mut partition, _replies, config, _parent) =
         partition_with_committed_send(root.path(), iggy_common::Durability::Persisted, 3).await;

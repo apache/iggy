@@ -347,6 +347,7 @@ where
             return;
         }
         self.transfer_rearm = None;
+        self.transfer_preflight = None;
         if self.io_active.has_work() {
             if let Some(session) = self.transfer_mut() {
                 session.scan = None;

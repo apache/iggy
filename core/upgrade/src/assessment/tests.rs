@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use crate::catalog::{compiled_matrix, historical_identities};
+use crate::catalog::{compiled_matrix, historical_identities, qualified_history_test_matrix};
 use crate::matrix::{
     ClientProtocol, Interruption, MatrixError, MigrationStep, Qualification, Rollback,
     RouteRefusal, StepConditions,
@@ -28,7 +28,7 @@ use iggy_binary_protocol::version::pack_protocol_version;
 
 #[test]
 fn given_stopped_revision_15_when_assessing_revision_16_should_choose_a_coordinated_restart() {
-    let matrix = compiled_matrix().expect("catalog");
+    let matrix = qualified_history_test_matrix();
     let request = request(
         wire_key(16),
         &[StepMode::Rolling, StepMode::CoordinatedRestart],
@@ -212,7 +212,7 @@ fn given_a_source_without_an_exporter_when_assessing_an_online_transfer_should_r
 
 #[test]
 fn given_an_eligible_pair_on_an_unsafe_deployment_when_assessing_should_block_with_owners() {
-    let matrix = compiled_matrix().expect("catalog");
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut observation = observation(15);
     observation.recovery_point = None;
@@ -563,7 +563,7 @@ fn step(from: ReleaseKey, to: ReleaseKey, mode: StepMode, qualified: bool) -> Mi
 #[test]
 fn given_revision_17_when_upgrading_to_revision_23_should_require_tested_activation_and_complete_observations()
  {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let mut request = request(wire_key(23), &[StepMode::CoordinatedRestart]);
     let mut observed = observation(17);
     let check = |selection: &AssessmentRequest, observation: &DeploymentObservation| {
@@ -605,7 +605,7 @@ fn given_duplicate_evidence_when_assessing_should_reject_ambiguous_inputs() {
 
 #[test]
 fn given_missing_or_degraded_evidence_when_planning_a_restart_should_identify_who_can_clear_it() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let blockers = |snapshot: &DeploymentObservation| {
         assess(&matrix, &request, snapshot, &exclusive())
@@ -648,7 +648,7 @@ fn given_missing_or_degraded_evidence_when_planning_a_restart_should_identify_wh
 
 #[test]
 fn given_a_foreign_or_replaced_disk_when_assessing_a_backup_should_require_another_backup() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut observed = observation(15);
     let original = observed.lifetime;
@@ -730,7 +730,7 @@ fn given_a_seventh_hop_when_searching_should_only_report_a_limit_for_an_eligible
 
 #[test]
 fn given_omitted_or_mismatched_metadata_voters_when_assessing_should_require_new_evidence() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let incomplete = |snapshot: &DeploymentObservation| {
         let assessment = assess(&matrix, &request, snapshot, &exclusive()).unwrap();
@@ -803,7 +803,7 @@ fn given_an_unordered_or_conflicting_matrix_when_loading_should_canonicalize_or_
 
 #[test]
 fn given_reused_partition_ids_when_reassessing_should_require_current_creation_revisions() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     let assessment = |evidence: &DeploymentObservation| {
@@ -839,7 +839,7 @@ fn given_no_slots_when_assessing_should_request_another_observation() {
 
 #[test]
 fn given_a_new_volume_or_binding_when_reassessing_should_require_another_plan() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     let assessment = |evidence: &DeploymentObservation| {
@@ -912,7 +912,7 @@ fn given_a_qualified_step_without_evidence_when_loading_should_refuse_it() {
 
 #[test]
 fn given_epoch_aware_clients_when_assessing_revision_17_should_accept_the_login_flag() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let mut request = request(wire_key(17), &[StepMode::CoordinatedRestart]);
     let protocol = pack_protocol_version(0, 12, 5);
     let registration = protocol | iggy_binary_protocol::ROUTES_BY_EPOCH;
@@ -933,7 +933,7 @@ fn given_epoch_aware_clients_when_assessing_revision_17_should_accept_the_login_
 #[test]
 fn given_a_new_configuration_epoch_when_assessing_should_refuse_stale_evidence_and_change_the_digest()
  {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     let assessment = |evidence: &DeploymentObservation| {
@@ -964,7 +964,7 @@ fn given_a_new_configuration_epoch_when_assessing_should_refuse_stale_evidence_a
 
 #[test]
 fn given_negotiating_clients_when_assessing_revision_12_should_match_login_and_shared_protocols() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let mut request = request(wire_key(12), &[StepMode::CoordinatedRestart]);
     let source = observation(10);
     let check = |selection: &AssessmentRequest| {
@@ -998,7 +998,7 @@ fn given_an_unknown_source_when_searching_should_name_the_missing_identity() {
 }
 
 #[test]
-fn given_published_wire_17_sources_when_assessing_should_offer_a_tested_restart() {
+fn given_published_wire_17_sources_when_assessing_should_leave_pre_0_11_edge_unqualified() {
     let matrix = compiled_matrix().unwrap();
     let request = request(wire_key(23), &[StepMode::CoordinatedRestart]);
     for release in ["0.10.1-edge.9", "0.10.1-edge.10"] {
@@ -1007,15 +1007,8 @@ fn given_published_wire_17_sources_when_assessing_should_offer_a_tested_restart(
             ..observation(17)
         };
         let assessment = assess(&matrix, &request, &snapshot, &exclusive()).unwrap();
-        assert!(assessment.is_executable(), "{}", assessment.explain());
-        let route = assessment.selected.unwrap();
-        assert_eq!(route.steps.len(), 1);
-        assert_eq!(
-            route.steps[0].qualification,
-            Qualification::Qualified {
-                evidence: vec![crate::catalog::STOPPED_VOTERS_EVIDENCE.to_owned()]
-            }
-        );
+        assert!(!assessment.is_executable(), "{}", assessment.explain());
+        assert!(assessment.selected.is_none());
     }
 }
 
@@ -1092,7 +1085,7 @@ fn given_an_aliased_volume_when_assessing_should_refuse_duplicate_capacity() {
 
 #[test]
 fn given_multiple_unhealthy_copies_when_explaining_should_fold_slot_outages_only() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     snapshot.slots[0].health = SlotHealth::Unreachable;
@@ -1123,7 +1116,7 @@ fn given_multiple_unhealthy_copies_when_explaining_should_fold_slot_outages_only
 
 #[test]
 fn given_activation_or_auth_drift_when_reassessing_should_block_and_change_the_digest() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(23), &[StepMode::CoordinatedRestart]);
     for wire in [14, 17] {
         let baseline = observation(wire);
@@ -1155,7 +1148,7 @@ fn given_activation_or_auth_drift_when_reassessing_should_block_and_change_the_d
 
 #[test]
 fn given_an_unobserved_copy_on_a_ready_slot_when_assessing_should_request_another_observation() {
-    let matrix = compiled_matrix().unwrap();
+    let matrix = qualified_history_test_matrix();
     let request = request(wire_key(16), &[StepMode::CoordinatedRestart]);
     let mut snapshot = observation(15);
     assert!(snapshot.groups[1].eligible.remove(&NodeSlot(1)));
@@ -1229,7 +1222,8 @@ fn given_a_source_that_writes_link_generations_when_the_target_cannot_read_them_
 }
 
 #[test]
-fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordinated_restart() {
+fn given_wire_18_and_a_new_client_protocol_when_planning_should_refuse_rolling_and_leave_historical_edge_unqualified()
+ {
     let source = ReleaseKey::parse("0.10.1-edge.11", 18).unwrap();
     let target = ReleaseKey::parse("0.10.1-edge.12", 18).unwrap();
     let matrix = compiled_matrix().unwrap();
@@ -1256,44 +1250,31 @@ fn given_wire_18_and_a_new_client_protocol_when_planning_should_require_coordina
         ..observation(17)
     };
     let assessment = assess(&matrix, &both, &observation, &exclusive()).unwrap();
-    assert!(assessment.is_executable(), "{}", assessment.explain());
-    let selected = assessment.selected.unwrap();
-    assert_eq!(selected.steps.len(), 1);
-    let step = &selected.steps[0];
-    assert_eq!(step.mode, StepMode::CoordinatedRestart);
     assert!(
-        matches!(&step.qualification, Qualification::Qualified{evidence} if evidence.iter().any(|test| test == crate::catalog::PROTOCOL_RESTART_EVIDENCE))
+        !assessment.is_executable(),
+        "pre-0.11 edge transitions must stay unqualified: {}",
+        assessment.explain()
     );
 }
 
 #[test]
-fn given_historical_builds_when_qualifying_stopped_restarts_should_require_exact_directed_evidence()
+fn given_historical_builds_when_planning_stopped_restarts_should_leave_pre_0_11_edges_unqualified()
 {
-    assert_direct_restarts(
+    assert_unqualified_restarts(
         &ReleaseKey::parse("0.10.1-edge.16", 23).unwrap(),
-        "edge_16_wire_23",
         &[4, 11, 12, 13, 14, 15],
-        Some(crate::catalog::STOPPED_CHAIN_EVIDENCE),
     );
 }
 
 #[test]
-fn given_published_builds_when_qualifying_wire_35_restarts_should_require_exact_directed_evidence()
-{
-    assert_direct_restarts(
+fn given_published_builds_when_planning_wire_35_restarts_should_leave_pre_0_11_edges_unqualified() {
+    assert_unqualified_restarts(
         &ReleaseKey::parse("0.10.1-edge.20", 35).unwrap(),
-        "edge_20_wire_35",
         &[4, 11, 12, 13, 14, 15, 16],
-        None,
     );
 }
 
-fn assert_direct_restarts(
-    target: &ReleaseKey,
-    target_name: &str,
-    edges: &[u32],
-    chain: Option<&str>,
-) {
+fn assert_unqualified_restarts(target: &ReleaseKey, edges: &[u32]) {
     let matrix = compiled_matrix().unwrap();
     for &edge in edges {
         let wire = match edge {
@@ -1313,45 +1294,11 @@ fn assert_direct_restarts(
             .unwrap();
         assert_eq!(direct.mode, StepMode::CoordinatedRestart);
         assert_eq!(direct.conditions.max_source_level, ActivationLevel(1));
-        let Qualification::Qualified { evidence } = &direct.qualification else {
-            panic!("missing evidence for {source}");
-        };
-        let expected = format!(
-            "cluster::partition_move_storage::given_edge_{edge}_wire_{wire}_when_restarting_on_{target_name}_should_reopen_all_three_disks"
-        );
-        let mut expected_evidence = Vec::new();
-        if edge == 4
-            && let Some(chain) = chain
-        {
-            expected_evidence.push(chain.to_owned());
-        }
-        expected_evidence.push(expected);
-        assert_eq!(evidence, &expected_evidence, "{source}");
-        let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
-        assert!(
-            matrix
-                .routes(&source, target, &profile)
-                .feasible
-                .iter()
-                .any(|route| route.steps.len() == 1)
-        );
-        assert_eq!(matrix.routes(target, &source, &profile).feasible.len(), 0);
-        profile.activation_level = ActivationLevel(2);
+        assert_eq!(direct.qualification, Qualification::Unqualified, "{source}");
+        let profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
         assert_eq!(matrix.routes(&source, target, &profile).feasible.len(), 0);
-        let rolling = request(target.clone(), &[StepMode::Rolling]);
-        assert_eq!(
-            matrix
-                .routes(&source, target, &rolling.profile)
-                .feasible
-                .len(),
-            0
-        );
+        assert_eq!(matrix.routes(target, &source, &profile).feasible.len(), 0);
     }
-    let earlier = wire_key(14);
-    let stopped = request(target.clone(), &[StepMode::CoordinatedRestart]);
-    let routes = matrix.routes(&earlier, target, &stopped.profile);
-    assert!(routes.feasible.iter().any(|route| route.steps.len() == 4));
-    assert!(routes.feasible.iter().all(|route| route.steps.len() > 1));
 }
 
 #[test]
@@ -1570,7 +1517,7 @@ fn assert_manual_restarts(matrix: &SupportMatrix, target: &ReleaseKey, sources: 
 }
 
 #[test]
-fn given_wire_28_when_upgrading_should_only_offer_a_restart_from_published_edge_16() {
+fn given_wire_28_when_upgrading_should_leave_pre_0_11_edge_16_step_unqualified() {
     let matrix = compiled_matrix().unwrap();
     let source = ReleaseKey::parse("0.10.1-edge.16", 22).unwrap();
     let target = ReleaseKey::parse("0.10.1-edge.17", 28).unwrap();
@@ -1591,21 +1538,9 @@ fn given_wire_28_when_upgrading_should_only_offer_a_restart_from_published_edge_
     assert_eq!(step.from, source);
     assert_eq!(step.mode, StepMode::CoordinatedRestart);
     assert_eq!(step.conditions.max_source_level, ActivationLevel(1));
-    let Qualification::Qualified { evidence } = &step.qualification else {
-        panic!("missing evidence for {source}");
-    };
-    assert_eq!(
-        evidence,
-        &[
-            "cluster::partition_move_storage::given_edge_16_wire_22_when_restarting_on_edge_17_wire_28_should_reopen_all_three_disks"
-        ]
-    );
+    assert_eq!(step.qualification, Qualification::Unqualified);
     assert!(upgrades.next().is_none());
-    let mut profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
-    assert_eq!(matrix.routes(&source, &target, &profile).feasible.len(), 1);
-    assert_eq!(matrix.routes(&target, &source, &profile).feasible, []);
-    let wire_27 = ReleaseKey::parse("0.10.1-edge.17", 27).unwrap();
-    assert_eq!(matrix.routes(&wire_27, &target, &profile).feasible, []);
-    profile.activation_level = ActivationLevel(2);
+    let profile = request(target.clone(), &[StepMode::CoordinatedRestart]).profile;
     assert_eq!(matrix.routes(&source, &target, &profile).feasible, []);
+    assert_eq!(matrix.routes(&target, &source, &profile).feasible, []);
 }

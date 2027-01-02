@@ -971,7 +971,7 @@ fn pause_follower_empty_install(
 }
 
 #[test]
-fn given_reconciler_runs_during_empty_history_install_should_not_panic() {
+fn given_empty_history_install_when_reconciler_runs_should_not_panic() {
     const CLIENT_ID: u128 = 1;
     const PROGRESS_STEPS: usize = 4_000;
     let mut sim = Simulator::with_file_backed_partitions(
@@ -1016,7 +1016,29 @@ fn given_reconciler_runs_during_empty_history_install_should_not_panic() {
 
     pause_follower_empty_install(&mut sim, follower, namespace, PROGRESS_STEPS);
 
-    // Run the empty-history reconciler while the install is paused, then let the install finish.
+    // Exercise the partition-level guard directly while the install is paused,
+    // then run the empty-history reconciler and let the install finish.
+    {
+        let shard = sim.replicas[usize::from(follower)].partition_shard(namespace);
+        let partitions = shard.plane.partitions();
+        let copy = partitions
+            .get_mut_by_ns(&namespace)
+            .expect("follower hosts partition");
+        assert!(copy.consensus().roster_holds_no_history());
+        assert_eq!(
+            copy.consensus().state_transfer_stage(),
+            StateTransferStage::Installing
+        );
+        copy.install_empty_history();
+        assert!(
+            copy.requires_state_transfer(),
+            "install_empty_history must be a no-op while an install is running"
+        );
+        assert_eq!(
+            copy.consensus().state_transfer_stage(),
+            StateTransferStage::Installing
+        );
+    }
     sim.hold_partition_history_reconcile(follower, false);
     sim.step();
     sim.storage_faults(follower).resume();

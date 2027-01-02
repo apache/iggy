@@ -326,6 +326,7 @@ where
     pending_retry_checkpoint: Option<u64>,
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
+    recovered_superblock_commit: u64,
     /// How far the WAL certificate restores the views of consensus, set from
     /// the superblock record that boot attached.
     wal_view_bound: persistence_state::WalViewBound,

@@ -344,9 +344,7 @@ impl PartitionBoot {
     ) -> BuildResult {
         let namespace = load.namespace;
         let state = self.recovered_state.as_ref();
-        let recovered = load
-            .open_wal(&shard.bus, state.map_or(0, |state| state.offset_frontier))
-            .await?;
+        let recovered = load.open_wal(&shard.bus, state).await?;
         let mut materialisation = self.materialisation.clone();
         if let Some(mut group) = self.group.clone() {
             if let Some(recovered) = &recovered {

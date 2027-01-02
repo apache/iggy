@@ -1104,11 +1104,6 @@ where
                     .await;
                 false
             }
-            partitions::state_transfer::TransferPreflightStep::ViewChanged => {
-                self.abandon_or_rearm_partition_transfer(partition, peer)
-                    .await;
-                false
-            }
             partitions::state_transfer::TransferPreflightStep::Ready => true,
         }
     }
@@ -1497,6 +1492,7 @@ where
             );
         }
         let previous = if !rotate && refusals > 1 {
+            partition.clear_transfer_preflight();
             partition.take_transfer().map(|session| session.slot)
         } else {
             None

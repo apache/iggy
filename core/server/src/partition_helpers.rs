@@ -651,11 +651,14 @@ impl LoadScope<'_> {
         let created_revision = partition_metadata.created_revision;
         let stream_id = namespace.stream_id();
         let topic_id = namespace.topic_id();
-        recovery::recover_install(
-            &WalStorage::new(self.load.config.partition.disk_io),
-            partition_path,
-        )
-        .await?;
+        let storage = WalStorage::new(self.load.config.partition.disk_io);
+        partitions::sweep_removing_partition_dir_with_storage(&storage, partition_path)
+            .await
+            .map_err(|source| ServerError::PartitionCreatedRevisionIo {
+                dir: PathBuf::from(partition_path),
+                source,
+            })?;
+        recovery::recover_install(&storage, partition_path).await?;
         let revision_io = |source| ServerError::PartitionCreatedRevisionIo {
             dir: PathBuf::from(partition_path),
             source,
@@ -678,12 +681,13 @@ impl LoadScope<'_> {
             Ok(marker)
         });
         match marker {
-            // A delete that did not finish before a restart left this directory,
-            // and a later create reused its ids. Nothing in it belongs to the
-            // committed partition, so it goes, marker last. The load below then
-            // joins as a probing backup like any other load, not as the `Init`
-            // member of a fresh build, which counts toward quorums at once and is
-            // safe only if this replica never served the group.
+            // A previous incarnation was left at the live path (for example
+            // from an older build or before deletion ran), and a later create
+            // reused its ids. Delete it via the atomic `.removing` rename
+            // protocol so nothing from the old incarnation survives. The load
+            // below then joins as a probing backup like any other load, not as
+            // the `Init` member of a fresh build, which counts toward quorums
+            // at once and is safe only if this replica never served the group.
             Ok(Some(recorded)) if recorded.revision < created_revision => {
                 warn!(
                     stream_id,
@@ -1433,12 +1437,7 @@ async fn load_consensus(
     )
     .await?;
     let recovered = boot
-        .open_verified_wal(
-            partition_dir,
-            wal_directory,
-            &bus,
-            recovered_state.as_ref().map_or(0, |s| s.offset_frontier),
-        )
+        .open_verified_wal(partition_dir, wal_directory, &bus, recovered_state.as_ref())
         .await?;
     let (resolved, durable_view) =
         placement.restored_group(resolved, &recovered.persistence.0, recovered_state.as_ref());

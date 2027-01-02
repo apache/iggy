@@ -82,9 +82,15 @@ impl LocalPartitionBoot<'_> {
     pub async fn open_wal(
         &self,
         bus: &impl MessageBus,
-        committed_frontier: u64,
+        recovered: Option<&VsrState>,
     ) -> Result<Option<RecoveredPartitionWal>, ServerError> {
         let directory = self.directory();
+        partitions::sweep_removing_partition_dir_with_storage(self.storage, &directory)
+            .await
+            .map_err(|source| ServerError::PartitionCreatedRevisionIo {
+                dir: PathBuf::from(&directory),
+                source,
+            })?;
         recover_install(self.storage, &directory).await?;
         let wal = self.wal_directory(&directory);
         let revision_error = |source| ServerError::PartitionCreatedRevisionIo {
@@ -124,7 +130,7 @@ impl LocalPartitionBoot<'_> {
                 .is_none_or(|head| head == 0);
         self.check_chain_history(&directory, unbuilt_learner)
             .await?;
-        self.open_verified_wal(&directory, &wal, bus, committed_frontier)
+        self.open_verified_wal(&directory, &wal, bus, recovered)
             .await
             .map(Some)
     }
@@ -161,9 +167,11 @@ impl LocalPartitionBoot<'_> {
         directory: &str,
         wal: &Path,
         bus: &impl MessageBus,
-        committed_frontier: u64,
+        recovered_state: Option<&VsrState>,
     ) -> Result<RecoveredPartitionWal, ServerError> {
         let wal_error = |source| prepare_wal_error(directory, self.namespace, wal, source);
+        let committed_frontier = recovered_state.map_or(0, |state| state.offset_frontier);
+        let durable_commit = recovered_state.map_or(0, |state| state.commit_max);
         let evidence = WalRecoveryEvidence::read_with_storage(
             self.storage,
             directory,
@@ -208,7 +216,12 @@ impl LocalPartitionBoot<'_> {
         )
         .await
         .map_err(wal_error)?;
-        if let Some(log_view) = recovered.0.certified_log_view()
+        let certified_view = recovered.0.recovery_certified_view(
+            &recovered.1,
+            self.placement.replica_count(),
+            durable_commit,
+        );
+        if let Some(log_view) = certified_view
             && log_view != 0
             && log_view < self.metadata.created_view
         {
@@ -289,6 +302,7 @@ impl LocalPartitionBoot<'_> {
             }
             _ => false,
         };
+        partition.note_committed_truncation(self.metadata.delete_watermark());
         ensure_initial_segment_with_storage(
             self.storage,
             partition,

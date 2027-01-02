@@ -887,27 +887,48 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     pub async fn truncate_from(&mut self, from_op: u64) -> io::Result<()> {
         self.ensure_healthy()?;
         self.validate_truncation(from_op)?;
+        let max_through = from_op.saturating_sub(1);
         if from_op > self.state.head {
+            if self.sparse {
+                let mut updated = self.state;
+                updated.downgrade_sparse_certificate_to_prefix(max_through);
+                if updated.log_view_certificate != self.state.log_view_certificate {
+                    self.poisoned = true;
+                    self.publish(&updated).await?;
+                    self.state = updated;
+                    self.poisoned = false;
+                }
+            }
             return Ok(());
         }
-        self.state
-            .downgrade_certificate_to_prefix(from_op.saturating_sub(1));
+        self.state.downgrade_certificate_to_prefix(max_through);
         self.drop_tail(from_op).await
     }
 
     /// [`Self::truncate_from`] at recovery, for a tail no acknowledgment
-    /// covered. What stays is a prefix of the history the certificate already
-    /// vouches for, so the certificate stays too, as it does when an open
-    /// drops an unpublished tail.
+    /// covered. What stays is a prefix of the history a full certificate
+    /// already vouches for, so a full certificate stays too, while a prefix
+    /// certificate is capped at `from_op - 1` so it never extends past the
+    /// shortened log.
     ///
     /// # Errors
     /// Returns an error on I/O failure, invalid history, or a poisoned journal.
     pub async fn discard_unacknowledged_tail(&mut self, from_op: u64) -> io::Result<()> {
         self.ensure_healthy()?;
         self.validate_truncation(from_op)?;
+        let max_through = from_op.saturating_sub(1);
         if from_op > self.state.head {
+            let mut updated = self.state;
+            updated.cap_prefix_certificate(max_through);
+            if updated.log_view_certificate != self.state.log_view_certificate {
+                self.poisoned = true;
+                self.publish(&updated).await?;
+                self.state = updated;
+                self.poisoned = false;
+            }
             return Ok(());
         }
+        self.state.cap_prefix_certificate(max_through);
         self.drop_tail(from_op).await
     }
 
@@ -2514,6 +2535,37 @@ impl JournalState {
         } else {
             LogViewCertificate::Prefix { view, through }
         };
+    }
+
+    /// Downgrade a sparse log whose own `head` lies below the merged truncation
+    /// point: a full certificate covered ops in the sibling log up to
+    /// `max_through`, so preserve `max_through` rather than collapsing to this
+    /// log's lower head.
+    fn downgrade_sparse_certificate_to_prefix(&mut self, max_through: u64) {
+        let (view, through) = match self.log_view_certificate {
+            LogViewCertificate::None => return,
+            LogViewCertificate::Full(view) => (view, max_through),
+            LogViewCertificate::Prefix { view, through } => (view, through.min(max_through)),
+        };
+        self.log_view_certificate = if through == 0 {
+            LogViewCertificate::None
+        } else {
+            LogViewCertificate::Prefix { view, through }
+        };
+    }
+
+    fn cap_prefix_certificate(&mut self, max_through: u64) {
+        if let LogViewCertificate::Prefix { view, through } = self.log_view_certificate {
+            let capped = through.min(max_through);
+            self.log_view_certificate = if capped == 0 {
+                LogViewCertificate::None
+            } else {
+                LogViewCertificate::Prefix {
+                    view,
+                    through: capped,
+                }
+            };
+        }
     }
 
     pub(super) const fn clear_certificate(&mut self) {

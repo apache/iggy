@@ -22,11 +22,13 @@
 //! slow object-store reads run.
 
 use super::super::{
-    ConsumerOffsetsWire, LocalWork, TransferArtifact, TransferPreflightStep,
+    ConsumerOffsetsWire, LocalWork, PreflightStateKey, TransferArtifact, TransferPreflightStep,
     TransferRemotePreflight, ValidatedReplacements,
 };
 use crate::IggyPartition;
+use crate::segment::SegmentLocation;
 use crate::segment_chain::{ObjectPrefix, SegmentRecord};
+use consensus::Sequencer as _;
 use iggy_object_store::TierScope;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -73,7 +75,7 @@ impl ValidatedReplacements {
         for &record in needed {
             if let Some(entry) = available
                 .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|(rec, _)| *rec == record))
+                .find(|slot| slot.as_ref().is_some_and(|(stored, _)| *stored == record))
                 .and_then(Option::take)
             {
                 reused.push(entry);
@@ -100,16 +102,16 @@ impl ValidatedReplacements {
         let mut records = Vec::with_capacity(needed.len());
         let mut versions = Vec::with_capacity(needed.len());
         for &record in needed {
-            if let Some((rec, ver)) = pool
+            if let Some((matched_record, version)) = pool
                 .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|(r, _)| *r == record))
+                .find(|slot| slot.as_ref().is_some_and(|(stored, _)| *stored == record))
                 .and_then(Option::take)
             {
-                records.push(rec);
-                versions.push(ver);
+                records.push(matched_record);
+                versions.push(version);
             }
         }
-        let first_offset = records.first().map_or(0, |r| r.start_offset);
+        let first_offset = records.first().map_or(0, |record| record.start_offset);
         Self {
             prefix,
             store,
@@ -133,10 +135,20 @@ where
             return TransferPreflightStep::Ready;
         };
         let current_view = self.consensus().view();
-        if let Some(step) = self.poll_existing_remote_preflight(nonce, current_view) {
+        let state_key = self.remote_preflight_state_key(current_view);
+        if let Some(step) = self.poll_existing_remote_preflight(nonce, current_view, state_key) {
             return step;
         }
         let Some((prefix, needed)) = self.transfer_needed_replacements(commit_op) else {
+            self.transfer_preflight = Some(Box::new(TransferRemotePreflight {
+                nonce,
+                view: current_view,
+                work: None,
+                validated: None,
+                scope: None,
+                ready: true,
+                ready_state_key: state_key,
+            }));
             return TransferPreflightStep::Ready;
         };
         let existing_validated = self
@@ -163,6 +175,8 @@ where
                 work: None,
                 validated: Some(validated),
                 scope: None,
+                ready: true,
+                ready_state_key: state_key,
             }));
             return TransferPreflightStep::Ready;
         }
@@ -205,8 +219,38 @@ where
             work: Some(work),
             validated: reused_validated,
             scope: Some(scope),
+            ready: false,
+            ready_state_key: state_key,
         }));
         TransferPreflightStep::Running
+    }
+
+    fn remote_preflight_state_key(&self, view: u32) -> PreflightStateKey {
+        let segments = self.log.segments();
+        let first_local =
+            segments.partition_point(|segment| segment.location == SegmentLocation::Remote);
+        let first_local_offset = segments
+            .get(first_local)
+            .map(|segment| segment.start_offset);
+        let last_segment_end = segments
+            .last()
+            .map(|segment| (segment.end_offset, segment.size.as_bytes_u64()));
+        let (wal_head, unreplayed_count) =
+            self.persistence.as_ref().map_or((0, 0), |persistence| {
+                (persistence.head(), persistence.unreplayed_messages().len())
+            });
+        PreflightStateKey {
+            view,
+            segment_count: segments.len(),
+            first_local_offset,
+            last_segment_end,
+            untrimmed_range: self.untrimmed_local_segment_range(),
+            oldest_resident: self.log.journal().inner.oldest_resident_offset(),
+            sequence: self.consensus().sequencer().current_sequence(),
+            fence_floor: self.fence_floor(),
+            wal_head,
+            unreplayed_count,
+        }
     }
 
     fn active_chain_transfer(&self) -> Option<(u128, u64)> {
@@ -225,17 +269,21 @@ where
         &mut self,
         nonce: u128,
         current_view: u32,
+        state_key: PreflightStateKey,
     ) -> Option<TransferPreflightStep> {
         let preflight = self.transfer_preflight.as_deref_mut()?;
-        if preflight.nonce != nonce {
+        if preflight.nonce != nonce || preflight.view != current_view {
+            // A view change invalidates prior validation work without dropping
+            // the pulled transfer; drop `work` and `validated` and revalidate.
             self.transfer_preflight = None;
             return None;
         }
-        if preflight.view != current_view {
-            self.transfer_preflight = None;
-            return Some(TransferPreflightStep::ViewChanged);
-        }
-        let work = preflight.work.as_ref()?;
+        let Some(work) = preflight.work.as_ref() else {
+            if preflight.ready && preflight.ready_state_key == state_key {
+                return Some(TransferPreflightStep::Ready);
+            }
+            return None;
+        };
         let Some(landed) = work.result.borrow_mut().take() else {
             return Some(TransferPreflightStep::Running);
         };
@@ -247,6 +295,7 @@ where
                     preflight.validated = Some(incoming);
                 }
                 preflight.work = None;
+                preflight.ready = false;
                 drop(preflight.scope.take());
                 None
             }

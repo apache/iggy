@@ -257,7 +257,8 @@ fn at_first_write() -> (Simulator, IggyNamespace, Acknowledged) {
 }
 
 #[test]
-fn given_transient_superblock_failure_during_install_should_retry_without_stopping_node() {
+fn given_partition_install_when_superblock_write_fails_transiently_should_retry_without_stopping_node()
+ {
     const HICCUP_STEPS: usize = 500;
     let lagging = IggyNamespace::new(1, 1, 0);
     let other = IggyNamespace::new(1, 1, 1);

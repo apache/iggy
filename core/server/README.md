@@ -145,6 +145,8 @@ Revision 35 branches from revision 34. It lets each voter report the first offse
 
 Revision 36 ties learner readiness to the active partition move. The learner echoes the move ID and nonce from the source primary's probe and withdraws its report if it loses readiness. Revision 35 and 36 replicas cannot connect to each other. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36).
 
+Revision 37 adds `ICO1` version 19 to mark a sealed last segment on ordinary partition transfers and writes `retained.front` on first writable boot of ordinary partitions to guard against silent front-segment loss. Revision 36 cannot decode `ICO1` version 19 or link with revision 37, and must not reopen a disk that revision 37 opened writable. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-36-to-37).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -1900,6 +1902,8 @@ Those clusters and clusters on revisions 23 through 33 can also reuse them in a 
 Those clusters and clusters on revisions 23 through 34 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
 
 Revision 36 keeps the storage formats of revision 35. Clusters that can reuse their directories on revision 35 can also reuse them on revision 36 after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a manual coordinated restart.
+
+Revision 37 adds `ICO1` version 19 for sealed-tail ordinary transfers and persists `retained.front` on first writable boot of ordinary partitions. Clusters upgrading to revision 37 use [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a [manual coordinated restart](../../docs/server/upgrading.mdx#manual-coordinated-restart). Do not start revision 36 or earlier on a disk revision 37 opened writable; roll back by restoring the consistent backup.
 
 A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 

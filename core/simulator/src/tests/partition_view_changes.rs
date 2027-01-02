@@ -1036,7 +1036,7 @@ fn given_retired_lost_voter_when_next_view_belongs_to_barred_replica_should_stil
     reason = "end-to-end multi-view repair scenario"
 )]
 #[test]
-fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic() {
+fn given_elected_primary_when_receiving_repaired_op_from_newer_view_should_not_panic() {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -1087,7 +1087,7 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
     step_until(&mut sim, "replicas 2, 3, 4 never committed op2", |sim| {
         [2, 3, 4]
             .into_iter()
-            .all(|r| group(sim, r).is_some_and(|g| g.commit >= op2))
+            .all(|replica| group(sim, replica).is_some_and(|state| state.commit >= op2))
     });
 
     // Block Prepare from replica 0 to all peers so ONLY replica 0 journals op3 in view 0.
@@ -1103,9 +1103,9 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
         sim.partition_journaled_header(0, namespace(), op3)
             .is_some()
     });
-    for r in [1, 2, 3, 4] {
+    for replica in [1, 2, 3, 4] {
         assert!(
-            sim.partition_journaled_header(r, namespace(), op3)
+            sim.partition_journaled_header(replica, namespace(), op3)
                 .is_none()
         );
     }
@@ -1113,10 +1113,10 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
     // Partition {0, 1, 2} from {3, 4} so {0, 1, 2} elect view 1 (led by replica 1)
     // using replica 0's DVC (which names view-0 op3). Hold repair replies to replica 1
     // so replica 1 stays parked in ViewChange at view 1 with an unproven log.
-    for a in [r0, r1, r2] {
-        for b in [r3, r4] {
-            sim.network.set_link_filter(a, b, false);
-            sim.network.set_link_filter(b, a, false);
+    for left in [r0, r1, r2] {
+        for right in [r3, r4] {
+            sim.network.set_link_filter(left, right, false);
+            sim.network.set_link_filter(right, left, false);
         }
     }
     for peer in [r0, r2] {
@@ -1147,7 +1147,7 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
                 .plane
                 .partitions()
                 .get_by_ns(&namespace())
-                .is_some_and(|p| p.consensus().view_log_unproven())
+                .is_some_and(|partition| partition.consensus().view_log_unproven())
     });
 
     // Now isolate {0, 1} and reconnect {2, 3, 4} (NONE of whom hold view-0's op3!)
@@ -1158,10 +1158,10 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
             sim.network.set_link_filter(member, peer, false);
         }
     }
-    for a in [r2, r3, r4] {
-        for b in [r2, r3, r4] {
-            if a != b {
-                sim.network.set_link_filter(a, b, true);
+    for source in [r2, r3, r4] {
+        for target in [r2, r3, r4] {
+            if source != target {
+                sim.network.set_link_filter(source, target, true);
             }
         }
     }
@@ -1177,15 +1177,18 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
         .insert(Command::RepairDone);
 
     step_until(&mut sim, "replicas 2, 3, 4 never formed view >= 2", |sim| {
-        [2u8, 3, 4].into_iter().any(|r| {
-            group(sim, r).is_some_and(|g| g.status == Status::Normal && g.primary && g.view >= 2)
-        }) && [2u8, 3, 4]
-            .into_iter()
-            .all(|r| group(sim, r).is_some_and(|g| g.status == Status::Normal && g.view >= 2))
+        [2u8, 3, 4].into_iter().any(|replica| {
+            group(sim, replica).is_some_and(|state| {
+                state.status == Status::Normal && state.primary && state.view >= 2
+            })
+        }) && [2u8, 3, 4].into_iter().all(|replica| {
+            group(sim, replica)
+                .is_some_and(|state| state.status == Status::Normal && state.view >= 2)
+        })
     });
     let newer_leader = [2u8, 3, 4]
         .into_iter()
-        .find(|&r| group(&sim, r).is_some_and(|g| g.primary))
+        .find(|&replica| group(&sim, replica).is_some_and(|state| state.primary))
         .expect("view >= 2 leader");
     let newer_view = group(&sim, newer_leader).unwrap().view;
     let op3_v2_req = third.send_messages(namespace(), &[Bytes::from_static(b"op3-newer-view")]);
@@ -1270,7 +1273,9 @@ fn given_elected_primary_receiving_repaired_op_from_newer_view_should_not_panic(
                 .plane
                 .partitions()
                 .get_by_ns(&namespace())
-                .is_some_and(|p| p.consensus().observed_newer_view() >= op3_on_2.view)
+                .is_some_and(|partition| {
+                    partition.consensus().observed_newer_view() >= op3_on_2.view
+                })
         },
     );
     sim.network.heal();

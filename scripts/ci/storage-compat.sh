@@ -60,6 +60,7 @@ RUNTIME_ARTIFACTS=""
 # Neither name contains the other, so each filter selects exactly one test.
 SEED_TEST="given_baseline_server_when_seeding_data_directory_should_record_what_it_serves"
 VERIFY_TEST="given_baseline_data_directory_when_booted_by_build_under_test_should_read_back_the_record"
+PREFLIGHT_TEST="given_a_stopped_storage_fixture_when_preflighting_should_report_damage_without_mutation"
 TEST_MODULE="data_integrity::storage_compat"
 
 while [[ $# -gt 0 ]]; do
@@ -351,5 +352,9 @@ echo "Running the verify test of ${HEAD_SHA}..."
 COMPAT_BASELINE_CONFIG="${BASELINE_CONFIG}" \
   COMPAT_BASELINE_DATA="${SEED_DATA}" \
   cargo nextest run "${NEXTEST_ARGS[@]}" -E "test(${TEST_MODULE}::${VERIFY_TEST})"
+
+echo "Running the read-only storage preflight fixture test of ${HEAD_SHA}..."
+COMPAT_BASELINE_DATA="${SEED_DATA}" \
+  cargo nextest run "${NEXTEST_ARGS[@]}" -E "test(${TEST_MODULE}::${PREFLIGHT_TEST})"
 
 echo "Storage format compatible: ${BASELINE_SHA} -> ${HEAD_SHA}"

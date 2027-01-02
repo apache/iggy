@@ -23,13 +23,15 @@ use configs::partition::PartitionConfig;
 use consensus::{MetadataHandle, PartitionsHandle};
 use futures::channel::oneshot;
 use futures::executor::block_on;
-use iggy_common::{IggyByteSize, IggyDuration, PollingStrategy};
+use iggy_binary_protocol::Operation;
+use iggy_common::{ConsumerKind, IggyByteSize, IggyDuration, PollingStrategy};
 use journal::durable_storage::{DurableFile, DurableStorage, OpenMode};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::Streams;
 use partitions::{
-    CREATED_REVISION_FILE, ChainLostReason, PartitionRecoveryError, PartitionRecoveryRefusal,
-    PollingArgs, PollingConsumer, ReleasedRead, WalStorage, write_revision_record_with_storage,
+    CREATED_REVISION_FILE, ChainLostReason, FatalCommit, PartitionRecoveryError,
+    PartitionRecoveryRefusal, PollingArgs, PollingConsumer, ReleasedRead, WalStorage,
+    write_revision_record_with_storage,
 };
 use server::server_error::ServerError;
 use server_common::disk_io::DiskIo;
@@ -45,9 +47,6 @@ use crate::stale_prepare_commit_tests::{poll_once, polled};
 use crate::storage::{Crash, FaultMode, StorageOperation, StoragePhase};
 use crate::tests::{complete_metadata_op, complete_now, retained_prepare};
 use crate::{DISK_MODES, FileBackedConfig, SETUP_TOTAL_STEPS, SimReplica, Simulator};
-use iggy_binary_protocol::Operation;
-use iggy_common::ConsumerKind;
-use partitions::FatalCommit;
 
 const SEED: u64 = 0x5EED_0236;
 const SEGMENT_BYTES: usize = 4096;

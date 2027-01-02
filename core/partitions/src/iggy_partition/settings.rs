@@ -222,7 +222,9 @@ where
     /// Open a transfer session, or close the open one with `None`.
     pub fn set_transfer(&mut self, session: Option<PartitionTransferSession>) {
         if let Some(preflight) = &self.transfer_preflight
-            && session.as_ref().is_none_or(|s| s.nonce != preflight.nonce)
+            && session
+                .as_ref()
+                .is_none_or(|candidate| candidate.nonce != preflight.nonce)
         {
             self.transfer_preflight = None;
         }
@@ -232,6 +234,11 @@ where
     /// Close the transfer session and hand it to the caller.
     pub fn take_transfer(&mut self) -> Option<PartitionTransferSession> {
         self.transfer.take().map(|session| *session)
+    }
+
+    /// Drop any in-flight or cached remote replacement preflight for a closed session.
+    pub fn clear_transfer_preflight(&mut self) {
+        self.transfer_preflight = None;
     }
 
     /// Whether a remote replacement preflight is running for the open transfer.

@@ -601,7 +601,11 @@ where
         // certificate directly on the reopened WAL before restoring `log_view`,
         // so no unacknowledged op of a newer view remains above the certified
         // view.
-        let durable_commit = self.consensus.commit_min().max(self.consensus.commit_max());
+        let durable_commit = self
+            .consensus
+            .commit_min()
+            .max(self.consensus.commit_max())
+            .max(self.recovered_superblock_commit);
         if !self.materialization_missing
             && let Some((_, through)) = persistence.truncatable_certified_prefix(
                 prepares,
@@ -1624,6 +1628,7 @@ where
         SB: 'static,
     {
         self.recovered_log_view = recovered.map(|state| state.log_view);
+        self.recovered_superblock_commit = recovered.map_or(0, |state| state.commit_max);
         let installed_epoch = self.consensus.configuration_epoch();
         let installed =
             recovered.filter(|state| u64::from(state.configuration_epoch()) == installed_epoch);

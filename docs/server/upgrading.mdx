@@ -3,7 +3,7 @@ title: Upgrading Apache Iggy
 description: "Plan rolling and coordinated upgrades, scale a running cluster, and migrate data to a new Apache Iggy cluster."
 ---
 
-Apache Iggy 0.11 is the starting point for supported upgrades, cluster scaling and supervised migrations. For an existing 0.10 deployment, use the [0.10 documentation](/docs/0.10). Do not assume that a development build can upgrade to 0.11 in place.
+Apache Iggy 0.11 is the starting point for supported in-place upgrades, cluster scaling and supervised migrations. Do not assume that an unreleased development edge build can upgrade in place. For an existing 0.9 cluster cutting over to 0.10, see [Upgrade from 0.9 to 0.10](#upgrade-from-09-to-010) below.
 
 ## TLDR
 
@@ -108,8 +108,8 @@ Two builds can accept the same clients and still refuse to join the same cluster
 | --- | --- |
 | Same build on every replica | Rolling restart (`iggy-upgrade --deployment <file> roll --target <path>`), one replica at a time, while the others serve traffic. |
 | New build with the same replica protocol, listed as compatible | Rolling restart is allowed. `RELEASE_COMPATIBILITY` in the server currently ships empty, so no pair of different releases supports mixed-version rolling yet. |
-| New build with a different replica protocol | Coordinated restart (`iggy-upgrade --deployment <file> restart ...`). Stop all replicas, back up, rehearse on copies, inspect disks, restart all replicas on the new build and verify. |
-| No qualified route from your build | The supervisor refuses (exit code `4`). Keep the current build in service until a route is qualified. |
+| New build with a different replica protocol | Coordinated restart (`iggy-upgrade --deployment <file> restart ...` when a qualified route exists, or [manual coordinated restart](#manual-coordinated-restart)). Stop all replicas, back up, inspect disks with `--storage-preflight`, restart all replicas on the new build and verify. |
+| No qualified route from your build | The supervisor refuses (exit code `4`). Follow the [manual coordinated restart](#manual-coordinated-restart) procedure for builds without a qualified catalog step, such as replica wire revision 37 or clusters with configured geo peers. |
 
 The upgrade supervisor carries a compiled catalog of qualified routes and runs nothing else. Before any window, run `assess` without stopping any server processes:
 
@@ -287,7 +287,31 @@ On a large cluster, the first [maintenance assessment](/docs/sdk/cluster-placeme
 
 ### How the supervisor handles a restart
 
-`iggy-upgrade` manages processes and disks on one Linux host. Disable competing service-manager restart policies (`restart_policies_disabled = true` in the deployment TOML) and keep its journal outside every slot's data directory. Give it access to the leases that protect those directories. If the replicas run on different machines, their service managers need separate coordination.
+`iggy-upgrade` manages processes and disks on one Linux host. Disable competing service-manager restart policies (`restart_policies_disabled = true` in the deployment TOML) and keep its journal outside every slot's data directory. Give it access to the per-slot lease file that protects each data directory. If the replicas run on different machines, their service managers need separate coordination.
+
+Use absolute paths for `journal`, `slots.executable`, `slots.data_directory`, `slots.configuration`, `slots.working_directory`, `slots.log_file`, and any password or CA files. Keep `http.metrics.enabled = true` on every slot so the supervisor can read readiness gauges, and never put `-f`, `--fresh`, or `--lost-voter` in `slots.arguments`. Supply cluster credentials via a file or environment variable (passwords never appear in output) and configure `cluster.replica_auth` when replica authentication is enabled:
+
+```toml
+journal = "/var/lib/iggy-upgrade/journal"
+restart_policies_disabled = true
+
+[cluster]
+username = "iggy"
+password = { source = "file", path = "/etc/iggy-upgrade/password" }
+activation_level = 2
+
+[[slots]]
+slot = 0
+executable = "/opt/iggy/current/iggy-server"
+data_directory = "/var/lib/iggy/node-0"
+configuration = "/etc/iggy/node-0.toml"
+arguments = ["--replica-id", "0"]
+environment = { IGGY_CONFIG_PATH = "/etc/iggy/node-0.toml", IGGY_PATH = "/var/lib/iggy/node-0" }
+working_directory = "/var/lib/iggy/node-0"
+log_file = "/var/log/iggy/node-0.log"
+tcp = "10.0.0.10:8090"
+http = "http://10.0.0.10:3000"
+```
 
 Start a rolling restart (followers first, primary last by default, or pass `--order` with comma-separated slot IDs):
 
@@ -301,7 +325,7 @@ The supervisor checks the executable, arguments, working directory, configuratio
 
 On Linux the supervisor seals an in-memory copy of the executable and checks its digest before every launch, including preflight. A file replaced on disk after verification cannot be the one that starts.
 
-Configure `slots.tcp_tls` and `slots.http_tls` with `server_name` and an optional `ca_file`. Certificate validation stays on for assessment, restart, restore and rehearsal. An expired server certificate is refused on TCP and HTTPS. A failed handshake never falls back to plaintext. Use the same TLS settings for every command.
+Configure `slots.tcp_tls` and `slots.http_tls` with `server_name` and an optional `ca_file`. Certificate validation stays on for assessment, restart, restore and rehearsal. An expired server certificate is refused on TCP and HTTPS. A failed handshake never falls back to plaintext. Use the same TLS settings for every command. Because the supervisor connects through the Rust SDK without a client certificate, it refuses `restart` before stopping any voter when a slot sets `tcp.tls.client_auth.mode = "required"` (in configuration or `IGGY_TCP_TLS_CLIENT_AUTH_MODE`), or when `optional`/`required` mode lacks TCP TLS or a readable `ca_file`.
 
 Before sending a stop signal, the supervisor records the request in its journal and checks which process still holds the disk. If the supervisor crashes just after sending the signal, the original process can still answer probes while it shuts down. Cancelling at that point leaves the stop pending until the supervisor can prove that process exited. It does not send a second signal.
 
@@ -354,6 +378,7 @@ If the journal is lost while a maintenance window remains open, stop the origina
 <a id="upgrade-from-replica-wire-revision-33-to-34" />
 <a id="upgrade-from-replica-wire-revision-34-to-35" />
 <a id="upgrade-from-replica-wire-revision-35-to-36" />
+<a id="upgrade-from-replica-wire-revision-36-to-37" />
 <a id="upgrade-to-replica-wire-revision-30" />
 <a id="upgrade-to-replica-wire-revision-31" />
 <a id="upgrade-to-replica-wire-revision-32" />
@@ -361,6 +386,20 @@ If the journal is lost while a maintenance window remains open, stop the origina
 ## How long will the cluster be offline?
 
 A coordinated restart takes longer than replacing the binaries. You need a backup that all replicas can recover from together. You also need to know that the new build can read the same messages and consumer positions as the old one.
+
+**Upgrade all geo peer clusters in the same maintenance window** so origins and shadows stay on compatible wire and object formats. Before upgrading a tiered cluster, verify that the S3 or GCS endpoint and any proxy in front of it return HTTP 206 with a matching `Content-Range` for partial GET requests on objects larger than 64 KiB. An endpoint that ignores `Range` and returns HTTP 200 fails ranged segment reads.
+
+### Manual coordinated restart
+
+Use this procedure whenever no qualified supervisor catalog route exists (including upgrades to replica wire revision 37) or when the cluster has configured geo peers (which `iggy-upgrade` refuses):
+
+1. Finish membership changes, pause clients and stop all voters and learners.
+2. Back up the complete data directory of each replica and every required object-store root at the same recovery point. Preserve hard links between partition logs and WAL segments in both the backup and any restore, and include `local.expiry`, `local.expiry-reservation` and `retained.front` files when present.
+3. Run `iggy-server --storage-preflight --replica-id N` from the target build with each stopped replica's ID and configuration. Resolve every refusal before starting any server.
+4. Restart all replicas together on the target build. Verify reads, writes and consumer positions before admitting client traffic.
+5. To roll back, stop all replicas and restore the consistent backup together before starting the original build.
+
+### Supervised coordinated restart
 
 ```text
 Live cluster     Stop all replicas                             Reopen
@@ -442,7 +481,7 @@ The report groups every assigned copy into one of these verdicts: `Intact`, `Rep
 | `Awaiting history` | Identify a peer with a complete log and checkpoint. If every copy needs a donor, waiting for state transfer cannot repair the group. |
 | `Chain rebuild unverified` | Test archived reads with the intended credentials and decryption keys before relying on remote segments for recovery. |
 | Partial final append | Boot can trim an interrupted final entry. If valid entries follow corruption, preserve the disk. Truncating at the damaged bytes could lose committed work. |
-| Corrupt or mismatched `retained.front` | Boot and preflight refuse a corrupt `retained.front` record (`CorruptRetainedFront`) or a missing first segment below the recorded front. Preserve the directory and recover from an intact peer or backup. |
+| Corrupt `retained.front` or missing front segment | Boot and preflight refuse a corrupt `retained.front` record (`CorruptRetainedFront`) or a first surviving segment that starts above the recorded front (`MissingSealedSegment`). A `retained.front` belonging to another group or incarnation is ignored. Preserve the directory and recover from an intact peer or backup. |
 | Missing commit on a single voter or an incompatible release floor | Stop the upgrade. Recover the required history or use a compatible release. |
 | Old incarnation, removed member or foreign group | Match the disk and group identity to the current assignment. Reusing the directory or node number cannot restore membership. |
 | Empty imported partition with a nonzero end | A retained offset can still be valid. Compare it with the import fence even if retention removed all messages. |
@@ -477,16 +516,15 @@ Suppose the backup ends at offset 99. The new build starts and acknowledges ten 
 
 ## Can we reuse the existing storage?
 
-A new build reads every older metadata snapshot and partition checkpoint format it supports. It keeps writing the old formats until the cluster uses a feature that needs a new one: a partition move or membership change, an activation, or a migration. From that point the old build cannot read the disk. The write-ahead log can hold such an operation before the first new snapshot is written, so assume the old build cannot reopen the disk once the new build has accepted writes.
+A new build reads every older metadata snapshot and partition checkpoint format it supports. However, this build writes `retained.front` on its first writable boot regardless of which features run (recording front `0` for any ordinary log starting at `0`), and earlier builds such as revision 36 ignore `retained.front` without advancing it. If an older build reopens that disk and retention or a transfer advances the first segment past the stale front, upgrading again refuses the copy with `MissingSealedSegment`, and no `local.expiry` widens the bound on replicated partitions.
+
+**Do not start an older build on a disk that this build opened writable.** Rollback always means stopping all replicas and restoring the consistent backup taken before the upgrade.
 
 ```text
-old build disk ──► new build reopens it ──► new build writes old formats
+old build disk ──► new build reopens it ──► writes retained.front on first boot
                                               │
-                                              ├─ move, membership change,
-                                              │  activation or migration
                                               ▼
-                                        new formats on disk
-                                        old build can no longer read it
+                                        old build must not reopen this disk
                                         rollback = restore the backup
 ```
 
@@ -514,7 +552,7 @@ Oldest retained offset                               Newest
 | Goal | Requirements and limits |
 | --- | --- |
 | Keep a filesystem store | Supply every absolute root with `--object-store`. Back up the roots and replica directories together. Rehearse on private copies and check that the originals still match. |
-| Keep an S3 or GCS store | Local preflight leaves cloud objects unverified. The local supervisor refuses stores it cannot isolate. Establish an independent backup and rehearsal procedure before scheduling the switch. |
+| Keep an S3 or GCS store | Verify that the endpoint and any proxy return HTTP 206 with `Content-Range` for ranged GETs over 64 KiB. Local preflight leaves cloud objects unverified. The local supervisor refuses stores it cannot isolate. Establish an independent backup and rehearsal procedure before scheduling the switch. |
 | Change the bucket or object format | Preserve retained ranges, indexes, manifests, keys and ownership records. Prove the destination can recover after removing access to the original store. There is no automated relocation or general object converter. |
 | Transfer only local topics | The importer moves the entire eligible catalog. One tiered topic excludes the source. If the goal is to replace hardware, consider moving replicas inside the existing cluster and keeping the store. |
 
@@ -836,3 +874,20 @@ To move back to the original site, provision an empty deployment there. Start a 
 - **Storage independence.** Prove that every required range can be recovered without access to the old deployment. A successful local restart cannot establish that a moved bucket or a different object format works.
 - **Additional releases.** Qualify activated histories and mixed deployments separately. A stopped restart at level `1` cannot establish that two builds can lead, replicate and recover each other's writes at level `2`.
 - **Failure conditions.** Rehearse physical disk exhaustion, a forced stop during a roll, a live failover within a page and telemetry isolation with an external receiver.
+
+## Upgrade from 0.9 to 0.10
+
+Apache Iggy 0.10.0 changes the wire protocol, data directory format and public SDK APIs. Upgrade the server and clients together.
+
+### Preserve data before the upgrade
+
+There is no in-place migration from a 0.9.x data directory. Back up and export messages you need with the old server and compatible clients, then start 0.10.0 with a separate, empty data directory and re-ingest through a compatible client. Stop all 0.9 nodes before starting the 0.10 cluster and keep the old deployment and data available until cutover verification completes.
+
+### Upgrade clients, configuration and checkpoints
+
+Server 0.10.0 uses client protocol `0.12.2` and rejects incompatible binary clients at login. See [Server compatibility](/docs/sdk/introduction#server-compatibility) and the [0.9 documentation](/docs/0.9).
+
+- Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` before first boot (`--with-default-root-credentials` is for development only).
+- Remove `consumer_group.session_timeout` (derived from `consumer_group.heartbeat_interval`), replace `user_id` with `username` in `http.jwt.trusted_issuers`, and supply a valid `logging.level`.
+- Review SDK API changes: typed create options, set/reset update patches, manual default consumer commits, and connector sink `max_wait` / `min_count` replacing `poll_interval`.
+- Keep all encryption keys required to read retained streams and backups. See [Stream options](/docs/server/stream-options).

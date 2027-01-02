@@ -616,6 +616,62 @@ async fn given_refused_staged_singleton_copy_when_reloading_should_rebuild_only_
     }
 }
 
+#[compio::test]
+async fn given_unreadable_superblock_for_staged_singleton_when_reloading_should_return_io_error_without_tombstoning()
+ {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let metadata = Partition {
+        created_op: 7,
+        ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0)
+    };
+    for cut_committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let partitions = solo_partitions(&config);
+        let directory = config.get_partition_path(1, 1, 0);
+        std::fs::create_dir_all(Path::new(&directory).join("superblock.a")).unwrap();
+        record_created_revision(&directory, metadata.created_revision)
+            .await
+            .unwrap();
+        record_partition_initialization(&config, namespace, metadata.created_revision)
+            .await
+            .unwrap();
+
+        let result = load_partition_or_fence(
+            PartitionLoad {
+                config: &config,
+                dates: StorageDates {
+                    revision: Some(9),
+                    birth: Some(9),
+                    incarnation: Some(incarnation(REPLICA)),
+                    ..StorageDates::default()
+                },
+                namespace,
+                partition_stats: Arc::new(PartitionStats::default()),
+                partition_metadata: &metadata,
+                peer_prefix: None,
+                topic_runtime: TopicRuntimeOptions::default().into(),
+                cluster_id: CLUSTER,
+                self_replica_id: REPLICA,
+            },
+            singleton_move(cut_committed),
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(ServerError::PartitionSuperblockIo { .. })),
+            "cut_committed={cut_committed}: expected PartitionSuperblockIo, got {result:?}"
+        );
+        assert!(
+            !partitions.is_tombstoned(&namespace),
+            "cut_committed={cut_committed}: unreadable superblock on a staged singleton must not tombstone"
+        );
+    }
+}
+
 /// Partition 1/1/0 committed on nodes 0, 1 and 2 at epoch 0.
 fn moving_partition() -> Partition {
     Partition {

@@ -624,7 +624,10 @@ where
                 return crate::PartitionIoStep::Progress;
             };
             let prefix = chain.chain.prefix;
-            let needed: Vec<_> = replacements.into_iter().map(|i| chain.remote[i]).collect();
+            let needed: Vec<_> = replacements
+                .into_iter()
+                .map(|index| chain.remote[index])
+                .collect();
             let (reused, missing) = install.validated_replacements.take().map_or_else(
                 || (Vec::new(), needed.clone()),
                 |validated| validated.partition_for(prefix, &needed),

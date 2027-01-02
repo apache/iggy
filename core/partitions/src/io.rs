@@ -1585,6 +1585,9 @@ impl RetentionIoJob {
                     Some((proof, stage)) => RetentionIoResult::ExpiryCleanupPending(proof, stage),
                     None => RetentionIoResult::ExpiryFailed(IggyError::CannotSyncFile),
                 },
+                None if error.kind() == std::io::ErrorKind::InvalidData => {
+                    RetentionIoResult::TrimFailed
+                }
                 None => RetentionIoResult::LogPending,
             };
         }

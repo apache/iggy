@@ -40,9 +40,9 @@ use metadata::ReplicaIdentity;
 use metadata::stm::cluster::MoveRecord;
 use metadata::stm::stream::{Partition, Streams};
 use partitions::inspection::{
-    OffsetsInspection, builtin_state_machines, inspect_offsets, install_backup_path,
-    prepared_data_end, recovered_import_end, recovered_tiered_floor, staged_offset_floor,
-    unowned_commands, verify_remote_segments,
+    OffsetsInspection, builtin_state_machines, inspect_offsets, prepared_data_end,
+    recovered_import_end, recovered_tiered_floor, staged_offset_floor, unowned_commands,
+    verify_remote_segments,
 };
 use partitions::peer_manifests::{PEER_MANIFEST_MACHINE, PeerManifests};
 use partitions::release_activation::PartitionReleaseFloor;
@@ -352,15 +352,12 @@ impl Preflight<'_> {
             ControlFlow::Continue(located) => located,
         };
         let recorded = self.superblock(&located.effective, copy, placement).await?;
-        let wal_dir = located
-            .effective
-            .join(format!("prepares-{}", copy.metadata.created_revision));
         let wal_proves_history = if initialized {
             false
         } else {
             journal::PartitionPrepareJournal::published_head_with_storage(
-                &journal::durable_storage::DiskStorage::default(),
-                &wal_dir,
+                &located.storage,
+                &located.wal_directory,
             )
             .await
             .map_err(RefusalReason::PrepareWal)?
@@ -484,9 +481,7 @@ impl Preflight<'_> {
         }
         refuse_links(&directory)?;
         let storage = ReadOnlyStorage::new(&directory).map_err(RefusalReason::Layout)?;
-        let backup = install_backup_path(&directory);
-        let interrupted = storage
-            .exists(&backup)
+        let rollback_source = install_backup::rollback_source_with_storage(&directory, &storage)
             .await
             .map_err(RefusalReason::Layout)?;
         install_backup::recover_with_storage(&directory, &storage)
@@ -527,11 +522,7 @@ impl Preflight<'_> {
                 Verdict::Deferred("its directory belongs to a newer incarnation"),
             )),
             Some(_) | None => Ok(ControlFlow::Continue(LocatedCopy {
-                effective: if interrupted {
-                    backup
-                } else {
-                    directory.clone()
-                },
+                effective: rollback_source.unwrap_or_else(|| directory.clone()),
                 wal_directory: directory.join(format!("prepares-{created_revision}")),
                 directory,
                 storage,
@@ -569,7 +560,7 @@ impl Preflight<'_> {
         )
         .await
         .map_err(|error| RefusalReason::Segments(SegmentInspectionError::Recovery(error)))?;
-        let (mut persistence, prepares) = PartitionPersistence::open_with_recovery_chain(
+        let (mut persistence, mut prepares) = PartitionPersistence::open_with_recovery_chain(
             &located.wal_directory,
             namespace.inner(),
             created_revision,
@@ -584,11 +575,14 @@ impl Preflight<'_> {
         .await
         .map_err(RefusalReason::PrepareWal)?;
         let durable_commit = recovered.map_or(0, |state| state.commit_max);
-        let certified_view = persistence.certified_head_view().or_else(|| {
-            persistence
-                .truncatable_certified_prefix(&prepares, replicas, durable_commit)
-                .map(|(view, _)| view)
-        });
+        let truncatable_prefix = persistence
+            .certified_head_view()
+            .is_none()
+            .then(|| persistence.truncatable_certified_prefix(&prepares, replicas, durable_commit))
+            .flatten();
+        let certified_view = persistence
+            .certified_head_view()
+            .or_else(|| truncatable_prefix.map(|(view, _)| view));
         let receipt = inspect_wal_checkpoint(
             copy,
             located,
@@ -602,8 +596,13 @@ impl Preflight<'_> {
         let required =
             recorded.required_log_view(placement, &persistence, copy.metadata.created_view);
         inspect_wal_view(required, recovered, &persistence, certified_view)?;
+        let head = if let Some((_, through)) = truncatable_prefix {
+            prepares.retain(|message| message.header().op <= through);
+            through
+        } else {
+            persistence.head()
+        };
         let data_end = inspect_prepared_data(copy, &prepares, machines, checkpoint_op)?;
-        let head = persistence.head();
         let commit_max = inspect_recorded_commit(copy, recovered, replicas, head)?;
         let proven_commit = persistence.replay_commit(&prepares, replicas);
         let tiered_floor =

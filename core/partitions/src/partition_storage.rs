@@ -93,6 +93,16 @@ pub async fn create_partition_file_hierarchy_with_storage(
     config: &PartitionsConfig,
 ) -> Result<(), IggyError> {
     let partition_path = config.get_partition_path(stream_id, topic_id, partition_id);
+    if sweep_removing_partition_dir_with_storage(storage, &partition_path)
+        .await
+        .is_err()
+    {
+        return Err(IggyError::CannotCreatePartitionDirectory(
+            partition_id,
+            stream_id,
+            topic_id,
+        ));
+    }
     if storage
         .create_directories(Path::new(&partition_path))
         .await
@@ -129,10 +139,11 @@ pub async fn create_partition_file_hierarchy_with_storage(
 /// belongs to: the partition's `created_revision`, as a revision record
 /// ([`write_revision_record`]).
 ///
-/// Ids are reused after a delete, and a delete that did not finish before a
-/// restart leaves the directory behind, so the path alone does not say whose
-/// segments it holds. The file is written before any other content and removed
-/// after all of it ([`delete_partitions_from_disk`]).
+/// Ids are reused after a delete, and an interrupted delete from an older
+/// build can leave the directory behind, so the path alone does not say whose
+/// segments it holds. The file is written before any other content, and
+/// [`delete_partitions_from_disk`] renames the directory aside to `.removing`
+/// and syncs its parent before unlinking any inner entry.
 pub const CREATED_REVISION_FILE: &str = "created.revision";
 
 /// Durably record that `partition_dir` belongs to the incarnation created at
@@ -1169,9 +1180,9 @@ async fn reserve_direct_segment(
 /// Recursive delete of partition root. Idempotent: `NotFound` is treated
 /// as success so a prior crashed pass cannot arm perpetual backoff.
 ///
-/// The [`CREATED_REVISION_FILE`] goes last, so a delete cut short by a crash
-/// leaves a directory the loader still knows as a dead incarnation, never
-/// unmarked segments that the next incarnation with the same ids would adopt.
+/// Moves the partition root to a sibling `<partition>.removing` directory and
+/// syncs its parent before unlinking any inner file, so a delete cut short by
+/// a crash never leaves a half-deleted copy visible at the live path.
 ///
 /// # Errors
 ///
@@ -1296,6 +1307,25 @@ where
             format!("partition directory {partition_path} not found"),
         ))
     }
+}
+
+/// Remove any leftover `<partition_path>.removing` sibling from a crashed
+/// delete, syncing the parent before unlinking so the prior rename is durable.
+///
+/// # Errors
+/// Returns the first underlying filesystem error if the leftover sibling
+/// cannot be synced or removed.
+pub async fn sweep_removing_partition_dir_with_storage<S: DurableStorage>(
+    storage: &S,
+    partition_path: &str,
+) -> std::io::Result<()> {
+    let removing = removing_partition_dir(partition_path);
+    if !storage.exists(&removing).await? {
+        return Ok(());
+    }
+    sync_nearest_ancestor(storage, &removing).await?;
+    storage.remove_tree(&removing).await?;
+    sync_nearest_ancestor(storage, &removing).await
 }
 
 fn removing_partition_dir(partition_path: &str) -> std::path::PathBuf {

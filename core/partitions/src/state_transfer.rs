@@ -2219,10 +2219,12 @@ pub(crate) async fn quarantine_materialization(
 /// subdirectory is not one).
 ///
 /// # Errors
-/// The underlying `std::io::Error`. A failure is NOT recoverable by rebuilding:
-/// the rebuild plants segment 0 with `file_exists = false` and truncates
-/// whatever the failed quarantine left, so callers tombstone the partition and
-/// leave the bytes for an operator.
+/// The underlying `std::io::Error`. A failed quarantine must not be followed
+/// immediately by a rebuild, because rebuilding plants segment 0 with
+/// `file_exists = false` and would overwrite whatever files stayed behind. The
+/// boot caller tombstones the partition on failure to preserve the bytes for an
+/// operator, while the live shard caller asks the reconciler to retry teardown
+/// and quarantine before rebuilding.
 pub async fn quarantine_partition_files(
     partition_dir: &str,
     wal_revision: Option<u64>,
@@ -2549,8 +2551,20 @@ pub enum TransferPreflightStep {
     Running,
     /// A stored replacement segment failed validation.
     Refused(u64),
-    /// The consensus view advanced while the validation ran.
-    ViewChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreflightStateKey {
+    pub(crate) view: u32,
+    pub(crate) segment_count: usize,
+    pub(crate) first_local_offset: Option<u64>,
+    pub(crate) last_segment_end: Option<(u64, u64)>,
+    pub(crate) untrimmed_range: Option<(u64, u64)>,
+    pub(crate) oldest_resident: Option<u64>,
+    pub(crate) sequence: u64,
+    pub(crate) fence_floor: u64,
+    pub(crate) wal_head: u64,
+    pub(crate) unreplayed_count: usize,
 }
 
 pub(crate) struct TransferRemotePreflight {
@@ -2559,6 +2573,8 @@ pub(crate) struct TransferRemotePreflight {
     pub(crate) work: Option<LocalWork<Result<ValidatedReplacements, u64>>>,
     pub(crate) validated: Option<ValidatedReplacements>,
     pub(crate) scope: Option<iggy_object_store::TierScope>,
+    pub(crate) ready: bool,
+    pub(crate) ready_state_key: PreflightStateKey,
 }
 
 pub(crate) struct ValidatedReplacements {

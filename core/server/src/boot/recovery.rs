@@ -1482,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn given_superblock_io_error_at_boot_should_defer_only_non_descriptor_errors() {
+    fn given_superblock_io_error_when_loading_at_boot_should_defer_only_non_descriptor_errors() {
         let namespace = IggyNamespace::new(1, 2, 3);
         let copy = (namespace, 7);
         let dir = std::path::PathBuf::from("/tmp/partition-boot-test");
