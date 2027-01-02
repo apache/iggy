@@ -649,11 +649,12 @@ where
         if !session_matches {
             return;
         }
-        // A pull that holds every byte waits only for its install, and the
-        // renewal that keeps its offer meanwhile draws answers. A refusal or a
-        // rebuilt offer would throw the pull away, though the install checks
-        // each artifact against the accepted manifest. A pull whose offer an
-        // older view served is dropped on adoption or before its install.
+        // A pull that holds every byte waits only for its install and asks
+        // its donor for nothing meanwhile, so a descriptor that still arrives
+        // is a late answer to an earlier renewal. A refusal or a rebuilt
+        // offer would throw the pull away, though the install checks each
+        // artifact against the accepted manifest. A pull whose offer an older
+        // view served is dropped on adoption or before its install.
         if partition
             .transfer()
             .is_some_and(PartitionTransferSession::holds_every_artifact)

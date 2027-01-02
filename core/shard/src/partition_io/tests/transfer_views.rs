@@ -702,9 +702,10 @@ fn install_began(owner: &IoTestShard) -> bool {
     })
 }
 
-/// A pull that holds every byte waits only for its install. The renewal of
-/// its offer meanwhile can draw a refusal, or a new offer from a donor that
-/// rebuilt it, and neither may throw the complete pull away.
+/// A pull that holds every byte waits only for its install and asks its
+/// donor for nothing. A late answer to an earlier renewal can still arrive,
+/// a refusal or a new offer from a donor that rebuilt it, and neither may
+/// throw the complete pull away.
 #[compio::test]
 async fn given_a_complete_pull_when_its_donor_refuses_or_swaps_the_offer_should_keep_the_pull() {
     let bus = Rc::new(IggyMessageBus::new(0));
