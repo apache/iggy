@@ -52,7 +52,7 @@ pub use applied_frontier::{AppliedFrontier, Reached};
 
 // Re-export IggyMetadata for use in other modules
 pub use impls::metadata::{
-    BoundSession, CommitNotifier, CommitWalkStop, CommittedApply, IggyMetadata,
+    BoundSession, CommitNotifier, CommitWalkStop, CommittedApply, FloorEntry, IggyMetadata,
     MetadataSubmitError, StateTransferOffer, apply_committed_prepare,
 };
 

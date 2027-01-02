@@ -41,6 +41,7 @@ mod idle_partition_traffic;
 mod membership_admin;
 mod metadata_changes;
 mod metadata_checkpoint_restart;
+mod metadata_cut_repair;
 mod metadata_membership;
 mod metadata_state_transfer;
 mod migration;

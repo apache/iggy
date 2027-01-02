@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#[cfg(test)]
+use super::{CheckpointBoundary, checkpoint_boundary};
 use super::{
     IggyMetadata, IggySnapshot, InstallOutcome, OFFER_BYTES_PAST_LIMIT, OFFER_FIXED_ARTIFACTS,
     OFFER_SEGMENTS_MAX, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator,
@@ -26,7 +28,10 @@ use crate::stm::StateMachine;
 use crate::stm::snapshot::{
     MetadataSnapshot, RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
 };
-use consensus::{ClientTable, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier};
+use consensus::{
+    ClientTable, MergedLog, PipelineEntry, Sequencer, VsrConsensus,
+    is_caught_up_primary_except_barrier,
+};
 use iggy_binary_protocol::consensus::CHECKSUM_UNSEALED;
 use iggy_binary_protocol::{PrepareHeader, ProtocolVersion};
 
@@ -92,9 +97,12 @@ where
     ///
     /// The snapshot may be stale, which costs nothing: the receiver
     /// journal-repairs `(snapshot_seq, commit_max]` afterwards through the
-    /// existing repair machinery. The table is encoded live at this instant;
-    /// both frontier stamps read `commit_min` inside one synchronous region,
-    /// so they are mutually consistent.
+    /// existing repair machinery. The table is the table at `commit_min`, read
+    /// in the same synchronous region as that stamp. An install can leave the
+    /// live table ahead of the applied state, and the table at `commit_min` is
+    /// then the replay table that the commit walk advances. A receiver
+    /// replays the ops above the stamp onto the table that it gets, so a
+    /// table that already holds their effects would make it apply them twice.
     ///
     /// The result is cached and shared: a repeat request for the same snapshot
     /// generation reuses it instead of re-reading the file on shard 0's pump.
@@ -199,7 +207,7 @@ where
         }
 
         let commit_op = consensus.commit_min();
-        let table = self.client_table.borrow().encode();
+        let table = self.client_table_at(commit_op)?;
         let table_artifact = (
             consensus::StateArtifact::for_bytes(
                 consensus::artifact_kind::CLIENT_TABLE,
@@ -232,6 +240,21 @@ where
         served.push(Rc::downgrade(&new_offer));
         drop(served);
         Ok(new_offer)
+    }
+
+    /// The encoded client table at `commit_op`, the applied op, for
+    /// [`Self::state_transfer_offer`]. While an install leaves the live table
+    /// ahead of it, the replay table that the commit walk advances is the
+    /// table at that op.
+    fn client_table_at(&self, commit_op: u64) -> Result<Vec<u8>, StateTransferUnavailable> {
+        if commit_op < self.client_table_frontier.get() {
+            let replay = self.replay_client_table.borrow();
+            let table = replay
+                .as_ref()
+                .ok_or(StateTransferUnavailable::NotCaughtUpPrimary)?;
+            return Ok(table.borrow().encode());
+        }
+        Ok(self.client_table.borrow().encode())
     }
 
     /// The segment files that a state transfer offer ships with the root
@@ -443,7 +466,8 @@ where
     ///
     /// `donor_view` is the view in the accepted `StateTransferTarget` reply
     /// when the donor answered, at or above the view that committed
-    /// `commit_op`.
+    /// `commit_op`, or `u32::MAX` for a donor of a newer configuration epoch,
+    /// whose views no local log can match.
     ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
@@ -454,10 +478,11 @@ where
     /// fit the WAL (see [`Self::verify_state_transfer_tail`]), the persist
     /// fails, or the in-place restore is rejected. An `Err` leaves the state
     /// machine, client table and frontiers as they were. The snapshot file, the
-    /// superblock record and the WAL suffix above the incoming floor can already
-    /// have moved, each in an order a restart recovers from. A failed install
-    /// removes no segment file that a root lists or can list. It removes the
-    /// files that it wrote, unless the root on disk can be one that lists them.
+    /// superblock record, the WAL entries that the install drops and the log
+    /// head can already have moved, each in an order a restart recovers from.
+    /// A failed install removes no segment file that a root lists or can list.
+    /// It removes the files that it wrote, unless the root on disk can be one
+    /// that lists them.
     ///
     /// # Panics
     /// If called on a shard without consensus (state transfer is a shard-0
@@ -466,6 +491,11 @@ where
         clippy::expect_used,
         reason = "state transfer runs only on shard 0, and shard 0 always owns the metadata \
                   consensus"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one ordered sequence of durable steps, each reading the state that the \
+                  step before it left"
     )]
     pub async fn install_state_transfer(
         &self,
@@ -588,15 +618,50 @@ where
                 );
             }
 
-            let (truncate_from, remove_boundary) = self.wal_truncation(consensus, snapshot_seq);
+            // State of a newer epoch at or past the cut out of this node's
+            // epoch proves that every view of that epoch lost above the cut,
+            // so no view keeps the entries there and no vote can count them.
+            let past_cut = donor_view == u32::MAX
+                && snapshot.snapshot().streams.as_ref().is_some_and(|streams| {
+                    streams
+                        .cluster
+                        .passed_metadata_cut(consensus.configuration_epoch())
+                });
+            if past_cut {
+                consensus.forget_adopted_view();
+                // A primary-elect would start its view from its merge once the
+                // install releases the gates, and lead a lost epoch. So would a
+                // candidate whose quorum a late vote completes.
+                if consensus.forget_lost_view_change() {
+                    consensus.begin_view_probe();
+                }
+            }
+            let (truncate_from, remove_boundary) =
+                self.wal_truncation(consensus, snapshot_seq, donor_view);
 
-            self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
+            if !past_cut {
+                self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
+            }
             self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
+            let unvouched = self.unvouched_entries(snapshot_seq, truncate_from, remove_boundary);
             pairing_durable = self
-                .persist_installed_pairing(consensus, snapshot_seq, commit_op)
+                .persist_installed_pairing(
+                    consensus,
+                    snapshot_seq,
+                    commit_op,
+                    !unvouched.is_empty(),
+                )
                 .await?;
-            self.drop_unvouched_entries(consensus, snapshot_seq, truncate_from, remove_boundary)
-                .await?;
+            self.drop_unvouched_entries(
+                consensus,
+                snapshot_seq,
+                truncate_from,
+                &unvouched,
+                pairing_durable,
+            )
+            .await?;
+            leave_lost_view(consensus, donor_view);
+            self.lower_dead_head(consensus, snapshot_seq, donor_view);
 
             // Commits may progress while the snapshot reaches disk. Its bytes remain
             // a valid checkpoint, but must not replace a newer in-memory state.
@@ -786,7 +851,30 @@ where
     /// for [`Self::install_state_transfer`]: the first op above the snapshot
     /// that the installed view does not vouch for, and whether the entry at
     /// the snapshot op itself goes.
-    fn wal_truncation(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64) -> (u64, bool) {
+    ///
+    /// A log of a view older than `donor_view` does not vouch for its own
+    /// entries above its commit point from the snapshot op up: the donor's
+    /// view can have committed other prepares there. The view that this
+    /// replica adopts next checks only the ops above its commit point, and the
+    /// install moves that point to the snapshot op, so a replaced entry there
+    /// would stay and contradict every repair of the op above it. A dead
+    /// suffix above it would keep the log head above the commit point, and a
+    /// voter enters a new configuration only from a head at its commit point.
+    ///
+    /// Its entries up to `commit_max` stay whatever the donor's view. A proven
+    /// log holds the committed entry at each of those ops, the rule that the
+    /// commit walk applies them by: a view change merge that raises
+    /// `commit_max` above what the log's own view committed reopens the proof
+    /// until its entries chain to the merged head. So every later view holds
+    /// them, and this replica can be one of the quorum that stored them. Its
+    /// vote reports only the entries that it keeps, and a `donor_view` can be
+    /// the view of a donor whose view change never finished.
+    fn wal_truncation(
+        &self,
+        consensus: &VsrConsensus<B>,
+        snapshot_seq: u64,
+        donor_view: u32,
+    ) -> (u64, bool) {
         self.journal
             .as_ref()
             .map_or((snapshot_seq + 1, false), |journal| {
@@ -798,19 +886,22 @@ where
                 // Whatever the status: a replica that waits for the next view to
                 // start still votes with the log of its own `log_view`.
                 let log_proven = !consensus.view_log_unproven() && consensus.history_certified();
+                let log_current = consensus.log_view() >= donor_view;
+                let commit_max = consensus.commit_max();
+                let named_by_view = |header: &PrepareHeader| {
+                    pending.as_ref().is_some_and(|pending| {
+                        pending
+                            .headers
+                            .iter()
+                            .chain(pending.committed_elsewhere.iter())
+                            .any(|named| named.op == header.op && named.checksum == header.checksum)
+                    })
+                };
                 let is_vouched = |header: &PrepareHeader| {
                     header.checksum != CHECKSUM_UNSEALED
                         && header.op <= consensus.sequencer().current_sequence()
-                        && (log_proven
-                            || pending.as_ref().is_some_and(|pending| {
-                                pending
-                                    .headers
-                                    .iter()
-                                    .chain(pending.committed_elsewhere.iter())
-                                    .any(|named| {
-                                        named.op == header.op && named.checksum == header.checksum
-                                    })
-                            }))
+                        && ((log_proven && (log_current || header.op <= commit_max))
+                            || named_by_view(header))
                 };
                 let remove_boundary = usize::try_from(snapshot_seq)
                     .ok()
@@ -830,6 +921,32 @@ where
                     (truncate_from, remove_boundary)
                 }
             })
+    }
+
+    /// The WAL entries that the install of the snapshot at `snapshot_seq`
+    /// removes from the range that [`Self::wal_truncation`] returned, for
+    /// [`Self::install_state_transfer`].
+    fn unvouched_entries(
+        &self,
+        snapshot_seq: u64,
+        truncate_from: u64,
+        remove_boundary: bool,
+    ) -> Vec<u64> {
+        self.journal.as_ref().map_or_else(Vec::new, |journal| {
+            let journal = journal.handle();
+            let held = |op: &u64| {
+                usize::try_from(*op)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some()
+            };
+            // The checkpoint replaces an unvouched boundary, but a separately
+            // vouched suffix may contain the last copy of a committed entry.
+            (truncate_from..=journal.last_op().unwrap_or(0))
+                .chain((remove_boundary && snapshot_seq < truncate_from).then_some(snapshot_seq))
+                .filter(held)
+                .collect()
+        })
     }
 
     /// Begin storage recovery when the install drops an entry above the commit
@@ -890,12 +1007,14 @@ where
 
     /// Write the superblock record of an install, for
     /// [`Self::install_state_transfer`]. Returns whether the pairing reached
-    /// the superblock, `true` without one.
+    /// the superblock, `true` without one. `drops_entries` says whether the
+    /// install removes a WAL entry above the snapshot op or at it.
     async fn persist_installed_pairing(
         &self,
         consensus: &VsrConsensus<B>,
         snapshot_seq: u64,
         commit_op: u64,
+        drops_entries: bool,
     ) -> Result<bool, SnapshotError> {
         let mut pairing_durable = true;
         if let Some(superblock) = self.superblock.as_ref() {
@@ -905,10 +1024,15 @@ where
             // A failed write is only DEGRADED while the durable binding survives
             // the truncate and no dropped entry needs the recovery record: the
             // snapshot on disk is the one the recorded pairing names or a newer
-            // one, and `verify_checkpoint_pairing` accepts both.
+            // one, and `verify_checkpoint_pairing` accepts both. A view that is
+            // not durable counts too when the rewrite drops an entry, since a
+            // restart would resume the recorded view over the dropped head.
+            // Every accepted `StartView` leaves one, so an install that drops
+            // nothing still completes degraded.
             if !pairing_durable {
                 if consensus.history_certificate_needs_persist()
                     || consensus.storage_recovering_needs_persist()
+                    || (drops_entries && consensus.adopted_view_needs_persist())
                 {
                     return Err(SnapshotError::TransferSuperblockNotDurable { snapshot_seq });
                 }
@@ -919,65 +1043,125 @@ where
                     "state transfer superblock write failed; the transferred \
                      checkpoint is not durable yet"
                 );
+                // A quiet group commits nothing that would capture a new
+                // checkpoint, so the retry of a forced job is the only write
+                // left that pairs this one, and it retries only a pending one.
+                if let Some(coordinator) = &self.coordinator {
+                    coordinator.checkpoint_pending.set(true);
+                }
             }
         }
         Ok(pairing_durable)
     }
 
-    /// Drop the WAL entries that the installed view does not vouch for, for
+    /// Drop the `unvouched` WAL entries, which the installed view does not
+    /// vouch for, and in the same rewrite the entries below the snapshot op
+    /// when a durable pairing replaces them, for
     /// [`Self::install_state_transfer`].
     async fn drop_unvouched_entries(
         &self,
         consensus: &VsrConsensus<B>,
         snapshot_seq: u64,
         truncate_from: u64,
-        remove_boundary: bool,
+        unvouched: &[u64],
+        pairing_durable: bool,
     ) -> Result<(), SnapshotError> {
         if let Some(journal) = &self.journal {
+            let journal = journal.handle();
+            let wal_head = journal.last_op().unwrap_or(0);
             // An acknowledged entry may be committed above the offered checkpoint.
             // Keep the prefix whose identities the installed view proves, or a
             // later DoViewChange could falsely nack it. The commit walk matches
             // by op, so the first unvouched entry and everything above still go
             // before the snapshot advances its floor. Appends are excluded while
             // transferring, and the lowered binding is already durable above.
-            let truncated = journal
-                .handle()
-                .truncate_from(truncate_from)
-                .await
-                .map_err(SnapshotError::Io)?;
-            if truncated > 0 {
+            // A rewrite reads back every entry that it keeps, so one damaged
+            // entry that the checkpoint replaces would fail each install and
+            // each later rewrite until a checkpoint drains it. A durable
+            // pairing restores the state below the snapshot op without them,
+            // also when nothing above it goes, and without a coordinator only
+            // the WAL can.
+            let replaced_below =
+                if pairing_durable && self.coordinator.is_some() && self.superblock.is_some() {
+                    snapshot_seq.min(wal_head.saturating_add(1))
+                } else {
+                    0
+                };
+            // An earlier install that paired no checkpoint moved the floor
+            // without draining, so the entries below the floor go too.
+            let doomed: Vec<u64> = journal
+                .ops_below(replaced_below)
+                .into_iter()
+                .chain(unvouched.iter().copied())
+                .collect();
+            if doomed.is_empty() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            checkpoint_boundary(CheckpointBoundary::TransferPaired)?;
+            let removed = match journal.remove_ops(&doomed).await {
+                Ok(removed) => removed,
+                Err(error) if journal.poison_reason().is_none() => {
+                    rewrite_around_unreadable(journal, snapshot_seq, doomed, unvouched, error)
+                        .await?
+                }
+                Err(error) => return Err(SnapshotError::Io(error)),
+            };
+            if removed > 0 {
                 // The DVC snapshot's head and commit point do not move when
                 // entries are removed under them; left stale it would advertise
                 // headers this replica can no longer serve.
                 consensus.note_journal_mutation();
             }
-            // The checkpoint replaces an unvouched boundary, but a separately
-            // vouched suffix may contain the last copy of a committed entry.
-            let boundary_removed = if remove_boundary {
-                let removed = journal
-                    .handle()
-                    .remove_range(snapshot_seq..=snapshot_seq)
-                    .await
-                    .map_err(SnapshotError::Io)?;
-                if removed > 0 {
-                    consensus.note_journal_mutation();
-                }
-                removed
-            } else {
-                0
-            };
-            let removed = truncated + boundary_removed;
-            if removed > 0 {
+            let dropped = unvouched.len();
+            if dropped > 0 {
                 tracing::warn!(
                     target: "metadata::impls::metadata",
                     snapshot_seq,
                     truncate_from,
-                    removed,
-                    "state transfer dropped {removed} unvouched journal entries"
+                    removed = dropped,
+                    "state transfer dropped {dropped} unvouched journal entries"
                 );
             }
         }
         Ok(())
+    }
+
+    /// Move the log head down to the highest entry that an install kept of a
+    /// log older than the donor's, for [`Self::install_state_transfer`]. The
+    /// floor move only raises it, and a voter enters a new configuration only
+    /// from a head at its commit point. The op below the first dropped entry
+    /// can be a gap. The snapshot op and a head that the view being adopted
+    /// names are lower bounds. [`leave_lost_view`] emptied the pipeline of
+    /// such a log.
+    fn lower_dead_head(&self, consensus: &VsrConsensus<B>, snapshot_seq: u64, donor_view: u32) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        if consensus.log_view() >= donor_view {
+            return;
+        }
+        let sequence = consensus.sequencer().current_sequence();
+        let kept_head = journal.handle().last_op().unwrap_or(0).max(snapshot_seq);
+        if sequence <= kept_head {
+            return;
+        }
+        let named_max = |log: &MergedLog| log.headers.iter().map(|header| header.op).max();
+        let named_head = consensus
+            .with_pending_view_log(named_max)
+            .unwrap_or_else(|| consensus.adopted_view_log().and_then(|log| named_max(&log)))
+            .unwrap_or(0);
+        let head = kept_head.max(named_head);
+        if sequence <= head {
+            return;
+        }
+        consensus.sequencer().set_sequence(head);
+        if let Some(header) = usize::try_from(head)
+            .ok()
+            .and_then(|slot| journal.handle().header(slot))
+        {
+            consensus.set_last_prepare_checksum(header.checksum);
+        }
     }
 
     /// Restore the state machines and the change log from a transferred
@@ -997,6 +1181,13 @@ where
         self.change_log.restore(change_log).map_err(|_| {
             SnapshotError::InvalidState("change log restore reached a read-only view")
         })?;
+        // The restored partitions came without their prepares, and this replica
+        // can lead before it journals another create.
+        self.allocator.observe(
+            self.mux_stm
+                .streams()
+                .highest_committed_consensus_group_id(),
+        );
         Ok(())
     }
 
@@ -1090,7 +1281,239 @@ where
         if snapshot_seq > consensus.sequencer().current_sequence() {
             consensus.sequencer().set_sequence(snapshot_seq);
         }
+        // A prepare at or below the floor committed or lost before the
+        // snapshot, so nothing is left to replicate. Kept, it would never
+        // drain, and a node must drain its pipeline to enter a newer epoch.
+        while consensus.with_pipeline(|pipeline| {
+            pipeline
+                .head()
+                .is_some_and(|entry| entry.header.op <= snapshot_seq)
+        }) {
+            let _: Option<PipelineEntry> = consensus.pop_committed_prepare();
+        }
         self.advance_applied_frontier(snapshot_seq);
         self.refresh_applied_settled_primary_hint();
     }
+}
+
+impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    /// Remove the WAL entry at or below the snapshot floor that `above`, the
+    /// prepare one op up, does not chain to, and say whether one stays.
+    ///
+    /// An install writes its superblock record before it cuts the WAL, so a
+    /// stop or a failed rewrite between the two keeps the entry that its
+    /// checkpoint replaced, and a restart has no record that tells that entry
+    /// from a correct one. The checkpoint holds the state at that op, so only
+    /// the chain of the log needs the entry. `above` is a prepare that the
+    /// primary of the current view sent, before any quorum stored it, or one
+    /// of the committed history that repair supplies. Either comes from a log
+    /// that holds the committed entry at every op up to the checkpoint, so an
+    /// entry there that `above` does not chain to is the replaced one. The
+    /// caller proves `above` without it.
+    pub async fn drop_replaced_floor_entry(
+        &self,
+        consensus: &VsrConsensus<B>,
+        above: &PrepareHeader,
+    ) -> FloorEntry {
+        if !self.holds_replaced_floor_entry(above) {
+            return FloorEntry::Chains;
+        }
+        let _journal_writes = self.journal_gate.acquire().await;
+        self.remove_replaced_floor_entry(consensus, above).await
+    }
+
+    /// [`Self::drop_replaced_floor_entry`] for a caller that holds the
+    /// journal gate. A WAL writer that overtook the removal could append
+    /// above the entry while it stays.
+    pub(super) async fn remove_replaced_floor_entry(
+        &self,
+        consensus: &VsrConsensus<B>,
+        above: &PrepareHeader,
+    ) -> FloorEntry {
+        let Some(journal) = &self.journal else {
+            return FloorEntry::Chains;
+        };
+        if !self.holds_replaced_floor_entry(above) {
+            return FloorEntry::Chains;
+        }
+        let journal = journal.handle();
+        let op = above.op - 1;
+        // Only a binding to this entry moves. The rewrite removes no other
+        // entry, and a binding lowered below the entries above it would let
+        // the next boot after a view change drop ops this replica acknowledged.
+        if consensus
+            .history_certificate()
+            .is_some_and(|certificate| certificate.op == op)
+        {
+            let (bound_op, bound_checksum) = metadata_wal_head(journal, op);
+            consensus.lower_history_certificate(op, bound_op, bound_checksum);
+        }
+        if !self.persist_superblock_if_needed(consensus).await {
+            return FloorEntry::Stays;
+        }
+        match journal.remove_range(op..=op).await {
+            Ok(0) => FloorEntry::Chains,
+            Ok(_) => {
+                consensus.note_journal_mutation();
+                warn!(
+                    target: "metadata::impls::metadata",
+                    op,
+                    "removed the journal entry that the checkpoint at the snapshot \
+                     floor replaced"
+                );
+                FloorEntry::Removed
+            }
+            Err(error) => {
+                warn!(
+                    target: "metadata::impls::metadata",
+                    op,
+                    %error,
+                    "failed to remove the journal entry that the checkpoint replaced"
+                );
+                FloorEntry::Stays
+            }
+        }
+    }
+
+    /// Whether the WAL holds an entry at or below the snapshot floor, one op
+    /// under `above`, that `above` does not chain to.
+    fn holds_replaced_floor_entry(&self, above: &PrepareHeader) -> bool {
+        let Some(journal) = &self.journal else {
+            return false;
+        };
+        let journal = journal.handle();
+        above.op.checked_sub(1).is_some_and(|op| {
+            op > 0
+                && op <= journal.snapshot_op()
+                && above.parent != CHECKSUM_UNSEALED
+                && usize::try_from(op)
+                    .ok()
+                    .and_then(|slot| journal.header(slot))
+                    .is_some_and(|held| {
+                        held.checksum != CHECKSUM_UNSEALED && held.checksum != above.parent
+                    })
+        })
+    }
+}
+
+/// Drop the pipeline of a log older than the donor's view, and stop leading
+/// that view, for [`IggyMetadata::install_state_transfer`].
+///
+/// A primary-elect can start its view while it fetches, and rebuild its
+/// pipeline from the merged log above the snapshot op. The install drops the
+/// WAL entries of such a log, and no quorum commits them once the donor's
+/// view or epoch replaced it. A pipeline left with them never drains, so the
+/// head stays above the commit point and the node never enters a newer
+/// epoch. A primary that kept leading would also prepare above them.
+fn leave_lost_view<B: MessageBus>(consensus: &VsrConsensus<B>, donor_view: u32) {
+    if consensus.log_view() >= donor_view || consensus.pipeline_is_empty() {
+        return;
+    }
+    if consensus.is_acting_primary() {
+        consensus.begin_view_probe();
+    }
+    consensus.clear_pipeline();
+}
+
+/// What [`IggyMetadata::drop_replaced_floor_entry`] left under a prepare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorEntry {
+    /// The entry under the prepare is not one that a checkpoint replaced.
+    Chains,
+    /// The entry that a checkpoint replaced went.
+    Removed,
+    /// The entry that a checkpoint replaced stays, since the superblock write
+    /// or the WAL rewrite that removes it failed. A prepare journaled above it
+    /// breaks the chain that a boot reads.
+    Stays,
+}
+
+/// Retry the rewrite of [`IggyMetadata::install_state_transfer`] that failed
+/// with `error`, and return how many entries went. `doomed` are the ops that
+/// the failed rewrite removed, `unvouched` those of them from the snapshot op
+/// up.
+///
+/// A rewrite reads back every entry that it keeps, and reports one that does
+/// not read back as `InvalidData`. The checkpoint replaces each entry at or
+/// below the snapshot op, so one there that does not read back goes in the
+/// same rewrite. Only the commit walk after an install repairs a damaged
+/// entry above it. Any other error failed the write of the new WAL, which
+/// says nothing about the entries, so no read of each one holds up the
+/// install under its locks. Without an entry to drop from the snapshot op up,
+/// the install then keeps the replaced entries for the next drain. With one
+/// that a damaged entry blocks it fails as a refusal of the snapshot, which
+/// charges the transfer, since the driver fetches the same snapshot again at
+/// once after an I/O error.
+pub(super) async fn rewrite_around_unreadable<T>(
+    journal: &T,
+    snapshot_seq: u64,
+    mut doomed: Vec<u64>,
+    unvouched: &[u64],
+    mut error: io::Error,
+) -> Result<usize, SnapshotError>
+where
+    T: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    let mut unreadable_kept = false;
+    if error.kind() == io::ErrorKind::InvalidData {
+        doomed.sort_unstable();
+        let head = journal.last_op().unwrap_or(0);
+        let mut unreadable_replaced = Vec::new();
+        for op in journal.ops_below(head.saturating_add(1)) {
+            if doomed.binary_search(&op).is_ok() {
+                continue;
+            }
+            let Some(header) = usize::try_from(op)
+                .ok()
+                .and_then(|slot| journal.header(slot))
+                .map(|header| *header)
+            else {
+                continue;
+            };
+            if journal.entry(&header).await.is_some() {
+                continue;
+            }
+            if op <= snapshot_seq {
+                unreadable_replaced.push(op);
+            } else {
+                unreadable_kept = true;
+            }
+        }
+        if !unreadable_replaced.is_empty() {
+            tracing::warn!(
+                target: "metadata::impls::metadata",
+                snapshot_seq,
+                unreadable = ?unreadable_replaced,
+                "state transfer drops the unreadable journal entries that its checkpoint replaces"
+            );
+            doomed.extend(unreadable_replaced);
+            doomed.sort_unstable();
+            match journal.remove_ops(&doomed).await {
+                Ok(removed) => return Ok(removed),
+                Err(retried) if journal.poison_reason().is_none() => error = retried,
+                Err(retried) => return Err(SnapshotError::Io(retried)),
+            }
+        }
+    }
+    if unvouched.is_empty() {
+        tracing::warn!(
+            target: "metadata::impls::metadata",
+            snapshot_seq,
+            %error,
+            "state transfer kept the journal entries below the checkpoint"
+        );
+        return Ok(0);
+    }
+    if unreadable_kept {
+        return Err(SnapshotError::InvalidState(
+            "a journal entry that the state transfer keeps above its checkpoint does not read back",
+        ));
+    }
+    Err(SnapshotError::Io(error))
 }

@@ -34,8 +34,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
-use metadata::impls::metadata::StreamsFrontend;
-use metadata::{CommitWalkStop, IggyMetadata};
+use metadata::{CommitWalkStop, FloorEntry, IggyMetadata};
 use partitions::state_transfer::TransferPeer;
 use partitions::{IggyPartition, PartitionsConfig, RepairIngest};
 use server_common::iobuf::Frozen;
@@ -538,7 +537,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-        M: StreamsFrontend,
+        M: MetadataStm,
     {
         tracing::debug!(
             target: "shard",
@@ -676,6 +675,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         let session = *self.metadata_repair.borrow();
@@ -742,7 +742,17 @@ where
         )]
         let resident_checksum = journal.header(header.op as usize).map(|held| held.checksum);
         // Even a resident body needs current-view evidence before it can close a proof gap.
-        let evidence = repaired_metadata_evidence(consensus, journal, &header);
+        let mut evidence = repaired_metadata_evidence(consensus, journal, &header, 0);
+        // An install that stopped after its superblock write keeps the entry
+        // that its checkpoint replaced, and this replica applied the checkpoint
+        // there, not that entry.
+        if evidence == RepairEvidence::Contradicted
+            && repaired_metadata_evidence(consensus, journal, &header, journal.snapshot_op())
+                == RepairEvidence::Proven
+            && metadata.drop_replaced_floor_entry(consensus, &header).await == FloorEntry::Removed
+        {
+            evidence = repaired_metadata_evidence(consensus, journal, &header, 0);
+        }
         if evidence == RepairEvidence::Contradicted
             || (evidence == RepairEvidence::Unproven && !consensus.view_log_proof_covers(header.op))
         {
@@ -832,6 +842,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         // Journal only in a state the superblock holds. A refill toward a view
@@ -857,6 +868,7 @@ where
         // takes the gate itself.
         let appended = {
             let _journal_writes = metadata.hold_journal_writes().await;
+            metadata.make_journal_room().await;
             journal.append(msg).await
         };
         if let Err(error) = appended {
@@ -1689,11 +1701,12 @@ fn disagrees_with_merged_log<B: MessageBus>(
 }
 
 /// What the current view proves about the repaired metadata prepare
-/// `header`, read against the journal.
+/// `header`, read against the journal entries above `floor`.
 fn repaired_metadata_evidence<B, J>(
     consensus: &VsrConsensus<B>,
     journal: &J,
     header: &PrepareHeader,
+    floor: u64,
 ) -> RepairEvidence
 where
     B: MessageBus,
@@ -1707,6 +1720,7 @@ where
     let held_at = |op: u64| {
         journal
             .header(op as usize)
+            .filter(|_| op > floor)
             .map(|held| (*held, consensus.view_log_entry_proven(op)))
     };
     consensus

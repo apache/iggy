@@ -457,6 +457,13 @@ impl Streams {
     }
 
     #[must_use]
+    /// The highest consensus group that a committed partition took since the
+    /// last restore, without a walk of the partitions.
+    pub(crate) fn highest_committed_consensus_group_id(&self) -> u64 {
+        self.inner
+            .read(|inner| inner.placement_index.highest_consensus_group_id)
+    }
+
     pub(crate) fn highest_partition_consensus_group_id(&self) -> u64 {
         self.inner.read(|inner| {
             inner

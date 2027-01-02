@@ -16,6 +16,7 @@
 // under the License.
 
 mod evicted_abort;
+mod install_pairing;
 
 use super::journal_store::{CrashableDisk, StoreFault};
 use super::{
@@ -2189,7 +2190,21 @@ impl Cluster {
 
 impl Cluster {
     fn start_activation(seed: u64, start_ticks: usize, topology: Topology) -> Self {
-        let mut cluster = Self::empty(seed, Patience::Settle, topology, start_ticks);
+        Self::activate(Self::empty(
+            seed,
+            Patience::Settle,
+            topology,
+            start_ticks,
+            false,
+        ))
+    }
+
+    /// [`Self::start_activation`] on links that each deliver in send order.
+    fn start_ordered_activation(seed: u64, topology: Topology) -> Self {
+        Self::activate(Self::empty(seed, Patience::Settle, topology, 0, true))
+    }
+
+    fn activate(mut cluster: Self) -> Self {
         assert!(
             step_until(&mut cluster.sim, SETTLE_STEPS, |sim| sim
                 .replicas

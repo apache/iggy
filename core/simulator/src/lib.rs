@@ -76,6 +76,7 @@ use executor::{DetExecutor, RunOutcome, TaskId};
 #[cfg(test)]
 pub(crate) use frame_invariants::single_commit_entry;
 use frame_invariants::{check_partition_ack, view_scoped_partition_frame};
+use futures::FutureExt;
 use futures::executor::block_on;
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
@@ -1527,10 +1528,11 @@ impl Simulator {
                     self.seed,
                     self.executor.schedule_hash(),
                 );
-                // A pump awaiting a held metadata sync drains nothing until the
-                // sync completes, as a process blocked in fsync does.
+                // A pump awaiting a held metadata sync or read drains nothing
+                // until it completes, as a process blocked on its disk does.
                 if shard.id == 0
                     && (replica.metadata_journal.syncs_held()
+                        || replica.metadata_journal.reads_held()
                         || replica.metadata_storage.is_paused())
                 {
                     continue;
@@ -2115,6 +2117,74 @@ impl Simulator {
         self.run_pumps();
     }
 
+    /// Write the record of a target configuration the replica entered before
+    /// its restart, then drop the dead source entries above its checkpoint, as
+    /// the server boot does. `None` when the replica is not entering one.
+    ///
+    /// # Panics
+    /// If the in-memory journal refuses the truncation.
+    fn finish_interrupted_entry(
+        &self,
+        replica_index: u8,
+        superblock: &Rc<SimSuperblock>,
+        metadata_journal: &Rc<SimJournal<MemStorage>>,
+        recovered_state: Option<&VsrState>,
+    ) -> Option<VsrState> {
+        let replica = &self.replicas[usize::from(replica_index)];
+        let entered = replica::interrupted_entry(
+            &replica.system_path,
+            replica.data_dir.as_deref(),
+            &replica.metadata_storage,
+            replica_index,
+            metadata_journal,
+            recovered_state,
+        )?;
+        superblock.write_sync(entered.to_bytes());
+        // After the record, as the server boot does.
+        if let Some(from) =
+            replica::read_bootstrap(&replica.system_path, replica_index).and_then(|bootstrap| {
+                bootstrap.dead_source_entries(
+                    entered.checkpoint_op,
+                    &metadata_journal.iter_headers_from(entered.checkpoint_op),
+                )
+            })
+        {
+            metadata_journal
+                .truncate_from(from)
+                .now_or_never()
+                .expect("the in-memory journal never suspends")
+                .expect("the in-memory journal removes any 1-based range");
+        }
+        Some(entered)
+    }
+
+    /// Forget the adopted view and drop the WAL entries of the recorded epoch
+    /// past the cut that the local checkpoint passed, as the server boot does,
+    /// also when no entry lies past it.
+    ///
+    /// # Panics
+    /// If the in-memory journal refuses the truncation.
+    fn settle_past_cut(
+        &self,
+        replica_index: u8,
+        metadata_journal: &SimJournal<MemStorage>,
+        recovered_state: &mut Option<VsrState>,
+    ) {
+        let replica = &self.replicas[usize::from(replica_index)];
+        if let Some(from) = replica::settle_past_local_cut(
+            replica.data_dir.as_deref(),
+            &replica.metadata_storage,
+            metadata_journal,
+            recovered_state,
+        ) {
+            metadata_journal
+                .truncate_from(from)
+                .now_or_never()
+                .expect("the in-memory journal never suspends")
+                .expect("the in-memory journal removes any 1-based range");
+        }
+    }
+
     /// Build the shards of a restarted replica on a fresh mesh, each with its
     /// message pump. Runs while the crashed shards still stand, so their drop
     /// comes after, when the caller replaces the replica. The new shards keep
@@ -2138,18 +2208,15 @@ impl Simulator {
         let recovered_state = superblock
             .read_latest_sync()
             .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok());
-        let interrupted_entry = replica::interrupted_entry(
-            &self.replicas[idx].system_path,
-            self.replicas[idx].data_dir.as_deref(),
-            &self.replicas[idx].metadata_storage,
-            replica_index,
-            metadata_journal,
-            recovered_state.as_ref(),
-        );
-        if let Some(entered) = &interrupted_entry {
-            superblock.write_sync(entered.to_bytes());
-        }
-        let recovered_state = interrupted_entry.or(recovered_state);
+        let mut recovered_state = self
+            .finish_interrupted_entry(
+                replica_index,
+                superblock,
+                metadata_journal,
+                recovered_state.as_ref(),
+            )
+            .or(recovered_state);
+        self.settle_past_cut(replica_index, metadata_journal, &mut recovered_state);
 
         let consensus_clock = ConsensusClock::new(Rc::new(SimClock::new(self.executor.timer())));
         let outbox = Rc::clone(&self.outboxes[idx]);
@@ -2865,6 +2932,9 @@ mod partition_move_tests;
 mod membership_recovery_tests;
 
 #[cfg(test)]
+mod metadata_cut_repair_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -2906,7 +2976,13 @@ mod metadata_repair_driver_tests;
 mod metadata_acked_suffix_tests;
 
 #[cfg(test)]
+mod metadata_install_tests;
+
+#[cfg(test)]
 mod metadata_primary_tests;
+
+#[cfg(test)]
+mod consensus_group_id_tests;
 
 #[cfg(test)]
 mod metadata_read_frontier_tests;

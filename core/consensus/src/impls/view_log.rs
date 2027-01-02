@@ -65,6 +65,59 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .is_some_and(|adopted| adopted.vouches_for(header))
     }
 
+    /// Whether the accepted `StartView` names a sealed prepare other than the
+    /// committed `header` at its op, above its `commit_max`.
+    #[must_use]
+    pub fn adopted_view_contradicts(&self, header: &PrepareHeader) -> bool {
+        self.adopted_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|adopted| adopted.contradicts(header))
+    }
+
+    /// Forget the accepted `StartView` once the committed `header` proves that
+    /// its view lost. Both it and the parked copy of its log outlive a proof
+    /// that settled against them, and a restart would resume the view from
+    /// the adopted log and raise the head back to one that no quorum stored.
+    /// Returns whether the adopted view went, which the superblock then
+    /// records.
+    pub fn forget_superseded_view(&self, header: &PrepareHeader) -> bool {
+        if !self.adopted_view_contradicts(header) {
+            return false;
+        }
+        self.forget_adopted_view();
+        true
+    }
+
+    /// Forget the accepted `StartView`, and the parked copy of its log unless
+    /// this replica merged that log as primary-elect, once committed state of
+    /// a newer configuration epoch proves that the view lost. The next
+    /// superblock write records it.
+    pub fn forget_adopted_view(&self) {
+        if self.adopted_view.borrow_mut().take().is_some() {
+            self.adopted_view_dirty.set(true);
+        }
+        if !self.is_primary_elect() {
+            *self.pending_view_log.borrow_mut() = None;
+        }
+        self.invalidate_local_dvc_suffix();
+    }
+
+    /// Give up the view change of this replica and the log that it merged as
+    /// primary-elect, once committed state of a newer configuration epoch
+    /// proves that the view lost above the cut. That view can never start.
+    /// The merge keeps the entries that it names above the cut, and the vote
+    /// that a candidate recorded for itself carries them into the merge that
+    /// a late `DoViewChange` completes. Returns whether a view change went.
+    pub fn forget_lost_view_change(&self) -> bool {
+        if self.status.get() != Status::ViewChange && !self.is_primary_elect() {
+            return false;
+        }
+        self.reset_view_change_state();
+        self.invalidate_local_dvc_suffix();
+        true
+    }
+
     /// Whether the accepted `StartView` names this sealed prepare at or below its `commit_max`.
     #[must_use]
     pub fn adopted_view_committed(&self, header: &PrepareHeader) -> bool {

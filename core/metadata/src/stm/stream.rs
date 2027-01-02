@@ -441,6 +441,10 @@ pub(crate) struct PlacementIndex {
     pub(crate) feasibility: crate::placement_plan::LayoutCache,
     /// Every committed partition.
     pub(crate) partitions: usize,
+    /// The highest consensus group of a partition inserted since the last
+    /// rebuild. A removal keeps it, so no group of a committed partition is
+    /// assigned again.
+    pub(crate) highest_consensus_group_id: u64,
 }
 
 impl PlacementIndex {
@@ -469,6 +473,9 @@ impl PlacementIndex {
 
     fn insert(&mut self, partition: &Partition) {
         self.partitions += 1;
+        self.highest_consensus_group_id = self
+            .highest_consensus_group_id
+            .max(partition.consensus_group_id);
         let mask = partition
             .members
             .map_or(0, |members| node_mask(members.nodes()));

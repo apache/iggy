@@ -127,6 +127,7 @@ mod snapshot_io;
 mod state_transfer;
 
 pub use placement_admission::{MovesInflight, PartitionPlacementView, PartitionPrimaryTransfer};
+pub use state_transfer::FloorEntry;
 
 // The writer retains this gate after caller cancellation, until the rename is durable.
 static SNAPSHOT_IO: Mutex<()> = Mutex::new(());
@@ -342,6 +343,8 @@ enum CheckpointBoundary {
     DirectorySynced,
     SuperblockWritten,
     WalDrained,
+    /// The pairing of a state transfer is durable, and its WAL cut has not run.
+    TransferPaired,
 }
 
 /// Where the write of a segment file stops, see [`STOP_SEGMENT_WRITE_AFTER`].
@@ -746,7 +749,7 @@ const COMMIT_WALK_OPS_MAX: usize = 64;
 pub enum CommitWalkStop {
     /// `commit_min` reached `commit_max`.
     CaughtUp,
-    /// The view's log is not yet proven, so the walk did not start.
+    /// The view's log is not proven, so the walk did not start or stopped.
     ViewLogUnproven,
     /// The per-call walk cap was reached; the next call resumes.
     WalkCap,
@@ -2525,6 +2528,15 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         if let Err(error) = self.change_log.append(&header, committed.changes) {
             panic!("apply_prepare: change log refused committed metadata op={op}: {error}");
         }
+        // A prepare that journal repair or cut repair appended never passed
+        // `on_replicate`, and a new primary can commit one from its rebuilt
+        // pipeline before the placement refresh reads it, so the groups that
+        // the apply committed count here, on every commit path.
+        self.allocator.observe(
+            self.mux_stm
+                .streams()
+                .highest_committed_consensus_group_id(),
+        );
         committed.reply
     }
 
@@ -2701,8 +2713,10 @@ where
 
 /// One state-transfer serving payload.
 ///
-/// The on-disk snapshot payload, the live client table and the payload of each
-/// segment file that the snapshot lists, all frontier-stamped. Built by
+/// The on-disk snapshot payload, the client table at `commit_op` and the
+/// payload of each segment file that the snapshot lists, all
+/// frontier-stamped. The live table can run ahead of that op while an install
+/// replays up to it, and then the replay table is the one served. Built by
 /// [`IggyMetadata::state_transfer_offer`] on the serving primary; the shard
 /// serves chunks out of it and shares one instance across every requester of
 /// the same snapshot generation.
@@ -2718,7 +2732,7 @@ pub struct StateTransferOffer {
     /// than two index-aligned `Vec`s: the manifest is encoded in one file and
     /// the chunks served in another, so a desync would be invisible at both
     /// ends. Metadata plane: `[METADATA_SNAPSHOT (frontier = sequence_number),
-    /// CLIENT_TABLE (frontier = commit_min at encode)]`, then one
+    /// CLIENT_TABLE (frontier = commit_op, the table at that op)]`, then one
     /// `METADATA_STREAM_SEGMENT` (frontier = segment id) for each segment file
     /// that the snapshot lists, in list order.
     ///

@@ -1839,6 +1839,39 @@ fn given_retained_source_primary_when_transition_cuts_or_confirms_should_reject_
     assert!(metadata.applied_frontier().applied_settled_primary_hint());
 }
 
+#[test]
+fn given_a_confirmed_transition_when_the_node_runs_the_source_epoch_should_seal_the_source() {
+    let mut metadata = placement_metadata();
+    let authorized = staging_metadata_transition();
+    let confirmed = MetadataTransitionRecord {
+        phase: BootstrapPhase::Confirmed {
+            cut_op: 21,
+            target_view: 4,
+            confirm_op: 22,
+        },
+        ..authorized.clone()
+    };
+    let mut streams = StreamsInner::new();
+    let _: Option<MetadataTransitionRecord> =
+        streams.cluster.metadata_transitions.insert(20, confirmed);
+    metadata.mux_stm = Rc::new(TestMux::new((
+        UsersInner::new().into(),
+        (streams.into(), ()),
+    )));
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    assert!(
+        metadata.source_sealed_by_cut(consensus),
+        "a node below a confirmed target must not prepare in the source epoch"
+    );
+
+    let target =
+        consensus::GroupConfiguration::try_from(&authorized.target).expect("target config");
+    consensus
+        .enter_configuration_in_place(target, 4)
+        .expect("enters target epoch");
+    assert!(!metadata.source_sealed_by_cut(consensus));
+}
+
 #[compio::test]
 async fn given_pending_membership_changes_when_checking_maintain_voter_step_and_recovery_should_defer()
  {

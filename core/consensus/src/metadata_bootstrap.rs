@@ -245,6 +245,33 @@ impl MetadataBootstrap {
         }
     }
 
+    /// Where the boot truncates the WAL when the entry is proven by a
+    /// checkpoint past the cut: the lowest entry past the cut from an epoch
+    /// older than the target. `None` when the WAL stays whole.
+    ///
+    /// Only the target prepares past the cut, so an entry there of an older
+    /// epoch is a source prepare that never committed. A state transfer can
+    /// install a checkpoint past the cut without removing such entries, and a
+    /// log of the target view that holds them disagrees with the logs of the
+    /// target at the same view, the entry at the checkpoint op included.
+    #[must_use]
+    pub fn dead_source_entries(
+        &self,
+        checkpoint_op: u64,
+        headers: &[PrepareHeader],
+    ) -> Option<u64> {
+        let cut_op = self.replay_limit()?;
+        if checkpoint_op <= cut_op {
+            return None;
+        }
+        let target_epoch = u64::from(self.target.epoch());
+        headers
+            .iter()
+            .filter(|header| header.op > cut_op && header.configuration_epoch < target_epoch)
+            .map(|header| header.op)
+            .min()
+    }
+
     /// The superblock record that this node left unwritten when it stopped right
     /// after it entered the target, `None` when its disk does not prove the entry.
     /// `recorded` is the record on disk, `checkpoint` the op and the checksum of
@@ -294,7 +321,9 @@ impl MetadataBootstrap {
         };
         Some(
             VsrState {
-                storage_recovering: recorded.is_some_and(|state| state.storage_recovering),
+                // The dropped entries can include prepares this node acknowledged.
+                storage_recovering: recorded.is_some_and(|state| state.storage_recovering)
+                    || self.dead_source_entries(checkpoint_op, headers).is_some(),
                 cluster: self.cluster,
                 replica_id: self.node,
                 replica_count: self.target.members().len(),

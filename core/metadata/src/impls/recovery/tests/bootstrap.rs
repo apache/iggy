@@ -223,10 +223,16 @@ async fn given_a_wal_past_the_cut_when_recovering_an_entering_node_should_replay
                 }
                 journal.append(next).await.expect("op 3");
             }
-            journal
-                .append(make_prepare_with_commit(4, if entered { 3 } else { 1 }, 32))
-                .await
-                .expect("op 4");
+            let mut last = make_prepare_with_commit(4, if entered { 3 } else { 1 }, 32);
+            if entered {
+                // Only the target prepares past the cut, so a source entry
+                // there is dead and the boot drops it.
+                bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                    &mut last.as_mut_slice()[..HEADER_SIZE],
+                )
+                .configuration_epoch = 2;
+            }
+            journal.append(last).await.expect("op 4");
             journal.storage_ref().fsync().await.expect("fsync");
         }
         let result = recover::<TestStm>(
@@ -390,6 +396,99 @@ async fn given_a_target_entry_under_a_source_record_when_recovering_should_finis
             Some(target)
         );
         assert_eq!(recovered.recovered_state, Some(durable));
+    }
+}
+
+/// A checkpoint of the target past the cut proves the entry of a node whose
+/// WAL still holds a source entry above it. The boot that finishes the entry
+/// cuts that entry, and so does the next boot when the first one stopped
+/// between the record of the entry and the cut.
+#[compio::test]
+async fn given_a_source_entry_past_a_target_checkpoint_when_recovering_should_cut_it_on_every_boot()
+{
+    const CHECKPOINT_OP: u64 = 3;
+    const DEAD_OP: u64 = 4;
+    for interrupted in [false, true] {
+        let (bootstrap, state) = cut_bootstrap();
+        let dir = tempdir().expect("directory");
+        let metadata_dir = dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata directory");
+        {
+            protected_snapshot(CHECKPOINT_OP)
+                .persist(&metadata_dir.join("snapshot.bin"))
+                .await
+                .expect("snapshot");
+            let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), CHECKPOINT_OP)
+                .await
+                .expect("journal");
+            let mut dead = make_prepare_with_commit(DEAD_OP, CHECKPOINT_OP, 32);
+            bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                &mut dead.as_mut_slice()[..HEADER_SIZE],
+            )
+            .configuration_epoch = 1;
+            journal.append(dead).await.expect("source entry");
+            journal.storage_ref().fsync().await.expect("fsync");
+            let record = if interrupted {
+                let (_, checksum) = load_snapshot(&metadata_dir).expect("snapshot");
+                bootstrap
+                    .interrupted_entry(
+                        Some(&state),
+                        (CHECKPOINT_OP, checksum),
+                        &journal.iter_headers_from(CHECKPOINT_OP),
+                    )
+                    .expect("the checkpoint proves the entry")
+            } else {
+                state
+            };
+            PingPongSuperblock::open(&metadata_dir)
+                .await
+                .expect("superblock")
+                .write(&record.to_bytes())
+                .await
+                .expect("superblock write");
+        }
+        let identity = MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+            identity: CLUSTERED,
+            storage: StorageIncarnation::from(100),
+            bootstrap,
+        }));
+
+        let inspection = inspect_recovery::<TestStm>(
+            dir.path(),
+            identity.clone(),
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .expect("inspection");
+        assert_eq!(
+            inspection.truncate_from,
+            Some(DEAD_OP),
+            "interrupted {interrupted}"
+        );
+        let recovered = recover::<TestStm>(
+            dir.path(),
+            identity,
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .expect("recovery");
+
+        assert_eq!(
+            recovered.last_journaled_op, None,
+            "interrupted {interrupted}"
+        );
+        assert!(
+            recovered
+                .recovered_state
+                .as_ref()
+                .is_some_and(|recorded| recorded.storage_recovering),
+            "interrupted {interrupted}"
+        );
     }
 }
 

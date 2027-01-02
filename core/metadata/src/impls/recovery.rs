@@ -747,11 +747,13 @@ where
         restore = check_recovered_identity(Some(&entered), &identity, &dir)?;
         recovered_state = Some(entered);
     }
+    let dead_from = dead_entries(&identity, &mut recovered_state, snapshot.as_ref(), &journal);
     // Recovery truncates entries of a view this replica never proved.
     let truncate_from = match journal_history(&journal, recovered_state.as_ref(), solo) {
         HistoryRecovery::Certified { truncate_from, .. } => truncate_from,
         HistoryRecovery::Unproven => None,
     };
+    let truncate_from = truncate_from.into_iter().chain(dead_from).min();
     let unlisted_segments = unlisted_segment_files(
         &dir,
         snapshot.as_ref().map_or_default(IggySnapshot::segments),
@@ -946,18 +948,18 @@ where
     let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
     let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
     let journal = PrepareJournal::open_with_slots(&journal_path, watermark, journal_slots).await?;
-    let interrupted_entry = interrupted_entry(
+    // Before anything reads or cuts the WAL under the views of the source.
+    settle_interrupted_entry(
+        &superblock,
         &recovery_identity,
-        &restore,
-        recovered_state.as_ref(),
-        (snapshot_op, snapshot_checksum),
+        &metadata_dir,
         &journal,
-    );
-    if let Some(entered) = interrupted_entry {
-        // Before anything reads or cuts the WAL under the views of the source.
-        restore = finish_entry(&superblock, &entered, &recovery_identity, &metadata_dir).await?;
-        recovered_state = Some(entered);
-    }
+        (snapshot_op, snapshot_checksum),
+        &mut restore,
+        &mut recovered_state,
+    )
+    .await?;
+    settle_past_cut(&journal, &mut recovered_state, snapshot.as_ref()).await?;
     let history = recover_history(&journal, &journal_path, recovered_state.as_ref(), solo).await?;
 
     let headers = journal.iter_headers_from(snapshot_op);
@@ -1196,6 +1198,37 @@ fn journal_history(
     )
 }
 
+/// Finish the entry that [`interrupted_entry`] proves, then cut the WAL where
+/// [`dead_source_entries`] says, for [`recover`]. Updates what the replica
+/// restores and the record that it recovers from.
+async fn settle_interrupted_entry(
+    superblock: &PingPongSuperblock,
+    recovery_identity: &MetadataRecoveryIdentity,
+    metadata_dir: &Path,
+    journal: &PrepareJournal,
+    checkpoint: (u64, u128),
+    restore: &mut MetadataRestore,
+    recovered_state: &mut Option<VsrState>,
+) -> Result<(), RecoveryError> {
+    if let Some(entered) = interrupted_entry(
+        recovery_identity,
+        restore,
+        recovered_state.as_ref(),
+        checkpoint,
+        journal,
+    ) {
+        *restore = finish_entry(superblock, &entered, recovery_identity, metadata_dir).await?;
+        *recovered_state = Some(entered);
+    }
+    let dead_from = dead_source_entries(
+        recovery_identity,
+        recovered_state.as_ref(),
+        checkpoint.0,
+        journal,
+    );
+    drop_dead_source_entries(journal, dead_from).await
+}
+
 /// The record of a target that this node entered before the restart while its
 /// superblock still names the source, for [`recover`]. `None` for a node that is
 /// not entering, or whose disk does not prove the entry.
@@ -1211,6 +1244,182 @@ fn interrupted_entry(
         checkpoint,
         &journal.iter_headers_from(checkpoint.0),
     )
+}
+
+/// Where the boot truncates the WAL of a node whose record names the target
+/// of its bootstrap, for [`recover`] (see
+/// [`MetadataBootstrap::dead_source_entries`]). `None` when the WAL stays
+/// whole.
+///
+/// The record that marks the storage as recovering for these entries is
+/// durable before the cut, so a boot that stops or fails between the two
+/// finds them under a record of the target, and cuts them then.
+fn dead_source_entries(
+    recovery_identity: &MetadataRecoveryIdentity,
+    recovered_state: Option<&VsrState>,
+    checkpoint_op: u64,
+    journal: &PrepareJournal,
+) -> Option<u64> {
+    let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = recovery_identity else {
+        return None;
+    };
+    let bootstrap = &bootstrapped.bootstrap;
+    let recorded = recovered_state.filter(|state| state.storage_recovering)?;
+    let recorded_epoch = recorded.configuration.as_deref()?.configuration.epoch();
+    if u64::from(recorded_epoch) < u64::from(bootstrap.target.epoch()) {
+        return None;
+    }
+    bootstrap.dead_source_entries(checkpoint_op, &journal.iter_headers_from(checkpoint_op))
+}
+
+/// Where boot truncates the WAL under the record that [`inspect_recovery`]
+/// read, after it forgets an adoption that a checkpoint past the cut
+/// disproves, as [`recover`] does: from the first entry past the cut of a
+/// bootstrap source or of the recorded epoch.
+fn dead_entries(
+    identity: &MetadataRecoveryIdentity,
+    recovered_state: &mut Option<VsrState>,
+    snapshot: Option<&IggySnapshot>,
+    journal: &PrepareJournal,
+) -> Option<u64> {
+    forget_adoption_past_cut(recovered_state, snapshot);
+    let snapshot_op = snapshot.map_or(0, IggySnapshot::sequence_number);
+    dead_source_entries(identity, recovered_state.as_ref(), snapshot_op, journal)
+        .into_iter()
+        .chain(dead_entries_past_cut(
+            recovered_state.as_ref(),
+            snapshot,
+            |op| journal.iter_headers_from(op),
+        ))
+        .min()
+}
+
+/// Forget the adoption and truncate the WAL entries that a restored
+/// checkpoint past the cut out of the recorded epoch proves dead, for
+/// [`recover`].
+async fn settle_past_cut(
+    journal: &PrepareJournal,
+    recovered_state: &mut Option<VsrState>,
+    snapshot: Option<&IggySnapshot>,
+) -> Result<(), RecoveryError> {
+    forget_adoption_past_cut(recovered_state, snapshot);
+    drop_dead_source_entries(
+        journal,
+        dead_entries_past_cut(recovered_state.as_ref(), snapshot, |op| {
+            journal.iter_headers_from(op)
+        }),
+    )
+    .await
+}
+
+/// The recorded configuration epoch when the restored snapshot holds the cut
+/// out of it, for [`recover`] and [`inspect_recovery`]. No view of that epoch
+/// commits above its cut.
+///
+/// A node without a superblock record is in epoch 0: a fresh voter of the
+/// static roster writes its first record in the install that can stop before
+/// that write.
+fn recorded_epoch_past_cut(
+    recovered_state: Option<&VsrState>,
+    snapshot: Option<&IggySnapshot>,
+) -> Option<u64> {
+    let epoch = recovered_state
+        .and_then(|state| state.configuration.as_deref())
+        .map_or(0, |recorded| u64::from(recorded.configuration.epoch()));
+    snapshot?
+        .snapshot()
+        .streams
+        .as_ref()?
+        .cluster
+        .passed_metadata_cut(epoch)
+        .then_some(epoch)
+}
+
+/// Forget the `StartView` that the record kept when the restored snapshot
+/// passed the cut out of the recorded epoch.
+///
+/// [`recover`] and [`inspect_recovery`] run it at boot. An install past the
+/// cut that stopped after its snapshot rename and before its superblock write
+/// leaves it, and resuming it would raise the head back to a log that no view
+/// of that epoch commits, even with no WAL entry above the snapshot.
+pub fn forget_adoption_past_cut(
+    recovered_state: &mut Option<VsrState>,
+    snapshot: Option<&IggySnapshot>,
+) {
+    if recorded_epoch_past_cut(recovered_state.as_ref(), snapshot).is_none() {
+        return;
+    }
+    if let Some(adopted) = recovered_state
+        .as_mut()
+        .and_then(|state| state.adopted_view.take())
+    {
+        tracing::warn!(
+            view = adopted.view,
+            op_head = adopted.op_head,
+            "forgot the adopted metadata view of an epoch that the restored checkpoint cut"
+        );
+    }
+}
+
+/// Where the boot truncates the WAL entries past a cut that the restored
+/// checkpoint passed, for [`recover`].
+///
+/// These are the entries of the recorded epoch, or an older one, above a
+/// checkpoint whose state passed the cut out of that epoch. No view of that
+/// epoch commits above its cut. An install past the cut that stopped between
+/// its superblock write and its WAL rewrite leaves them under a certified
+/// view, which boot otherwise keeps whole, and the head above the commit
+/// point keeps the node out of the newer epoch.
+///
+/// The entry at the checkpoint op goes too once that op is above the cut, as
+/// the install removes it. Kept, it is the head of a log that disagrees with
+/// the group at that op. At the cut op itself it can be the committed cut.
+/// The history can have dropped the record of that cut, and then a later
+/// configuration or a later cut puts the checkpoint op above it.
+///
+/// `headers_from` returns the WAL headers from an op up, in op order.
+#[must_use]
+pub fn dead_entries_past_cut(
+    recovered_state: Option<&VsrState>,
+    snapshot: Option<&IggySnapshot>,
+    headers_from: impl FnOnce(u64) -> Vec<PrepareHeader>,
+) -> Option<u64> {
+    let epoch = recorded_epoch_past_cut(recovered_state, snapshot)?;
+    let snapshot_op = snapshot.map_or(0, IggySnapshot::sequence_number);
+    let above_cut = snapshot
+        .and_then(|snapshot| snapshot.snapshot().streams.as_ref())
+        .is_some_and(|streams| streams.cluster.metadata_cut_below(epoch, snapshot_op));
+    headers_from(if above_cut {
+        snapshot_op
+    } else {
+        snapshot_op.saturating_add(1)
+    })
+    .into_iter()
+    .find(|header| header.configuration_epoch <= epoch)
+    .map(|header| header.op)
+}
+
+/// Truncate the WAL from `from`. For [`dead_source_entries`], this runs after
+/// the record of the entry that marks the storage as recovering for the
+/// entries it drops.
+async fn drop_dead_source_entries(
+    journal: &PrepareJournal,
+    from: Option<u64>,
+) -> Result<(), RecoveryError> {
+    let Some(from) = from else {
+        return Ok(());
+    };
+    let removed = journal
+        .truncate_from(from)
+        .await
+        .map_err(RecoveryError::Io)?;
+    tracing::warn!(
+        from,
+        removed,
+        "dropped source metadata WAL entries past the cut that a checkpoint of the target \
+         outran"
+    );
+    Ok(())
 }
 
 /// Write the record of `entered`, which [`interrupted_entry`] proved, and return

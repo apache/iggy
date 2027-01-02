@@ -51,6 +51,20 @@ where
             Error = iggy_common::IggyError,
         >,
 {
+    /// The margin checkpoint of `on_replicate` for a shard-side append, as the
+    /// journal of a repaired prepare. Call under [`Self::hold_journal_writes`].
+    ///
+    /// Repair journals a window before the proof of its view lets the commit
+    /// walk apply it, so the due point of a background job can pass with the
+    /// journal already at the margin, where no job starts. A learner gets no
+    /// `Prepare` frames, so this is its only margin path.
+    pub async fn make_journal_room(&self) {
+        let (Some(consensus), Some(journal)) = (&self.consensus, &self.journal) else {
+            return;
+        };
+        self.checkpoint_if_needed(consensus, journal).await;
+    }
+
     /// Make journal room at the forced-checkpoint margin. Runs under `journal_gate`,
     /// before each append.
     ///

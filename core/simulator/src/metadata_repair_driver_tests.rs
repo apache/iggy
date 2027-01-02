@@ -755,6 +755,179 @@ fn given_a_primary_stopped_inside_the_journal_section_when_it_adopts_the_next_vi
     }
 }
 
+/// A primary journals creates whose acks never return, and the others commit
+/// them in the next view. Once its links heal, a submit still in its append and
+/// the `StartView` the pump adopts meanwhile both walk those commits, and both
+/// walks wait on a read of the same body.
+#[test]
+fn given_a_submit_in_its_append_when_the_adopted_view_walks_the_same_commits_should_apply_each_op_once()
+ {
+    const WRITERS: [u128; 3] = [2, 3, 4];
+    static START_VIEW_DELIVERED: AtomicBool = AtomicBool::new(false);
+    fn all_but_the_first_start_view(packet: &Packet) -> bool {
+        packet.message.header().command != Command::StartView
+            || START_VIEW_DELIVERED.swap(true, Ordering::Relaxed)
+    }
+
+    let mut sim = ordered_parked_submits_sim(4, std::iter::once(1u128).chain(WRITERS));
+    let submitter = SimClient::new(1);
+    let writers = WRITERS.map(SimClient::new);
+    sim.shell_login(&submitter);
+    for writer in &writers {
+        sim.shell_login(writer);
+    }
+    let warm = create_stream_reply(&mut sim, &submitter, STOPPED_PRIMARY, "warm");
+    assert_eq!(iggy_binary_protocol::result_code(warm.body()), Some(0));
+    let (_, _, stopped_at, _) = metadata_state(&sim, STOPPED_PRIMARY);
+    step_until_backups_commit(&mut sim, stopped_at);
+    let inherited_head = journal_unacked_creates(&mut sim, &writers, stopped_at);
+
+    submit_into_held_appends(&mut sim, &[(&submitter, "parked")]);
+    assert_eq!(
+        sim.replicas[usize::from(STOPPED_PRIMARY)]
+            .metadata_journal
+            .last_op(),
+        Some(inherited_head),
+        "the submit must be inside its append"
+    );
+    clog_stopped_primary(&mut sim);
+    let elected_view = step_until_next_primary_elected(&mut sim)
+        .expect("the others never elected a view without the stopped primary");
+    step_until_backups_commit(&mut sim, inherited_head);
+    assert_eq!(
+        metadata_state(&sim, NEXT_PRIMARY).2,
+        inherited_head,
+        "the next primary must commit the inherited creates"
+    );
+
+    // Frames clogged since the election carry its older commit point. The
+    // first heartbeat of the stopped primary draws a `StartView` with the new one.
+    for peer in [NEXT_PRIMARY, LAGGING] {
+        sim.network.link_clear(
+            ProcessId::Replica(peer),
+            ProcessId::Replica(STOPPED_PRIMARY),
+        );
+        sim.network.link_clear(
+            ProcessId::Replica(STOPPED_PRIMARY),
+            ProcessId::Replica(peer),
+        );
+    }
+    unclog_stopped_primary(&mut sim, all_but_the_first_start_view);
+    for _ in 0..ELECTION_STEPS {
+        sim.step();
+        if START_VIEW_DELIVERED.load(Ordering::Relaxed) {
+            break;
+        }
+    }
+    let (_, adopted_view, _, _) = metadata_state(&sim, STOPPED_PRIMARY);
+    assert_eq!(
+        adopted_view, elected_view,
+        "the stopped primary must adopt view {elected_view} while its write is held"
+    );
+
+    park_both_walks_on_a_read(&mut sim);
+    assert_eq!(
+        metadata_state(&sim, STOPPED_PRIMARY).2,
+        stopped_at,
+        "neither walk may apply an inherited create before both read its body"
+    );
+    sim.replicas[usize::from(STOPPED_PRIMARY)]
+        .metadata_journal
+        .release_reads();
+    release_stopped_primary(&mut sim);
+    step_until_stopped_primary_applies(&mut sim);
+
+    let (status, _, applied, _) = metadata_state(&sim, STOPPED_PRIMARY);
+    let (_, _, committed, _) = metadata_state(&sim, NEXT_PRIMARY);
+    assert_eq!(
+        (status, applied),
+        (Status::Normal, committed),
+        "the old primary never reached the group's commit point"
+    );
+    for index in 0..WRITERS.len() {
+        let name = format!("inherited-{index}");
+        assert_eq!(
+            stream_id_named(&sim, usize::from(STOPPED_PRIMARY), &name),
+            stream_id_named(&sim, usize::from(NEXT_PRIMARY), &name),
+            "the old primary must hold {name} under the group's id"
+        );
+    }
+}
+
+/// Submit one create per writer to the stopped primary, with the metadata acks
+/// of both backups dropped, and step until both backups journal them. The op
+/// of the last create.
+fn journal_unacked_creates(sim: &mut Simulator, writers: &[SimClient], stopped_at: u64) -> u64 {
+    fn metadata_ack(packet: &Packet) -> bool {
+        packet.message.header().command == Command::PrepareOk
+            && packet
+                .message
+                .try_as_typed::<iggy_binary_protocol::PrepareOkHeader>()
+                .is_ok_and(|ok| ok.header().group == METADATA_GROUP)
+    }
+
+    for peer in [NEXT_PRIMARY, LAGGING] {
+        *sim.network.link_drop_packet_fn(
+            ProcessId::Replica(peer),
+            ProcessId::Replica(STOPPED_PRIMARY),
+        ) = Some(metadata_ack);
+    }
+    for (index, writer) in writers.iter().enumerate() {
+        sim.submit_request(
+            writer.client_id(),
+            STOPPED_PRIMARY,
+            writer
+                .create_stream(&format!("inherited-{index}"))
+                .into_generic(),
+        );
+    }
+    let inherited_head = stopped_at + u64::try_from(writers.len()).unwrap();
+    for _ in 0..DRAIN_STEPS {
+        if journal_holds(sim, NEXT_PRIMARY, inherited_head)
+            && journal_holds(sim, LAGGING, inherited_head)
+        {
+            break;
+        }
+        sim.step();
+    }
+    assert!(
+        journal_holds(sim, NEXT_PRIMARY, inherited_head)
+            && journal_holds(sim, LAGGING, inherited_head),
+        "both backups must journal the creates the primary never commits"
+    );
+    inherited_head
+}
+
+/// Land the held write of the stopped primary and step until both commit walks
+/// wait on a body read. The submit's walk starts on its own task after a slow
+/// superblock write, the pump's behind the journal gate the submit held and
+/// that write.
+fn park_both_walks_on_a_read(sim: &mut Simulator) {
+    let stopped = &sim.replicas[usize::from(STOPPED_PRIMARY)];
+    stopped
+        .superblock
+        .set_write_delay(sim.executor.timer(), CONSENSUS_TICK_INTERVAL);
+    stopped.metadata_journal.hold_reads();
+    stopped.metadata_journal.release_appends();
+    for _ in 0..STEPS_PER_SEND {
+        sim.step();
+        if sim.replicas[usize::from(STOPPED_PRIMARY)]
+            .metadata_journal
+            .parked_reads()
+            == 2
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        sim.replicas[usize::from(STOPPED_PRIMARY)]
+            .metadata_journal
+            .parked_reads(),
+        2,
+        "the submit's walk and the pump's walk must both wait on a body read"
+    );
+}
+
 /// A primary is elected for a later view while a submit is in its append,
 /// and the tick starts the parked view before the write lands.
 #[test]
@@ -871,6 +1044,19 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
 /// A three-replica shell cluster on [`PARKED_SUBMITS_SEED`] with
 /// `client_count` clients.
 fn parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> Simulator {
+    parked_submits_sim_on(client_count, clients, false)
+}
+
+/// [`parked_submits_sim`] on links that each deliver in send order.
+fn ordered_parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> Simulator {
+    parked_submits_sim_on(client_count, clients, true)
+}
+
+fn parked_submits_sim_on(
+    client_count: u8,
+    clients: impl Iterator<Item = u128>,
+    ordered: bool,
+) -> Simulator {
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -880,6 +1066,7 @@ fn parked_submits_sim(client_count: u8, clients: impl Iterator<Item = u128>) -> 
         node_count: 3,
         client_count,
         seed: PARKED_SUBMITS_SEED,
+        ordered,
         ..packet::PacketSimulatorOptions::default()
     };
     Simulator::with_shards_shell(3, 1, clients, network_options)

@@ -407,11 +407,29 @@ pub fn drive_voters(sim: &Simulator) {
 /// [`initial_voters`] that checkpoint their metadata into `directory` and drop
 /// the journal prefix below it.
 pub fn checkpointing_voters(seed: u64, directory: &Path) -> (Simulator, SimClient) {
+    checkpointing_voters_on(growth_network(seed), directory)
+}
+
+/// [`checkpointing_voters`] on links that each deliver in send order.
+pub fn ordered_checkpointing_voters(seed: u64, directory: &Path) -> (Simulator, SimClient) {
+    checkpointing_voters_on(
+        PacketSimulatorOptions {
+            ordered: true,
+            ..growth_network(seed)
+        },
+        directory,
+    )
+}
+
+fn checkpointing_voters_on(
+    network: PacketSimulatorOptions,
+    directory: &Path,
+) -> (Simulator, SimClient) {
     let client = SimClient::new(4321);
     let sim = Simulator::with_checkpoints(
         3,
         [client.client_id()].into_iter(),
-        growth_network(seed),
+        network,
         false,
         directory,
     );

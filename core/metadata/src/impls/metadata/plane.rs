@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    CommitWalkStop, IggyMetadata, StreamsFrontend, eviction_reason_for_invalid,
+    CommitWalkStop, FloorEntry, IggyMetadata, StreamsFrontend, eviction_reason_for_invalid,
     fatal_on_unreconcilable_frontier, freeze_client_reply, is_admission_refusal, metadata_wal_head,
     require_shard_zero,
 };
@@ -214,6 +214,23 @@ where
             return;
         }
 
+        // An install that stopped between its superblock write and its WAL cut
+        // keeps the entry that its checkpoint replaced at the snapshot op, and
+        // an append behind it breaks the chain that a boot reads. Under the
+        // gate, so no later prepare lands above the entry while it stays. A
+        // backup gets the prepare again when its primary retransmits it, which
+        // retries the removal. A primary claimed the op, and no retransmit
+        // carries a prepare that it never journaled, so the op goes back, with
+        // the prepares behind it that wait for the gate.
+        if self.remove_replaced_floor_entry(consensus, &header).await == FloorEntry::Stays {
+            if !consensus.is_follower()
+                && consensus.pipeline_holds_entry(header.op, header.checksum)
+            {
+                hand_back_unpersisted_primary_prepare(consensus, journal.handle(), &header);
+            }
+            return;
+        }
+
         // Best-effort WAL reclamation. A failed checkpoint must NOT drop the
         // prepare: `pipeline_message` already pushed the pipeline entry and
         // pre-advanced the sequencer, so bailing out here leaves a phantom op
@@ -298,8 +315,9 @@ where
         // After successful journal write, send prepare_ok to primary.
         self.send_prepare_ok(&header).await;
 
-        // If follower, commit any newly committable entries.
-        if consensus.is_follower() {
+        // If follower, commit any newly committable entries. Not mid-transfer,
+        // as the pump's walks: the install replaces the state those ops build.
+        if consensus.is_follower() && !consensus.is_transferring() {
             // A walk that stops early resumes on the next metadata tick.
             let _: CommitWalkStop = self.commit_journal().await;
         }
@@ -522,6 +540,21 @@ where
             if !consensus.pipeline_holds_entry(header.op, header.checksum) {
                 return SlotPrep::Stop;
             }
+            // That unwind needs a normal view. An earlier prepare that stopped
+            // after a step-down keeps its claim, and an append above it would
+            // leave a hole at its op that no replica can fill.
+            let (below, _) = metadata_wal_head(journal.handle(), header.op);
+            if below.saturating_add(1) < header.op {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    op = header.op,
+                    expected = below + 1,
+                    "on_replicate: dropping primary prepare above an op that never reached the WAL"
+                );
+                return SlotPrep::Stop;
+            }
             debug_assert_eq!(
                 header.op, current_op,
                 "primary: sequencer pre-advance broken"
@@ -659,8 +692,9 @@ enum SlotPrep {
 }
 
 /// Hand back the op of a primary prepare whose view state could not be
-/// persisted to the superblock before its WAL append, along with any later
-/// pipelined prepares waiting behind it on `journal_gate`.
+/// persisted to the superblock before its WAL append, or whose append a
+/// replaced entry that stays under it refused, along with any later pipelined
+/// prepares waiting behind it on `journal_gate`.
 fn hand_back_unpersisted_primary_prepare<B, J>(
     consensus: &VsrConsensus<B>,
     journal: &J,

@@ -21,15 +21,18 @@ use crate::deps::SimSuperblock;
 use crate::geo::SimGeo;
 use crate::membership_growth_tests::{
     admit_and_bind, checkpointing_voters, drive_membership, drive_voters, initial_voters, manage,
-    streams, undriven_voters, wait,
+    ordered_checkpointing_voters, streams, undriven_voters, wait,
 };
 use crate::metadata_read_frontier_tests::commit_write;
-use crate::packet::ProcessId;
+use crate::packet::{Packet, PacketSimulatorOptions, ProcessId};
 use crate::replica::read_bootstrap;
 use crate::workload::ops::manage_cluster::admission;
 use crate::{Simulator, disk_incarnation};
 use consensus::{BootstrapPhase, Consensus, MetadataHandle, VsrConsensus};
-use iggy_binary_protocol::requests::cluster::{WireClusterAction, WirePromoteMetadataVoters};
+use iggy_binary_protocol::requests::cluster::{
+    ReportClusterTransitionRequest, WireClusterAction, WirePromoteMetadataVoters,
+};
+use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireDecode};
 use iggy_common::StorageIncarnation;
 use journal::Journal;
 use journal::superblock::SuperblockStore;
@@ -39,10 +42,13 @@ use server::metadata_bootstrap::METADATA_BOOTSTRAP_FILE;
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PROMOTED: u8 = 3;
 const LAGGING: u8 = 2;
 const UNNAMED: u8 = 4;
+/// Longer than any one-way delay of an ordered link.
+const IN_FLIGHT_STEPS: u32 = 10;
 
 /// When the backup of the promoted node's disk is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +355,372 @@ fn given_a_voter_that_missed_the_cut_when_the_history_drops_its_transition_shoul
 }
 
 #[test]
+fn given_a_learner_stopped_before_the_half_wal_checkpoint_when_it_repairs_past_a_view_change_should_reach_the_commit_point()
+ {
+    const SLOTS: u64 = 256;
+    const LEARNER: u8 = 3;
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client) = ordered_checkpointing_voters(24_668, directory.path());
+    start_learner(&mut sim, &client, LEARNER);
+    // A process started later gets an unbounded journal.
+    sim.set_metadata_journal_slots(usize::try_from(SLOTS).expect("the slot count fits usize"));
+    for replica in &sim.replicas {
+        replica.metadata_journal.refuse_slot_collisions();
+    }
+    assert_eq!(
+        sim.replicas[usize::from(LEARNER)]
+            .metadata_journal
+            .snapshot_op(),
+        0
+    );
+    let due = SLOTS / 2;
+    commit_until(&mut sim, &client, 0, due - 1);
+    wait(&mut sim, |sim| applied(sim, LEARNER) == due - 1);
+    split(&mut sim, &[LEARNER], &[0, 1, 2], false);
+    commit_until(&mut sim, &client, 0, due + 12);
+    split(&mut sim, &[0], &[1, 2], false);
+    wait(&mut sim, |sim| {
+        sim.metadata_primary_index()
+            .is_some_and(|primary| primary != 0)
+    });
+    let leader = sim.metadata_primary_index().expect("the new primary");
+    commit_until(&mut sim, &client, leader, SLOTS - 1);
+    split(&mut sim, &[0], &[1, 2], true);
+    split(&mut sim, &[LEARNER], &[0, 1, 2], true);
+    // The learner journals the whole window before the proof of the new view
+    // lets it apply the first op.
+    wait(&mut sim, |sim| applied(sim, LEARNER) == SLOTS - 1);
+    let head = commit_until(&mut sim, &client, leader, SLOTS + 44);
+    for _ in 0..4 {
+        settle(&mut sim, 10_000);
+        if applied(&sim, LEARNER) >= head {
+            break;
+        }
+    }
+    assert!(
+        applied(&sim, LEARNER) >= head,
+        "the learner applied {} of the {head} committed ops",
+        applied(&sim, LEARNER)
+    );
+}
+
+#[test]
+fn given_a_voter_that_installed_past_the_cut_over_dead_entries_when_every_voter_restarts_should_start_a_view()
+ {
+    const STALE: u8 = 0;
+    const LEARNER: u8 = 3;
+    const WRITERS: usize = 24;
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client, writers) =
+        checkpointing_voters_with_writers(24_654, directory.path(), WRITERS);
+    start_learner(&mut sim, &client, LEARNER);
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("warm"),
+    );
+
+    split(&mut sim, &[STALE], &[1, 2, LEARNER], false);
+    let first_dead = applied(&sim, STALE) + 1;
+    journal_dead_creates(&mut sim, &writers, STALE, first_dead);
+    sim.replica_crash(STALE);
+    // A frame already sent still lands once its link heals, so the split
+    // holds until the prepares of the stale voter are gone.
+    settle(&mut sim, IN_FLIGHT_STEPS);
+    split(&mut sim, &[STALE], &[1, 2, LEARNER], true);
+
+    wait(&mut sim, |sim| target_primary(sim).is_some());
+    let promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: 1,
+        }),
+    );
+    let cut = wait_for_applied_cut(&mut sim, 1, promotion);
+    wait(&mut sim, |sim| (1..=3).all(|node| epoch(sim, node) == 1));
+    sim.set_metadata_journal_slots(80);
+    checkpoint_past(&mut sim, &client, &[1, 2, LEARNER], cut);
+
+    // The stale voter installs a checkpoint past the cut over its source
+    // entries, and the WAL rewrite of the install fails. It stops before a
+    // new transfer finishes the rewrite, so its boot drops them.
+    sim.replica_restart(STALE);
+    sim.replicas[usize::from(STALE)]
+        .metadata_journal
+        .fail_next_truncate();
+    drive_membership(&sim, STALE);
+    wait(&mut sim, |sim| recorded_checkpoint(sim, STALE) > cut);
+    let checkpoint = recorded_checkpoint(&sim, STALE);
+    let target_epoch = epoch(&sim, 1);
+    let dead_past_cut = |sim: &Simulator| {
+        sim.replicas[usize::from(STALE)]
+            .metadata_journal
+            .iter_headers_from(checkpoint)
+            .into_iter()
+            .find(|header| header.op > cut && header.configuration_epoch < target_epoch)
+            .map(|header| header.op)
+    };
+    assert!(
+        dead_past_cut(&sim).is_some(),
+        "the stale voter holds no source entry at or above its checkpoint {checkpoint} past \
+         the cut {cut}"
+    );
+    sim.replica_crash(STALE);
+    sim.replica_restart(STALE);
+    // The server opens the WAL with the checkpoint as its floor.
+    sim.stamp_metadata_snapshot(usize::from(STALE), checkpoint);
+    assert_eq!(
+        dead_past_cut(&sim),
+        None,
+        "the boot kept a source entry past the cut"
+    );
+    drive_membership(&sim, STALE);
+    // It restored the checkpoint of the target voters, and enters from their
+    // next one.
+    checkpoint_past(&mut sim, &client, &[1, 2, LEARNER], checkpoint);
+    wait(&mut sim, |sim| epoch(sim, STALE) == target_epoch);
+    settle(&mut sim, 2_000);
+
+    for node in 0..=LEARNER {
+        sim.replica_crash(node);
+    }
+    for node in 0..=LEARNER {
+        sim.replica_restart(node);
+        drive_membership(&sim, node);
+    }
+    let mut primary = None;
+    for _ in 0..60 {
+        settle(&mut sim, 1_000);
+        primary = target_primary(&sim);
+        if primary.is_some() {
+            break;
+        }
+    }
+    let primary = primary.expect("no metadata view started after the full restart");
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        primary,
+        client.create_stream("after-the-restart"),
+    );
+}
+
+/// A backup adopted the `StartView` of a later view of epoch 0 and missed
+/// the cut into epoch 1. It installs a checkpoint of the target past the
+/// cut, while its superblock writes fail, so the snapshot reaches its file
+/// and the record keeps the adoption. Its WAL holds no entry past the cut.
+/// The restart must forget that view, as the server boot does, or it
+/// resumes a view of the epoch that its checkpoint cut.
+#[test]
+fn given_a_backup_that_adopted_a_view_when_it_restarts_after_a_past_cut_install_should_forget_the_view()
+ {
+    const STALE: u8 = 2;
+    const LEARNER: u8 = 3;
+    const TARGET: [u8; 3] = [0, 1, LEARNER];
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client, _writers) =
+        checkpointing_voters_with_writers(24_671, directory.path(), 0);
+    start_learner(&mut sim, &client, LEARNER);
+    commit_write(
+        &mut sim,
+        client.client_id(),
+        0,
+        client.create_stream("warm"),
+    );
+
+    // Node 1 leads view 1 without node 0, and the stale voter adopts it.
+    sim.replica_crash(0);
+    wait(&mut sim, |sim| {
+        normal_primary(sim, 1) && adopted_view(sim, STALE).is_some()
+    });
+    sim.replica_restart(0);
+    drive_membership(&sim, 0);
+    // A restart waits for the probe answer of every voter.
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(0)
+            .is_some_and(|group| group.is_normal() && !group.is_primary())
+    });
+    split(&mut sim, &[STALE], &TARGET, false);
+    let promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: 1,
+        }),
+    );
+    let cut = wait_for_applied_cut(&mut sim, 1, promotion);
+    wait(&mut sim, |sim| {
+        TARGET.iter().all(|node| epoch(sim, *node) == 1)
+    });
+    sim.set_metadata_journal_slots(80);
+    checkpoint_past(&mut sim, &client, &TARGET, cut);
+    assert!(adopted_view(&sim, STALE).is_some());
+
+    split(&mut sim, &[STALE], &TARGET, true);
+    wait(&mut sim, |sim| {
+        sim.metadata_consensus(usize::from(STALE))
+            .is_some_and(|group| {
+                group.state_transfer_stage() == consensus::StateTransferStage::Fetching
+            })
+    });
+    sim.replicas[usize::from(STALE)]
+        .superblock
+        .set_fail_writes();
+    // The install forgets the view once its snapshot reached the file.
+    wait(&mut sim, |sim| adopted_view(sim, STALE).is_none());
+    sim.replica_crash(STALE);
+    let record = sim.replicas[usize::from(STALE)]
+        .superblock
+        .read_latest_sync()
+        .and_then(|record| consensus::VsrState::try_from(record.as_slice()).ok())
+        .expect("the superblock record of the stale voter");
+    assert!(record.adopted_view.is_some());
+    assert_eq!(
+        record.configuration_epoch(),
+        consensus::ConfigurationEpoch::STATIC
+    );
+    sim.replicas[usize::from(STALE)]
+        .superblock
+        .clear_fail_writes();
+
+    sim.replica_restart(STALE);
+
+    assert_eq!(adopted_view(&sim, STALE), None);
+    drive_membership(&sim, STALE);
+    let floor = TARGET
+        .iter()
+        .map(|node| {
+            sim.replicas[usize::from(*node)]
+                .metadata_journal
+                .snapshot_op()
+        })
+        .max()
+        .expect("target voters");
+    checkpoint_past(&mut sim, &client, &TARGET, floor);
+    wait(&mut sim, |sim| epoch(sim, STALE) == 1);
+}
+
+#[test]
+fn given_a_source_voter_that_led_a_later_view_when_it_installs_from_the_target_should_not_commit_its_dead_entries()
+ {
+    const STALE: u8 = 0;
+    const BACKUP: u8 = 1;
+    const CUTTER: u8 = 2;
+    const LEARNER: u8 = 3;
+    const WRITERS: usize = 12;
+    static DROP_START_VIEW: AtomicBool = AtomicBool::new(false);
+    fn start_view(packet: &Packet) -> bool {
+        DROP_START_VIEW.load(Ordering::Relaxed)
+            && packet.message.header().command == Command::StartView
+    }
+    let directory = tempfile::tempdir().expect("a directory for the snapshots");
+    let (mut sim, client, writers) =
+        checkpointing_voters_with_writers(24_656, directory.path(), WRITERS);
+    start_learner(&mut sim, &client, LEARNER);
+    // A log long enough that a checkpoint half a WAL past the cut stays above
+    // the margin that forces one.
+    commit_until(&mut sim, &client, STALE, 64);
+    let all = [STALE, BACKUP, CUTTER, LEARNER];
+    let others = |node: u8| {
+        all.into_iter()
+            .filter(move |other| *other != node)
+            .collect::<Vec<_>>()
+    };
+    // Two failovers, so the cut is prepared in view 2, below the first view
+    // of the target.
+    for (old, next) in [(STALE, BACKUP), (BACKUP, CUTTER)] {
+        split(&mut sim, &[old], &others(old), false);
+        wait(&mut sim, |sim| normal_primary(sim, next));
+        split(&mut sim, &[old], &others(old), true);
+        let view = sim
+            .metadata_consensus(usize::from(next))
+            .expect("the new primary")
+            .view();
+        wait(&mut sim, |sim| {
+            [STALE, BACKUP, CUTTER].iter().all(|node| {
+                sim.metadata_consensus(usize::from(*node))
+                    .is_some_and(|group| group.is_normal() && group.view() == view)
+            })
+        });
+    }
+
+    // Only the primary's own WAL holds the cut.
+    for peer in [STALE, BACKUP] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(CUTTER), ProcessId::Replica(peer)) =
+            Some(metadata_cut_prepare);
+    }
+    let _promotion = manage(
+        &mut sim,
+        &client,
+        10,
+        WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+            nodes: vec![LEARNER],
+            primary_node: LEARNER,
+        }),
+    );
+    wait(&mut sim, |sim| journaled_cut(sim, CUTTER).is_some());
+    let cut = journaled_cut(&sim, CUTTER).expect("the journaled cut");
+    split(&mut sim, &[CUTTER], &others(CUTTER), false);
+
+    // The stale voter leads view 3 on the backup's vote, and the backup never
+    // learns that the view started.
+    DROP_START_VIEW.store(true, Ordering::Relaxed);
+    *sim.network
+        .link_drop_packet_fn(ProcessId::Replica(STALE), ProcessId::Replica(BACKUP)) =
+        Some(start_view);
+    wait(&mut sim, |sim| normal_primary(sim, STALE));
+    split(&mut sim, &[STALE], &others(STALE), false);
+    DROP_START_VIEW.store(false, Ordering::Relaxed);
+    journal_dead_creates(&mut sim, &writers, STALE, cut);
+    sim.replica_crash(STALE);
+    for (from, to) in [(CUTTER, STALE), (CUTTER, BACKUP), (STALE, BACKUP)] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) = None;
+    }
+    split(&mut sim, &[STALE], &others(STALE), true);
+    split(&mut sim, &[CUTTER], &others(CUTTER), true);
+    wait(&mut sim, |sim| {
+        [BACKUP, CUTTER, LEARNER]
+            .iter()
+            .all(|node| epoch(sim, *node) == 1)
+    });
+
+    // A checkpoint past the cut, below the stale voter's dead tail.
+    sim.set_metadata_journal_slots(usize::try_from(2 * (cut + 2)).expect("a small log"));
+    checkpoint_past(&mut sim, &client, &[BACKUP, CUTTER, LEARNER], cut);
+    let leader = target_primary(&sim).expect("a target primary");
+    let target_commit = commit_until(&mut sim, &client, leader, cut + 2 * WRITERS as u64);
+
+    sim.replica_restart(STALE);
+    drive_membership(&sim, STALE);
+    // A voter that never installed the checkpoint lacks the dead creates as
+    // well, so the check below counts only once it has.
+    wait(&mut sim, |sim| {
+        sim.replicas[usize::from(STALE)]
+            .metadata_journal
+            .snapshot_op()
+            > cut
+            && applied(sim, STALE) >= target_commit
+    });
+    settle(&mut sim, 12_000);
+    let dead: Vec<String> = (0..WRITERS)
+        .map(|index| format!("dead-{index}"))
+        .filter(|name| has_stream(&sim, STALE, name))
+        .collect();
+    assert!(
+        dead.is_empty(),
+        "the stale voter applied creates that no quorum committed: {dead:?}"
+    );
+}
+
+#[test]
 fn given_a_learner_that_a_voter_change_does_not_name_when_it_commits_should_follow_the_new_voters()
 {
     for (primary_node, stopped_before_entry) in [(0, false), (0, true), (PROMOTED, false)] {
@@ -586,6 +958,166 @@ impl MetadataDisk {
             None => {}
         }
     }
+}
+
+/// Whether `packet` is the metadata prepare of a cut.
+fn metadata_cut_prepare(packet: &Packet) -> bool {
+    packet
+        .message
+        .try_as_typed::<PrepareHeader>()
+        .is_ok_and(|prepare| {
+            prepare.header().operation == Operation::ReportClusterTransition
+                && is_metadata_cut(prepare.body())
+        })
+}
+
+fn is_metadata_cut(body: &[u8]) -> bool {
+    matches!(
+        ReportClusterTransitionRequest::decode_from(body),
+        Ok(ReportClusterTransitionRequest::MetadataCut { .. })
+    )
+}
+
+/// The op of the metadata cut in the WAL of `node`, if it holds one.
+fn journaled_cut(sim: &Simulator, node: u8) -> Option<u64> {
+    let journal = &sim.replicas[usize::from(node)].metadata_journal;
+    journal
+        .iter_headers_from(0)
+        .iter()
+        .filter(|header| header.operation == Operation::ReportClusterTransition)
+        .find(|header| {
+            journal
+                .entry_sync(header.op)
+                .is_some_and(|entry| is_metadata_cut(entry.body()))
+        })
+        .map(|header| header.op)
+}
+
+/// [`ordered_checkpointing_voters`] with `count` more registered clients, each free to
+/// keep one request in flight.
+fn checkpointing_voters_with_writers(
+    seed: u64,
+    directory: &Path,
+    count: usize,
+) -> (Simulator, SimClient, Vec<SimClient>) {
+    let client = SimClient::new(4321);
+    let writers: Vec<SimClient> = (0..count)
+        .map(|index| SimClient::new(5_000 + index as u128))
+        .collect();
+    let clients =
+        std::iter::once(client.client_id()).chain(writers.iter().map(SimClient::client_id));
+    let mut sim = Simulator::with_checkpoints(
+        3,
+        clients,
+        PacketSimulatorOptions {
+            node_count: 5,
+            client_count: u8::try_from(count + 1).expect("few clients"),
+            seed,
+            ordered: true,
+            ..PacketSimulatorOptions::default()
+        },
+        false,
+        directory,
+    );
+    sim.bind_static_disks();
+    sim.register_client_with_primary(&client);
+    for writer in &writers {
+        sim.register_client_with_primary(writer);
+    }
+    wait(&mut sim, |sim| {
+        (0..3).all(|node| streams(sim, 0).static_binding(node).is_some())
+    });
+    drive_voters(&sim);
+    (sim, client, writers)
+}
+
+/// Submit one create per writer to `node`, each named for the op it takes
+/// from `first`, and wait until `node` journaled them all.
+fn journal_dead_creates(sim: &mut Simulator, writers: &[SimClient], node: u8, first: u64) {
+    for (index, writer) in writers.iter().enumerate() {
+        sim.submit_request(
+            writer.client_id(),
+            node,
+            writer
+                .create_stream(&format!("dead-{index}"))
+                .into_generic(),
+        );
+    }
+    let last = first + writers.len() as u64 - 1;
+    wait(sim, |sim| {
+        sim.replicas[usize::from(node)].metadata_journal.last_op() >= Some(last)
+    });
+}
+
+/// Create streams through the normal primary until every node in `voters`
+/// checkpointed past `cut`.
+fn checkpoint_past(sim: &mut Simulator, client: &SimClient, voters: &[u8], cut: u64) {
+    let mut index = 0;
+    while voters.iter().any(|node| {
+        sim.replicas[usize::from(*node)]
+            .metadata_journal
+            .snapshot_op()
+            <= cut
+    }) {
+        let leader = target_primary(sim).expect("a target primary");
+        commit_write(
+            sim,
+            client.client_id(),
+            leader,
+            client.create_stream(&format!("filler-{index}")),
+        );
+        index += 1;
+        assert!(
+            index < 200,
+            "the target voters never checkpointed past the cut"
+        );
+    }
+}
+
+fn normal_primary(sim: &Simulator, node: u8) -> bool {
+    !sim.is_crashed(node)
+        && sim
+            .metadata_consensus(usize::from(node))
+            .is_some_and(|group| group.is_primary() && group.is_normal())
+}
+
+fn target_primary(sim: &Simulator) -> Option<u8> {
+    (0..4).find(|node| normal_primary(sim, *node))
+}
+
+/// Create streams through `leader` until it committed `op`. The op it
+/// reached.
+fn commit_until(sim: &mut Simulator, client: &SimClient, leader: u8, op: u64) -> u64 {
+    let mut committed = applied(sim, leader);
+    while committed < op {
+        committed = commit_write(
+            sim,
+            client.client_id(),
+            leader,
+            client.create_stream(&format!("fill-{}", committed + 1)),
+        );
+    }
+    committed
+}
+
+/// The view and head of the `StartView` that `node` adopted.
+fn adopted_view(sim: &Simulator, node: u8) -> Option<(u32, u64)> {
+    sim.metadata_consensus(usize::from(node))
+        .and_then(VsrConsensus::adopted_view_head)
+}
+
+/// The checkpoint op of the superblock record of `node`, 0 without one.
+fn recorded_checkpoint(sim: &Simulator, node: u8) -> u64 {
+    sim.replicas[usize::from(node)]
+        .superblock
+        .read_latest_sync()
+        .and_then(|record| consensus::VsrState::try_from(record.as_slice()).ok())
+        .map_or(0, |state| state.checkpoint_op)
+}
+
+fn applied(sim: &Simulator, node: u8) -> u64 {
+    sim.metadata_consensus(usize::from(node))
+        .map_or(0, VsrConsensus::commit_min)
 }
 
 fn start_learner(sim: &mut Simulator, client: &SimClient, node: u8) {

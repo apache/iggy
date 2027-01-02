@@ -1131,6 +1131,83 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
     assert_eq!(assigned_views(&empty), [0]);
 }
 
+/// A new primary inherits a create from the view change with a body that
+/// journal repair brought, so it never passed `on_replicate`. The rebuilt
+/// pipeline commits it before the placement refresh reads it, and the
+/// commit itself counts its consensus groups, so the next create takes new
+/// ones.
+#[compio::test]
+async fn given_an_inherited_create_when_it_commits_before_the_placement_refresh_should_reserve_its_groups()
+ {
+    const ROOT_CLIENT: u128 = 1;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+        .await
+        .unwrap();
+    let primary = || {
+        primary_with_clients(
+            NoopBus,
+            users_with_topic_manager(),
+            stream_with_one_partition(),
+            TOPIC_MANAGER,
+            [],
+        )
+    };
+    let create = |client: u128, name: &str, partitions: u32| {
+        create_topic_request_with_count(client, 0, WireIdentifier::numeric(0), name, partitions)
+    };
+    let groups = |prepare: &Message<PrepareHeader>| -> Vec<u64> {
+        PersistedCreateTopicRequest::decode_from(prepare.body())
+            .unwrap()
+            .partitions
+            .iter()
+            .map(|partition| partition.consensus_group_id)
+            .collect()
+    };
+    let inherited = primary()
+        .prepare_request(create(ROOT_CLIENT, "inherited", 2))
+        .unwrap();
+    journal.handle().append(inherited.clone()).await.unwrap();
+    let mut metadata = primary();
+    metadata.journal = Some(journal);
+    let consensus = metadata.consensus.as_ref().unwrap();
+    consensus.pipeline_message(PlaneKind::Metadata, &inherited);
+    let header = *inherited.header();
+    for replica in [0, 1] {
+        let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+            |_, ack: &mut PrepareOkHeader| {
+                *ack = PrepareOkHeader {
+                    command: Command::PrepareOk,
+                    cluster: header.cluster,
+                    replica,
+                    view: consensus.view(),
+                    op: header.op,
+                    timestamp: header.timestamp,
+                    parent: header.parent,
+                    prepare_checksum: header.checksum,
+                    request: header.request,
+                    operation: header.operation,
+                    group: header.group,
+                    size: u32::try_from(size_of::<PrepareOkHeader>()).unwrap(),
+                    ..PrepareOkHeader::default()
+                };
+            },
+        );
+        metadata.on_ack(ack).await;
+    }
+    assert_eq!(consensus.commit_min(), header.op);
+
+    let next = metadata
+        .prepare_request(create(ROOT_CLIENT + 1, "next", 1))
+        .unwrap();
+    let inherited_groups = groups(&inherited);
+    let assigned = groups(&next)[0];
+    assert!(
+        inherited_groups.iter().all(|&group| assigned > group),
+        "the next create took group {assigned}, the inherited one holds {inherited_groups:?}"
+    );
+}
+
 #[compio::test]
 async fn given_inherited_create_when_summary_missing_should_refuse_then_restore_from_wal() {
     let directory = tempfile::tempdir().unwrap();
