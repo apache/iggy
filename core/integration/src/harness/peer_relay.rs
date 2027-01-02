@@ -537,16 +537,28 @@ struct DelayLine<'a> {
 }
 
 impl DelayLine<'_> {
-    /// Passes `bytes` on after the delay at the time of the call. Without a
-    /// delay it waits until they are written, so a side that stops reading
-    /// holds the other back as a direct connection does. With one it waits
-    /// while this direction holds [`DELAYED_BYTES_MAX`]. A piece larger than
-    /// that takes the whole budget.
-    async fn pass(&self, mut bytes: Vec<u8>) -> io::Result<()> {
+    /// The time that bytes read now may reach the other side.
+    fn due(&self) -> Instant {
+        Instant::now() + Duration::from_micros(self.delay_micros.load(Ordering::Relaxed))
+    }
+
+    /// Passes `bytes`, read in one part, on as [`Self::pass_after`] does.
+    async fn pass(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.pass_after(bytes, None).await
+    }
+
+    /// Passes `bytes` on after the delay at the time of the call, and not
+    /// before `read_due`, the latest time due of their parts that were read
+    /// before. Without a delay it waits until they are written, so a side
+    /// that stops reading holds the other back as a direct connection does.
+    /// With one it waits while this direction holds [`DELAYED_BYTES_MAX`]. A
+    /// piece larger than that takes the whole budget.
+    async fn pass_after(&self, mut bytes: Vec<u8>, read_due: Option<Instant>) -> io::Result<()> {
         // Before the wait for room: a delay change must leave the bytes that
         // were read before it alone.
         let delay = Duration::from_micros(self.delay_micros.load(Ordering::Relaxed));
-        let due = Instant::now() + delay;
+        let due_now = Instant::now() + delay;
+        let due = read_due.map_or(due_now, |read_due| read_due.max(due_now));
         // A frame buffer keeps the allocation of a larger frame that the
         // filter dropped before it, and the queue holds all of it.
         bytes.shrink_to_fit();
@@ -608,16 +620,17 @@ where
     if let Some(filter) = filter {
         let mut preamble = [0; PREAMBLE_LEN];
         if skip > 0 {
-            reader.read_exact(&mut preamble[..skip]).await?;
-            line.pass(preamble[..skip].to_vec()).await?;
+            let read_due = read_exact_due(reader, &mut preamble[..skip], &line).await?;
+            line.pass_after(preamble[..skip].to_vec(), read_due).await?;
         }
         let mut frame = vec![0; HEADER_SIZE];
         loop {
-            match reader.read_exact(&mut frame[..HEADER_SIZE]).await {
-                Ok(_) => {}
+            // A frame passes on whole, once the last of its parts is due.
+            let header_due = match read_exact_due(reader, &mut frame[..HEADER_SIZE], &line).await {
+                Ok(due) => due,
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error),
-            }
+            };
             let at = std::mem::offset_of!(GenericHeader, size);
             let size =
                 u32::from_le_bytes(frame[at..at + 4].try_into().expect("frame header")) as usize;
@@ -628,14 +641,17 @@ where
                 ));
             }
             frame.resize(size, 0);
-            reader.read_exact(&mut frame[HEADER_SIZE..]).await?;
+            let body_due = read_exact_due(reader, &mut frame[HEADER_SIZE..], &line).await?;
             if filter(&frame) {
                 counter.record(
                     frame[std::mem::offset_of!(GenericHeader, command)],
                     size as u64,
                 );
-                line.pass(std::mem::replace(&mut frame, vec![0; HEADER_SIZE]))
-                    .await?;
+                line.pass_after(
+                    std::mem::replace(&mut frame, vec![0; HEADER_SIZE]),
+                    header_due.max(body_due),
+                )
+                .await?;
             }
         }
     }
@@ -651,14 +667,42 @@ where
     }
 }
 
+/// Fills `buffer` from `reader` as `read_exact` does, and returns the latest
+/// time that `line` gave a part of it as the part was read. `None` for an
+/// empty buffer.
+async fn read_exact_due<R>(
+    reader: &mut R,
+    buffer: &mut [u8],
+    line: &DelayLine<'_>,
+) -> io::Result<Option<Instant>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut due = None;
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let read = reader.read(&mut buffer[filled..]).await?;
+        if read == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        filled += read;
+        due = due.max(Some(line.due()));
+    }
+    Ok(due)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{Semaphore, mpsc};
     use tokio::time::{Instant, timeout};
@@ -992,6 +1036,71 @@ mod tests {
             due < read_at + PROMPTLY,
             "the piece read before the change waits {:?} more",
             due - read_at
+        );
+    }
+
+    /// Yields one of `pieces` per read, and drops the delay in
+    /// `delay_micros` to zero before the last one.
+    struct DelayDroppedBeforeLastPiece<'a> {
+        pieces: VecDeque<Vec<u8>>,
+        delay_micros: &'a AtomicU64,
+    }
+
+    impl AsyncRead for DelayDroppedBeforeLastPiece<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(piece) = self.pieces.pop_front() {
+                if self.pieces.is_empty() {
+                    self.delay_micros.store(0, Ordering::Relaxed);
+                }
+                buffer.put_slice(&piece);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_filtered_frame_when_the_delay_drops_before_its_body_is_read_should_keep_the_due_time_of_its_header()
+     {
+        const HEADER_DELAY: Duration = Duration::from_secs(3600);
+        let sent = frame(Command::Commit, HEADER_SIZE + 16);
+        let delay_micros = AtomicU64::new(u64::try_from(HEADER_DELAY.as_micros()).unwrap());
+        let mut reader = DelayDroppedBeforeLastPiece {
+            pieces: VecDeque::from([sent[..HEADER_SIZE].to_vec(), sent[HEADER_SIZE..].to_vec()]),
+            delay_micros: &delay_micros,
+        };
+        let filter: PeerFrameFilter = Arc::new(|_| true);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let line = DelayLine {
+            sender,
+            delay_micros: &delay_micros,
+            budget: Arc::new(Semaphore::new(DELAYED_BYTES_MAX)),
+        };
+        let counter = TrafficCounter::default();
+        let read_at = Instant::now();
+
+        let (read, (due, bytes)) = tokio::join!(
+            read_counted(&mut reader, line, &counter, 0, Some(&filter)),
+            async {
+                let (due, bytes, written, _held) =
+                    receiver.recv().await.expect("the frame is queued");
+                // Without a delay the reader waits until the frame is written.
+                if let Some(written) = written {
+                    let _ = written.send(());
+                }
+                (due, bytes)
+            },
+        );
+
+        read.expect("read the stream");
+        assert_eq!(bytes, sent);
+        assert!(
+            due >= read_at + HEADER_DELAY,
+            "the frame is due {:?} after its header was read",
+            due.saturating_duration_since(read_at)
         );
     }
 }
