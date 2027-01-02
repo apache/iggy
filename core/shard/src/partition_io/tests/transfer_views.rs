@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::MetadataSubmit;
+use iggy_binary_protocol::PrepareProgressHeader;
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use partitions::state_transfer::PendingTransferRearm;
 
@@ -549,6 +550,83 @@ async fn given_a_complete_pull_waiting_for_local_writes_when_ticks_pass_should_r
             "the stall clock after tick {tick}"
         );
     }
+}
+
+/// The donor can drop the offer of a complete pull while its install waits,
+/// and a request under its nonce would then take a slot of the donor to
+/// build another. The wait asks the donor for nothing. Its answers to the
+/// donor's probes go on and keep the repair tail that the donor holds for it.
+#[compio::test]
+async fn given_a_complete_pull_waiting_for_local_writes_when_its_stall_clock_is_due_should_ask_the_donor_for_nothing()
+ {
+    const RETRY_TICKS: u32 = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let requests = Rc::new(Cell::new(0_usize));
+    let replies = Rc::new(RefCell::new(Vec::new()));
+    let (counted, recorded) = (Rc::clone(&requests), Rc::clone(&replies));
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        let command = message.header().command;
+        if command == Command::RequestStateTransfer {
+            counted.set(counted.get() + 1);
+        } else if command == Command::PrepareProgress {
+            let reply = Message::<PrepareProgressHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            let header = reply.header();
+            recorded.borrow_mut().push((header.kind, header.ready));
+        }
+        Ok(())
+    }));
+    connect_replica_on(&bus, REPAIR_PRIMARY, 1);
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(RETRY_TICKS);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    drop(partitions.remove(&namespace));
+    let mut backup = completed_pull(&owner, &bus, namespace, REPAIR_VIEW);
+    backup.defer_view_transition(view_control_message(
+        namespace,
+        Command::StartViewChange,
+        REPAIR_VIEW + 1,
+        REPAIR_NEXT_PEER,
+    ));
+    let nonce = backup.transfer().unwrap().nonce;
+    let incarnation = backup.consensus().partition_incarnation();
+    partitions.insert(namespace, backup);
+
+    for _ in 0..3 * RETRY_TICKS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    }
+    let probe = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut PrepareProgressHeader| {
+            header.command = Command::PrepareProgress;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.partition_incarnation = incarnation;
+            header.replica = REPAIR_PRIMARY;
+            header.view = REPAIR_VIEW;
+            header.nonce = 1;
+            header.kind = PrepareProgressHeader::PROBE;
+            header.seal();
+        },
+    );
+    owner.on_prepare_progress(&probe).await;
+
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(partition.history_is_busy());
+    assert_eq!(
+        (
+            partition.transfer().map(|session| session.nonce),
+            requests.get(),
+            replies.borrow().clone(),
+        ),
+        (Some(nonce), 0, vec![(PrepareProgressHeader::REPLY, 0)]),
+        "(pull kept, requests to the donor, (kind, ready) of each progress frame)"
+    );
 }
 
 /// The answer of [`REPAIR_PRIMARY`] in [`REPAIR_VIEW`] to the renewal of the

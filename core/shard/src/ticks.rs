@@ -1507,9 +1507,12 @@ where
                 let install_waits =
                     install_waits && !local_work && clock_due && session.holds_every_artifact();
                 // A nonce-preserving retry renews the same pinned offer
-                // while this node validates or syncs its local files.
+                // while this node validates or syncs its local files. A
+                // complete pull needs no offer, and a donor whose offer
+                // expired would take a slot to build another. Its probe
+                // replies keep the repair tail that the donor holds for it.
                 if session.target_accepted
-                    && (local_work || install_waits)
+                    && local_work
                     && session
                         .idle_ticks
                         .is_multiple_of(sweep.repair_retry_ticks.max(1))
