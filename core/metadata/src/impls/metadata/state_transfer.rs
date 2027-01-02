@@ -849,11 +849,14 @@ where
     /// suffix above it would keep the log head above the commit point, and a
     /// voter enters a new configuration only from a head at its commit point.
     ///
-    /// Its entries up to `commit_max` stay whatever the donor's view. That
-    /// log's own view committed them, so every later view holds them, and
-    /// this replica can be one of the quorum that did. Its vote reports only
-    /// the entries that it keeps, and a `donor_view` can be the view of a
-    /// donor whose view change never finished.
+    /// Its entries up to `commit_max` stay whatever the donor's view. A proven
+    /// log holds the committed entry at each of those ops, the rule that the
+    /// commit walk applies them by: a view change merge that raises
+    /// `commit_max` above what the log's own view committed reopens the proof
+    /// until its entries chain to the merged head. So every later view holds
+    /// them, and this replica can be one of the quorum that stored them. Its
+    /// vote reports only the entries that it keeps, and a `donor_view` can be
+    /// the view of a donor whose view change never finished.
     fn wal_truncation(
         &self,
         consensus: &VsrConsensus<B>,
