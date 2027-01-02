@@ -218,6 +218,38 @@ The consumer reads partition `0` independently and keeps its offset only in memo
 
 Payloads and user headers alias the reply buffer, so retaining their slices pins the whole reply. Copy those bytes to retain only the message you need.
 
+## Partitioning
+
+The `partitioning` argument of `SendMessages` selects the partition of a batch. `iggcon.PartitionId(id)` names it. `iggcon.None()` spreads batches over the partitions in turn, and the `iggcon.EntityId*` constructors hash a message key, so batches with the same key reach the same partition.
+
+> Unreleased: `v0.10.0` has no `client.WithPartitioner` and no `iggcon.Custom`. Build the SDK from source until a later release ships them.
+
+`iggcon.Custom()` lets your own function pick the partition. Pass the function to `client.WithPartitioner` when you create the client. The client calls it with the stream, the topic, the batch and the partition count that the client cached for the topic. The count can be stale: the client reads it again, for example, after its own change to streams or topics, on a new session, or when the server reports that the partition does not exist. Partitions that another client added can stay unseen for a while. The result must be lower than the count. Any other value fails the send with `ierror.ErrInvalidCommand` before anything is sent, and an error from the function fails the send as it is. A client without a partitioner refuses `iggcon.Custom()` with `ierror.ErrInvalidCommand`.
+
+```go
+byTenant := func(_, _ iggcon.Identifier, messages []iggcon.IggyMessage, partitions uint32) (uint32, error) {
+	tenant, err := tenantOf(messages[0])
+	if err != nil {
+		return 0, err
+	}
+	return tenant % partitions, nil
+}
+cli, err := client.NewIggyClient(
+	client.WithTcp(tcp.WithServerAddress("127.0.0.1:8090")),
+	client.WithPartitioner(byTenant),
+)
+if err != nil {
+	return err
+}
+_, err = cli.SendMessages(ctx, streamID, topicID, iggcon.Custom(), messages)
+```
+
+The client has one partitioner. To route the topics differently, switch on the stream and topic arguments in the function.
+
+The function picks one partition for the whole batch. To send the messages of one batch to different partitions, split the batch and send each part on its own. If the server reports that the partition no longer exists, the client reads the count again and calls the function once more, and only once, so make the function safe to call more than once and from several goroutines, and do not change the messages in it.
+
+With `client.WithEncryptor`, the client calls the function after it encrypts the batch, as the Rust producer does. The function then receives encrypted payloads and user headers, and the same content encrypts differently on each send, so routing on them scatters messages over the partitions. Route on `Header.Id` only when you set it with `iggcon.WithID`, because the client gives a random id to a message whose id is zero, or route on a value that you know outside the messages.
+
 ## TLS
 
 Replace the quick-start client constructor with the following TCP options. Start the TLS server as shown on the [examples page](/docs/sdk/go/examples#tls). The development CA path below is relative to `examples/go`:
