@@ -2713,8 +2713,10 @@ where
 
 /// One state-transfer serving payload.
 ///
-/// The on-disk snapshot payload, the live client table and the payload of each
-/// segment file that the snapshot lists, all frontier-stamped. Built by
+/// The on-disk snapshot payload, the client table at `commit_op` and the
+/// payload of each segment file that the snapshot lists, all
+/// frontier-stamped. The live table can run ahead of that op while an install
+/// replays up to it, and then the replay table is the one served. Built by
 /// [`IggyMetadata::state_transfer_offer`] on the serving primary; the shard
 /// serves chunks out of it and shares one instance across every requester of
 /// the same snapshot generation.
@@ -2730,7 +2732,7 @@ pub struct StateTransferOffer {
     /// than two index-aligned `Vec`s: the manifest is encoded in one file and
     /// the chunks served in another, so a desync would be invisible at both
     /// ends. Metadata plane: `[METADATA_SNAPSHOT (frontier = sequence_number),
-    /// CLIENT_TABLE (frontier = commit_min at encode)]`, then one
+    /// CLIENT_TABLE (frontier = commit_op, the table at that op)]`, then one
     /// `METADATA_STREAM_SEGMENT` (frontier = segment id) for each segment file
     /// that the snapshot lists, in list order.
     ///

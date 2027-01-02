@@ -850,9 +850,11 @@ where
     /// still holds it: the `applied_at` of
     /// [`VsrConsensus::contradicts_applied_log`].
     ///
-    /// Above the snapshot floor only. A state-transfer install keeps the entries
-    /// at or below the floor it installed, and this replica applied the snapshot
-    /// there, not those entries.
+    /// Above the snapshot floor only. This replica applied the snapshot at or
+    /// below the floor it installed, not the entries there. A durable install
+    /// removes them, but one without a durable pairing or a coordinator keeps
+    /// them until a later checkpoint drains them, and so does one whose
+    /// rewrite failed or stopped after its superblock write.
     #[must_use]
     pub fn applied_header(&self, op: u64) -> Option<PrepareHeader> {
         let handle = self.journal.as_ref()?.handle();
