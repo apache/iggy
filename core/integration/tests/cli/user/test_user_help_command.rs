@@ -39,6 +39,8 @@ Commands:
   status       Change status for user with given ID [alias: s]
   password     Change password for user with given ID [alias: pwd]
   permissions  Set permissions for user with given ID [alias: p]
+  grant        Grant permissions to user with given ID
+  revoke       Revoke permissions from user with given ID
   help         Print this message or the help of the given subcommand(s)
 
 Options:

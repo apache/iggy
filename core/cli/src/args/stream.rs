@@ -28,11 +28,10 @@ use std::path::PathBuf;
 pub enum StreamAction {
     /// Create stream with given name
     ///
-    /// The server assigns the stream ID. The legacy --stream-id flag is ignored.
+    /// The server assigns the stream ID.
     ///
     /// Examples:
     ///  iggy stream create prod
-    ///  iggy stream create -s 1 test
     ///  iggy stream create --stream-key-file stream.key payments
     #[clap(verbatim_doc_comment, visible_alias = "c")]
     Create(StreamCreateArgs),
@@ -78,9 +77,6 @@ pub enum StreamAction {
 
 #[derive(Debug, Clone, Args)]
 pub struct StreamCreateArgs {
-    /// Legacy stream ID flag (ignored)
-    #[clap(short, long)]
-    pub(crate) stream_id: Option<u32>,
     /// File holding the stream's own at-rest encryption key
     ///
     /// Standard base64 of exactly 32 random bytes from a secure source, such

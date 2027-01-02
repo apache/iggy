@@ -21,7 +21,8 @@ use super::constants::{
     READ_TOPICS_SHORT, SEND_MESSAGES_LONG, SEND_MESSAGES_SHORT,
 };
 use crate::args::permissions::topic::TopicPermissionsArg;
-use iggy::prelude::StreamPermissions;
+use iggy::prelude::{StreamPermissions, TopicPermissions};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,13 +116,14 @@ impl FromStr for StreamPermissionsArg {
         };
 
         let mut parts = stream_part.split(':');
+        // The server takes a `u32` ID, so a larger one must not reach the cast to it.
         let stream_id = parts
             .next()
             .ok_or_else(|| "Missing stream ID".to_string())
             .and_then(|id| {
-                id.parse()
+                id.parse::<u32>()
                     .map_err(|error| format!("Invalid stream ID - {error}"))
-            })?;
+            })? as usize;
 
         let (stream_permissions, stream_errors): (Vec<StreamPermission>, Option<String>) =
             parts.next().map_or_else(
@@ -156,6 +158,12 @@ impl FromStr for StreamPermissionsArg {
                 },
             );
 
+        if parts.next().is_some() {
+            return Err(format!(
+                "Unexpected \":\" after permissions for stream ID: {stream_id}"
+            ));
+        }
+
         let (topic_permissions, topic_errors): (Vec<TopicPermissionsArg>, Option<String>) = {
             let (permissions, errors): (Vec<_>, Vec<_>) = p
                 .map(str::parse::<TopicPermissionsArg>)
@@ -183,7 +191,50 @@ impl FromStr for StreamPermissionsArg {
             (None, None) => (),
         }
 
+        let mut topic_ids = BTreeSet::new();
+        if let Some(topic) = topic_permissions
+            .iter()
+            .find(|topic| !topic_ids.insert(topic.topic_id))
+        {
+            return Err(format!(
+                "Repeated topic ID: {} in stream ID: {stream_id}",
+                topic.topic_id
+            ));
+        }
+
         Ok(Self::new(stream_id, stream_permissions, topic_permissions))
+    }
+}
+
+/// Stream permissions for user grant, which rejects a stream ID on its
+/// own and a topic ID without permissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamGrantArg(pub(crate) StreamPermissionsArg);
+
+impl FromStr for StreamGrantArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let arg = s.parse::<StreamPermissionsArg>()?;
+        if arg.permissions == StreamPermissions::default() {
+            return Err(format!(
+                "No permissions to grant for stream ID: {}",
+                arg.stream_id
+            ));
+        }
+        if let Some((topic_id, _)) = arg
+            .permissions
+            .topics
+            .iter()
+            .flatten()
+            .find(|(_, permissions)| **permissions == TopicPermissions::default())
+        {
+            return Err(format!(
+                "No permissions to grant for topic ID: {} in stream ID: {}",
+                topic_id, arg.stream_id
+            ));
+        }
+        Ok(Self(arg))
     }
 }
 
@@ -193,10 +244,8 @@ impl FromStr for StreamPermissionsArg {
     reason = "each step of a test rebinds the value that it checks"
 )]
 mod tests {
-    use iggy::prelude::TopicPermissions;
-    use std::collections::BTreeMap;
-
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn should_deserialize_single_permission() {
@@ -551,6 +600,16 @@ mod tests {
             wrong_id.unwrap_err(),
             "Invalid stream ID - invalid digit found in string"
         );
+        let too_large_id = StreamPermissionsArg::from_str("4294967297:p_msg");
+        assert_eq!(
+            too_large_id.unwrap_err(),
+            "Invalid stream ID - number too large to fit in target type"
+        );
+        let too_large_topic_id = StreamPermissionsArg::from_str("1#4294967297:p_msg");
+        assert_eq!(
+            too_large_topic_id.unwrap_err(),
+            "Invalid topic ID - number too large to fit in target type"
+        );
         let wrong_permission = StreamPermissionsArg::from_str("4:read_topic");
         assert!(wrong_permission.is_err());
         assert_eq!(
@@ -604,6 +663,58 @@ mod tests {
         assert_eq!(
             multiple_wrong_topics.unwrap_err(),
             "Unknown permission \"r_tox\" for topic ID: 7; Unknown permissions \"w_top\", \"s_top\" for topic ID: 5"
+        );
+    }
+
+    #[test]
+    fn should_not_deserialize_repeated_topic_or_extra_permissions() {
+        assert_eq!(
+            StreamPermissionsArg::from_str("1#2:p_msg#3:s_msg#2:s_msg").unwrap_err(),
+            "Repeated topic ID: 2 in stream ID: 1"
+        );
+        assert_eq!(
+            StreamPermissionsArg::from_str("1:p_msg:s_msg").unwrap_err(),
+            "Unexpected \":\" after permissions for stream ID: 1"
+        );
+        assert_eq!(
+            StreamPermissionsArg::from_str("1#2:p_msg:s_msg").unwrap_err(),
+            "Unexpected \":\" after permissions for topic ID: 2"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1#2:p_msg#2:s_msg").unwrap_err(),
+            "Repeated topic ID: 2 in stream ID: 1"
+        );
+    }
+
+    #[test]
+    fn should_deserialize_grant_permissions() {
+        assert_eq!(
+            StreamGrantArg::from_str("1:p_msg"),
+            StreamPermissionsArg::from_str("1:p_msg").map(StreamGrantArg)
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("3#1:s_msg#2:p_msg"),
+            StreamPermissionsArg::from_str("3#1:s_msg#2:p_msg").map(StreamGrantArg)
+        );
+    }
+
+    #[test]
+    fn should_not_deserialize_grant_without_permissions() {
+        assert_eq!(
+            StreamGrantArg::from_str("1").unwrap_err(),
+            "No permissions to grant for stream ID: 1"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1#2").unwrap_err(),
+            "No permissions to grant for topic ID: 2 in stream ID: 1"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1:p_msg#2:s_msg#3").unwrap_err(),
+            "No permissions to grant for topic ID: 3 in stream ID: 1"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1:read_topic").unwrap_err(),
+            "Unknown permission \"read_topic\" for stream ID: 1"
         );
     }
 }

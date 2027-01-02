@@ -38,15 +38,13 @@ pub(super) const SERVER_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE
 const STREAM_KEY_ENV: &str = "IGGY_STREAM_ENCRYPTION_KEY";
 
 struct TestStreamCreateCmd {
-    stream_id: Option<u32>,
     stream_name: String,
     printed_id: OnceLock<u32>,
 }
 
 impl TestStreamCreateCmd {
-    const fn new(stream_id: Option<u32>, name: String) -> Self {
+    const fn new(name: String) -> Self {
         Self {
-            stream_id,
             stream_name: name,
             printed_id: OnceLock::new(),
         }
@@ -57,16 +55,7 @@ impl TestStreamCreateCmd {
     }
 
     fn to_args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-
-        if let Some(stream_id) = self.stream_id {
-            args.push("-s".to_string());
-            args.push(format!("{stream_id}"));
-        }
-
-        args.push(self.stream_name.clone());
-
-        args
+        vec![self.stream_name.clone()]
     }
 }
 
@@ -311,18 +300,12 @@ pub async fn should_be_successful() {
 
     iggy_cmd_test.setup().await;
     iggy_cmd_test
-        .execute_test(TestStreamCreateCmd::new(None, String::from("main")))
+        .execute_test(TestStreamCreateCmd::new(String::from("main")))
         .await;
 
     iggy_cmd_test.setup().await;
     iggy_cmd_test
-        .execute_test(TestStreamCreateCmd::new(None, String::from("prod")))
-        .await;
-
-    // The legacy -s flag is ignored, so the output shows the ID from the server.
-    iggy_cmd_test.setup().await;
-    iggy_cmd_test
-        .execute_test(TestStreamCreateCmd::new(Some(7), String::from("legacy")))
+        .execute_test(TestStreamCreateCmd::new(String::from("prod")))
         .await;
 }
 
@@ -336,11 +319,10 @@ pub async fn should_help_match() {
         format!(
             r#"Create stream with given name
 
-The server assigns the stream ID. The legacy --stream-id flag is ignored.
+The server assigns the stream ID.
 
 Examples:
  iggy stream create prod
- iggy stream create -s 1 test
  iggy stream create --stream-key-file stream.key payments
 
 {USAGE_PREFIX} stream create [OPTIONS] <NAME>
@@ -350,9 +332,6 @@ Arguments:
           Name of the stream
 
 Options:
-  -s, --stream-id <STREAM_ID>
-          Legacy stream ID flag (ignored)
-
       --stream-key-file <PATH>
           File holding the stream's own at-rest encryption key
 {CLAP_INDENT}
@@ -385,7 +364,6 @@ Arguments:
   <NAME>  Name of the stream
 
 Options:
-  -s, --stream-id <STREAM_ID>   Legacy stream ID flag (ignored)
       --stream-key-file <PATH>  File holding the stream's own at-rest encryption key
   -h, --help                    Print help (see more with '--help')
 ",

@@ -405,6 +405,7 @@ fn resolve_connectors_api_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::error::ErrorKind;
 
     fn key(value: &str) -> String {
         value.to_string()
@@ -442,5 +443,39 @@ mod tests {
             Some(key("env"))
         );
         assert_eq!(resolve_connectors_api_key(None, None, Some(key(""))), None);
+    }
+
+    #[test]
+    fn should_reject_removed_stream_and_topic_id_flags() {
+        for args in [
+            vec!["iggy", "stream", "create", "-s", "1", "prod"],
+            vec!["iggy", "stream", "create", "--stream-id", "1", "prod"],
+            vec![
+                "iggy", "topic", "create", "-t", "1", "prod", "events", "2", "none",
+            ],
+            vec![
+                "iggy",
+                "topic",
+                "create",
+                "--topic-id",
+                "1",
+                "prod",
+                "events",
+                "2",
+                "none",
+            ],
+        ] {
+            let error = IggyConsoleArgs::try_parse_from(&args).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_grant_and_revoke_without_permissions() {
+        for action in ["grant", "revoke"] {
+            let error =
+                IggyConsoleArgs::try_parse_from(["iggy", "user", action, "reader"]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{action}");
+        }
     }
 }
