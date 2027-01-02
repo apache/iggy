@@ -243,11 +243,22 @@ fn given_a_seeded_partition_when_restart_io_fails_once_should_reopen_the_log() {
         let reply = send_messages_to(&mut sim, &client, 0, namespace, b"committed");
         assert_eq!(reply.header().status, 0);
         sim.replica_crash(0);
-        sim.storage_faults(0)
-            .fail_next(operation, FaultMode::Before)
-            .unwrap();
+        let faults = sim.storage_faults(0);
+        if operation == StorageOperation::Exists {
+            // Boot tolerates a failed `.removing` sweep, so fail the install backup probe after it.
+            faults.fail_at(1, FaultMode::Before).unwrap();
+        } else {
+            faults.fail_next(operation, FaultMode::Before).unwrap();
+        }
         sim.replica_restart(0);
         assert!(sim.partition_incarnation(0, namespace).is_none());
+        if operation == StorageOperation::Exists {
+            assert_eq!(
+                sim.replicas[0].partition_storage.trace(),
+                [StorageOperation::Exists, StorageOperation::Exists],
+                "restart must stop at the install backup probe"
+            );
+        }
         assert!(
             step_until_committed(&mut sim, 0, namespace, reply.header().op, SETUP_TOTAL_STEPS),
             "restart did not retry after {operation:?}"

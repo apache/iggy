@@ -43,6 +43,7 @@ dependencies {
     // Testing
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.bundles.testing)
+    testImplementation(libs.mockito.core)
     testImplementation(libs.pinot.spi) // Need Pinot SPI for tests
     testImplementation(libs.testcontainers)
     testRuntimeOnly(libs.slf4j.simple)
