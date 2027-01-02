@@ -100,38 +100,6 @@ inline rust::Vec<rust::String> make_snapshot_types(std::initializer_list<const c
     return snapshot_types;
 }
 
-inline iggy::ffi::HeaderField make_header_field(const iggy::ffi::HeaderKind kind, rust::Vec<std::uint8_t> value) {
-    iggy::ffi::HeaderField field;
-    field.kind  = static_cast<std::uint8_t>(kind);
-    field.value = std::move(value);
-    return field;
-}
-
-inline iggy::ffi::HeaderEntry make_header_entry(iggy::ffi::HeaderField key, iggy::ffi::HeaderField value) {
-    iggy::ffi::HeaderEntry entry;
-    entry.key   = std::move(key);
-    entry.value = std::move(value);
-    return entry;
-}
-
-inline bool has_header(const rust::Vec<iggy::ffi::HeaderEntry> &headers,
-                       const std::uint8_t key_kind,
-                       const rust::Vec<std::uint8_t> &key_value,
-                       const std::uint8_t value_kind,
-                       const rust::Vec<std::uint8_t> &value_value) {
-    for (const auto &header : headers) {
-        if (header.key.kind == key_kind && header.value.kind == value_kind &&
-            header.key.value.size() == key_value.size() &&
-            std::equal(header.key.value.begin(), header.key.value.end(), key_value.begin()) &&
-            header.value.value.size() == value_value.size() &&
-            std::equal(header.value.value.begin(), header.value.value.end(), value_value.begin())) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 inline iggy::ffi::TopicCreateOptions make_topic_create_options(
     std::uint32_t partitions_count,
     const std::string &compression_algorithm = "none",
@@ -151,50 +119,39 @@ inline iggy::ffi::TopicCreateOptions make_topic_create_options(
     return opts;
 }
 
-inline iggy::ffi::UserUpdateOptions make_user_update_options(const std::string &username,
-                                                             const iggy::ffi::UserStatus status) {
-    iggy::ffi::UserUpdateOptions options{};
-    options.has_username = true;
-    options.username     = username;
-    options.has_status   = true;
-    options.status       = status;
-    return options;
-}
-
 // Joining commits the membership at once, but a member owns its partitions only after every
 // affected partition installs it as owner. Until then group polls and group offset calls fail
 // with ConsumerGroupPartitionNotOwned (5009).
-inline ::testing::AssertionResult wait_for_consumer_group_assignment(iggy::ffi::Client *client,
-                                                                     const iggy::ffi::Identifier &stream_id,
-                                                                     const iggy::ffi::Identifier &topic_id,
-                                                                     const iggy::ffi::Identifier &group_id,
+inline ::testing::AssertionResult wait_for_consumer_group_assignment(iggy::IggyBlockingClient &client,
+                                                                     const iggy::Identifier &stream_id,
+                                                                     const iggy::Identifier &topic_id,
+                                                                     const iggy::Identifier &group_id,
                                                                      const std::uint32_t members_count) {
     constexpr auto assignment_timeout       = std::chrono::seconds(10);
     constexpr auto assignment_poll_interval = std::chrono::milliseconds(100);
     const auto deadline                     = std::chrono::steady_clock::now() + assignment_timeout;
-    iggy::ffi::ErrorInfo error_info{};
     while (true) {
-        const auto group = require_found(client->get_consumer_group(stream_id, topic_id, group_id, error_info));
+        const auto group = client.GetConsumerGroup(stream_id, topic_id, group_id).value();
         std::set<std::uint32_t> assigned;
-        std::uint32_t fewest = group.partitions_count;
+        std::uint32_t fewest = group.PartitionsCount();
         std::uint32_t most   = 0;
-        for (const auto &member : group.members) {
-            for (const auto partition : member.partitions) {
+        for (const auto &member : group.Members()) {
+            for (const auto partition : member.Partitions()) {
                 if (!assigned.insert(partition).second) {
                     return ::testing::AssertionFailure() << "partition " << partition << " has more than one owner";
                 }
             }
-            fewest = std::min(fewest, member.partitions_count);
-            most   = std::max(most, member.partitions_count);
+            fewest = std::min(fewest, member.PartitionsCount());
+            most   = std::max(most, member.PartitionsCount());
         }
-        if (group.members_count == members_count && assigned.size() == group.partitions_count && most <= fewest + 1) {
+        if (group.MembersCount() == members_count && assigned.size() == group.PartitionsCount() && most <= fewest + 1) {
             return ::testing::AssertionSuccess();
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             return ::testing::AssertionFailure()
                    << "consumer group did not converge to " << members_count << " members owning all "
-                   << group.partitions_count << " partitions within " << assignment_timeout.count() << " s; "
-                   << group.members_count << " members own " << assigned.size() << " partitions";
+                   << group.PartitionsCount() << " partitions within " << assignment_timeout.count() << " s; "
+                   << group.MembersCount() << " members own " << assigned.size() << " partitions";
         }
         std::this_thread::sleep_for(assignment_poll_interval);
     }
@@ -273,19 +230,6 @@ class E2ETestFixture : public ::testing::Test {
         return name;
     }
 
-    iggy::ffi::UserInfoDetails CreateUser(iggy::ffi::Client *client,
-                                          const std::string &username,
-                                          const std::string &password,
-                                          const iggy::ffi::UserStatus status,
-                                          const bool has_permissions         = false,
-                                          iggy::ffi::Permissions permissions = {}) {
-        iggy::ffi::ErrorInfo error_info{};
-        auto user =
-            client->create_user(username, password, status, has_permissions, std::move(permissions), {}, error_info);
-        tracked_user_names_.push_back(username);
-        return user;
-    }
-
     iggy::UserInfoDetails CreateUser(iggy::IggyBlockingClient &client,
                                      const std::string &username,
                                      const std::string &password,
@@ -346,13 +290,6 @@ class E2ETestFixture : public ::testing::Test {
         }
     }
 
-    void DeleteClient(iggy::ffi::Client *&client) {
-        iggy::ffi::Client *client_to_delete = client;
-        client                              = nullptr;
-        ForgetClient(client_to_delete);
-        iggy::ffi::delete_client(client_to_delete);
-    }
-
     void Cleanup() {
         if (HasTrackedResources()) {
             RunAsRoot([this](iggy::ffi::Client *client) {
@@ -376,13 +313,6 @@ class E2ETestFixture : public ::testing::Test {
             });
         }
         CleanupClientsBestEffort();
-    }
-
-    void ForgetClient(iggy::ffi::Client *client) {
-        const auto found = std::find(clients_.begin(), clients_.end(), client);
-        if (found != clients_.end()) {
-            *found = nullptr;
-        }
     }
 
     void CleanupUsers(iggy::ffi::Client *client) {

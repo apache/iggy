@@ -25,8 +25,9 @@
 use super::{
     ABANDON_MOVE, AppliedAbandon, AppliedCut, CONFIRM_GROUP, CUT_GROUP, GroupAbandon, GroupConfirm,
     GroupCut, HANDOVER_DRAIN_DEADLINE, HANDOVER_MACHINE, Handover, HandoverCutError,
-    HandoverStoreProbe, HandoverVersions,
+    HandoverStoreProbe, HandoverVersions, TARGET_READY_LAG_MAX,
 };
+use crate::iggy_partition::TransferCancel;
 use crate::iggy_partition::tests::{
     build_segment_record, checksummed_segment_prepare, repair_config, test_partition_on_shared_bus,
     test_partition_with_replicas,
@@ -42,29 +43,32 @@ use crate::state_transfer::{
 use crate::tiered_floor::AdvanceTieredFloor;
 use crate::{
     IggyPartition, ManifestBase, ManifestPublishOutcome, ManifestPublished, PartitionIoStep,
-    RemoteObjects, RemoteSegments,
+    PreparedPrimaryTransfer, PrimaryTransferOrigin, RemoteObjects, RemoteSegments,
+    RepairConclusion, RepairMemoryBudget, RepairSession,
 };
 use consensus::{
-    ConfigurationEpoch, GroupConfiguration, ReplicaSet, Sequencer, VsrAction, target_view_after,
+    ConfigurationEpoch, GroupConfiguration, LocalPipeline, PipelineEntry, ReplicaSet, Sequencer,
+    VsrAction, VsrConsensus, target_view_after,
 };
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use iggy_binary_protocol::{Command, Operation, PrepareHeader, StartViewChangeHeader};
-use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
+use iggy_common::{IggyError, IggyTimestamp, PartitionStats, StorageIncarnation};
 use iggy_object_store::{
     KeyLayout, ManifestWriter, MemoryStore, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
     ObjectStoreError, PutBody, PutOptions, SegmentKey, SegmentObject,
 };
 use journal::Journal;
-use message_bus::MessageBus;
-use server_common::iobuf::Frozen;
+use message_bus::{IggyMessageBus, MessageBus, ReplicaLinkId};
+use server_common::iobuf::{Frozen, Owned};
 use server_common::sharding::IggyNamespace;
 use server_common::{Message, MessageBag};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -746,7 +750,10 @@ fn apply_confirm(handover: &mut Handover, op: u64, confirm: GroupConfirm) -> App
 }
 
 fn confirmed(mut handover: Handover, cut: &GroupCut) -> Handover {
-    apply_confirm(&mut handover, 4, cut.confirm());
+    let confirm_op = handover
+        .open_cut()
+        .map_or(4, |open| open.op.saturating_add(1));
+    apply_confirm(&mut handover, confirm_op, cut.confirm());
     handover
 }
 
@@ -827,6 +834,26 @@ async fn given_a_cut_when_asked_for_placed_sends_should_take_none_until_the_targ
         !partition.takes_placed_sends(),
         "the target waits for its confirmation"
     );
+
+    let mut unconfirmed = with_handover(test_partition_on_shared_bus(3));
+    unconfirmed.set_places_batches(true);
+    assert!(unconfirmed.takes_placed_sends());
+    let unconfirmed_view = target_view_after(
+        unconfirmed.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    unconfirmed
+        .consensus_mut()
+        .enter_configuration(first.target, unconfirmed_view)
+        .expect("enters target configuration without open cut");
+    assert_eq!(unconfirmed.open_cut(), None);
+    assert!(unconfirmed.awaiting_epoch_confirmation());
+    assert!(
+        !unconfirmed.takes_placed_sends(),
+        "an unconfirmed configuration epoch without an open cut must refuse placed sends"
+    );
 }
 
 #[compio::test]
@@ -847,6 +874,41 @@ async fn given_a_primary_when_its_move_drains_or_cuts_should_refuse_a_transfer_u
 
     partition.consensus().init_as_backup();
     assert!(!partition.move_refuses_transfer(), "no primary to transfer");
+
+    let mut unconfirmed = with_handover(test_partition_on_shared_bus(3));
+    let target_view = target_view_after(
+        unconfirmed.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    unconfirmed
+        .consensus_mut()
+        .enter_configuration(first.target, target_view)
+        .expect("enters target configuration without open cut");
+    connect_learner_link(unconfirmed.consensus().message_bus(), 1, 0);
+    assert_eq!(unconfirmed.open_cut(), None);
+    assert!(unconfirmed.awaiting_epoch_confirmation());
+    assert!(
+        unconfirmed.move_refuses_transfer(),
+        "an unconfirmed configuration epoch without an open cut must refuse primary transfer"
+    );
+    let transfer = PreparedPrimaryTransfer {
+        created_revision: unconfirmed.created_revision(),
+        configuration_epoch: unconfirmed.consensus().configuration_epoch(),
+        expected_view: unconfirmed.consensus().view(),
+        target: 1,
+        expires_at: unconfirmed.consensus().message_bus().monotonic_now() + Duration::from_secs(30),
+        origin: PrimaryTransferOrigin::Coordinator,
+    };
+    assert!(
+        matches!(
+            unconfirmed.primary_transfer_refusal(&transfer),
+            Some(TransferCancel::MoveDrain)
+        ),
+        "primary transfer refusal must report MoveDrain while the target epoch awaits confirmation"
+    );
+    assert!(!unconfirmed.defer_primary_transfer(transfer));
 }
 
 #[compio::test]
@@ -1005,6 +1067,23 @@ async fn given_a_manifest_publish_in_flight_when_entering_the_target_at_its_view
     );
 }
 
+fn test_backup_on_shared_bus(replica_count: u8) -> IggyPartition<Rc<IggyMessageBus>> {
+    let consensus = VsrConsensus::new(
+        1,
+        1,
+        replica_count,
+        IggyNamespace::new(1, 1, 0).inner(),
+        Rc::new(IggyMessageBus::new(1)),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        repair_config().segment_size,
+    )
+}
+
 #[compio::test]
 async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_commit_only_over_a_suffix_chained_to_it()
  {
@@ -1014,14 +1093,19 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
     let cut_checksum = canonical[1].0;
     assert_ne!(canonical[0].0, divergent[0].0);
 
-    let holes = test_partition_on_shared_bus(3);
+    let mut holes = test_backup_on_shared_bus(3);
     assert!(
         holes.commit_through_cut(u64::MAX, cut_checksum),
         "an empty journal can repair from the source regardless of the gap"
     );
+    assert!(
+        holes.view_fenced(),
+        "an empty journal window must keep the cut checksum fence until entries are proven"
+    );
+    assert!(holes.has_cut_fence(u64::MAX, cut_checksum));
     assert_eq!(holes.consensus().commit_max(), u64::MAX);
 
-    let chained = test_partition_on_shared_bus(3);
+    let mut chained = test_backup_on_shared_bus(3);
     for (_, entry) in &canonical {
         chained
             .log
@@ -1031,20 +1115,92 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
             .await
             .expect("appends");
     }
-    assert!(!chained.commit_through_cut(2, cut_checksum ^ 1));
     assert!(
-        !chained.commit_through_cut(u64::MAX, cut_checksum),
-        "an op journaled below a hole is unproven"
+        !chained.commit_through_cut(2, cut_checksum ^ 1),
+        "a contradicted resident entry must not advance commit_max"
+    );
+    assert!(
+        chained.view_fenced(),
+        "a mismatched cut checksum must fence resident prepares before advancing commit"
     );
     assert_eq!(chained.consensus().commit_max(), 0);
-    assert!(chained.commit_through_cut(2, cut_checksum));
-    assert_eq!(chained.consensus().commit_max(), 2);
-    assert!(
-        chained.commit_through_cut(u64::MAX, cut_checksum),
-        "already committed headers below the gap need no further proof"
+    assert_eq!(
+        chained.prove_view_window().await,
+        Some(crate::ViewWindowVerdict::Break { op: 2 }),
+        "proof must break and drop a resident entry that disagrees with the cut checksum"
     );
+    assert_eq!(chained.consensus().commit_min(), 0);
 
-    let forked = test_partition_on_shared_bus(3);
+    let mut hole_above_resident = with_handover(test_backup_on_shared_bus(3));
+    hole_above_resident
+        .log
+        .journal()
+        .inner
+        .append(canonical[0].1.clone())
+        .await
+        .expect("appends op 1");
+    assert!(hole_above_resident.commit_through_cut(2, cut_checksum));
+    assert!(
+        hole_above_resident.view_fenced(),
+        "an op journaled below a hole must be fenced until the cut arrives"
+    );
+    assert_eq!(hole_above_resident.consensus().commit_max(), 2);
+    hole_above_resident.commit_journal(&repair_config()).await;
+    assert_eq!(
+        hole_above_resident.consensus().commit_min(),
+        0,
+        "fenced ops must not apply before the cut checksum chain is complete"
+    );
+    hole_above_resident
+        .log
+        .journal()
+        .inner
+        .append(canonical[1].1.clone())
+        .await
+        .expect("appends cut op 2");
+    hole_above_resident.commit_journal(&repair_config()).await;
+    assert!(!hole_above_resident.view_fenced());
+    assert_eq!(hole_above_resident.consensus().commit_min(), 2);
+
+    let mut clean = test_partition_on_shared_bus(3);
+    for (_, entry) in &canonical {
+        clean
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends");
+    }
+    assert!(clean.commit_through_cut(2, cut_checksum));
+    assert!(!clean.view_fenced());
+    assert_eq!(clean.consensus().commit_max(), 2);
+    assert!(
+        !clean.commit_through_cut(u64::MAX, cut_checksum),
+        "a still-acting primary must not fence or advance commit_max over missing ops"
+    );
+    assert!(!clean.view_fenced());
+    assert_eq!(clean.consensus().commit_max(), 2);
+
+    let mut clean_backup = test_backup_on_shared_bus(3);
+    for (_, entry) in &canonical {
+        clean_backup
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends");
+    }
+    assert!(clean_backup.commit_through_cut(2, cut_checksum));
+    assert!(!clean_backup.view_fenced());
+    assert!(
+        clean_backup.commit_through_cut(u64::MAX, cut_checksum),
+        "a higher cut above a backup's resident suffix must fence the missing tail"
+    );
+    assert!(clean_backup.view_fenced());
+
+    let mut forked = test_backup_on_shared_bus(3);
     for (_, entry) in [&divergent[0], &canonical[1]] {
         forked
             .log
@@ -1056,9 +1212,24 @@ async fn given_a_learner_journal_when_metadata_names_the_cut_should_advance_the_
     }
     assert!(
         !forked.commit_through_cut(2, cut_checksum),
-        "the suffix forks below the cut"
+        "a forked suffix below the cut must not advance commit_max before breaking"
+    );
+    assert!(
+        forked.view_fenced(),
+        "a forked suffix below the cut must be fenced"
     );
     assert_eq!(forked.consensus().commit_max(), 0);
+    assert_eq!(
+        forked.prove_view_window().await,
+        Some(crate::ViewWindowVerdict::Break { op: 1 }),
+        "proof must break at the forked op below the cut"
+    );
+    assert_eq!(forked.consensus().commit_min(), 0);
+    assert!(
+        forked.commit_through_cut(2, cut_checksum),
+        "once the forked suffix is dropped, repair may advance commit_max under the cut fence"
+    );
+    assert_eq!(forked.consensus().commit_max(), 2);
 }
 
 #[test]
@@ -1105,12 +1276,23 @@ async fn given_an_applied_cut_when_the_wal_has_not_synced_it_should_not_count_on
     assert!(copy.cut_survives_restart());
 }
 
+fn connect_learner_link(bus: &IggyMessageBus, replica: u8, epoch: u32) {
+    let link = ReplicaLinkId {
+        replica,
+        link: 0,
+        epoch,
+    };
+    assert!(bus.owner_table().try_claim(link, 0));
+    bus.refresh_replica_bundle(replica);
+}
+
 #[compio::test]
 async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_it_staged_only_within_the_lag()
  {
     let mut partition = with_handover(test_partition_with_replicas(1));
+    connect_learner_link(partition.consensus().message_bus(), 3, 0);
     assert!(
-        !partition.learner_staged(3, 0),
+        !partition.learner_staged(3, 0, TARGET_READY_LAG_MAX),
         "no progress is no evidence"
     );
 
@@ -1128,16 +1310,16 @@ async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_i
     commit_all(&mut partition).await;
     assert_eq!(partition.consensus().commit_min(), 3);
 
-    partition.note_staged(3, 2);
-    partition.note_staged(3, 1);
-    assert!(!partition.learner_staged(3, 0));
-    assert!(partition.learner_staged(3, 1));
-    partition.note_staged(3, 3);
-    assert!(partition.learner_staged(3, 0));
+    partition.note_staged(3, 2, 0);
+    partition.note_staged(3, 1, 0);
+    assert!(!partition.learner_staged(3, 0, TARGET_READY_LAG_MAX));
+    assert!(partition.learner_staged(3, 1, TARGET_READY_LAG_MAX));
+    partition.note_staged(3, 3, 0);
+    assert!(partition.learner_staged(3, 0, TARGET_READY_LAG_MAX));
 
     partition.retain_staged(|node| node != 3);
     assert!(
-        !partition.learner_staged(3, 0),
+        !partition.learner_staged(3, 0, TARGET_READY_LAG_MAX),
         "a learner no longer staged is forgotten"
     );
 }
@@ -1146,9 +1328,10 @@ async fn given_a_staged_learner_when_the_primary_commits_past_it_should_report_i
 async fn given_an_empty_group_when_a_learner_confirms_it_should_count_it_staged_until_an_op_commits()
  {
     let mut partition = with_handover(test_partition_with_replicas(1));
-    partition.note_staged(3, 0);
+    connect_learner_link(partition.consensus().message_bus(), 3, 0);
+    partition.note_staged(3, 0, 0);
     assert!(
-        partition.learner_staged(3, 0),
+        partition.learner_staged(3, 0, TARGET_READY_LAG_MAX),
         "nothing committed is all the history"
     );
 
@@ -1163,7 +1346,7 @@ async fn given_an_empty_group_when_a_learner_confirms_it_should_count_it_staged_
     Box::pin(partition.on_request(write, None)).await;
     commit_all(&mut partition).await;
     assert!(
-        !partition.learner_staged(3, 1),
+        !partition.learner_staged(3, 1, TARGET_READY_LAG_MAX),
         "an empty prefix holds no op"
     );
 }
@@ -1260,4 +1443,867 @@ fn given_repeated_abandonments_when_replaying_should_keep_the_latest_fence_in_co
         apply_cut(&mut restored, 1026, &cut(0, 1, &[0, 1, 2], 0)),
         Applied::Refused
     );
+}
+
+#[compio::test]
+async fn given_a_confirmed_copy_when_materialization_is_missing_should_witness_nothing() {
+    let directory = tempfile::tempdir().expect("directory");
+    let dir_path = partition_path(&directory);
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let mut handover = Handover::default();
+    apply_cut(&mut handover, 1, &first);
+    let confirmed_handover = confirmed(handover, &first);
+
+    let mut original = test_partition_with_replicas(3);
+    original.set_partition_dir(dir_path.clone());
+    original.open_persistence().await.expect("opens");
+    original
+        .register_state_machine(Box::new(confirmed_handover.clone()))
+        .expect("registers");
+    let persistence = Rc::clone(original.persistence.as_ref().expect("opened"));
+    let cut_prepare = checksummed_segment_prepare(1, 0, 0, b"cut");
+    let confirm_prepare =
+        checksummed_segment_prepare(2, cut_prepare.header().checksum, 1, b"confirm");
+    persistence
+        .append(cut_prepare.into_frozen(), true)
+        .expect("appends cut");
+    persistence
+        .append(confirm_prepare.into_frozen(), true)
+        .expect("appends confirm");
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    original.consensus().advance_commit_max(2);
+    original.consensus().advance_commit_min(1);
+    original.consensus().advance_commit_min(2);
+    Box::pin(original.persist_retry_checkpoint(2))
+        .await
+        .expect("writes retry checkpoint");
+    persistence.checkpoint(2);
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(
+        original.witnessed_cut(),
+        Some(AppliedCut { op: 1, cut: first }),
+        "a durable confirmed copy must witness its move before materialization is lost"
+    );
+    drop(original);
+
+    crate::state_transfer::mark_materialization_missing(&dir_path, 0)
+        .await
+        .expect("marks missing");
+
+    let mut recovered = test_partition_with_replicas(3);
+    recovered.set_partition_dir(dir_path);
+    recovered
+        .register_state_machine(Box::new(confirmed_handover))
+        .expect("registers");
+    recovered
+        .open_persistence()
+        .await
+        .expect("reopens with missing materialization");
+
+    assert!(recovered.requires_state_transfer());
+    assert!(recovered.wal_keeps_log_view());
+    assert!(
+        recovered
+            .persistence
+            .as_ref()
+            .expect("opened")
+            .is_durable_through(2),
+        "WAL durability must remain satisfied so only missing materialization blocks witnessing"
+    );
+    assert_eq!(
+        recovered.witnessed_cut(),
+        None,
+        "a copy awaiting state transfer must not witness its move"
+    );
+}
+
+#[compio::test]
+async fn given_a_confirmed_copy_when_confirm_op_is_unsynced_should_witness_nothing() {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut copy = test_partition_with_replicas(3);
+    copy.set_partition_dir(partition_path(&directory));
+    copy.open_persistence().await.expect("opens");
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let mut handover = Handover::default();
+    apply_cut(&mut handover, 1, &first);
+    copy.register_state_machine(Box::new(confirmed(handover, &first)))
+        .expect("registers");
+    let persistence = Rc::clone(copy.persistence.as_ref().expect("opened"));
+    let cut_prepare = checksummed_segment_prepare(1, 0, 0, b"cut");
+    let cut_checksum = cut_prepare.header().checksum;
+    persistence
+        .append(cut_prepare.into_frozen(), true)
+        .expect("appends cut");
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert!(
+        persistence.failure().is_none(),
+        "cut append failed: {:?}",
+        persistence.failure()
+    );
+    let confirm_prepare = checksummed_segment_prepare(2, cut_checksum, 1, b"confirm");
+    persistence
+        .append(confirm_prepare.into_frozen(), false)
+        .expect("appends confirm without sync");
+    if persistence.start() {
+        Rc::clone(&persistence).run().await;
+    }
+    assert!(
+        persistence.failure().is_none(),
+        "confirm append failed: {:?}",
+        persistence.failure()
+    );
+    assert_eq!(
+        copy.witnessed_cut(),
+        None,
+        "cut synced but confirm_op not synced must not witness"
+    );
+
+    persistence.sync();
+    assert!(persistence.start());
+    Rc::clone(&persistence).run().await;
+    assert_eq!(copy.witnessed_cut(), Some(AppliedCut { op: 1, cut: first }));
+
+    copy.consensus_mut().set_view(1);
+    assert!(copy.consensus().needs_superblock_persist());
+    assert!(copy.wal_keeps_log_view());
+    assert_eq!(
+        copy.witnessed_cut(),
+        None,
+        "a pending superblock persist must withhold witnessing"
+    );
+    copy.consensus().mark_superblock_durable(1, 0);
+    assert!(!copy.consensus().needs_superblock_persist());
+    assert_eq!(copy.witnessed_cut(), Some(AppliedCut { op: 1, cut: first }));
+
+    copy.consensus().set_log_view(1);
+    copy.consensus().mark_superblock_durable(1, 1);
+    assert!(!copy.consensus().needs_superblock_persist());
+    assert!(!copy.wal_keeps_log_view());
+    assert_eq!(
+        copy.witnessed_cut(),
+        None,
+        "an uncertified WAL log view must withhold witnessing"
+    );
+}
+
+#[compio::test]
+async fn given_an_unconfirmed_target_epoch_without_open_cut_when_receiving_a_write_should_refuse() {
+    let mut partition = with_handover(test_partition_on_shared_bus(3));
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let target_view = target_view_after(
+        partition.consensus().view(),
+        first.target.members().nodes(),
+        first.designated_node(),
+    )
+    .expect("target view");
+    partition
+        .consensus_mut()
+        .enter_configuration(first.target, target_view)
+        .expect("enters target configuration without cut");
+    assert_eq!(partition.open_cut(), None);
+    assert!(partition.awaiting_epoch_confirmation());
+
+    let advance = AdvanceTieredFloor {
+        start: 0,
+        up_to: 9,
+        hash: [7; 32],
+    };
+    let write = partition
+        .advance_tiered_floor_request(&advance, 1)
+        .expect("advance request");
+    assert_eq!(
+        refusal(&mut partition, write).await,
+        IggyError::TransientNotAccepted.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_a_staged_learner_when_cleared_or_past_max_age_should_not_count_it_staged() {
+    let partition = with_handover(test_partition_with_replicas(1));
+    let bus = partition.consensus().message_bus();
+    connect_learner_link(bus, 3, 0);
+    partition.note_staged(3, 0, 0);
+    assert!(partition.learner_staged(3, 0, TARGET_READY_LAG_MAX));
+    partition.clear_staged(3);
+    assert!(!partition.learner_staged(3, 0, TARGET_READY_LAG_MAX));
+
+    partition.note_staged(3, 0, 0);
+    assert!(partition.learner_staged(3, 0, TARGET_READY_LAG_MAX));
+    bus.owner_table().release(
+        ReplicaLinkId {
+            replica: 3,
+            link: 0,
+            epoch: 0,
+        },
+        0,
+    );
+    bus.refresh_replica_bundle(3);
+    assert!(
+        !partition.learner_staged(3, 0, TARGET_READY_LAG_MAX),
+        "a disconnected link must invalidate staged progress"
+    );
+    connect_learner_link(bus, 3, 1);
+    assert!(
+        !partition.learner_staged(3, 0, TARGET_READY_LAG_MAX),
+        "a reconnected link with a new epoch must not inherit prior staged progress"
+    );
+
+    partition.note_staged(3, 0, 0);
+    assert!(
+        !partition.learner_staged(3, 0, TARGET_READY_LAG_MAX),
+        "a report stamped with a closed link epoch must not credit the new link"
+    );
+
+    partition.note_staged(3, 0, 1);
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(
+        !partition.learner_staged(3, 0, Duration::ZERO),
+        "a report older than max_age must not count"
+    );
+}
+
+#[compio::test]
+async fn given_an_acting_primary_with_a_divergent_prepare_when_shutdown_follows_a_refused_cut_should_not_apply_it()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([2; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    let mut primary = with_handover(test_partition_on_shared_bus(3));
+    let divergent_write = primary
+        .advance_tiered_floor_request(
+            &AdvanceTieredFloor {
+                start: 0,
+                up_to: 9,
+                hash: [1; 32],
+            },
+            1,
+        )
+        .expect("advance request");
+    Box::pin(primary.on_request(divergent_write, None)).await;
+    assert_eq!(primary.consensus().pipeline_len(), 1);
+    assert_eq!(primary.consensus().commit_min(), 0);
+
+    assert!(
+        !primary.commit_through_cut(2, cut_checksum),
+        "a still-acting primary must not fence or raise commit_max on a divergent journal"
+    );
+    assert!(!primary.view_fenced());
+    assert_eq!(primary.consensus().commit_max(), 0);
+    primary.begin_shutdown_io();
+    let _step = primary.resume_io(&config).await;
+    assert_eq!(
+        primary.consensus().commit_min(),
+        0,
+        "shutdown drain must not apply a divergent queued prepare"
+    );
+}
+
+#[compio::test]
+async fn given_two_pipelined_prepares_when_truncating_the_tail_should_rewind_the_sequencer_and_deny_parked_requests()
+ {
+    let mut primary = with_handover(test_partition_on_shared_bus(3));
+    for seq in 1..=2u8 {
+        let request = primary
+            .advance_tiered_floor_request(
+                &AdvanceTieredFloor {
+                    start: 0,
+                    up_to: u64::from(seq),
+                    hash: [seq; 32],
+                },
+                u64::from(seq),
+            )
+            .expect("advance request");
+        Box::pin(primary.on_request(request, None)).await;
+    }
+    let parked = primary
+        .advance_tiered_floor_request(
+            &AdvanceTieredFloor {
+                start: 0,
+                up_to: 3,
+                hash: [3; 32],
+            },
+            3,
+        )
+        .expect("parked advance request");
+    assert!(
+        primary
+            .consensus()
+            .push_queued_request(consensus::RequestEntry::with_sender(parked, None))
+            .is_ok()
+    );
+    assert_eq!(primary.consensus().pipeline_len(), 2);
+    assert_eq!(
+        primary
+            .consensus()
+            .with_pipeline(consensus::Pipeline::request_queue_len),
+        1,
+        "one request must be parked behind the pipeline before truncation"
+    );
+    let kept_checksum = primary
+        .log
+        .journal()
+        .inner
+        .repair_header(1)
+        .expect("kept op 1")
+        .checksum;
+    let removed = primary
+        .truncate_uncommitted_from(2)
+        .await
+        .expect("truncates from op 2");
+    assert!(removed > 0);
+    assert_eq!(primary.consensus().pipeline_len(), 1);
+    assert_eq!(
+        primary
+            .consensus()
+            .with_pipeline(consensus::Pipeline::request_queue_len),
+        0,
+        "truncation must deny parked requests"
+    );
+    assert_eq!(primary.consensus().sequencer().current_sequence(), 1);
+    assert_eq!(primary.consensus().last_prepare_checksum(), kept_checksum);
+    primary.drain_request_queue_into_prepares(1).await;
+    let replacement = primary
+        .advance_tiered_floor_request(
+            &AdvanceTieredFloor {
+                start: 0,
+                up_to: 99,
+                hash: [9; 32],
+            },
+            4,
+        )
+        .expect("replacement request");
+    Box::pin(primary.on_request(replacement, None)).await;
+    assert_eq!(primary.consensus().pipeline_len(), 2);
+    assert_eq!(primary.consensus().sequencer().current_sequence(), 2);
+}
+
+#[compio::test]
+async fn given_a_divergent_pipelined_prepare_when_repaired_should_discard_it_and_chain_to_the_replacement()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([2; 32], &first).await;
+    let divergent = journal_floor_then_cut([1; 32], &first).await;
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    let stale =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(divergent[0].1.as_slice()))
+            .expect("stale prepare");
+    assert_ne!(stale.header().checksum, canonical[0].0);
+    backup
+        .consensus()
+        .with_pipeline_mut(|pipeline| pipeline.push(PipelineEntry::new(*stale.header())));
+    backup.consensus().sequencer().set_sequence(1);
+    backup
+        .consensus()
+        .set_last_prepare_checksum(stale.header().checksum);
+    assert_eq!(backup.consensus().pipeline_len(), 1);
+    assert!(backup.commit_through_cut(2, canonical[1].0));
+    backup.set_repair(Some(RepairSession {
+        nonce: 1,
+        view: 0,
+        from_op: 1,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(1),
+    }));
+    let replacement =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[0].1.as_slice()))
+            .expect("canonical prepare");
+    assert_eq!(
+        backup.apply_repaired_prepare(replacement).await,
+        crate::RepairIngest::Handled
+    );
+    assert_eq!(backup.consensus().pipeline_len(), 0);
+    assert_eq!(backup.consensus().sequencer().current_sequence(), 1);
+    assert_eq!(backup.consensus().last_prepare_checksum(), canonical[0].0);
+    assert_eq!(
+        backup
+            .log
+            .journal()
+            .inner
+            .repair_header(1)
+            .unwrap()
+            .checksum,
+        canonical[0].0
+    );
+}
+
+#[compio::test]
+async fn given_a_divergent_backup_when_the_cut_arrives_should_drop_the_broken_suffix_before_committing()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([2; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+    let mut repairing_backup = with_handover(test_backup_on_shared_bus(3));
+    let divergent_entry = journal_floor_then_cut([1; 32], &first).await;
+    repairing_backup
+        .log
+        .journal()
+        .inner
+        .append(divergent_entry[0].1.clone())
+        .await
+        .expect("appends divergent op 1");
+    assert!(repairing_backup.commit_through_cut(2, cut_checksum));
+    repairing_backup
+        .log
+        .journal()
+        .inner
+        .append(canonical[1].1.clone())
+        .await
+        .expect("appends cut op");
+    assert_eq!(
+        repairing_backup.prove_view_window().await,
+        Some(crate::ViewWindowVerdict::Break { op: 1 }),
+        "proof must reject the divergent prepare at op 1"
+    );
+    for (_, entry) in &canonical {
+        repairing_backup
+            .log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends canonical");
+    }
+    repairing_backup.commit_journal(&config).await;
+    assert!(!repairing_backup.view_fenced());
+    assert_eq!(repairing_backup.consensus().commit_min(), 2);
+}
+
+#[compio::test]
+async fn given_an_empty_journal_window_when_committing_through_cut_should_fence_and_reject_divergent_cut_prepare()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([7; 32], &first).await;
+    let divergent = journal_floor_then_cut([8; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    let mut copy = with_handover(test_backup_on_shared_bus(3));
+    assert!(copy.commit_through_cut(2, cut_checksum));
+    assert!(copy.view_fenced());
+    assert!(copy.has_cut_fence(2, cut_checksum));
+    assert!(copy.commit_through_cut(2, cut_checksum));
+    assert!(copy.has_cut_fence(2, cut_checksum));
+
+    for (_, entry) in &divergent {
+        copy.log
+            .journal()
+            .inner
+            .append(entry.clone())
+            .await
+            .expect("appends divergent");
+    }
+    copy.commit_journal(&config).await;
+    assert_eq!(
+        copy.consensus().commit_min(),
+        0,
+        "a delayed conflicting prepare at the cut must not apply on an empty-window cut fence"
+    );
+    assert!(copy.view_fenced());
+    assert!(
+        copy.log.journal().inner.header_by_op(2).is_none(),
+        "the broken cut prepare must be dropped"
+    );
+
+    copy.log
+        .journal()
+        .inner
+        .append(canonical[1].1.clone())
+        .await
+        .expect("appends canonical cut op");
+    copy.commit_journal(&config).await;
+    assert_eq!(copy.consensus().commit_min(), 0);
+    assert!(
+        copy.log.journal().inner.header_by_op(1).is_none(),
+        "the broken lower prepare must be dropped once the cut header exposes the mismatch"
+    );
+
+    copy.log
+        .journal()
+        .inner
+        .append(canonical[0].1.clone())
+        .await
+        .expect("appends canonical op 1");
+    copy.log
+        .journal()
+        .inner
+        .append(canonical[1].1.clone())
+        .await
+        .expect("appends canonical op 2");
+    copy.commit_journal(&config).await;
+    assert!(!copy.view_fenced());
+    assert_eq!(copy.consensus().commit_min(), 2);
+}
+
+#[compio::test]
+async fn given_a_cut_fenced_repair_when_memory_budget_is_exhausted_should_refuse_floor_for_state_transfer()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([5; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    let backup_consensus = VsrConsensus::new(
+        1,
+        1,
+        3,
+        IggyNamespace::new(0, 0, 0).inner(),
+        Rc::new(IggyMessageBus::new(1)),
+        LocalPipeline::new(),
+    );
+    backup_consensus.init();
+    let mut backup = with_handover(IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        backup_consensus,
+        config.segment_size,
+    ));
+    assert!(!backup.consensus().view_log_unproven());
+    assert!(backup.commit_through_cut(2, cut_checksum));
+    assert!(backup.view_fenced());
+    backup.set_repair(Some(RepairSession {
+        nonce: 1,
+        view: 0,
+        from_op: 1,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(1),
+    }));
+    let tight = Arc::new(RepairMemoryBudget::new(1));
+    backup.proof_walk_memory = Some(tight.reservation());
+    let op1 = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[0].1.as_slice()))
+        .expect("op 1");
+    let _ingest = backup.apply_repaired_prepare(op1).await;
+    assert!(backup.log.journal().inner.is_empty());
+    assert_eq!(
+        backup.complete_repair(&config).await,
+        RepairConclusion::FloorRefused { floor: 0, to_op: 2 },
+        "cut-fenced repair must fall back to state transfer when the memory budget runs out"
+    );
+
+    let generous = Arc::new(RepairMemoryBudget::new(64 * 1024));
+    backup.proof_walk_memory = Some(generous.reservation());
+    backup.set_repair(Some(RepairSession {
+        nonce: 2,
+        view: 0,
+        from_op: 1,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(1),
+    }));
+    let op1 = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[0].1.as_slice()))
+        .expect("op 1");
+    let _ingest = backup.apply_repaired_prepare(op1).await;
+    assert!(
+        backup
+            .proof_walk_memory
+            .as_ref()
+            .expect("reservation")
+            .bytes()
+            > 0,
+        "cut-fenced repair must charge retained frames against the proof budget"
+    );
+    let op2 = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+        .expect("op 2");
+    let _ingest = backup.apply_repaired_prepare(op2).await;
+    backup.commit_journal(&config).await;
+    assert!(!backup.view_fenced());
+    assert_eq!(backup.consensus().commit_min(), 2);
+    assert_eq!(
+        backup
+            .proof_walk_memory
+            .as_ref()
+            .expect("reservation")
+            .bytes(),
+        0,
+        "lifting the cut fence must release its reserved proof memory"
+    );
+}
+
+#[compio::test]
+async fn given_a_fenced_repair_above_recovered_commit_when_commit_min_climbs_should_keep_proof_walk_memory_charged()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([6; 32], &first).await;
+    let config = repair_config();
+
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    backup.recovered_commit = 1;
+    backup.consensus().advance_commit_max(2);
+    backup.fence_view_window(2, None);
+    backup
+        .log
+        .journal()
+        .inner
+        .append(canonical[0].1.clone())
+        .await
+        .expect("recovered op 1");
+    assert!(backup.view_fenced());
+    assert_eq!(backup.fence_floor(), 1);
+
+    let budget = Arc::new(RepairMemoryBudget::new(64 * 1024));
+    backup.proof_walk_memory = Some(budget.reservation());
+    backup.set_repair(Some(RepairSession {
+        nonce: 1,
+        view: 0,
+        from_op: 2,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(2),
+    }));
+    let op2 = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+        .expect("op 2");
+    assert_eq!(
+        backup.apply_repaired_prepare(op2).await,
+        crate::RepairIngest::Handled
+    );
+    assert!(backup.log.journal().inner.holds_op(2));
+    let charged_before_climb = backup
+        .proof_walk_memory
+        .as_ref()
+        .expect("reservation")
+        .bytes();
+    assert!(charged_before_climb > 0);
+
+    backup.commit_journal(&config).await;
+    assert_eq!(backup.consensus().commit_min(), 1);
+    backup.commit_journal(&config).await;
+    assert_eq!(backup.consensus().commit_min(), 1);
+    assert!(backup.view_fenced());
+    assert_eq!(
+        backup
+            .proof_walk_memory
+            .as_ref()
+            .expect("reservation")
+            .bytes(),
+        charged_before_climb,
+        "advancing commit_min toward recovered_commit under a fence must keep proof memory charged"
+    );
+}
+
+#[compio::test]
+async fn given_a_discarded_prepare_below_a_missing_cut_op_when_repairing_should_accept_cut_drop_discarded_and_apply_canonical()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([9; 32], &first).await;
+    let divergent = journal_floor_then_cut([10; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    for replica_view in [0u32, 3] {
+        let mut backup = with_handover(test_backup_on_shared_bus(3));
+        backup.consensus_mut().set_view(replica_view);
+        backup.consensus().set_log_view(replica_view);
+        backup
+            .log
+            .journal()
+            .inner
+            .append(divergent[0].1.clone())
+            .await
+            .expect("append discarded op 1");
+        assert!(!backup.consensus().view_log_unproven());
+        assert!(backup.commit_through_cut(2, cut_checksum));
+        assert!(backup.has_cut_fence(2, cut_checksum));
+        assert_eq!(backup.consensus().commit_max(), 2);
+
+        backup.set_repair(Some(RepairSession {
+            nonce: 1,
+            view: replica_view,
+            from_op: 2,
+            commit_to_op: 2,
+            fetch_to_op: 2,
+            floor: None,
+            peer: 0,
+            idle_ticks: 0,
+            floor_pulled_from: 0,
+            requested_from: Some(2),
+        }));
+        let cut_frame =
+            Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+                .expect("cut op 2");
+        assert_eq!(
+            backup.apply_repaired_prepare(cut_frame).await,
+            crate::RepairIngest::Handled,
+            "discarded op 1 under the cut fence must not contradict canonical op 2 (view {replica_view})"
+        );
+        assert!(backup.log.journal().inner.holds_op(2));
+        assert_eq!(
+            backup.prove_view_window().await,
+            Some(crate::ViewWindowVerdict::Break { op: 1 }),
+            "proving the cut fence must break at discarded op 1 (view {replica_view})"
+        );
+        assert!(!backup.log.journal().inner.holds_op(1));
+        assert!(!backup.log.journal().inner.holds_op(2));
+
+        for op_index in [0, 1] {
+            let frame = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
+                canonical[op_index].1.as_slice(),
+            ))
+            .expect("canonical frame");
+            assert_eq!(
+                backup.apply_repaired_prepare(frame).await,
+                crate::RepairIngest::Handled,
+                "canonical op {} must ingest after dropping discarded op 1 (view {replica_view})",
+                op_index + 1
+            );
+        }
+        backup.commit_journal(&config).await;
+        assert!(!backup.view_fenced());
+        assert_eq!(backup.consensus().commit_min(), 2);
+        assert_eq!(
+            backup
+                .handover()
+                .and_then(Handover::open_cut)
+                .map(|open| open.op),
+            Some(2)
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_cut_fence_when_installing_a_checkpoint_below_the_cut_should_keep_the_cut_across_views()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([13; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    assert!(backup.commit_through_cut(2, cut_checksum));
+
+    backup
+        .consensus()
+        .install_checkpoint(1, Some(canonical[0].0));
+    backup.forget_recovered_commit();
+    assert_eq!(backup.fence_floor(), 1);
+    assert_eq!(backup.consensus().commit_max(), 2);
+    assert!(backup.commit_through_cut(2, cut_checksum));
+
+    backup.consensus_mut().set_view(1);
+    backup.consensus().set_log_view(1);
+    backup.fence_view_window(1, None);
+    assert!(backup.has_cut_fence(2, cut_checksum));
+
+    backup.consensus().install_checkpoint(2, Some(cut_checksum));
+    backup.forget_recovered_commit();
+    backup.fence_view_window(2, None);
+    assert!(!backup.has_cut_fence(2, cut_checksum));
+}
+
+#[compio::test]
+async fn given_a_cut_fence_when_a_late_start_view_replaces_the_fence_should_reinstall_cut_fence_and_refuse_divergent_commit()
+ {
+    let first = cut(0, 1, &[0, 1, 3], 0);
+    let canonical = journal_floor_then_cut([11; 32], &first).await;
+    let divergent = journal_floor_then_cut([12; 32], &first).await;
+    let cut_checksum = canonical[1].0;
+    let config = repair_config();
+
+    let mut backup = with_handover(test_backup_on_shared_bus(3));
+    backup
+        .log
+        .journal()
+        .inner
+        .append(divergent[0].1.clone())
+        .await
+        .expect("append discarded op 1");
+    assert!(backup.commit_through_cut(2, cut_checksum));
+    assert!(backup.has_cut_fence(2, cut_checksum));
+    assert_eq!(backup.consensus().commit_max(), 2);
+
+    // A late StartView from a superseded view must keep the cut fence even with an empty window.
+    backup.consensus_mut().set_view(1);
+    backup.consensus().set_log_view(1);
+    backup.fence_view_window(0, None);
+    assert!(
+        backup.has_cut_fence(2, cut_checksum),
+        "fence_view_window(0, None) must reinstall the cut fence in the adopted view"
+    );
+    backup.commit_journal(&config).await;
+    assert_eq!(
+        backup.consensus().commit_min(),
+        0,
+        "divergent op 1 must not commit after a late StartView with through == 0"
+    );
+
+    // Late StartView naming a divergent op 2 anchor must not overwrite the cut fence either.
+    let divergent_anchor =
+        *Message::<PrepareHeader>::try_from(Owned::copy_from_slice(divergent[1].1.as_slice()))
+            .expect("divergent op 2")
+            .header();
+    backup.consensus_mut().set_view(2);
+    backup.consensus().set_log_view(2);
+    backup.fence_view_window(1, Some(divergent_anchor));
+    assert!(
+        backup.has_cut_fence(2, cut_checksum),
+        "fence_view_window with a divergent anchor must keep the cut fence"
+    );
+    backup.commit_journal(&config).await;
+    assert_eq!(
+        backup.consensus().commit_min(),
+        0,
+        "divergent op 1 must not commit under a superseded view's anchor"
+    );
+
+    // Repairing the canonical cut breaks the divergent entry and applies the cut cleanly.
+    backup.set_repair(Some(RepairSession {
+        nonce: 2,
+        view: 2,
+        from_op: 2,
+        commit_to_op: 2,
+        fetch_to_op: 2,
+        floor: None,
+        peer: 0,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(2),
+    }));
+    let cut_frame =
+        Message::<PrepareHeader>::try_from(Owned::copy_from_slice(canonical[1].1.as_slice()))
+            .expect("cut op 2");
+    assert_eq!(
+        backup.apply_repaired_prepare(cut_frame).await,
+        crate::RepairIngest::Handled
+    );
+    assert_eq!(
+        backup.prove_view_window().await,
+        Some(crate::ViewWindowVerdict::Break { op: 1 })
+    );
+    for op_index in [0, 1] {
+        let frame = Message::<PrepareHeader>::try_from(Owned::copy_from_slice(
+            canonical[op_index].1.as_slice(),
+        ))
+        .expect("canonical frame");
+        assert_eq!(
+            backup.apply_repaired_prepare(frame).await,
+            crate::RepairIngest::Handled
+        );
+    }
+    backup.commit_journal(&config).await;
+    assert!(!backup.view_fenced());
+    assert_eq!(backup.consensus().commit_min(), 2);
+
+    // Once commit_min reaches the cut op, later view changes no longer reinstall the cut fence.
+    backup.consensus_mut().set_view(3);
+    backup.fence_view_window(0, None);
+    assert!(!backup.view_fenced());
 }

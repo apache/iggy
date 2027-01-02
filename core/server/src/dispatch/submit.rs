@@ -25,7 +25,10 @@
 //! machinery. A backup relays partition completions to the metadata primary
 //! here, because only the primary proposes and it may hold no replica of the
 //! partition. The retention decision of a tiered partition's primary takes the
-//! same relay, because that primary can sit on a metadata backup.
+//! same relay, because that primary can sit on a metadata backup. The deletion
+//! floor that the metadata primary raises once every voter reported and
+//! repeated a retained start above it is read again and committed here, and is
+//! never relayed.
 
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::cluster::evidence_on_shard_zero;
@@ -149,9 +152,16 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::RetentionTruncate {
                 namespace,
                 created_revision,
-                up_to_offset,
+                up_to_offset: Some(up_to_offset),
             } => {
                 truncate_retention(&shard, namespace, created_revision, up_to_offset).await;
+            }
+            shard::MetadataSubmit::RetentionTruncate {
+                namespace,
+                created_revision,
+                up_to_offset: None,
+            } => {
+                propose_retention_floor(&shard, namespace, created_revision).await;
             }
             shard::MetadataSubmit::ReportClusterTransition(report) => {
                 report_cluster_transition(&shard, &report).await;
@@ -339,6 +349,38 @@ async fn truncate_retention<B, MJ, S, SB>(
     }
 }
 
+/// Commit, on this metadata primary, the deletion floor of `namespace` that
+/// every voter's retained start covers. The floor is read again from the
+/// applied state in the step that prepares it, so a retraction or a membership
+/// change that committed after the walk, or that waits in the pipeline, is not
+/// overtaken. Never relayed: a node that stopped leading drops it, and the
+/// next primary walks the reports itself.
+async fn propose_retention_floor<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    namespace: IggyNamespace,
+    created_revision: u64,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let Some(up_to_offset) = shard.take_retention_floor(namespace, created_revision) else {
+        return;
+    };
+    let committed =
+        commit_retention_truncate(shard, namespace, created_revision, up_to_offset).await;
+    if let Some(Err(error)) = committed {
+        trace!(
+            ?error,
+            namespace_raw = namespace.inner(),
+            up_to_offset,
+            "deletion floor not committed; it waits for the voters to repeat their starts"
+        );
+    }
+}
+
 /// Relay a cluster transition report to the metadata primary, or commit it
 /// here once the heir it names is ready.
 async fn report_cluster_transition<B, MJ, S, SB>(
@@ -359,10 +401,17 @@ async fn report_cluster_transition<B, MJ, S, SB>(
     {
         return;
     }
-    if relay_cluster_transition(shard, report).await
-        || !shard.store_heir_ready(report)
-        || !shard.placement_step_current(report).await
-    {
+    if relay_cluster_transition(shard, report).await {
+        return;
+    }
+    if matches!(
+        report,
+        ReportClusterTransitionRequest::RetentionStart { .. }
+    ) {
+        receive_retention_start(shard, *report).await;
+        return;
+    }
+    if !shard.store_heir_ready(report) || !shard.placement_step_current(report).await {
         return;
     }
     if let Err(error) = shard
@@ -380,6 +429,110 @@ async fn report_cluster_transition<B, MJ, S, SB>(
             "cluster transition report not committed, the next pass reports again"
         );
     }
+}
+
+/// Take a retention start that reached this node as the metadata primary.
+/// It counts as its voter's repeat for a floor that waits for one. It is
+/// queued when it changes the applied state, and also when an earlier report
+/// of its voter is still queued or being submitted: the applied record does
+/// not hold that start yet, and a retraction dropped behind it would leave the
+/// start in place.
+async fn receive_retention_start<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: ReportClusterTransitionRequest,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    shard.note_retention_start(&report);
+    if retention_start_is_news(shard, &report) || shard.retention_start_waits(&report) {
+        commit_retention_starts(shard, report).await;
+    }
+}
+
+/// Queue a retention start on this metadata primary and, while fewer than
+/// [`shard::retention_starts::RETENTION_START_DRAINS`] drains run, commit
+/// the queue one report at a time, never two of one voter and partition at
+/// once. Every voter reports each partition it trimmed in the same cleaner
+/// pass, more at once than the metadata pipeline holds, and a report that met
+/// a full pipeline would wait for the next pass. A report that stopped being
+/// news while queued takes no prepare.
+///
+/// A pipeline that is full, still catching up or reset by a view change
+/// refuses the report only for now: it goes back to the queue, unless its
+/// voter reported again meanwhile, and the drain waits a tick. Only a node
+/// that no longer leads the metadata group drops the queue.
+async fn commit_retention_starts<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: ReportClusterTransitionRequest,
+) where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if !shard.queue_retention_start(report) {
+        return;
+    }
+    while let Some(queued) = shard.next_queued_retention_start() {
+        if !retention_start_is_news(shard, &queued) {
+            shard.finish_retention_start(&queued);
+            continue;
+        }
+        let submitted = shard
+            .plane
+            .metadata()
+            .submit_report_cluster_transition_in_process(&queued)
+            .await;
+        match submitted {
+            Ok(_) => shard.finish_retention_start(&queued),
+            Err(MetadataSubmitError::NotPrimary) => {
+                shard.finish_retention_start(&queued);
+                shard.clear_queued_retention_starts();
+            }
+            Err(
+                MetadataSubmitError::NotCaughtUp
+                | MetadataSubmitError::PipelineFull
+                | MetadataSubmitError::Canceled,
+            ) => {
+                shard.requeue_retention_start(queued);
+                shard.bus.sleep(shard::CONSENSUS_TICK_INTERVAL).await;
+            }
+            Err(error) => {
+                shard.finish_retention_start(&queued);
+                trace!(
+                    ?error,
+                    "retention start not committed, the next pass reports again"
+                );
+            }
+        }
+    }
+}
+
+/// Whether committing `report` changes the applied state of this node. A
+/// voter repeats its retention start on every cleaner pass, and only the
+/// metadata primary drops a repeat, against its own record.
+fn retention_start_is_news<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: &ReportClusterTransitionRequest,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .read(|inner| inner.retention_start_is_news(report))
 }
 
 /// Record the consumer sessions that a heartbeat of a peer shard names.
@@ -482,7 +635,7 @@ where
             let static_roster = (0..consensus.replica_count())
                 .filter_map(|slot| 1_u32.checked_shl(u32::from(slot)))
                 .fold(0, |mask, bit| mask | bit);
-            metadata.mux_stm.streams().read(|inner| {
+            let target = metadata.mux_stm.streams().read(|inner| {
                 // Preserve idempotent retries of committed requests, revision
                 // mismatch checks, and active-operation conflicts in apply.
                 if inner.cluster.has_request(manage.request_id)
@@ -493,10 +646,13 @@ where
                 inner
                     .cluster
                     .proposed_metadata_target(&manage.action, static_roster, inner)
-            })
+            })?;
+            // The ordinary submit answers a change that an origin recovery
+            // holds with its own code, which a short target would hide.
+            (!metadata.is_refused_during_origin_recovery(&manage)).then_some(target)
         });
         if let Some((target_members, primary_node)) = target {
-            let reachable = shard.probe_metadata_target_voters(&target_members).await;
+            let probe = shard.probe_metadata_target_voters(&target_members).await;
             // A view change or a commit during the probe leaves the answer to
             // the ordinary submit, which refuses a backup and replays a commit.
             let still_new = primary_view() == view
@@ -504,31 +660,42 @@ where
                     !inner.cluster.has_request(manage.request_id)
                         && manage.expected_revision == inner.cluster.revision
                 });
-            if still_new
-                && let Err(error) =
-                    metadata_target_quorum_check(&target_members, primary_node, reachable)
-            {
-                warn!(
-                    request_id = manage.request_id,
-                    required_quorum = error.required_quorum,
-                    missing_members = ?error.missing_members,
-                    waiting_members = ?error.waiting_members,
-                    primary_ready = error.primary_ready,
-                    "Refusing metadata voter change {}: {error}",
-                    manage.request_id
-                );
+            if still_new {
                 let commit = metadata
                     .consensus
                     .as_ref()
                     .map_or(0, consensus::VsrConsensus::commit_max);
-                return Some(
-                    build_result_rejection_reply(
-                        request.header(),
-                        commit,
-                        IggyError::ClusterMetadataQuorumUnavailable.as_code(),
-                    )
-                    .into_generic(),
-                );
+                let Some(reachable) = probe else {
+                    return Some(
+                        build_result_rejection_reply(
+                            request.header(),
+                            commit,
+                            IggyError::TransientNotAccepted.as_code(),
+                        )
+                        .into_generic(),
+                    );
+                };
+                if let Err(error) =
+                    metadata_target_quorum_check(&target_members, primary_node, reachable)
+                {
+                    warn!(
+                        request_id = manage.request_id,
+                        required_quorum = error.required_quorum,
+                        missing_members = ?error.missing_members,
+                        waiting_members = ?error.waiting_members,
+                        primary_ready = error.primary_ready,
+                        "Refusing metadata voter change {}: {error}",
+                        manage.request_id
+                    );
+                    return Some(
+                        build_result_rejection_reply(
+                            request.header(),
+                            commit,
+                            IggyError::ClusterMetadataQuorumUnavailable.as_code(),
+                        )
+                        .into_generic(),
+                    );
+                }
             }
         }
     }
@@ -826,8 +993,8 @@ pub async fn await_created_partitions<B, MJ, S, SB>(
     let _: Vec<Option<PartitionReadReply>> = join_all(reads).await;
 }
 
-/// Commit the retention decision of a tiered partition's primary as a
-/// `TruncatePartition`, which every replica's reconciler then enforces.
+/// Commit a retention truncation as a `TruncatePartition`, which every
+/// replica's reconciler then enforces.
 ///
 /// `None` when nothing is proposed: the decision is of another incarnation,
 /// or the committed watermark already covers it. `Some(Ok(true))` when the
@@ -1021,7 +1188,8 @@ fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> 
         | ReportClusterTransitionRequest::ActivationCrossed { node, .. }
         | ReportClusterTransitionRequest::MigrationProducerState { node, .. }
         | ReportClusterTransitionRequest::MigrationSealed { node, .. }
-        | ReportClusterTransitionRequest::MigrationUnsealed { node, .. } => node == reporter,
+        | ReportClusterTransitionRequest::MigrationUnsealed { node, .. }
+        | ReportClusterTransitionRequest::RetentionStart { node, .. } => node == reporter,
         ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
             1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
         }
@@ -1253,6 +1421,13 @@ async fn propose_relayed_transition<B, MJ, S, SB>(
             kind = ?report.kind(),
             "dropping a relayed cluster transition report for another node"
         );
+        return;
+    }
+    if matches!(
+        report,
+        ReportClusterTransitionRequest::RetentionStart { .. }
+    ) {
+        receive_retention_start(shard, report).await;
         return;
     }
     if !shard.store_heir_ready(&report) {

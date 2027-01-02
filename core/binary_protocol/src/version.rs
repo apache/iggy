@@ -369,7 +369,48 @@ pub const MIGRATION_PROTOCOL: u32 = pack_protocol_version(0, 12, 6);
 /// `HistoryUnavailable` on a topic of another incarnation, where a server
 /// before client protocol 0.12.8 creates the group. Revisions 32 and 33
 /// refuse replica links in both directions.
-pub const REPLICA_WIRE_REVISION: u32 = 33;
+///
+/// Revision 34 branches from revision 33. It lets a `FOLLOW_PEER_MANIFEST`
+/// command (kind 7) of a shadow partition name the cluster that wrote the
+/// peer manifest it leads to, in flag bit 3 and 16 bytes after its header,
+/// and drop segments from the end of the committed manifest, in flag bit 4,
+/// once an origin recovery retired that writer. The committed peer manifest
+/// in the partition snapshot then names that writer, in the `IGGYMAN2`
+/// layout it already had. After such a drop, and until a later manifest
+/// reaches the end that the committed manifest had before it, the peer
+/// manifest machine's state in partition checkpoints and state transfers
+/// leads the manifest with `IGGYPMR1` and that end as a little-endian u64.
+/// An earlier build refuses both flags and that state, so its copy of a
+/// shadow partition would stop at the first such command while the others
+/// go on. Revisions 33 and 34 refuse replica links in both directions.
+///
+/// Revision 35 branches from revision 34. It adds transition kind 39,
+/// `RetentionStart`, by which a voter tells the metadata primary the first
+/// offset it still retains after local retention trimmed its prefix. The
+/// metadata primary raises the partition's deletion floor to the offset below
+/// the lowest start every voter reports, so a source that retention trimmed
+/// equally on all voters covers its promised range. A start at or below the
+/// first offset that the committed floor keeps retracts the voter's report,
+/// which a voter sends when its first retained offset fell back, as after a
+/// state transfer installed earlier segments. An earlier build cannot decode
+/// the report. It carries no snapshot state, so metadata and partition
+/// transfer formats are unchanged. Revisions 34 and 35 refuse replica links in
+/// both directions. Revision 35 also adds `ManageCluster` action kind 28,
+/// `BeginUntrimmedMigration`, which the metadata primary commits for a new
+/// `BeginMigration`. It refuses to begin an export whose catalog holds a topic
+/// with a finite message expiry or size limit, which an earlier build freezes.
+/// A `BeginMigration` already in the journal replays with its original result.
+///
+/// Revision 36 branches from revision 35. It changes the learner staging
+/// progress exchange during partition moves: a source primary's kind 0
+/// `PrepareProgress` probe carries the active move's `operation_id` in
+/// `observed_op` and a fresh `nonce`, a learner answers only for that active
+/// move and sends `ready = 0` withdrawals when unready, and the source ignores
+/// unsolicited `ready = 1` reports until a probe is answered on the current
+/// link and view or the locally committed cut is confirmed. Metadata and
+/// partition transfer formats are unchanged. Revisions 35 and 36 refuse replica
+/// links in both directions.
+pub const REPLICA_WIRE_REVISION: u32 = 36;
 
 /// The highest mutually supported client version with epoch routing when available.
 #[must_use]

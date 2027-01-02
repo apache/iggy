@@ -18,6 +18,7 @@
 use super::ORDERING;
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::MAX_BATCH_LENGTH;
+use crate::clients::client::HeartbeatOwner;
 use crate::clients::producer_builder::SendMode;
 use crate::clients::producer_config::DirectConfig;
 use crate::clients::producer_dispatcher::ProducerDispatcher;
@@ -1700,6 +1701,7 @@ fn log_reserve_resend(
 pub struct IggyProducer {
     core: Arc<ProducerCore>,
     dispatcher: Option<ProducerDispatcher>,
+    _heartbeat: Option<Arc<HeartbeatOwner>>,
 }
 
 // Callers move a producer into spawned tasks, so a new field must not take Send or Sync away.
@@ -1737,6 +1739,7 @@ impl IggyProducer {
         topic_durability: Durability,
         mode: SendMode,
         idempotent: bool,
+        heartbeat: Option<Arc<HeartbeatOwner>>,
     ) -> Self {
         let core = Arc::new(ProducerCore {
             initialized: AtomicBool::new(false),
@@ -1773,7 +1776,11 @@ impl IggyProducer {
             SendMode::Direct(_) => None,
         };
 
-        Self { core, dispatcher }
+        Self {
+            core,
+            dispatcher,
+            _heartbeat: heartbeat,
+        }
     }
 
     /// Returns the identifier of the stream this producer appends to.

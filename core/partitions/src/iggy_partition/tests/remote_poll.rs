@@ -20,7 +20,8 @@ use super::segment_chain::{PREFIX, tiered_partition};
 use super::*;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::poll_plan::{
-    DiskFault, PollPlan, PollReadResult, PollTier, RemoteFailure, SegmentSource,
+    DiskFault, PollPlan, PollReadResult, PollTier, REMOTE_FAILURE_WAIT_MIN, RemoteFailure,
+    SegmentSource,
 };
 use crate::{
     LIMIT_BLOCKS_MIN, PartitionReadSettings, ReadCache, ReadCacheSettings, RemoteObjects,
@@ -997,6 +998,68 @@ async fn given_a_stalled_store_when_the_deadline_passes_should_return_what_the_p
     );
 }
 
+/// How long the store of the deadline tests takes to answer a read of a
+/// `.log` object: longer than a poll that starts its wait late has left.
+const SLOW_LOG: Duration = Duration::from_millis(100);
+
+#[compio::test]
+async fn given_a_store_wait_that_starts_just_before_the_deadline_when_the_next_poll_reads_should_ask_the_store()
+ {
+    let (_directory, mut partition, outage, local) = Box::pin(partition_on_outage()).await;
+    *outage.slow.borrow_mut() = Some((object_key(SEALED[1], SegmentObject::Log), SLOW_LOG));
+    let late = plan(&mut partition, PollingStrategy::offset(3))
+        .with_deadline(Instant::now() + Duration::from_millis(5))
+        .execute()
+        .await;
+    assert_eq!(late.read_error, Some(IggyError::TransientNotAccepted));
+    assert!(
+        partition.log.sealed_read_state()[1]
+            .remote_failure
+            .get()
+            .is_none(),
+        "a store without the time to answer has not failed"
+    );
+
+    let gets = outage.gets.get();
+    assert_eq!(
+        Box::pin(polled(&mut partition, PollingStrategy::offset(3))).await,
+        local[2]
+    );
+    assert_eq!(outage.gets.get(), gets + 1);
+}
+
+#[compio::test]
+async fn given_a_stalled_store_when_the_deadline_ends_a_long_wait_should_remember_the_failure() {
+    let (_directory, mut partition, outage, _local) = Box::pin(partition_on_outage()).await;
+    outage
+        .stalled
+        .borrow_mut()
+        .push(object_key(SEALED[1], SegmentObject::Log));
+    let deadline = || Instant::now() + REMOTE_FAILURE_WAIT_MIN + Duration::from_millis(100);
+    let stalled = plan(&mut partition, PollingStrategy::offset(3))
+        .with_deadline(deadline())
+        .execute()
+        .await;
+    assert_eq!(stalled.read_error, Some(IggyError::TransientNotAccepted));
+    assert!(
+        partition.log.sealed_read_state()[1]
+            .remote_failure
+            .get()
+            .is_some()
+    );
+
+    // The retries of clients reply at once while the store hangs.
+    let gets = outage.gets.get();
+    let started = Instant::now();
+    let retried = plan(&mut partition, PollingStrategy::offset(3))
+        .with_deadline(deadline())
+        .execute()
+        .await;
+    assert_eq!(retried.read_error, Some(IggyError::TransientNotAccepted));
+    assert!(started.elapsed() < REMOTE_FAILURE_WAIT_MIN);
+    assert_eq!(outage.gets.get(), gets);
+}
+
 /// How long the store of [`partition_with_a_slow_index`] takes to answer a
 /// read of the index, several times what a poll waits there.
 const SLOW_INDEX: Duration = Duration::from_millis(600);
@@ -1248,7 +1311,7 @@ async fn given_an_index_entry_that_names_a_later_batch_when_polling_should_refus
         (wrong_offset, PollingStrategy::offset(0)),
         (
             wrong_timestamp,
-            PollingStrategy::timestamp(IggyTimestamp::from(0)),
+            PollingStrategy::timestamp(IggyTimestamp::from(first.base_timestamp)),
         ),
     ];
     for (entry, strategy) in polls {

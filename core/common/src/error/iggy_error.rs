@@ -1388,9 +1388,10 @@ pub enum IggyError {
     /// Migration attestation does not match the requested operation or challenge.
     #[error("Migration attestation does not match the requested operation or challenge")]
     ClusterAttestationMismatch = 15060,
-    /// Export requires supported streams and persisted three-copy topics with at most 1000 partitions.
+    /// Export requires supported streams and persisted three-copy topics with at
+    /// most 1000 partitions and no message expiry or size limit.
     #[error(
-        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions"
+        "Export requires supported streams and persisted three-copy topics with at most 1000 partitions and no message expiry or size limit"
     )]
     ClusterMigrationUnsupportedProfile = 15061,
     /// Import requires an empty destination with no previous migration.
@@ -1402,6 +1403,11 @@ pub enum IggyError {
     /// Import signature does not verify the prepared destination and grant evidence.
     #[error("Import signature does not verify the prepared destination and grant evidence")]
     ClusterImportSignatureInvalid = 15064,
+    /// The geo topics of a lost cluster wait for their recovery from the
+    /// object store, so the metadata primary admits no placement operation
+    /// and no metadata voter change until the recovery ends.
+    #[error("The geo topics of a lost cluster wait for their origin recovery")]
+    ClusterOriginRecoveryPending = 15065,
 }
 
 impl IggyError {

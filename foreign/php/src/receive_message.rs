@@ -15,7 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use ext_php_rs::{binary::Binary, exception::PhpResult, php_class, php_impl};
+use bytes::Bytes;
+use ext_php_rs::{
+    convert::IntoZval,
+    exception::PhpResult,
+    flags::DataType,
+    php_class, php_impl,
+    types::{ZendStr, Zval},
+};
 use iggy::prelude::{
     Checkpoint as RustCheckpoint, IggyMessage as RustReceiveMessage, IggyMessageHeader,
     PolledMessages as RustPolledMessages, PollingStrategy as RustPollingStrategy, ReceivedMessage,
@@ -23,6 +30,60 @@ use iggy::prelude::{
 
 use crate::error::to_php_exception;
 use crate::user_header::{UserHeader, user_headers};
+
+/// Returns raw bytes directly as a PHP string with a single copy into Zend memory.
+pub struct PhpBytes(pub Bytes);
+
+impl PhpBytes {
+    #[cfg(test)]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl IntoZval for PhpBytes {
+    const TYPE: DataType = DataType::String;
+    const NULLABLE: bool = false;
+
+    fn set_zval(self, zv: &mut Zval, persistent: bool) -> ext_php_rs::error::Result<()> {
+        zv.set_zend_string(ZendStr::new(&self.0, persistent));
+        Ok(())
+    }
+}
+
+/// Returns a `u128` formatted as a decimal PHP string without a Rust heap allocation.
+pub struct PhpDecimal(pub u128);
+
+impl IntoZval for PhpDecimal {
+    const TYPE: DataType = DataType::String;
+    const NULLABLE: bool = false;
+
+    fn set_zval(self, zv: &mut Zval, persistent: bool) -> ext_php_rs::error::Result<()> {
+        let mut buf = itoa::Buffer::new();
+        let digits = format_decimal(self.0, &mut buf);
+        zv.set_zend_string(ZendStr::new(digits, persistent));
+        Ok(())
+    }
+}
+
+/// Returns a `u64` formatted as a decimal PHP string without a Rust heap allocation.
+pub struct PhpDecimal64(pub u64);
+
+impl IntoZval for PhpDecimal64 {
+    const TYPE: DataType = DataType::String;
+    const NULLABLE: bool = false;
+
+    fn set_zval(self, zv: &mut Zval, persistent: bool) -> ext_php_rs::error::Result<()> {
+        let mut buf = itoa::Buffer::new();
+        let digits = format_decimal(self.0, &mut buf);
+        zv.set_zend_string(ZendStr::new(digits, persistent));
+        Ok(())
+    }
+}
+
+fn format_decimal(value: impl itoa::Integer, buffer: &mut itoa::Buffer) -> &[u8] {
+    buffer.format(value).as_bytes()
+}
 
 /// A PHP class representing a received message.
 ///
@@ -59,8 +120,8 @@ impl ReceiveMessage {
     /// The payload is returned as a PHP string, which can represent both text and binary data.
     /// The bytes are copied into a PHP string on each getter call; cache the result in PHP if
     /// the payload will be read repeatedly.
-    pub fn payload(&self) -> Binary<u8> {
-        Binary::new(self.inner.payload.to_vec())
+    pub fn payload(&self) -> PhpBytes {
+        PhpBytes(self.inner.payload.clone())
     }
 
     /// Retrieves the offset of the received message.
@@ -102,15 +163,15 @@ impl ReceiveMessage {
     /// Retrieves the id of the received message.
     ///
     /// The id represents unique identifier of the message within its topic.
-    pub fn id(&self) -> String {
-        self.inner.header.id.to_string()
+    pub const fn id(&self) -> PhpDecimal {
+        PhpDecimal(self.inner.header.id)
     }
 
     /// Retrieves the checksum of the received message.
     ///
     /// The checksum represents the integrity of the message within its topic.
-    pub fn checksum(&self) -> String {
-        self.inner.header.checksum.to_string()
+    pub const fn checksum(&self) -> PhpDecimal64 {
+        PhpDecimal64(self.inner.header.checksum)
     }
 
     /// Retrieves the length of the received message.
@@ -207,16 +268,16 @@ impl PolledMessages {
     /// read them more than once.
     #[php(getter)]
     pub fn messages(&self) -> Vec<ReceiveMessage> {
-        let checkpoints = (0..).map_while(|index| self.inner.checkpoint_at(index));
-        self.inner
-            .messages
-            .iter()
-            .zip(checkpoints)
-            .map(|(message, checkpoint)| ReceiveMessage {
-                inner: copy_message(message),
-                checkpoint,
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.inner.messages.len());
+        for (index, message) in self.inner.messages.iter().enumerate() {
+            if let Some(checkpoint) = self.inner.checkpoint_at(index) {
+                out.push(ReceiveMessage {
+                    inner: copy_message(message),
+                    checkpoint,
+                });
+            }
+        }
+        out
     }
 
     /// The position after the last message, to commit the whole batch. Null for an empty
@@ -311,7 +372,7 @@ impl PollingStrategy {
 }
 
 // The SDK message has no Clone. Its payload and headers are reference counted.
-fn copy_message(message: &RustReceiveMessage) -> RustReceiveMessage {
+pub fn copy_message(message: &RustReceiveMessage) -> RustReceiveMessage {
     RustReceiveMessage {
         header: IggyMessageHeader {
             checksum: message.header.checksum,
@@ -406,5 +467,37 @@ mod tests {
         assert!(polled.messages().is_empty());
         assert!(polled.checkpoint().is_none());
         assert!(polled.checkpoint_at(0).is_none());
+    }
+
+    #[test]
+    fn given_unsigned_integers_when_formatted_on_stack_should_match_display() {
+        const TEN_POW_19: u128 = 10_000_000_000_000_000_000;
+        let mut buf128 = itoa::Buffer::new();
+        for value in [
+            0_u128,
+            1,
+            9,
+            10,
+            42,
+            99,
+            100,
+            u128::from(u64::MAX),
+            TEN_POW_19 - 1,
+            TEN_POW_19,
+            TEN_POW_19 + 1,
+            TEN_POW_19 * TEN_POW_19 - 1,
+            TEN_POW_19 * TEN_POW_19,
+            TEN_POW_19 * TEN_POW_19 + 7,
+            u128::MAX,
+        ] {
+            let formatted = format_decimal(value, &mut buf128);
+            assert_eq!(formatted, value.to_string().as_bytes(), "value={value}");
+        }
+
+        let mut buf64 = itoa::Buffer::new();
+        for value in [0_u64, 1, 9, 10, 42, u64::MAX] {
+            let formatted = format_decimal(value, &mut buf64);
+            assert_eq!(formatted, value.to_string().as_bytes());
+        }
     }
 }

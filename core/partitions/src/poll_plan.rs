@@ -184,6 +184,12 @@ pub const REMOTE_FAILURE_BACKOFF_MIN: Duration = Duration::from_millis(100);
 /// it.
 pub const REMOTE_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
+/// The shortest wait on the store that a poll's deadline may end and still
+/// count as a failure of the store. The store's own request timeout is by
+/// default longer than a poll's budget, so while the store hangs, a
+/// remembered deadline is what answers the retries of clients at once.
+pub const REMOTE_FAILURE_WAIT_MIN: Duration = Duration::from_secs(1);
+
 /// A count-limited poll must not displace another reader's sparse interval.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexInterval {
@@ -1895,7 +1901,7 @@ impl DiskReadPlan {
     /// without a request. So the retries of clients during an outage reply at
     /// once and cost the store nothing. The wait also ends at the poll's
     /// deadline, which counts as a failure of the store only when the store
-    /// had the time to answer.
+    /// had at least [`REMOTE_FAILURE_WAIT_MIN`] to answer.
     async fn wait_for_store<T>(
         &self,
         runtime: &dyn ReadRuntime,
@@ -1908,10 +1914,13 @@ impl DiskReadPlan {
         let result = match self.deadline {
             None => wait.await,
             Some(deadline) if deadline <= now => return Err(DiskFault::Retryable),
-            Some(deadline) => runtime
-                .timeout(deadline - now, wait)
-                .await
-                .unwrap_or(Err(DiskFault::Retryable)),
+            Some(deadline) => match runtime.timeout(deadline - now, wait).await {
+                Some(result) => result,
+                None if deadline - now < REMOTE_FAILURE_WAIT_MIN => {
+                    return Err(DiskFault::Retryable);
+                }
+                None => Err(DiskFault::Retryable),
+            },
         };
         state.remember_outcome(
             store,
@@ -2083,7 +2092,7 @@ impl DiskReadPlan {
                     .await
             }
             MessageLookup::Timestamp { timestamp, .. } => reader
-                .timestamp_lower_bound(entry_count, timestamp)
+                .timestamp_poll_start(entry_count, timestamp)
                 .await
                 .map(|entry| entry.map(|entry| (entry, None))),
         };
@@ -2292,17 +2301,12 @@ const fn index_fallback(segment: &DiskSegment) -> Result<Option<IggyIndex>, Disk
     }
 }
 
-/// Byte position of the sparse-index entry at or below the query's offset /
-/// timestamp, or `None` when the query is below the first indexed entry (the
-/// caller then scans from the segment start). Mirrors `disk_poll_start`'s
-/// resident-index resolution for the sealed, off-pump path.
-/// The entry holds the start byte for `query` and the offset it resolved to.
-/// The entry sits at or before the requested offset, so the difference is the
-/// run the walk has to skip before it can match anything.
+/// Where to start a sealed-segment scan: at or before the requested offset,
+/// or strictly before the requested timestamp. A miss starts at byte zero.
 fn resolve_index_position(index: &IggyIndexCache, query: MessageLookup) -> Option<IggyIndex> {
     match query {
         MessageLookup::Offset { offset, .. } => index.offset_lower_bound(offset),
-        MessageLookup::Timestamp { timestamp, .. } => index.timestamp_lower_bound(timestamp),
+        MessageLookup::Timestamp { timestamp, .. } => index.timestamp_poll_start(timestamp),
     }
     .copied()
 }

@@ -932,3 +932,63 @@ async fn given_a_parked_poll_when_its_partition_leaves_the_shard_should_answer_o
         }
     }
 }
+
+/// Commits a cut and enters target epoch 1 without confirming it, leaving
+/// `sealed_source() == false` and `awaiting_epoch_confirmation() == true`.
+async fn enter_unconfirmed_target_epoch(owner: &TestShard) {
+    seal_source(owner).await;
+    let partitions = owner.plane.partitions();
+    let partition = partitions
+        .get_mut_by_ns(&namespace())
+        .expect("fixture partition");
+    let open = partition.open_cut().expect("committed cut");
+    let target_view = consensus::target_view_after(
+        partition.consensus().view(),
+        open.target.members().nodes(),
+        0,
+    )
+    .expect("target view");
+    let _cut = partition
+        .enter_cut_target(target_view)
+        .expect("enters target epoch");
+    grant_quorum_lease(partition.consensus());
+    assert!(!partition.sealed_source());
+    assert!(partition.awaiting_epoch_confirmation());
+    assert!(partition.consensus().is_primary());
+    assert!(partition.consensus().is_normal());
+}
+
+#[compio::test]
+async fn given_an_unconfirmed_target_epoch_when_serving_deferred_polls_without_auto_commit_should_refuse_new_and_pending()
+ {
+    let fresh = owner(&["first"]).await;
+    enter_unconfirmed_target_epoch(&fresh).await;
+    let replies = submit(&fresh, request(&fresh, 1, false, false)).await;
+    assert!(
+        matches!(
+            replies.try_recv(),
+            Ok(PartitionReadReply::Rejected(
+                IggyError::TransientNotAccepted
+            ))
+        ),
+        "a deferred poll without auto-commit must be refused before target epoch confirmation"
+    );
+    assert_released(&fresh);
+
+    let pending_owner = owner(&["first"]).await;
+    let replies = submit(&pending_owner, request(&pending_owner, 2, false, false)).await;
+    pending(&replies);
+    enter_unconfirmed_target_epoch(&pending_owner).await;
+    pending_owner.service_deferred_polls().await;
+    assert!(
+        matches!(
+            replies.try_recv(),
+            Ok(PartitionReadReply::Rejected(
+                IggyError::TransientNotAccepted
+            ))
+        ),
+        "an already-pending deferred poll without auto-commit must be rejected when entering an unconfirmed target epoch"
+    );
+    assert!(replies.try_recv().is_err(), "one answer");
+    assert_released(&pending_owner);
+}

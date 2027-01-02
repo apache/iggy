@@ -175,6 +175,7 @@ impl Local {
                 front: Some(self.front),
                 watermark: (self.watermark > 0).then_some(self.watermark),
                 floor: self.floor,
+                consumer_barrier: ConsumerBarrier::None,
                 stems_without_log: &self.stems,
                 replica_count: REPLICAS,
                 front_gap_start: self.front_gap_start,
@@ -213,6 +214,7 @@ fn copy_front(
         front,
         watermark: (watermark > 0).then_some(watermark),
         floor,
+        consumer_barrier: ConsumerBarrier::None,
         stems_without_log: stems,
         replica_count,
         front_gap_start: None,
@@ -338,6 +340,161 @@ fn given_a_front_above_the_trim_and_a_floor_or_a_stem_when_deciding_should_rebui
     assert_eq!(local_front(Some(50), 0, Some(49), &[]), ChainLoss::Rebuild);
     assert_eq!(local_front(Some(50), 0, None, &[10]), ChainLoss::Rebuild);
     assert_eq!(local_front(Some(50), 20, None, &[21]), ChainLoss::Rebuild);
+}
+
+/// [`chain_loss`] for a copy under the truncation watermark 20 whose
+/// lowest stored consumer offset is `barrier`. Its front is at 30 above
+/// the stems of evicted segments at 21 and 25 when `evicted`, else at 21
+/// above the stems of segments at 10 and 15 that the barrier kept.
+fn barrier_front(evicted: bool, barrier: ConsumerBarrier, replica_count: u8) -> ChainLoss {
+    let (front, stems): (u64, &[u64]) = if evicted {
+        (30, &[21, 25])
+    } else {
+        (21, &[10, 15])
+    };
+    chain_loss(&LocalFront {
+        front: Some(front),
+        watermark: Some(20),
+        floor: None,
+        consumer_barrier: barrier,
+        stems_without_log: stems,
+        replica_count,
+        front_gap_start: None,
+    })
+}
+
+/// Retention kept the segments that end above the barrier, and nothing on
+/// disk says which, so the copy waits for a peer that kept its chain, both
+/// where it would rebuild from the store and where it would open a fresh
+/// chain.
+#[test]
+fn given_a_copy_with_peers_and_a_consumer_below_the_watermark_when_deciding_should_refuse() {
+    let below = lost(6, 20, ChainLostReason::BelowConsumerBarrier { barrier: 5 });
+    for evicted in [true, false] {
+        assert_eq!(
+            barrier_front(evicted, ConsumerBarrier::At(5), REPLICAS),
+            ChainLoss::Refuse(below)
+        );
+    }
+}
+
+#[test]
+fn given_a_consumer_at_or_above_the_watermark_when_deciding_should_decide_as_without_one() {
+    for barrier in [
+        ConsumerBarrier::None,
+        ConsumerBarrier::At(20),
+        ConsumerBarrier::At(25),
+    ] {
+        assert_eq!(barrier_front(true, barrier, REPLICAS), ChainLoss::Rebuild);
+        assert_eq!(barrier_front(false, barrier, REPLICAS), ChainLoss::Fresh);
+    }
+}
+
+/// A copy evicted up to the floor 20. The local log starts at or below the
+/// offset after the barrier, so it holds every segment retention kept for
+/// the consumer, and only a front above that offset is refused, for the
+/// offsets below it.
+#[test]
+fn given_a_copy_with_peers_whose_log_holds_what_a_consumer_needs_when_deciding_should_decide_as_without_one()
+ {
+    let decide = |front| {
+        chain_loss(&LocalFront {
+            front: Some(front),
+            watermark: Some(3),
+            floor: Some(20),
+            consumer_barrier: ConsumerBarrier::At(1),
+            stems_without_log: &[],
+            replica_count: REPLICAS,
+            front_gap_start: None,
+        })
+    };
+    for front in [0, 1, 2] {
+        assert_eq!(decide(front), ChainLoss::Fresh, "front {front}");
+    }
+    assert_eq!(
+        decide(3),
+        ChainLoss::Refuse(lost(
+            2,
+            2,
+            ChainLostReason::BelowConsumerBarrier { barrier: 1 }
+        ))
+    );
+}
+
+/// Tiering just turned on, so no copy wrote a chain yet, and none has a
+/// tiered floor or an `.index` or `.anchor` without its `.log`: nothing left
+/// the disk, so no chain recorded a segment kept for the consumer, and every
+/// copy would be refused alike.
+#[test]
+fn given_a_copy_with_peers_that_evicted_nothing_when_a_consumer_needs_offsets_below_its_log_should_decide_as_without_one()
+ {
+    for barrier in [
+        ConsumerBarrier::At(1),
+        ConsumerBarrier::Unknown {
+            lowest_loaded: None,
+        },
+    ] {
+        let decide = |front| {
+            chain_loss(&LocalFront {
+                front: Some(front),
+                watermark: Some(3),
+                floor: None,
+                consumer_barrier: barrier,
+                stems_without_log: &[],
+                replica_count: REPLICAS,
+                front_gap_start: None,
+            })
+        };
+        assert_eq!(decide(3), ChainLoss::Fresh, "{barrier:?}");
+        assert_eq!(decide(4), ChainLoss::Fresh, "{barrier:?}");
+        assert_eq!(decide(10), ChainLoss::Fresh, "{barrier:?}");
+    }
+}
+
+/// An offset file that did not load may hold any offset, so a copy with
+/// peers that evicted is refused while its local log starts above the first
+/// offset.
+#[test]
+fn given_a_copy_with_peers_and_a_consumer_offset_that_did_not_load_when_deciding_should_refuse_a_log_above_the_first_offset()
+ {
+    for (floor, stems) in [(Some(20), &[][..]), (None, &[5][..])] {
+        let decide = |front| {
+            chain_loss(&LocalFront {
+                front: Some(front),
+                watermark: Some(20),
+                floor,
+                consumer_barrier: ConsumerBarrier::Unknown {
+                    lowest_loaded: Some(1),
+                },
+                stems_without_log: stems,
+                replica_count: REPLICAS,
+                front_gap_start: None,
+            })
+        };
+        assert_eq!(decide(0), ChainLoss::Fresh);
+        assert_eq!(
+            decide(10),
+            ChainLoss::Refuse(lost(0, 9, ChainLostReason::UnknownConsumerOffset))
+        );
+        assert_eq!(
+            decide(30),
+            ChainLoss::Refuse(lost(0, 20, ChainLostReason::UnknownConsumerOffset))
+        );
+    }
+}
+
+/// A sole copy has no peer to take the chain from.
+#[test]
+fn given_a_sole_copy_and_a_consumer_below_the_watermark_when_deciding_should_decide_as_without_one()
+{
+    assert_eq!(
+        barrier_front(true, ConsumerBarrier::At(5), 1),
+        ChainLoss::Rebuild
+    );
+    assert_eq!(
+        barrier_front(false, ConsumerBarrier::At(5), 1),
+        ChainLoss::Fresh
+    );
 }
 
 #[test]
@@ -1783,4 +1940,38 @@ async fn put_segment(store: &MemoryStore, layout: &KeyLayout, start: u64, end: u
         )
         .await
         .unwrap();
+}
+
+/// A consumer whose offset loaded skips what lies below the offset that the
+/// copy serves from, whether or not another offset file loaded.
+#[test]
+fn given_an_offset_file_that_did_not_load_when_a_copy_serves_from_above_the_lowest_loaded_offset_should_report_its_skip()
+ {
+    let skipped = Some(SkippedOffsets {
+        barrier: 1,
+        resume: 6,
+        possible: false,
+    });
+    assert_eq!(ConsumerBarrier::At(1).skipped_before(6), skipped);
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(1)
+        }
+        .skipped_before(6),
+        skipped
+    );
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: Some(5)
+        }
+        .skipped_before(6),
+        None
+    );
+    assert_eq!(
+        ConsumerBarrier::Unknown {
+            lowest_loaded: None
+        }
+        .skipped_before(6),
+        None
+    );
 }

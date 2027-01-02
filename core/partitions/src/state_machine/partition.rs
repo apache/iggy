@@ -121,7 +121,8 @@ where
         self.consensus().is_primary() && self.local_state_machines_current()
     }
 
-    /// Whether this replica applied its view and can report local history.
+    /// Whether this replica applied its view and recovered committed history,
+    /// and can report local history.
     #[must_use]
     pub fn local_state_machines_current(&self) -> bool {
         let consensus = self.consensus();
@@ -129,6 +130,7 @@ where
             && consensus.is_normal()
             && !consensus.is_transferring()
             && consensus.applied_view_start()
+            && consensus.commit_min() >= self.recovered_commit
     }
 
     /// A request carrying a command of `kind`, for [`Self::on_request`] on

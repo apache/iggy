@@ -22,6 +22,7 @@
 )]
 
 use crate::stm::ApplyContext;
+use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
 use crate::stm::stream::{Streams, StreamsCommand};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -34,7 +35,7 @@ use iggy_binary_protocol::requests::partitions::{
 };
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::topics::{
-    CreateTopicRequest, CreateTopicWithAssignmentsRequest,
+    CreateTopicRequest, CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
 };
 use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
 use iggy_common::{IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR};
@@ -330,6 +331,91 @@ impl Streams {
             self.requires_epoch_routes(namespace),
             "metadata refused the seeded move"
         );
+    }
+
+    /// Open a maintenance window on `node` of `static_roster` as the
+    /// committed `ManageClusterResolved` at metadata op `metadata_op`.
+    ///
+    /// # Panics
+    /// As [`Self::seed_namespace`], or if metadata refuses the window.
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn seed_maintenance(&self, node: u8, static_roster: u32, metadata_op: u64) {
+        let maintenance = ManageClusterResolvedRequest {
+            static_roster,
+            request: ManageClusterRequest {
+                request_id: u128::from(metadata_op),
+                expected_revision: self.read(|inner| inner.cluster.revision),
+                action: WireClusterAction::MaintainNode { node },
+            },
+        };
+        self.inner
+            .try_apply(StreamsCommand::ManageClusterResolved(
+                maintenance,
+                IggyTimestamp::from(1),
+                ApplyContext {
+                    metadata_op,
+                    ..ApplyContext::default()
+                },
+            ))
+            .expect("sim maintenance seed applies on the metadata writer");
+        assert!(
+            self.read(|inner| inner.cluster.maintained_nodes()) & (1_u32 << node) != 0,
+            "metadata refused the seeded maintenance window"
+        );
+    }
+
+    /// Delete the topic of `namespace` straight through the STM and complete
+    /// its lifecycle fence so a follow-up [`Self::seed_namespace`] recreates
+    /// the same slab slot with a higher `created_revision`.
+    ///
+    /// # Panics
+    /// As [`Self::seed_namespace`].
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn seed_delete_topic(&self, namespace: IggyNamespace) {
+        let stream_id = WireIdentifier::numeric(
+            u32::try_from(namespace.stream_id()).expect("sim stream slab fits u32"),
+        );
+        let topic_id = WireIdentifier::numeric(
+            u32::try_from(namespace.topic_id()).expect("sim topic slab fits u32"),
+        );
+        let op = self.read(|inner| inner.revision).saturating_add(1);
+        self.inner
+            .try_apply(StreamsCommand::DeleteTopic(
+                DeleteTopicRequest {
+                    stream_id,
+                    topic_id,
+                },
+                IggyTimestamp::from(1),
+                ApplyContext {
+                    metadata_op: op,
+                    ..ApplyContext::default()
+                },
+            ))
+            .expect("sim topic delete applies on the metadata writer");
+        let intent = self.read(|inner| inner.lifecycle_intents.get(&op).cloned());
+        if let Some(intent) = intent {
+            let completions: Vec<_> = intent
+                .partitions
+                .iter()
+                .enumerate()
+                .map(|(index, partition)| LifecycleCompletion {
+                    topic_id: partition.topic_id,
+                    partition_id: partition.partition_id,
+                    partition_op: u64::try_from(index).expect("partition index fits u64") + 1,
+                })
+                .collect();
+            self.inner
+                .try_apply(StreamsCommand::CompleteLifecycle(
+                    CompleteLifecycleRequest::new(op, intent.stream_id, completions)
+                        .expect("sim lifecycle completion request is valid"),
+                    IggyTimestamp::from(1),
+                    ApplyContext {
+                        metadata_op: op.saturating_add(1),
+                        ..ApplyContext::default()
+                    },
+                ))
+                .expect("sim lifecycle completion applies on the metadata writer");
+        }
     }
 
     /// Apply `report` as the committed `ReportClusterTransition` at metadata

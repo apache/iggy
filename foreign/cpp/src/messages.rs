@@ -16,30 +16,298 @@
 // under the License.
 
 use iggy::prelude::{
-    Checkpoint as RustCheckpoint, PartitionContext, PollOptions,
-    PolledMessages as RustPolledMessages, PollingStrategy,
+    Checkpoint as RustCheckpoint, GeoReceivedMessage as RustGeoReceivedMessage, IggyMessage,
+    PollOptions, PolledMessages as RustPolledMessages, PollingStrategy,
+    ReceivedMessage as RustReceivedMessage,
 };
-use iggy_common::ReaderStamp;
+use iggy_binary_protocol::primitives::user_headers::WireUserHeaders;
+use iggy_common::{IggyError, MAX_PAYLOAD_SIZE};
 
 use crate::ffi;
+use crate::geo_consumer::GeoOrigin;
 
-/// The bridge has no constructor for it, so C++ gets one only from a batch.
+/// The bridge has no constructor for it, so C++ gets one only from a batch or message.
 pub struct Checkpoint(pub(crate) RustCheckpoint);
 
 /// The bridge has no constructor for it, so C++ gets one only from a batch or a read error.
 pub struct Continuation(pub(crate) PollingStrategy);
 
-/// The batch fields that Rust keeps private, out of reach of C++. The partition and the offsets
-/// are copies of the public fields, so a checkpoint names a message as it was delivered whatever
-/// C++ does to the batch.
-pub struct BatchPositions {
-    partition_id: u32,
-    offsets: Vec<u64>,
-    context: PartitionContext,
-    stamp: Option<ReaderStamp>,
-    // An empty batch continues from the start of its request, which the Rust batch does not
-    // expose, so the continuation is taken before its messages cross the bridge.
-    continuation: PollingStrategy,
+/// Zero-copy Rust owner of a polled batch exposed to C++ behind a shared handle.
+///
+/// Payloads stay in their wire `Bytes` slices without copying across FFI; checkpoints and
+/// continuations read the private partition context and stamp directly from the inner batch.
+pub struct PolledBatch {
+    inner: Option<RustPolledMessages>,
+}
+
+/// Zero-copy Rust owner of a single [`RustReceivedMessage`] returned by `IggyConsumer::next`.
+pub struct ReceivedMessageHandle {
+    inner: Option<RustReceivedMessage>,
+}
+
+/// Zero-copy Rust owner of a single [`RustGeoReceivedMessage`] returned by `GeoConsumer::next`.
+pub struct GeoReceivedMessageHandle {
+    inner: Option<RustGeoReceivedMessage>,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the C++ bridge carries the high 64 bits in a separate field"
+)]
+pub const fn low_u64(value: u128) -> u64 {
+    value as u64
+}
+
+const fn header_to_ffi(message: &IggyMessage) -> ffi::PolledMessageHeader {
+    ffi::PolledMessageHeader {
+        checksum: message.header.checksum,
+        id_lo: low_u64(message.header.id),
+        id_hi: (message.header.id >> 64) as u64,
+        offset: message.header.offset,
+        timestamp: message.header.timestamp,
+        origin_timestamp: message.header.origin_timestamp,
+        user_headers_length: message.header.user_headers_length,
+        payload_length: message.header.payload_length,
+        reserved: message.header.reserved,
+    }
+}
+
+fn decode_user_headers(message: &IggyMessage) -> Vec<ffi::HeaderEntry> {
+    // Preserve unknown header kinds. A malformed header must not hide the rest of the batch.
+    message
+        .user_headers
+        .as_ref()
+        .and_then(|bytes| WireUserHeaders::from_bytes(bytes.clone()).ok())
+        .map_or_else(Vec::new, |wire_headers| {
+            wire_headers
+                .iter()
+                .map(|entry| ffi::HeaderEntry {
+                    key: ffi::HeaderField {
+                        kind: entry.key_kind.0,
+                        value: entry.key.to_vec(),
+                    },
+                    value: ffi::HeaderField {
+                        kind: entry.value_kind.0,
+                        value: entry.value.to_vec(),
+                    },
+                })
+                .collect()
+        })
+}
+
+impl PolledBatch {
+    pub(crate) const fn empty() -> Self {
+        Self { inner: None }
+    }
+
+    pub(crate) const fn new(batch: RustPolledMessages) -> Self {
+        Self { inner: Some(batch) }
+    }
+
+    pub const fn is_present(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn partition_id(&self) -> u32 {
+        self.inner.as_ref().map_or(0, |batch| batch.partition_id)
+    }
+
+    pub fn current_offset(&self) -> u64 {
+        self.inner.as_ref().map_or(0, |batch| batch.current_offset)
+    }
+
+    pub fn count(&self) -> u32 {
+        self.inner.as_ref().map_or(0, |batch| batch.count)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.as_ref().map_or(0, |batch| batch.messages.len())
+    }
+
+    pub fn message_header(&self, index: usize) -> ffi::PolledMessageHeader {
+        self.inner
+            .as_ref()
+            .and_then(|batch| batch.messages.get(index))
+            .map_or_else(ffi::PolledMessageHeader::default, header_to_ffi)
+    }
+
+    pub fn message_payload(&self, index: usize) -> &[u8] {
+        self.inner
+            .as_ref()
+            .and_then(|batch| batch.messages.get(index))
+            .map_or(&[], |message| message.payload.as_ref())
+    }
+
+    pub fn message_user_headers(&self, index: usize) -> Vec<ffi::HeaderEntry> {
+        self.inner
+            .as_ref()
+            .and_then(|batch| batch.messages.get(index))
+            .map_or_else(Vec::new, decode_user_headers)
+    }
+
+    pub fn checkpoint(&self) -> Result<Box<Checkpoint>, String> {
+        let len = self.len();
+        len.checked_sub(1).map_or_else(
+            || Err("Could not take a checkpoint: the batch is empty".to_owned()),
+            |last| self.checkpoint_at(last),
+        )
+    }
+
+    pub fn checkpoint_at(&self, index: usize) -> Result<Box<Checkpoint>, String> {
+        let Some(batch) = self.inner.as_ref() else {
+            return Err("Could not take a checkpoint: the batch is empty".to_owned());
+        };
+        let message = batch.messages.get(index).ok_or_else(|| {
+            format!(
+                "Could not take a checkpoint: index {index} is out of range for {} messages",
+                batch.messages.len()
+            )
+        })?;
+        Ok(Box::new(Checkpoint(RustCheckpoint::stamped(
+            batch.partition_id,
+            message.header.offset,
+            batch.context(),
+            batch.stamp(),
+        ))))
+    }
+
+    pub fn continuation(&self) -> Box<Continuation> {
+        let strategy = self
+            .inner
+            .as_ref()
+            .map_or_else(PollingStrategy::next, RustPolledMessages::continuation);
+        Box::new(Continuation(strategy))
+    }
+}
+
+impl ReceivedMessageHandle {
+    pub(crate) const fn empty() -> Self {
+        Self { inner: None }
+    }
+
+    pub(crate) const fn new(received: RustReceivedMessage) -> Self {
+        Self {
+            inner: Some(received),
+        }
+    }
+
+    pub const fn is_present(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn partition_id(&self) -> u32 {
+        self.inner
+            .as_ref()
+            .map_or(0, |received| received.partition_id)
+    }
+
+    pub fn current_offset(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |received| received.current_offset)
+    }
+
+    pub fn header(&self) -> ffi::PolledMessageHeader {
+        self.inner
+            .as_ref()
+            .map_or_else(ffi::PolledMessageHeader::default, |received| {
+                header_to_ffi(&received.message)
+            })
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        self.inner
+            .as_ref()
+            .map_or(&[], |received| received.message.payload.as_ref())
+    }
+
+    pub fn user_headers(&self) -> Vec<ffi::HeaderEntry> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |received| decode_user_headers(&received.message))
+    }
+
+    pub fn checkpoint(&self) -> Result<Box<Checkpoint>, String> {
+        let received = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| "Could not take a checkpoint: no message present".to_owned())?;
+        Ok(Box::new(Checkpoint(received.checkpoint())))
+    }
+}
+
+impl GeoReceivedMessageHandle {
+    pub(crate) const fn empty() -> Self {
+        Self { inner: None }
+    }
+
+    pub(crate) const fn new(received: RustGeoReceivedMessage) -> Self {
+        Self {
+            inner: Some(received),
+        }
+    }
+
+    pub const fn is_present(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn partition_id(&self) -> u32 {
+        self.inner
+            .as_ref()
+            .map_or(0, |received| received.partition_id)
+    }
+
+    pub fn current_offset(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |received| received.current_offset)
+    }
+
+    pub fn header(&self) -> ffi::PolledMessageHeader {
+        self.inner
+            .as_ref()
+            .map_or_else(ffi::PolledMessageHeader::default, |received| {
+                header_to_ffi(&received.message)
+            })
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        self.inner
+            .as_ref()
+            .map_or(&[], |received| received.message.payload.as_ref())
+    }
+
+    pub fn user_headers(&self) -> Vec<ffi::HeaderEntry> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |received| decode_user_headers(&received.message))
+    }
+
+    pub fn checkpoint(&self) -> Result<Box<Checkpoint>, String> {
+        let received = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| "Could not take a checkpoint: no message present".to_owned())?;
+        Ok(Box::new(Checkpoint(received.checkpoint())))
+    }
+
+    pub fn origin(&self) -> Result<Box<GeoOrigin>, String> {
+        let received = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| "Could not take origin: no message present".to_owned())?;
+        Ok(Box::new(GeoOrigin::new(received.origin.clone())))
+    }
+}
+
+pub fn copy_bytes(bytes: &[u8], check_payload_size: bool) -> Result<Vec<u8>, String> {
+    if check_payload_size && bytes.len() > MAX_PAYLOAD_SIZE as usize {
+        return Err(format!(
+            "Could not convert message: {}",
+            IggyError::TooBigMessagePayload
+        ));
+    }
+    Ok(bytes.to_vec())
 }
 
 pub const fn make_message(
@@ -56,51 +324,6 @@ pub const fn make_message(
 
 pub fn default_poll_options() -> ffi::PollOptions {
     PollOptions::default().into()
-}
-
-impl ffi::PolledMessages {
-    pub fn checkpoint(&self) -> Result<Box<Checkpoint>, String> {
-        self.positions.offsets.len().checked_sub(1).map_or_else(
-            || Err("Could not take a checkpoint: the batch is empty".to_owned()),
-            |last| self.checkpoint_at(last),
-        )
-    }
-
-    pub fn checkpoint_at(&self, index: usize) -> Result<Box<Checkpoint>, String> {
-        let positions = &self.positions;
-        let offset = positions.offsets.get(index).ok_or_else(|| {
-            format!(
-                "Could not take a checkpoint: index {index} is out of range for {} messages",
-                positions.offsets.len()
-            )
-        })?;
-        Ok(Box::new(Checkpoint(RustCheckpoint::stamped(
-            positions.partition_id,
-            *offset,
-            positions.context,
-            positions.stamp,
-        ))))
-    }
-
-    pub fn continuation(&self) -> Box<Continuation> {
-        Box::new(Continuation(self.positions.continuation))
-    }
-}
-
-impl From<&RustPolledMessages> for BatchPositions {
-    fn from(batch: &RustPolledMessages) -> Self {
-        Self {
-            partition_id: batch.partition_id,
-            offsets: batch
-                .messages
-                .iter()
-                .map(|message| message.header.offset)
-                .collect(),
-            context: batch.context(),
-            stamp: batch.stamp(),
-            continuation: batch.continuation(),
-        }
-    }
 }
 
 impl Checkpoint {

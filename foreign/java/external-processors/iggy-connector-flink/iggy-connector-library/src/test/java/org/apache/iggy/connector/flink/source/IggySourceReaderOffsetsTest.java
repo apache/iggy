@@ -227,6 +227,39 @@ class IggySourceReaderOffsetsTest {
     }
 
     @Test
+    void checkpointBeforeTheFirstPollRestoresFromTheStartOfARecreatedPartition() throws Exception {
+        iggy.storeExternalOffset(STREAM, TOPIC, 0, 2L);
+        IggySourceSplit saved;
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {
+            IggySourceSplitSerializer serializer = new IggySourceSplitSerializer();
+            saved = serializer.deserialize(
+                    serializer.getVersion(),
+                    serializer.serialize(reader.snapshotState(1L).get(0)));
+        }
+        assertThat(saved.getNextOffset()).hasValue(3L);
+        List<String> replacement = List.of("new0", "new1", "new2", "new3", "new4");
+        iggy.recreatePartition(STREAM, TOPIC, 0, replacement);
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> restored = reader(OffsetResetStrategy.EARLIEST, saved)) {
+            drain(restored, output);
+        }
+        assertThat(output.values()).containsExactlyElementsOf(replacement);
+        assertThat(saved.getContext()).isPresent();
+    }
+
+    @Test
+    void checkpointBeforeTheFirstPollCannotStoreAnOldOffsetAfterRecreation() throws Exception {
+        iggy.storeExternalOffset(STREAM, TOPIC, 0, 2L);
+        try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {
+            reader.snapshotState(1L);
+            iggy.recreatePartition(STREAM, TOPIC, 0, List.of("new0", "new1", "new2", "new3", "new4"));
+            reader.notifyCheckpointComplete(1L);
+        }
+        assertThat(iggy.externalOffset(STREAM, TOPIC, 0)).isEmpty();
+        assertThat(iggy.storeFailures()).containsExactly("orders/payments/0=2: HISTORY_UNAVAILABLE");
+    }
+
+    @Test
     void aSplitWhosePartitionWasRecreatedReadsTheNewPartitionFromItsStart() throws Exception {
         IggySourceSplit checkpointed;
         try (IggySourceReader<String> reader = reader(OffsetResetStrategy.EARLIEST, split(0))) {

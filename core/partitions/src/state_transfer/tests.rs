@@ -159,7 +159,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             link_trim_snapshot.as_slice(),
         ),
         (
-            33,
+            36,
             *b"ICO1",
             (8, 9, 12, 13, 14, 15, 16, 17, 18),
             b"IGGYSMS1".as_slice(),
@@ -167,6 +167,13 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             (9, 17),
             1u64.to_le_bytes().as_slice(),
         )
+    );
+    assert_eq!(
+        (
+            iggy_binary_protocol::REPLICA_WIRE_REVISION,
+            crate::peer_manifests::REWOUND_SNAPSHOT_MAGIC,
+        ),
+        (36, *b"IGGYPMR1")
     );
 }
 

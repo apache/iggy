@@ -209,6 +209,7 @@ async fn given_two_replicas_that_advertise_one_address_when_both_links_are_ready
     // resolve to it do, and the roster match needs no name lookup.
     cluster.nodes.lock().unwrap()[0].ip = format!("::ffff:{}", ip(1));
     let warnings = Arc::new(Mutex::new(Vec::new()));
+    crate::test_logs::keep_callsites_recordable();
     let _capture = tracing::subscriber::set_default(CaptureWarnings(Arc::clone(&warnings)));
     tracing::callsite::rebuild_interest_cache();
     let links = links(&cluster, &endpoint(1), policy());
@@ -994,6 +995,7 @@ async fn given_a_stop_between_the_state_read_and_the_wait_when_pausing_should_st
             },
         );
         let fired = Arc::new(AtomicBool::new(false));
+        crate::test_logs::keep_callsites_recordable();
         let _stop_at_pause_log = tracing::subscriber::set_default(StopAtPauseLog {
             links: Arc::clone(&links.shared),
             fired: Arc::clone(&fired),

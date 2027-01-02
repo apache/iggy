@@ -290,7 +290,9 @@ pub struct ClusterConfig {
     /// Name of the cluster, not empty when the cluster is on.
     pub name: String,
     /// Interval between grid ticks, the only shard ticks on which heartbeats
-    /// join a Commit batch. Must be a whole multiple of the 10 ms shard tick.
+    /// join a Commit batch, except one that a partition primary sends at once
+    /// before it hands the partition to another node, so that its backups
+    /// answer sooner. Must be a whole multiple of the 10 ms shard tick.
     #[serde(default = "default_commit_heartbeat_grid")]
     #[serde_as(as = "DisplayFromStrOrNumber")]
     #[config_env(leaf)]
@@ -481,21 +483,26 @@ pub struct ClusterCoordinatorConfig {
     /// When `total_shards > 1`, exclude shard 0 from client placement.
     #[serde(default)]
     pub skip_shard_zero_for_clients: bool,
-    /// Place no partition on shard 0, so a stall of the metadata plane there
-    /// cannot stop the heartbeats of partition groups. Keep
-    /// `skip_shard_zero_for_replicas` on with it, or a replica link can still
-    /// sit on shard 0. With two shards every partition lands on shard 1. A
-    /// node with one shard refuses to start with this on, because no shard
-    /// would own a partition. Placement is recomputed at every boot and no
-    /// shard id is stored, so a restart may change this freely. Run the same
+    /// Place no partition on shard 0, so a short stall of the metadata plane
+    /// there cannot stop the heartbeats of partition groups. A stall that keeps
+    /// the quorum credit of the node out, about `commit_busy_heartbeat_timeout`
+    /// plus 5 seconds, makes the node hand off its partition primaries. For a
+    /// partition that no backup accepts, the node attempts a handoff to one
+    /// that declines it, once per partition while the credit stays out, which
+    /// bounds the churn when every node loses its credit. The attempt starts
+    /// only when the backups with a healthy copy that answered form a
+    /// view-change quorum with the node. Keep `skip_shard_zero_for_replicas` on with it, or a replica link
+    /// can still sit on shard 0. With two shards every partition lands on
+    /// shard 1. A node with one shard refuses to start with this on, because no
+    /// shard would own a partition. Placement is recomputed at every boot and
+    /// no shard id is stored, so a restart may change this freely. Run the same
     /// value on every node: a node that differs still routes correctly, but
-    /// frames between it and its peers can take an extra hop between shards,
-    /// as with differing shard counts. In both cases a peer can send
-    /// partition frames over link 0, and a node keeps that link on shard 0
-    /// when the shard range of the link holds only shard 0. Nodes with the
-    /// same shard count and the same value never do that. Older server
-    /// binaries reject a TOML config containing this key. Remove the key
-    /// before a rollback to one.
+    /// frames between it and its peers can take an extra hop between shards, as
+    /// with differing shard counts. In both cases a peer can send partition
+    /// frames over link 0, and a node keeps that link on shard 0 when the shard
+    /// range of the link holds only shard 0. Nodes with the same shard count
+    /// and the same value never do that. Older server binaries reject a TOML
+    /// config containing this key. Remove the key before a rollback to one.
     #[serde(default)]
     pub skip_shard_zero_for_partitions: bool,
 }
@@ -734,8 +741,6 @@ pub struct ClusterNodeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     /// Stable DNS name resolved on each replica connection.
-    // Single-label names such as "true" and "1e3" must retain their spelling.
-    #[config_env(raw_string)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     /// Optional client-facing address: a literal IP or a DNS hostname,

@@ -23,7 +23,7 @@ use crate::journal::{PartitionJournal, PartitionJournalMemStorage, RetainedBatch
 use crate::log::JournalInfo;
 use crate::log::SegmentedLog;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
-use crate::object_delete::{RetiredSegment, RetiredSegments};
+use crate::object_delete::{KeptSegments, RetiredSegment, RetiredSegments};
 use crate::persistence::PartitionPersistence;
 
 use crate::producer_state::ProducerTable;
@@ -36,7 +36,7 @@ use crate::state_transfer::{
     TransferPlanSlot,
 };
 use crate::types::{ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairSession};
-use crate::view_fence::ViewFence;
+use crate::view_fence::{CutAnchor, ViewFence};
 use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingConsumer};
 
 use consensus::{ClientTable, LocalRequestOrder, VsrConsensus, field_size};
@@ -326,6 +326,9 @@ where
     pending_retry_checkpoint: Option<u64>,
     pub(crate) materialization_missing: bool,
     recovered_log_view: Option<u32>,
+    /// How far the WAL certificate restores the views of consensus, set from
+    /// the superblock record that boot attached.
+    wal_view_bound: persistence_state::WalViewBound,
     pending_persisted_acks: RefCell<BTreeMap<u64, PrepareHeader>>,
     /// Without a WAL, an install must still preserve ops admitted to an ack.
     pub(crate) acknowledged_op: Cell<u64>,
@@ -418,17 +421,21 @@ where
         clippy::box_collection,
         reason = "an idle partition stores only the pointer"
     )]
-    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, u64>>>>,
+    pub(crate) staged_learners: RefCell<Option<Box<BTreeMap<u8, crate::handover::StagedLearner>>>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].
     view_fence: Option<Box<ViewFence>>,
+    /// Cut op and checksum metadata reported for this source configuration, kept
+    /// across view changes until `fence_floor()` reaches it so a superseded
+    /// `StartView` cannot drop or replace the cut fence.
+    cut_fence: Option<Box<CutAnchor>>,
     /// Set at boot when the WAL replayed history: the first view adoption after a
     /// restart fences it even though `log_view` came back unchanged.
     recovered_unproven: bool,
     /// Commit point the recovered WAL names. Entries at or below it are
     /// committed history, so a fence neither holds them back nor proves them.
-    recovered_commit: u64,
+    pub(crate) recovered_commit: u64,
     /// Commit point the WAL names on a replica that booted awaiting a state
     /// transfer. Boot skipped the replay, so the journal is empty and
     /// `commit_min` reads 0 while the WAL still holds those ops. Above 0 it
@@ -437,9 +444,10 @@ where
     pub(crate) unreplayed_commit: u64,
     /// First op of a broken fenced window the I/O lane is truncating. The fence's
     /// follow-up runs when that truncation lands.
-    unproven_drop_from: Option<u64>,
-    /// `(commit_min, bytes)`: the bytes that repair journaled above that
-    /// `commit_min` while the view log was unproven. See
+    unproven_drop_from: Option<NonZeroU64>,
+    /// `(floor, bytes)`: the bytes that repair journaled above that floor
+    /// (`fence_floor()` while view-fenced, else `commit_min()`) while the view
+    /// log was unproven or any view fence held the window. See
     /// [`Self::proof_walk_over_budget`].
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
@@ -646,6 +654,7 @@ const _: () = {
         field_size(|partition: &IggyPartition| &partition.materialization) == BOXED_FIELD_BYTES
     );
     assert!(field_size(|partition: &IggyPartition| &partition.view_fence) == BOXED_FIELD_BYTES);
+    assert!(field_size(|partition: &IggyPartition| &partition.cut_fence) == BOXED_FIELD_BYTES);
     assert!(field_size(|partition: &IggyPartition| &partition.maintenance) == BOXED_FIELD_BYTES);
 };
 
@@ -1371,6 +1380,21 @@ impl PendingConsumerOffsetCommit {
         }
     }
 
+    /// The offset a store bounds the consumer barrier by once it applies,
+    /// `None` for a delete and for a group managed outside the server.
+    pub(crate) const fn barrier_offset(&self) -> Option<u64> {
+        match self.mutation {
+            PendingConsumerOffsetMutation::Upsert(offset)
+                if !matches!(self.kind, ConsumerKind::ExternalGroup) =>
+            {
+                Some(offset)
+            }
+            PendingConsumerOffsetMutation::Upsert(_) | PendingConsumerOffsetMutation::Delete => {
+                None
+            }
+        }
+    }
+
     /// An explicit client mutation: a store for `Some(offset)`, a delete for
     /// `None`.
     const fn explicit(kind: ConsumerKind, consumer_id: u32, offset: Option<u64>) -> Self {
@@ -1928,26 +1952,71 @@ pub struct RetirementSlice {
     pub pending: Vec<(u128, u64)>,
 }
 
+/// The configuration epoch and the view of a replica's tenure as the
+/// primary, and whether the objects of the incarnation were listed in it. A
+/// new configuration can start at the view number of the last.
+#[derive(Debug, Clone, Copy)]
+struct DeleteTenure {
+    configuration_epoch: u64,
+    view: u32,
+    swept: bool,
+}
+
 /// What a replica deletes from the object store while it is the primary of
 /// a tiered partition. Nothing here is persisted.
 #[derive(Default)]
 struct ObjectDeletes {
-    /// The view this state belongs to, `None` until the replica acts as the
-    /// primary.
-    view: Option<u32>,
-    /// Whether the objects of the incarnation were listed in this view.
-    swept: bool,
+    /// The tenure this state belongs to, `None` until the replica acts as
+    /// the primary.
+    tenure: Option<DeleteTenure>,
     /// The segments whose objects wait for their delete.
     retired: RetiredSegments,
+    /// The segments the listing proved gone that wait for the bound to pass
+    /// them.
+    kept: KeptSegments,
+    /// Whether the last delete failed on a segment. The next job then reads
+    /// on with a sweep, when one has work, before the delete tries that
+    /// segment again, so a delete that keeps failing does not hold back the
+    /// objects the sweep did not read yet.
+    sweep_before_retry: bool,
+    /// The delete jobs that finished since the last sweep started. Once
+    /// [`crate::object_delete::DELETES_PER_SWEEP_TURN`] did, a sweep with
+    /// work goes next as after a failure.
+    deletes_since_sweep: u32,
     /// The job in flight: its number, what it does, and the scope whose end
-    /// stops it.
-    running: Option<(u64, RunningObjectDelete, iggy_object_store::TierScope)>,
+    /// stops it. Boxed, since a partition holds one only while it runs and an
+    /// idle partition fits one allocation size class.
+    running: Option<Box<(u64, RunningObjectDelete, iggy_object_store::TierScope)>>,
+}
+
+impl ObjectDeletes {
+    /// Whether the objects of the incarnation were listed in this tenure.
+    fn swept(&self) -> bool {
+        self.tenure.is_some_and(|tenure| tenure.swept)
+    }
+
+    /// Whether a job can have work: the tenure has not listed the objects
+    /// yet, or segments are kept or queued.
+    fn may_have_work(&self) -> bool {
+        !self.swept() || !self.kept.is_empty() || !self.retired.is_empty()
+    }
+
+    /// Whether a sweep with work goes before the deletes that are due.
+    const fn sweep_goes_first(&self) -> bool {
+        self.sweep_before_retry
+            || self.deletes_since_sweep >= crate::object_delete::DELETES_PER_SWEEP_TURN
+    }
 }
 
 /// What the object-delete job in flight was started with.
 enum RunningObjectDelete {
-    /// A sweep, with the truncation watermark its pass came with.
-    Sweep { committed_up_to: Option<u64> },
+    /// A sweep, with the truncation watermark its pass came with, and the
+    /// lowest segment the full queue had left out, which the sweep reads
+    /// again and hands back when it does not finish.
+    Sweep {
+        committed_up_to: Option<u64>,
+        left_out: Option<u64>,
+    },
     /// A delete of these segments, as they were queued when it started.
     Delete {
         sent: Box<[(u64, RetiredSegment)]>,

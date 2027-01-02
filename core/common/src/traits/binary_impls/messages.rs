@@ -738,29 +738,22 @@ fn encode_messages(
             message.header.id = crate::utils::random_id::get_uuid();
         }
     }
-    let raw_messages: Vec<RawMessage<'_>> = messages
-        .iter()
-        .map(|m| RawMessage {
-            id: m.header.id,
-            origin_timestamp: m.header.origin_timestamp,
-            headers: m.user_headers.as_deref(),
-            payload: &m.payload,
-        })
-        .collect();
-    let size = SendMessagesEncoder::encoded_size(
-        &wire_stream_id,
-        &wire_topic_id,
-        &wire_partitioning,
-        &raw_messages,
-    );
-    let mut buf = BytesMut::with_capacity(size);
-    SendMessagesEncoder::encode_with_producer(
+    let raw_messages = messages.iter().map(|m| RawMessage {
+        id: m.header.id,
+        origin_timestamp: m.header.origin_timestamp,
+        headers: m.user_headers.as_deref(),
+        payload: &m.payload,
+    });
+    let layout = SendMessagesEncoder::measure(raw_messages.clone());
+    let mut buf = BytesMut::new();
+    SendMessagesEncoder::encode_iter_with_producer(
         &mut buf,
         &wire_stream_id,
         &wire_topic_id,
         &wire_partitioning,
         producer,
-        &raw_messages,
+        layout,
+        raw_messages,
     )
     .map_err(|error| match error {
         WireError::InvalidMessageTimestampDelta(delta) => {
