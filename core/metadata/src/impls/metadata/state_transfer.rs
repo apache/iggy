@@ -29,7 +29,8 @@ use crate::stm::snapshot::{
     MetadataSnapshot, RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
 };
 use consensus::{
-    ClientTable, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier,
+    ClientTable, MergedLog, PipelineEntry, Sequencer, VsrConsensus,
+    is_caught_up_primary_except_barrier,
 };
 use iggy_binary_protocol::consensus::CHECKSUM_UNSEALED;
 use iggy_binary_protocol::{PrepareHeader, ProtocolVersion};
@@ -636,16 +637,20 @@ where
                 self.fence_dropped_entries(consensus, snapshot_seq, truncate_from, remove_boundary);
             }
             self.lower_history_binding(consensus, snapshot_seq, truncate_from, remove_boundary);
-            let drops_entries =
-                self.drops_journal_entries(snapshot_seq, truncate_from, remove_boundary);
+            let unvouched = self.unvouched_entries(snapshot_seq, truncate_from, remove_boundary);
             pairing_durable = self
-                .persist_installed_pairing(consensus, snapshot_seq, commit_op, drops_entries)
+                .persist_installed_pairing(
+                    consensus,
+                    snapshot_seq,
+                    commit_op,
+                    !unvouched.is_empty(),
+                )
                 .await?;
             self.drop_unvouched_entries(
                 consensus,
                 snapshot_seq,
                 truncate_from,
-                remove_boundary,
+                &unvouched,
                 pairing_durable,
             )
             .await?;
@@ -911,27 +916,29 @@ where
             })
     }
 
-    /// Whether the install of the snapshot at `snapshot_seq` removes a WAL
-    /// entry from the range that [`Self::wal_truncation`] returned, for
+    /// The WAL entries that the install of the snapshot at `snapshot_seq`
+    /// removes from the range that [`Self::wal_truncation`] returned, for
     /// [`Self::install_state_transfer`].
-    fn drops_journal_entries(
+    fn unvouched_entries(
         &self,
         snapshot_seq: u64,
         truncate_from: u64,
         remove_boundary: bool,
-    ) -> bool {
-        self.journal.as_ref().is_some_and(|journal| {
+    ) -> Vec<u64> {
+        self.journal.as_ref().map_or_else(Vec::new, |journal| {
             let journal = journal.handle();
-            let held = |op: u64| {
-                usize::try_from(op)
+            let held = |op: &u64| {
+                usize::try_from(*op)
                     .ok()
                     .and_then(|slot| journal.header(slot))
                     .is_some()
             };
-            (remove_boundary && held(snapshot_seq))
-                || journal
-                    .last_op()
-                    .is_some_and(|head| (truncate_from..=head).any(held))
+            // The checkpoint replaces an unvouched boundary, but a separately
+            // vouched suffix may contain the last copy of a committed entry.
+            (truncate_from..=journal.last_op().unwrap_or(0))
+                .chain((remove_boundary && snapshot_seq < truncate_from).then_some(snapshot_seq))
+                .filter(held)
+                .collect()
         })
     }
 
@@ -1040,39 +1047,27 @@ where
         Ok(pairing_durable)
     }
 
-    /// Drop the WAL entries that the installed view does not vouch for, and in
-    /// the same rewrite the entries below the snapshot op when a durable
-    /// pairing replaces them, for [`Self::install_state_transfer`].
+    /// Drop the `unvouched` WAL entries, which the installed view does not
+    /// vouch for, and in the same rewrite the entries below the snapshot op
+    /// when a durable pairing replaces them, for
+    /// [`Self::install_state_transfer`].
     async fn drop_unvouched_entries(
         &self,
         consensus: &VsrConsensus<B>,
         snapshot_seq: u64,
         truncate_from: u64,
-        remove_boundary: bool,
+        unvouched: &[u64],
         pairing_durable: bool,
     ) -> Result<(), SnapshotError> {
         if let Some(journal) = &self.journal {
             let journal = journal.handle();
             let wal_head = journal.last_op().unwrap_or(0);
-            let held = |op: &u64| {
-                usize::try_from(*op)
-                    .ok()
-                    .and_then(|slot| journal.header(slot))
-                    .is_some()
-            };
             // An acknowledged entry may be committed above the offered checkpoint.
             // Keep the prefix whose identities the installed view proves, or a
             // later DoViewChange could falsely nack it. The commit walk matches
             // by op, so the first unvouched entry and everything above still go
             // before the snapshot advances its floor. Appends are excluded while
             // transferring, and the lowered binding is already durable above.
-            //
-            // The checkpoint replaces an unvouched boundary, but a separately
-            // vouched suffix may contain the last copy of a committed entry.
-            let unvouched: Vec<u64> = (truncate_from..=wal_head)
-                .chain((remove_boundary && snapshot_seq < truncate_from).then_some(snapshot_seq))
-                .filter(held)
-                .collect();
             // A rewrite reads back every entry that it keeps, so one damaged
             // entry that the checkpoint replaces would fail each install and
             // each later rewrite until a checkpoint drains it. A durable
@@ -1100,7 +1095,7 @@ where
             let removed = match journal.remove_ops(&doomed).await {
                 Ok(removed) => removed,
                 Err(error) if journal.poison_reason().is_none() => {
-                    rewrite_around_unreadable(journal, snapshot_seq, doomed, &unvouched, error)
+                    rewrite_around_unreadable(journal, snapshot_seq, doomed, unvouched, error)
                         .await?
                 }
                 Err(error) => return Err(SnapshotError::Io(error)),
@@ -1135,21 +1130,21 @@ where
         let Some(journal) = &self.journal else {
             return;
         };
+        if consensus.log_view() >= donor_view || !consensus.pipeline_is_empty() {
+            return;
+        }
+        let sequence = consensus.sequencer().current_sequence();
+        let kept_head = journal.handle().last_op().unwrap_or(0).max(snapshot_seq);
+        if sequence <= kept_head {
+            return;
+        }
+        let named_max = |log: &MergedLog| log.headers.iter().map(|header| header.op).max();
         let named_head = consensus
-            .pending_view_log()
-            .or_else(|| consensus.adopted_view_log())
-            .and_then(|log| log.headers.iter().map(|header| header.op).max())
+            .with_pending_view_log(named_max)
+            .unwrap_or_else(|| consensus.adopted_view_log().and_then(|log| named_max(&log)))
             .unwrap_or(0);
-        let head = journal
-            .handle()
-            .last_op()
-            .unwrap_or(0)
-            .max(snapshot_seq)
-            .max(named_head);
-        if consensus.log_view() >= donor_view
-            || !consensus.pipeline_is_empty()
-            || consensus.sequencer().current_sequence() <= head
-        {
+        let head = kept_head.max(named_head);
+        if sequence <= head {
             return;
         }
         consensus.sequencer().set_sequence(head);

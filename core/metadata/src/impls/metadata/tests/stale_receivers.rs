@@ -553,27 +553,7 @@ async fn given_a_damaged_entry_above_the_checkpoint_when_dropping_the_replaced_e
     // A proven log keeps its entries above the checkpoint.
     consensus.set_log_view(CERTIFIED_VIEW);
     let journal = metadata.journal.as_ref().unwrap().handle();
-    let offset: u64 = (1..DAMAGED)
-        .map(|op| u64::from(journal.header(usize::try_from(op).unwrap()).unwrap().size))
-        .sum();
-    let size = u64::from(
-        journal
-            .header(usize::try_from(DAMAGED).unwrap())
-            .unwrap()
-            .size,
-    );
-    let mut wal = std::fs::OpenOptions::new()
-        .write(true)
-        .open(
-            directory
-                .path()
-                .join(crate::impls::METADATA_DIR)
-                .join("journal.wal"),
-        )
-        .unwrap();
-    wal.seek(SeekFrom::Start(offset + size - 1)).unwrap();
-    wal.write_all(&[0xAA]).unwrap();
-    wal.sync_all().unwrap();
+    damage_entry_body(directory.path(), journal, DAMAGED);
     let table = ClientTable::new(CLIENTS_TABLE_MAX);
     let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
     snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
