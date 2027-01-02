@@ -59,6 +59,7 @@ use journal::superblock::{PingPongSuperblock, SuperblockContents, SuperblockStor
 use message_bus::{IggyMessageBus, MessageBus};
 use metadata::stm::stream::Partition;
 use metadata::{IdentityField, ReplicaIdentity};
+use partitions::release_activation::PartitionReleaseFloor;
 use partitions::segment_anchor::{SegmentAnchor, read_anchor_with_storage};
 use partitions::segment_chain::{
     Chain, HEADER_SIZE, ObjectPrefix, RECORD_SIZE, write_chain_with_storage,
@@ -370,6 +371,7 @@ pub struct PartitionLoad<'a> {
     pub namespace: IggyNamespace,
     pub partition_stats: Arc<PartitionStats>,
     pub partition_metadata: &'a Partition,
+    pub release_floor: Option<PartitionReleaseFloor>,
     pub topic_runtime: PartitionRuntimeOptions,
     /// Origin incarnation of a shadow whose messages live in the peer store.
     pub peer_prefix: Option<ObjectPrefix>,
@@ -1207,6 +1209,7 @@ async fn load_partition(
         limits: &config.partition,
         namespace,
         metadata: load.partition_metadata,
+        release_floor: load.release_floor,
         node: load.self_replica_id,
         placement,
         first_initialization,

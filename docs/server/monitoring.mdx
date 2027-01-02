@@ -9,7 +9,7 @@ This page covers the server's own metrics. The connectors runtime has a separate
 
 ## Get a token for the scraper
 
-`/metrics` needs a bearer token, like every other read on the HTTP API. Any logged-in user can scrape it and gets the aggregate gauges. The per-topic series and the series about the server's disk need the `read_servers` or `manage_servers` permission. There's no separate monitoring permission. Prometheus can't log in, so create a personal access token and put it in the scrape config:
+`/metrics` needs a bearer token. Any logged-in user can scrape the aggregate gauges. A personal access token inherits its owner's permissions. To include per-topic series and disk metrics, the owner needs `read_servers` or `manage_servers`. Create a personal access token for Prometheus and put it in the scrape config.
 
 ```bash
 iggy pat create prometheus 90d
@@ -17,7 +17,7 @@ iggy pat create prometheus 90d
 
 The token is printed once. The Prometheus scrape config is in [`[http.metrics]`](/docs/server/configuration#httpmetrics).
 
-The token can read every metric the server exports. Keep it in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
+Keep the token in a Kubernetes Secret or your secrets manager. With the [Helm chart](/docs/server/helm), set it through `server.serviceMonitor.authorization`.
 
 ## Scrape one node of a cluster
 
@@ -155,6 +155,29 @@ On nodes participating in geo topics, each shard exports consumer-position publi
 | `geo_positions_commits_refused_total` | counter | Offset stores answered with `TooManyConsumerOffsets` (3024) because the partition's fixed 4,096-per-kind geo position table had no room, including slot-reservation refusals before a reply is held |
 | `geo_positions_resume_waiting` | gauge | `1` while polls and offset reads on the shard wait for geo peers' positions after startup |
 | `geo_positions_crowded_wait_timeouts_total` | counter | Times a crowded geo partition stopped waiting for missing peer views after `positions_resume_timeout` and folded unknown holders anyway |
+
+### Recovery and memory diagnostics
+
+The recovery logs, memory gauges and WAL refusal counter in this section are available on master (edge builds). Server 0.10.0 does not emit them.
+
+During startup, each shard logs the number of partitions it owns. Every 30 seconds, `Partition recovery in progress` names the active partition. Its counts exclude that partition and those still waiting to load. A deferred partition waits for the reconciler.
+
+Compare `loaded + deferred` with `total` only in the `Finished partition recovery` entry. If the sum is lower, check the recovery logs for refused partitions.
+
+On Linux, the startup log includes the host's transparent huge page (THP) mode and the process's THP setting when available. A process can allow THP while the host disables it. When the process allows THP and periodic system logging is enabled, `AnonHugePages` in the system log reports the process's actual anonymous huge pages.
+
+The following gauges require `read_servers` or `manage_servers`. The server samples cgroup memory once a second at the capped level with the least available memory, including other processes in that group and its descendants. Unavailable counters are omitted. On a host without a memory cap, the cgroup gauges are absent.
+
+| Metric | What it measures |
+| ------ | ---------------- |
+| `process_thp_enabled` | 1 if the process allowed THP at startup, 0 if it disabled THP |
+| `cgroup_memory_limit_bytes` | Hard memory limit at the sampled level |
+| `cgroup_memory_current_bytes` | Total memory charged, including reclaimable cache |
+| `cgroup_memory_anon_bytes` | Anonymous resident memory |
+| `cgroup_memory_anon_thp_bytes` | Anonymous memory backed by THP, already included in the anonymous total |
+| `cgroup_memory_file_bytes` | File cache, including shared memory |
+
+The per-shard counter `partition_wal_backpressure_refusals_total` counts requests the primary refused at WAL admission, including queued requests and automatic offset commits. Compare its rate with `partition_wal_retained_bytes` and `partition_wal_checkpoints_pending` to see whether checkpoints are keeping up.
 
 ## Diagnose a busy replica
 

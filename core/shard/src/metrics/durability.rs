@@ -48,6 +48,9 @@ impl ShardMetrics {
             .partition_wal_checkpoints
             .inc_by(metrics.completed_checkpoints);
         let _: u64 = self.partition_wal_errors.inc_by(metrics.failed_writes);
+        let _: u64 = self
+            .partition_wal_backpressure_refusals
+            .inc_by(metrics.backpressure_refusals);
     }
 
     /// Fold one sweep's worth of replica socket-read deltas in.
@@ -344,6 +347,11 @@ impl ShardMetrics {
             "partition_wal_errors",
             "partition WAL writer failures",
             self.partition_wal_errors.clone(),
+        );
+        registry.register(
+            "partition_wal_backpressure_refusals",
+            "requests refused by the partition WAL admission check",
+            self.partition_wal_backpressure_refusals.clone(),
         );
         registry.register(
             "partition_tick_visits",

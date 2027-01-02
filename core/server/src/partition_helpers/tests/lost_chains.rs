@@ -258,6 +258,7 @@ async fn load_tiered_copy(
             .expect("storage dates"),
         namespace: namespace(),
         partition_stats: Arc::new(PartitionStats::default()),
+        release_floor: None,
         partition_metadata: &metadata,
         topic_runtime: runtime.into(),
         peer_prefix: None,

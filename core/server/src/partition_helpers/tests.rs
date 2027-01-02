@@ -99,6 +99,7 @@ async fn given_a_partition_created_inside_clock_skew_when_recovering_the_disk_sh
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition {
                     created_op: REVISION,
                     ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
@@ -148,6 +149,7 @@ async fn given_a_legacy_epoch_when_loading_a_missing_singleton_should_preserve_t
                 dates: StorageDates::read(&system).await.unwrap(),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition {
                     created_op: 7,
                     ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
@@ -295,6 +297,7 @@ async fn given_a_foreign_legacy_partition_without_a_wal_when_recovering_should_w
                 .expect("storage dates"),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &Partition::new(
                 0,
                 namespace.inner(),
@@ -358,6 +361,7 @@ async fn assert_uninitialized_partition_recovers(replica_count: u8) {
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -439,6 +443,7 @@ async fn given_a_copy_restored_from_before_its_initialization_record_when_loadin
                 .expect("storage dates"),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &Partition::new(
                 0,
                 namespace.inner(),
@@ -510,6 +515,7 @@ async fn given_initialized_partition_when_directory_lost_should_preserve_recover
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -582,6 +588,7 @@ async fn given_storage_younger_than_an_unrecorded_partition_when_loading_should_
                         .expect("storage dates"),
                     namespace,
                     partition_stats: Arc::new(PartitionStats::default()),
+                    release_floor: None,
                     partition_metadata: &Partition {
                         created_op,
                         ..Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0)
@@ -929,6 +936,7 @@ async fn given_uncertified_view_when_loading_or_rebuilding_should_persist_creati
                         .expect("storage dates"),
                     namespace,
                     partition_stats: Arc::new(PartitionStats::default()),
+                    release_floor: None,
                     partition_metadata: &Partition::new(
                         0,
                         namespace.inner(),
@@ -1017,6 +1025,7 @@ async fn given_durable_state_below_creation_view_when_loading_should_refuse_unch
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -1105,6 +1114,7 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
                 .expect("storage dates"),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: runtime.into(),
@@ -1134,6 +1144,7 @@ async fn given_certified_wal_below_creation_view_when_loading_should_refuse_unch
                 .expect("storage dates"),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &metadata,
             peer_prefix: None,
             topic_runtime: runtime.into(),
@@ -1237,6 +1248,7 @@ async fn given_a_record_under_another_configuration_when_loading_should_tombston
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -1452,6 +1464,7 @@ async fn given_an_unreadable_superblock_when_loading_should_tombstone_only_a_sin
                 dates: StorageDates::default(),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -1533,6 +1546,7 @@ async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_err
             dates: StorageDates::default(),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &partition,
             peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
@@ -1802,6 +1816,7 @@ async fn given_creation_floor_when_replaying_certified_wal_should_preserve_histo
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -1895,6 +1910,7 @@ async fn missing_or_corrupt_retry_checkpoints_fence_only_the_partition() {
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -1960,6 +1976,7 @@ async fn given_solo_segments_without_wal_when_reloaded_should_refuse_and_preserv
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &Partition::new(
                     0,
                     namespace.inner(),
@@ -2051,6 +2068,7 @@ async fn corrupt_prepare_wal_is_quarantined_without_losing_the_recovery_fence() 
                     .expect("storage dates"),
                 namespace,
                 partition_stats: Arc::new(PartitionStats::default()),
+                release_floor: None,
                 partition_metadata: &metadata,
                 peer_prefix: None,
                 topic_runtime: runtime.into(),
@@ -2245,6 +2263,7 @@ async fn try_load_incarnation(
                 .expect("storage dates"),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &Partition::new(
                 0,
                 namespace.inner(),
@@ -2373,6 +2392,7 @@ async fn given_a_recorded_reservation_when_building_fresh_should_plant_at_the_ap
             dates: StorageDates::read(&config.get_system_path()).await.unwrap(),
             namespace,
             partition_stats: Arc::new(PartitionStats::default()),
+            release_floor: None,
             partition_metadata: &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
             peer_prefix: None,
             topic_runtime: TopicRuntimeOptions::default().into(),
