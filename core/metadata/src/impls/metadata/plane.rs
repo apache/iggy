@@ -16,7 +16,7 @@
 // under the License.
 
 use super::{
-    CommitWalkStop, IggyMetadata, StreamsFrontend, eviction_reason_for_invalid,
+    CommitWalkStop, FloorEntry, IggyMetadata, StreamsFrontend, eviction_reason_for_invalid,
     fatal_on_unreconcilable_frontier, freeze_client_reply, is_admission_refusal, metadata_wal_head,
     require_shard_zero,
 };
@@ -168,8 +168,18 @@ where
 
         // An install that stopped between its superblock write and its WAL cut
         // keeps the entry that its checkpoint replaced at the snapshot op, and
-        // an append behind it breaks the chain that a boot reads.
-        let _: bool = self.drop_replaced_floor_entry(consensus, &header).await;
+        // an append behind it breaks the chain that a boot reads. A backup gets
+        // the prepare again when its primary retransmits it, which retries the
+        // removal. A primary claimed the op, and no retransmit carries a
+        // prepare that it never journaled, so the op goes back.
+        if self.drop_replaced_floor_entry(consensus, &header).await == FloorEntry::Stays {
+            if !consensus.is_follower()
+                && consensus.pipeline_holds_entry(header.op, header.checksum)
+            {
+                hand_back_unpersisted_primary_prepare(consensus, journal.handle(), &header);
+            }
+            return;
+        }
 
         // Verify hash chain integrity BEFORE checkpoint. `checkpoint_if_needed`
         // can drain WAL entries, making previous_header return None.
@@ -665,8 +675,9 @@ enum SlotPrep {
 }
 
 /// Hand back the op of a primary prepare whose view state could not be
-/// persisted to the superblock before its WAL append, along with any later
-/// pipelined prepares waiting behind it on `journal_gate`.
+/// persisted to the superblock before its WAL append, or whose append a
+/// replaced entry that stays under it refused, along with any later pipelined
+/// prepares waiting behind it on `journal_gate`.
 fn hand_back_unpersisted_primary_prepare<B, J>(
     consensus: &VsrConsensus<B>,
     journal: &J,

@@ -623,10 +623,11 @@ async fn given_a_certificate_above_a_replaced_floor_entry_when_the_entry_goes_sh
     let metadata = owner.plane.metadata();
     let group = metadata.consensus.as_ref().unwrap();
 
-    assert!(
+    assert_eq!(
         metadata
             .drop_replaced_floor_entry(group, committed[2].header())
-            .await
+            .await,
+        metadata::FloorEntry::Removed
     );
     assert!(metadata.journal.as_ref().unwrap().header(2).is_none());
     let certificate = group.history_certificate().unwrap();

@@ -1030,71 +1030,119 @@ async fn given_an_adopted_view_when_an_install_that_drops_nothing_fails_its_supe
 #[compio::test]
 async fn given_a_replaced_entry_at_the_snapshot_op_when_the_next_prepare_arrives_should_drop_the_entry()
  {
-    const FLOOR: u64 = 2;
-    const NEXT: u64 = FLOOR + 1;
     let directories: [_; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-    let old_primary = replica(directories[0].path(), 0).await;
-    let mut receiver = replica(directories[1].path(), RECEIVER).await;
-    let mut committed = Vec::new();
-    for (request, name) in [(1, "s1"), (2, "s2"), (3, "s3")] {
-        let prepare = old_primary
-            .prepare_request(create_stream_request(CLIENT, request, name))
-            .expect("CreateStream is client-allowed");
-        old_primary
-            .consensus
-            .as_ref()
-            .unwrap()
-            .pipeline_message(PlaneKind::Metadata, &prepare);
-        committed.push(prepare);
-    }
-    let replaced = committed[1]
-        .clone()
-        .transmute_header(|header, slot: &mut PrepareHeader| {
-            *slot = PrepareHeader {
-                timestamp: header.timestamp + 1,
-                ..header
-            };
-            slot.checksum = slot.identity_checksum();
-        });
-    let replaced_checksum = replaced.header().checksum;
-    let next = committed[2]
-        .clone()
-        .transmute_header(|header, slot: &mut PrepareHeader| {
-            *slot = PrepareHeader {
-                view: DONOR_VIEW,
-                ..header
-            };
-            slot.checksum = slot.identity_checksum();
-        });
+    let (receiver, next) = replaced_floor_receiver(&directories).await;
     let journal = receiver.journal.as_ref().unwrap().handle();
-    journal.append(committed[0].clone()).await.unwrap();
-    journal.append(replaced).await.unwrap();
-    journal.set_snapshot_op(FLOOR);
-    receiver.consensus.as_mut().unwrap().set_view(DONOR_VIEW);
-    let consensus = receiver.consensus.as_ref().unwrap();
-    consensus.set_log_view(DONOR_VIEW);
-    consensus.advance_commit_max(FLOOR);
-    consensus.set_commit_floor(FLOOR);
-    consensus.sequencer().set_sequence(FLOOR);
-    consensus.set_last_prepare_checksum(committed[1].header().checksum);
-    consensus.certify_view_log(1, committed[0].header().checksum);
-    assert_ne!(replaced_checksum, next.header().parent);
 
     receiver.on_replicate(next.clone()).await;
 
     assert_eq!(
         journal
-            .header(usize::try_from(NEXT).unwrap())
+            .header(usize::try_from(next.header().op).unwrap())
             .map(|held| held.checksum),
         Some(next.header().checksum),
         "the prepare above the snapshot op was not journaled"
     );
     assert!(
         journal
-            .header(usize::try_from(FLOOR).unwrap())
+            .header(usize::try_from(next.header().op - 1).unwrap())
             .is_none_or(|held| held.checksum == next.header().parent),
         "the replaced entry stayed under the prepare that does not chain to it"
     );
+}
+
+/// As above, but the rewrite that removes the replaced entry fails once,
+/// since the entry that it keeps below does not read back. The backup must
+/// not journal the prepare behind the entry that stays, and the copy that
+/// the primary retransmits removes the entry and lands.
+#[compio::test]
+async fn given_a_failed_rewrite_of_the_replaced_entry_when_the_prepare_comes_again_should_journal_it()
+ {
+    let directories: [_; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let (receiver, next) = replaced_floor_receiver(&directories).await;
+    let journal = receiver.journal.as_ref().unwrap().handle();
+    let next_slot = usize::try_from(next.header().op).unwrap();
+    let floor_slot = next_slot - 1;
+    let replaced = journal.header(floor_slot).map(|held| held.checksum);
+    let wal_path = directories[1]
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join("journal.wal");
+    let intact = std::fs::read(&wal_path).unwrap();
+    damage_entry_body(directories[1].path(), journal, 1);
+
+    receiver.on_replicate(next.clone()).await;
+
+    assert!(
+        journal.header(next_slot).is_none(),
+        "the prepare was journaled behind the replaced entry that stayed"
+    );
+    assert_eq!(
+        journal.header(floor_slot).map(|held| held.checksum),
+        replaced
+    );
+    std::fs::write(&wal_path, intact).unwrap();
+
+    receiver.on_replicate(next.clone()).await;
+
+    assert_eq!(
+        journal.header(next_slot).map(|held| held.checksum),
+        Some(next.header().checksum),
+        "the retransmitted prepare was not journaled"
+    );
+    assert!(journal.header(floor_slot).is_none());
+    assert_eq!(journal.poison_reason(), None);
+}
+
+/// As above, but on the primary of a later view, whose own prepare finds the
+/// replaced entry. No retransmit carries a prepare that it never journaled,
+/// so it must hand the op back, and the next submit takes the op again.
+#[compio::test]
+async fn given_a_failed_rewrite_of_the_replaced_entry_when_the_primary_prepares_should_hand_the_op_back()
+ {
+    const LED_VIEW: u32 = RECEIVER as u32;
+    let directories: [_; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let (mut receiver, _) = replaced_floor_receiver(&directories).await;
+    let consensus = receiver.consensus.as_mut().unwrap();
+    consensus.set_view(LED_VIEW);
+    consensus.set_log_view(LED_VIEW);
+    let consensus = receiver.consensus.as_ref().unwrap();
+    assert!(consensus.is_primary() && consensus.is_normal());
+    let floor = consensus.sequencer().current_sequence();
+    let journal = receiver.journal.as_ref().unwrap().handle();
+    let wal_path = directories[1]
+        .path()
+        .join(crate::impls::METADATA_DIR)
+        .join("journal.wal");
+    let intact = std::fs::read(&wal_path).unwrap();
+    damage_entry_body(directories[1].path(), journal, 1);
+    let prepare = receiver
+        .prepare_request(create_stream_request(CLIENT, 3, "s3"))
+        .expect("CreateStream is client-allowed");
+    let (op, checksum) = (prepare.header().op, prepare.header().checksum);
+    consensus.pipeline_message(PlaneKind::Metadata, &prepare);
+
+    receiver.on_replicate(prepare).await;
+
+    assert_eq!(journal.last_op(), Some(floor));
+    assert_eq!(consensus.sequencer().current_sequence(), floor);
+    assert!(!consensus.pipeline_holds_entry(op, checksum));
+    std::fs::write(&wal_path, intact).unwrap();
+    let prepare = receiver
+        .prepare_request(create_stream_request(CLIENT, 3, "s3"))
+        .expect("CreateStream is client-allowed");
+    assert_eq!(prepare.header().op, op);
+    consensus.pipeline_message(PlaneKind::Metadata, &prepare);
+
+    receiver.on_replicate(prepare.clone()).await;
+
+    assert_eq!(
+        journal
+            .header(usize::try_from(op).unwrap())
+            .map(|held| held.checksum),
+        Some(prepare.header().checksum)
+    );
+    assert!(journal.header(usize::try_from(floor).unwrap()).is_none());
 }
 
 /// An install past the cut stops after its superblock write and before its
@@ -1218,6 +1266,63 @@ fn damage_entry_body(data_dir: &Path, journal: &PrepareJournal, op: u64) {
         .unwrap();
     wal.write_all(&[0xAA]).unwrap();
     wal.sync_all().unwrap();
+}
+
+/// A backup of view [`DONOR_VIEW`] whose install stopped before its WAL cut,
+/// so its WAL holds a replaced entry at the snapshot op 2, and the prepare of
+/// op 3 that the primary of the view sends, which chains to the committed
+/// op 2.
+async fn replaced_floor_receiver(
+    directories: &[tempfile::TempDir; 2],
+) -> (ReplicaPlane, Message<PrepareHeader>) {
+    const FLOOR: u64 = 2;
+    let old_primary = replica(directories[0].path(), 0).await;
+    let mut receiver = replica(directories[1].path(), RECEIVER).await;
+    let mut committed = Vec::new();
+    for (request, name) in [(1, "s1"), (2, "s2"), (3, "s3")] {
+        let prepare = old_primary
+            .prepare_request(create_stream_request(CLIENT, request, name))
+            .expect("CreateStream is client-allowed");
+        old_primary
+            .consensus
+            .as_ref()
+            .unwrap()
+            .pipeline_message(PlaneKind::Metadata, &prepare);
+        committed.push(prepare);
+    }
+    let replaced = committed[1]
+        .clone()
+        .transmute_header(|header, slot: &mut PrepareHeader| {
+            *slot = PrepareHeader {
+                timestamp: header.timestamp + 1,
+                ..header
+            };
+            slot.checksum = slot.identity_checksum();
+        });
+    let replaced_checksum = replaced.header().checksum;
+    let next = committed[2]
+        .clone()
+        .transmute_header(|header, slot: &mut PrepareHeader| {
+            *slot = PrepareHeader {
+                view: DONOR_VIEW,
+                ..header
+            };
+            slot.checksum = slot.identity_checksum();
+        });
+    let journal = receiver.journal.as_ref().unwrap().handle();
+    journal.append(committed[0].clone()).await.unwrap();
+    journal.append(replaced).await.unwrap();
+    journal.set_snapshot_op(FLOOR);
+    receiver.consensus.as_mut().unwrap().set_view(DONOR_VIEW);
+    let consensus = receiver.consensus.as_ref().unwrap();
+    consensus.set_log_view(DONOR_VIEW);
+    consensus.advance_commit_max(FLOOR);
+    consensus.set_commit_floor(FLOOR);
+    consensus.sequencer().set_sequence(FLOOR);
+    consensus.set_last_prepare_checksum(committed[1].header().checksum);
+    consensus.certify_view_log(1, committed[0].header().checksum);
+    assert_ne!(replaced_checksum, next.header().parent);
+    (receiver, next)
 }
 
 /// The `DoViewChange` of `voter` as the shard builds it from `journal`, sent

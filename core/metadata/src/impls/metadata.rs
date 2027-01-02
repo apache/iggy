@@ -127,6 +127,7 @@ mod snapshot_io;
 mod state_transfer;
 
 pub use placement_admission::{MovesInflight, PartitionPlacementView, PartitionPrimaryTransfer};
+pub use state_transfer::FloorEntry;
 
 // The writer retains this gate after caller cancellation, until the rename is durable.
 static SNAPSHOT_IO: Mutex<()> = Mutex::new(());

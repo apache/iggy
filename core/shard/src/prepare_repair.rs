@@ -34,7 +34,7 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle, stop_on_poisoned_journal};
 use message_bus::MessageBus;
-use metadata::{CommitWalkStop, IggyMetadata};
+use metadata::{CommitWalkStop, FloorEntry, IggyMetadata};
 use partitions::state_transfer::TransferPeer;
 use partitions::{IggyPartition, PartitionsConfig, RepairIngest};
 use server_common::iobuf::Frozen;
@@ -749,7 +749,7 @@ where
         if evidence == RepairEvidence::Contradicted
             && repaired_metadata_evidence(consensus, journal, &header, journal.snapshot_op())
                 == RepairEvidence::Proven
-            && metadata.drop_replaced_floor_entry(consensus, &header).await
+            && metadata.drop_replaced_floor_entry(consensus, &header).await == FloorEntry::Removed
         {
             evidence = repaired_metadata_evidence(consensus, journal, &header, 0);
         }

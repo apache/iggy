@@ -1300,27 +1300,30 @@ where
     J: JournalHandle,
     J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
 {
-    /// Remove the WAL entry at or below the snapshot floor that `above`, a
-    /// committed prepare one op up, does not chain to. Returns whether the
-    /// entry went.
+    /// Remove the WAL entry at or below the snapshot floor that `above`, the
+    /// prepare one op up, does not chain to, and say whether one stays.
     ///
     /// An install writes its superblock record before it cuts the WAL, so a
     /// stop or a failed rewrite between the two keeps the entry that its
     /// checkpoint replaced, and a restart has no record that tells that entry
     /// from a correct one. The checkpoint holds the state at that op, so only
-    /// the chain of the log needs the entry, and there it contradicts every
-    /// committed prepare above it. The caller proves `above` without it.
+    /// the chain of the log needs the entry. `above` is a prepare that the
+    /// primary of the current view sent, before any quorum stored it, or one
+    /// of the committed history that repair supplies. Either comes from a log
+    /// that holds the committed entry at every op up to the checkpoint, so an
+    /// entry there that `above` does not chain to is the replaced one. The
+    /// caller proves `above` without it.
     pub async fn drop_replaced_floor_entry(
         &self,
         consensus: &VsrConsensus<B>,
         above: &PrepareHeader,
-    ) -> bool {
+    ) -> FloorEntry {
         let Some(journal) = &self.journal else {
-            return false;
+            return FloorEntry::Chains;
         };
         let journal = journal.handle();
         let Some(op) = above.op.checked_sub(1).filter(|op| *op > 0) else {
-            return false;
+            return FloorEntry::Chains;
         };
         let replaced = || {
             op <= journal.snapshot_op()
@@ -1333,7 +1336,7 @@ where
                     })
         };
         if !replaced() {
-            return false;
+            return FloorEntry::Chains;
         }
         // Only a binding to this entry moves. The rewrite removes no other
         // entry, and a binding lowered below the entries above it would let
@@ -1346,24 +1349,23 @@ where
             consensus.lower_history_certificate(op, bound_op, bound_checksum);
         }
         if !self.persist_superblock_if_needed(consensus).await {
-            return false;
+            return FloorEntry::Stays;
         }
         let _journal_writes = self.journal_gate.acquire().await;
         if !replaced() {
-            return false;
+            return FloorEntry::Chains;
         }
         match journal.remove_range(op..=op).await {
-            Ok(removed) => {
-                if removed > 0 {
-                    consensus.note_journal_mutation();
-                    warn!(
-                        target: "metadata::impls::metadata",
-                        op,
-                        "removed the journal entry that the checkpoint at the snapshot \
-                         floor replaced"
-                    );
-                }
-                removed > 0
+            Ok(0) => FloorEntry::Chains,
+            Ok(_) => {
+                consensus.note_journal_mutation();
+                warn!(
+                    target: "metadata::impls::metadata",
+                    op,
+                    "removed the journal entry that the checkpoint at the snapshot \
+                     floor replaced"
+                );
+                FloorEntry::Removed
             }
             Err(error) => {
                 warn!(
@@ -1372,10 +1374,23 @@ where
                     %error,
                     "failed to remove the journal entry that the checkpoint replaced"
                 );
-                false
+                FloorEntry::Stays
             }
         }
     }
+}
+
+/// What [`IggyMetadata::drop_replaced_floor_entry`] left under a prepare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorEntry {
+    /// The entry under the prepare is not one that a checkpoint replaced.
+    Chains,
+    /// The entry that a checkpoint replaced went.
+    Removed,
+    /// The entry that a checkpoint replaced stays, since the superblock write
+    /// or the WAL rewrite that removes it failed. A prepare journaled above it
+    /// breaks the chain that a boot reads.
+    Stays,
 }
 
 /// Retry the rewrite of [`IggyMetadata::install_state_transfer`] that an entry

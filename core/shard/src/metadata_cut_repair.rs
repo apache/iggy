@@ -29,9 +29,9 @@ use iggy_binary_protocol::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use metadata::CommitWalkStop;
 use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::cluster::node_mask;
+use metadata::{CommitWalkStop, FloorEntry};
 use server_common::Message;
 use server_common::iobuf::Owned;
 use std::cell::Cell;
@@ -315,7 +315,9 @@ impl<B: MessageBus, MJ, S, M, T, SB: SuperblockStore> IggyShard<B, MJ, S, M, T, 
         let committed = consensus.commit_min();
         let previous = header.op - 1;
         if previous == committed && previous == journal.snapshot_op() {
-            let _: bool = metadata.drop_replaced_floor_entry(consensus, header).await;
+            // A replaced entry that stays names another parent, which refuses
+            // the prepare below.
+            let _: FloorEntry = metadata.drop_replaced_floor_entry(consensus, header).await;
             return;
         }
         let lost = || {
