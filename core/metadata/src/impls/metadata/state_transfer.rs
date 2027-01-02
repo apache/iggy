@@ -629,9 +629,10 @@ where
                 });
             if past_cut {
                 consensus.forget_adopted_view();
-                // A primary-elect would start its view from that merge once
-                // the install releases the gates, and lead a lost epoch.
-                if consensus.forget_lost_merge() {
+                // A primary-elect would start its view from its merge once the
+                // install releases the gates, and lead a lost epoch. So would a
+                // candidate whose quorum a late vote completes.
+                if consensus.forget_lost_view_change() {
                     consensus.begin_view_probe();
                 }
             }

@@ -103,17 +103,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.invalidate_local_dvc_suffix();
     }
 
-    /// Give up the log that this replica merged as primary-elect, once
-    /// committed state of a newer configuration epoch proves that its view
-    /// lost above the cut. That view can never start, and its log would keep
-    /// the entries that it names above the cut. Returns whether a merge went.
-    pub fn forget_lost_merge(&self) -> bool {
-        if !self.is_primary_elect() {
+    /// Give up the view change of this replica and the log that it merged as
+    /// primary-elect, once committed state of a newer configuration epoch
+    /// proves that the view lost above the cut. That view can never start.
+    /// The merge keeps the entries that it names above the cut, and the vote
+    /// that a candidate recorded for itself carries them into the merge that
+    /// a late `DoViewChange` completes. Returns whether a view change went.
+    pub fn forget_lost_view_change(&self) -> bool {
+        if self.status.get() != Status::ViewChange && !self.is_primary_elect() {
             return false;
         }
-        self.clear_dvcs();
-        self.do_view_change_quorum.set(false);
-        *self.pending_view_log.borrow_mut() = None;
+        self.reset_view_change_state();
         self.invalidate_local_dvc_suffix();
         true
     }
