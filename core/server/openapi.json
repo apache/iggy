@@ -1905,7 +1905,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. The current access token is sent in the body. The presented token is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, or, for a token exchanged from a personal access token, that token is deleted. The new token expires no later than such a personal access token. A token issued by a node that this node has not caught up with answers 503 until it does. Tokens from trusted external issuers cannot be refreshed.",
+        "description": "Unauthenticated. The current access token is sent in the body. The presented token is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, or, for a token exchanged from a personal access token, that token is deleted. The new token expires no later than such a personal access token. A token issued by a node that this node has not caught up with answers 503 until it does. Tokens from trusted external issuers and from a single sign-on cannot be refreshed.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1953,6 +1953,183 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "get": {
+        "operationId": "start_login",
+        "summary": "Start a single sign-on",
+        "tags": [
+          "Users"
+        ],
+        "description": "Unauthenticated. Registered only when `http.oidc.enabled` is true. A browser navigates here to sign in to the web UI through the OpenID Connect provider. The `Iggy-View` and `Iggy-Applied-Op` headers are never set on this route.",
+        "security": [],
+        "responses": {
+          "303": {
+            "description": "The provider, or the sign-in page of the web UI when the provider cannot be used.",
+            "headers": {
+              "Location": {
+                "description": "Authorization endpoint of the provider, or `/ui/auth/sign-in?error=<code>`.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                }
+              },
+              "Set-Cookie": {
+                "description": "The login attempt, for 10 minutes. Not set on a failure.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/callback": {
+      "get": {
+        "operationId": "finish_login",
+        "summary": "Finish a single sign-on",
+        "tags": [
+          "Users"
+        ],
+        "description": "Unauthenticated. Registered only when `http.oidc.enabled` is true. The provider sends the browser back here with the cookie of `/auth/login`. The user must exist in Iggy, be active and not be root. Every outcome is a redirect, because the browser shows the response. The `Iggy-View` and `Iggy-Applied-Op` headers are never set on this route.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "description": "The `state` of the login attempt in the cookie.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Authorization code of the provider.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "Error code of the provider, sent in place of `code`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "303": {
+            "description": "A page of the web UI, for a success and for a failure.",
+            "headers": {
+              "Location": {
+                "description": "`/ui/auth/sso?attempt=<id>` after a success, or `/ui/auth/sign-in?error=<code>`.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                }
+              },
+              "Set-Cookie": {
+                "description": "After a success, the access token for `/auth/session`, for 60 seconds, in a cookie whose name ends with the `attempt` of the `Location`. The login cookie is cleared, unless the callback does not belong to it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/session": {
+      "post": {
+        "operationId": "take_session",
+        "summary": "Collect the access token of a single sign-on",
+        "tags": [
+          "Users"
+        ],
+        "description": "Registered only when `http.oidc.enabled` is true. Takes no bearer credential and no body. The caller proves itself with the cookie of `/auth/callback`, whose name depends on `attempt` and on the scheme of `http.oidc.public_url`. The token cannot be refreshed.",
+        "parameters": [
+          {
+            "name": "attempt",
+            "in": "query",
+            "required": true,
+            "description": "The `attempt` from the redirect of `/auth/callback`. It names the cookie and is no secret.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": true,
+            "style": "form",
+            "explode": true,
+            "description": "The cookie that `/auth/callback` set for 60 seconds. Each key is the name of a cookie and its value is the access token, so `session` itself is never sent. The name is `iggy_oidc_session_` and the `attempt`, with `__Host-` in front when `http.oidc.public_url` uses HTTPS.",
+            "schema": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^(__Host-)?iggy_oidc_session_[0-9A-Za-z]{16}$"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "example": {
+              "__Host-iggy_oidc_session_q7Rk2mXbT9cLw4Zs": "eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJl"
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The access token of the user who signed in.",
+            "headers": {
+              "Iggy-View": {
+                "$ref": "#/components/headers/IggyView"
+              },
+              "Iggy-Applied-Op": {
+                "$ref": "#/components/headers/IggyAppliedOp"
+              },
+              "Set-Cookie": {
+                "description": "Clears the cookie.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`attempt` or its cookie is missing, the cookie expired, or this node cannot verify its token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The `Origin` header names another origin than `http.oidc.public_url`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4897,7 +5074,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
+        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login`, `POST /users/refresh-token` or `POST /auth/session`, or a raw personal access token. A token from `POST /auth/session` cannot be refreshed. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
       }
     },
     "parameters": {
@@ -5288,7 +5465,7 @@
     },
     "headers": {
       "IggyView": {
-        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping` or `/ready`.",
+        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping` or `/ready`, or on the redirects of `/auth/login` and `/auth/callback` while `http.oidc.enabled` is true.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -5296,7 +5473,7 @@
         }
       },
       "IggyAppliedOp": {
-        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`.",
+        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`, or on the redirects of `/auth/login` and `/auth/callback` while `http.oidc.enabled` is true.",
         "schema": {
           "type": "integer",
           "format": "uint64",
@@ -5858,7 +6035,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "A current, unexpired access token issued by this server. An empty token, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
+            "description": "A current, unexpired access token issued by this server. An empty token, a token from `POST /auth/session`, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
           }
         },
         "required": [

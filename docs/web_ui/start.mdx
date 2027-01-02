@@ -55,6 +55,8 @@ The feature alone does not generate these assets. A server binary built without 
 
 If the server is compiled without the `iggy-web` feature and `web_ui = true`, a warning is logged but the server continues to run normally.
 
+On master, the sign-in page of the embedded UI can also offer a sign-in through an OpenID Connect provider. See [Single sign-on](/docs/server/single-sign-on). A server without the `iggy-web` feature does not start with single sign-on enabled.
+
 ### Standalone mode
 
 Start an Iggy server with HTTP enabled, as shown in [Getting started](/docs/introduction/getting-started), then run the Web UI as a separate container:

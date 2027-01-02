@@ -211,7 +211,7 @@ partition routes and refresh on `NotPrimary` (89); use their matching releases.
 
 Settings are read from [config.toml](config.toml), resolved relative to the working directory. Set `IGGY_CONFIG_PATH` to load a different file.
 
-Any single value can be overridden with an `IGGY_`-prefixed environment variable that mirrors the TOML path:
+Any single value except `http.oidc.required_claims` can be overridden with an `IGGY_`-prefixed environment variable that mirrors the TOML path:
 
 ```sh
 IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_HTTP_ENABLED=false cargo run --bin iggy-server

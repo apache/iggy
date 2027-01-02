@@ -234,7 +234,7 @@ fn served_routes(
 
 /// The `.merge(...)` argument of the web UI router, which this test does not
 /// read (see the module docs).
-const WEB_UI_ROUTER: &str = "web :: router (metrics_endpoint)";
+const WEB_UI_ROUTER: &str = "web :: router (metrics_endpoint , oidc)";
 
 /// The name of the function a `.merge(...)` argument calls.
 fn merged_function(argument: &TokenStream) -> Result<String, String> {
@@ -740,7 +740,7 @@ fn merged_routers_must_come_from_router_functions_of_the_file() {
          fn both(flag: bool) -> Router { if flag { local() } else { Router::new() } }
          fn build(endpoint: Option<&str>) -> Router {
              let router = Router::new().merge(local()).merge(metrics(endpoint)).merge(both(true));
-             router.merge(web::router(metrics_endpoint))
+             router.merge(web::router(metrics_endpoint, oidc))
          }"
     ));
     for source in [

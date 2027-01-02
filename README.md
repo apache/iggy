@@ -389,7 +389,7 @@ For configuration options and detailed help:
 
 `cargo run --bin iggy-server -- --help`
 
-You can also use environment variables to override any configuration setting:
+You can also use environment variables to override any configuration setting except `http.oidc.required_claims`:
 
 - Override TCP address
    `IGGY_TCP_ADDRESS=127.0.0.1:8090 cargo run --bin iggy-server`

@@ -18,9 +18,13 @@
 //! The embedded `core/server/config.toml` ([`SERVER_CONFIG`]) and the
 //! `Default` impls of the shared sections, read from it.
 
+use std::collections::BTreeMap;
+
 use iggy_common::IggyDuration;
 
-use super::http::{HttpConfig, HttpCorsConfig, HttpJwtConfig, HttpMetricsConfig, HttpTlsConfig};
+use super::http::{
+    HttpConfig, HttpCorsConfig, HttpJwtConfig, HttpMetricsConfig, HttpOidcConfig, HttpTlsConfig,
+};
 use super::server::{
     ConsumerGroupConfig, HeartbeatConfig, MemoryPoolConfig, MessagesMaintenanceConfig,
     PersonalAccessTokenCleanerConfig, PersonalAccessTokenConfig, TelemetryConfig,
@@ -71,6 +75,7 @@ impl Default for HttpConfig {
             web_ui: SERVER_CONFIG.http.web_ui,
             cors: HttpCorsConfig::default(),
             jwt: HttpJwtConfig::default(),
+            oidc: HttpOidcConfig::default(),
             metrics: HttpMetricsConfig::default(),
             tls: HttpTlsConfig::default(),
         }
@@ -146,6 +151,28 @@ impl Default for HttpJwtConfig {
             decoding_secret: SERVER_CONFIG.http.jwt.decoding_secret.parse().unwrap(),
             use_base64_secret: SERVER_CONFIG.http.jwt.use_base_64_secret,
             trusted_issuers: None,
+        }
+    }
+}
+
+impl Default for HttpOidcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: SERVER_CONFIG.http.oidc.enabled,
+            display_name: SERVER_CONFIG.http.oidc.display_name.to_owned(),
+            issuer: SERVER_CONFIG.http.oidc.issuer.to_owned(),
+            client_id: SERVER_CONFIG.http.oidc.client_id.to_owned(),
+            client_secret: SERVER_CONFIG.http.oidc.client_secret.to_owned(),
+            public_url: SERVER_CONFIG.http.oidc.public_url.to_owned(),
+            scopes: SERVER_CONFIG
+                .http
+                .oidc
+                .scopes
+                .iter()
+                .map(|&scope| scope.to_owned())
+                .collect(),
+            username_claim: SERVER_CONFIG.http.oidc.username_claim.to_owned(),
+            required_claims: BTreeMap::new(),
         }
     }
 }
