@@ -816,6 +816,133 @@ async fn given_a_view_of_an_epoch_that_was_cut_when_a_newer_epoch_installs_past_
     }
 }
 
+/// A lagging voter of view 0 acknowledged creates that committed above the
+/// checkpoint that a donor of a newer view sends, and it knows their commit,
+/// while the third voter never received them. Once the primary that committed
+/// them crashes, the merge of the two survivors must keep them, or the next
+/// view reuses their ops. So the install keeps them.
+#[compio::test]
+async fn given_a_lagging_voter_with_committed_entries_above_the_checkpoint_when_a_newer_view_installs_should_keep_them_for_the_next_view()
+ {
+    const NEWER_VIEW: u32 = ADOPTED_VIEW + 1;
+    const THIRD_VOTER: u8 = 2;
+    let directories: [_; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let lagging = transfer_receiver(directories[0].path(), true).await;
+    let consensus = lagging.consensus.as_ref().unwrap();
+    consensus.set_log_view(CERTIFIED_VIEW);
+    consensus.advance_commit_max(TRANSFER_RECEIVER_HEAD);
+    assert!(consensus.history_certified());
+    assert!(consensus.commit_min() < TRANSFER_FLOOR);
+    let journal = lagging.journal.as_ref().unwrap().handle();
+    let committed: Vec<PrepareHeader> = (TRANSFER_FLOOR + 1..=TRANSFER_RECEIVER_HEAD)
+        .map(|op| *journal.header(usize::try_from(op).unwrap()).unwrap())
+        .collect();
+    let table = ClientTable::new(CLIENTS_TABLE_MAX);
+    let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+    snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+    lagging
+        .install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+            NEWER_VIEW,
+        )
+        .await
+        .unwrap();
+
+    for header in &committed {
+        assert_eq!(
+            journal
+                .header(usize::try_from(header.op).unwrap())
+                .map(|held| held.checksum),
+            Some(header.checksum),
+            "the install dropped committed op {}",
+            header.op
+        );
+    }
+    assert!(!consensus.is_storage_recovering());
+    let third = transfer_receiver(directories[1].path(), true).await;
+    let third_consensus = third.consensus.as_ref().unwrap();
+    third_consensus.set_log_view(CERTIFIED_VIEW);
+    let third_journal = third.journal.as_ref().unwrap().handle();
+    third_journal
+        .truncate_from(TRANSFER_FLOOR + 1)
+        .await
+        .unwrap();
+    third_consensus.sequencer().set_sequence(TRANSFER_FLOOR);
+    third_consensus.advance_commit_max(TRANSFER_FLOOR);
+    let mut quorum = consensus::dvc_quorum_array_empty();
+    for (replica, voter, journal) in [
+        (TRANSFER_RECEIVER.replica_id, consensus, journal),
+        (THIRD_VOTER, third_consensus, third_journal),
+    ] {
+        assert!(consensus::dvc_record(
+            &mut quorum,
+            journaled_vote(replica, voter, journal)
+        ));
+    }
+    let outcome = consensus::merge_view_change(
+        &quorum,
+        consensus::MergeQuorums {
+            view_change: consensus::quorum_view_change(TRANSFER_RECEIVER.replica_count),
+            nack_prepare: consensus::quorum_nack_prepare(TRANSFER_RECEIVER.replica_count),
+            replica_count: usize::from(TRANSFER_RECEIVER.replica_count),
+            prepare_queue_ceiling: consensus::PREPARE_QUEUE_CEILING as u64,
+            absence_nacks: true,
+            empty_votes_max: 0,
+            unservable_discards: false,
+        },
+    );
+
+    let consensus::MergeOutcome::Ready(merged) = outcome else {
+        panic!("the survivors could not merge their logs: {outcome:?}");
+    };
+    assert_eq!(merged.op_head, TRANSFER_RECEIVER_HEAD);
+    assert!(merged.commit_max >= TRANSFER_RECEIVER_HEAD);
+}
+
+/// The `DoViewChange` of `voter` as the shard builds it from `journal`, sent
+/// as `replica`.
+fn journaled_vote(
+    replica: u8,
+    voter: &VsrConsensus<NoopBus>,
+    journal: &PrepareJournal,
+) -> consensus::StoredDvc {
+    let op = voter.sequencer().current_sequence();
+    let commit = voter.dvc_commit();
+    let held: Vec<Option<PrepareHeader>> = (commit..=op)
+        .rev()
+        .map(|slot| {
+            usize::try_from(slot)
+                .ok()
+                .and_then(|slot| journal.header(slot))
+                .map(|header| *header)
+        })
+        .collect();
+    let present = held
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| header.is_some())
+        .fold(0_u128, |bits, (index, _)| bits | (1 << index));
+    let headers = held
+        .into_iter()
+        .zip((commit..=op).rev())
+        .map(|(header, slot)| header.unwrap_or_else(|| consensus::dvc_blank(slot)))
+        .collect();
+    consensus::StoredDvc {
+        replica,
+        log_view: voter.log_view_claim(),
+        op,
+        commit,
+        suffix: consensus::DvcSuffix::new(headers, 0, present),
+        untrusted_log: voter.is_storage_recovering(),
+        log_scanned: true,
+    }
+}
+
 /// Replica `id` in view 0, with the root user and the sessions of both clients.
 async fn replica(directory: &Path, id: u8) -> ReplicaPlane {
     let metadata_dir = directory.join(crate::impls::METADATA_DIR);

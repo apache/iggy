@@ -839,13 +839,19 @@ where
     /// the snapshot op itself goes.
     ///
     /// A log of a view older than `donor_view` does not vouch for its own
-    /// entries from the snapshot op up: the donor's view can have committed
-    /// other prepares there. The view that this replica adopts next checks
-    /// only the ops above its commit point, and the install moves that point
-    /// to the snapshot op, so a replaced entry there would stay and
-    /// contradict every repair of the op above it. A dead suffix above it
-    /// would keep the log head above the commit point, and a voter enters a
-    /// new configuration only from a head at its commit point.
+    /// entries above its commit point from the snapshot op up: the donor's
+    /// view can have committed other prepares there. The view that this
+    /// replica adopts next checks only the ops above its commit point, and the
+    /// install moves that point to the snapshot op, so a replaced entry there
+    /// would stay and contradict every repair of the op above it. A dead
+    /// suffix above it would keep the log head above the commit point, and a
+    /// voter enters a new configuration only from a head at its commit point.
+    ///
+    /// Its entries up to `commit_max` stay whatever the donor's view. That
+    /// log's own view committed them, so every later view holds them, and
+    /// this replica can be one of the quorum that did. Its vote reports only
+    /// the entries that it keeps, and a `donor_view` can be the view of a
+    /// donor whose view change never finished.
     fn wal_truncation(
         &self,
         consensus: &VsrConsensus<B>,
@@ -862,9 +868,9 @@ where
                     .or_else(|| consensus.adopted_view_log());
                 // Whatever the status: a replica that waits for the next view to
                 // start still votes with the log of its own `log_view`.
-                let log_proven = !consensus.view_log_unproven()
-                    && consensus.history_certified()
-                    && consensus.log_view() >= donor_view;
+                let log_proven = !consensus.view_log_unproven() && consensus.history_certified();
+                let log_current = consensus.log_view() >= donor_view;
+                let commit_max = consensus.commit_max();
                 let named_by_view = |header: &PrepareHeader| {
                     pending.as_ref().is_some_and(|pending| {
                         pending
@@ -877,7 +883,8 @@ where
                 let is_vouched = |header: &PrepareHeader| {
                     header.checksum != CHECKSUM_UNSEALED
                         && header.op <= consensus.sequencer().current_sequence()
-                        && (log_proven || named_by_view(header))
+                        && ((log_proven && (log_current || header.op <= commit_max))
+                            || named_by_view(header))
                 };
                 let remove_boundary = usize::try_from(snapshot_seq)
                     .ok()
