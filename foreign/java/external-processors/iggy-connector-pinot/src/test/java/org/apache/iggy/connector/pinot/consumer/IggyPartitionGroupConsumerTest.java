@@ -70,7 +70,8 @@ class IggyPartitionGroupConsumerTest {
         try (var tcp = mockStatic(AsyncIggyTcpClient.class);
                 var consumer = new IggyPartitionGroupConsumer("test", config, 0)) {
             tcp.when(AsyncIggyTcpClient::builder).thenReturn(builder);
-            consumer.fetchMessages(new IggyStreamPartitionMsgOffset(0), 1000);
+            var batch = consumer.fetchMessages(new IggyStreamPartitionMsgOffset(0), 1000);
+            assertThat(batch.getMessageCount()).isEqualTo(2);
             consumer.fetchMessages(null, 1000);
             consumer.fetchMessages(null, 1000);
         }
@@ -84,6 +85,7 @@ class IggyPartitionGroupConsumerTest {
     private static Message message(long offset) {
         var header = mock(MessageHeader.class);
         when(header.offset()).thenReturn(BigInteger.valueOf(offset));
+        when(header.timestamp()).thenReturn(BigInteger.valueOf(1_000_000L));
         return new Message(header, new byte[0], null);
     }
 }
