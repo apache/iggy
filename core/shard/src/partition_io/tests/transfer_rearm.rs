@@ -18,7 +18,7 @@
 use super::*;
 use server_common::tracing_capture::logged_events_while;
 
-async fn arm_missing_voter(
+pub(super) async fn arm_missing_voter(
     owner: &IoTestShard,
     bus: &Rc<IggyMessageBus>,
     directory: &Path,

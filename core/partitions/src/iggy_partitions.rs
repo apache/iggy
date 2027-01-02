@@ -2184,6 +2184,9 @@ where
                     && partition.fatal().is_none()
                     && !self.is_tombstoned(&partition.namespace())
                     && partition.transfer().is_none()
+                    // A re-arm that its vote parks would hold the head of the
+                    // queue for its donor until the group reaches that vote.
+                    && !partition.offer_predates_acked_view(partition.consensus().view())
             })
             .and_then(|pending| {
                 let donor = if partition.requires_state_transfer() {

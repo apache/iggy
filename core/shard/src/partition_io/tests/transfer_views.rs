@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::transfer_rearm::arm_missing_voter;
 use super::*;
 use crate::MetadataSubmit;
 use iggy_binary_protocol::PrepareProgressHeader;
@@ -473,6 +474,49 @@ async fn given_an_empty_vote_when_a_re_arm_is_due_should_wait_for_the_view_it_vo
             assert_eq!(armed_peer(), Some(REPAIR_NEXT_PEER));
         }
     }
+}
+
+/// A re-arm that its vote parks names its donor, yet must not hold the head
+/// of the queue for that donor: another group of the shard that needs the
+/// same donor pulls meanwhile.
+#[compio::test]
+async fn given_a_re_arm_parked_by_its_vote_when_another_group_needs_its_donor_should_let_that_group_pull()
+ {
+    const VOTE_VIEW: u32 = REPAIR_VIEW + 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let directory = tempfile::tempdir().unwrap();
+    let [parked, waiting] = [1, 2].map(|id| IggyNamespace::new(0, 0, id));
+    arm_missing_voter(&owner, &bus, directory.path(), parked).await;
+    {
+        let partition = partitions.get_mut_by_ns(&parked).unwrap();
+        assert!(!partition.acknowledges_only_written_prepares());
+        partition.schedule_transfer_rearm(REPAIR_PRIMARY, 0);
+    }
+    cast_empty_vote(&owner, parked, VOTE_VIEW).await;
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    let partition = partitions.peek_by_ns(&parked).unwrap();
+    assert_eq!(
+        (
+            partition.transfer().is_some(),
+            partition.transfer_rearm.is_some()
+        ),
+        (false, true),
+        "(pull armed, re-arm kept) for the group that its vote parks"
+    );
+
+    arm_missing_voter(&owner, &bus, directory.path(), waiting).await;
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+
+    assert!(
+        partitions
+            .peek_by_ns(&waiting)
+            .unwrap()
+            .transfer()
+            .is_some(),
+        "the group that its vote parks kept the donor from the other group"
+    );
 }
 
 /// Makes the copy of `namespace` in [`REPAIR_VIEW`] a recovering replica
