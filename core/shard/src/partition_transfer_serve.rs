@@ -767,12 +767,7 @@ where
                         );
                         return;
                     };
-                    // A removal can run while the read does, and the bytes of
-                    // a removed segment must not fill the cache that later
-                    // chunks of the offer read first.
-                    let removed = !partition.holds_segment_log(entry.frontier);
                     match load {
-                        Ok(_) if removed => (log_path, SegmentLoadError::removed()),
                         Ok(bytes) => {
                             if cache_whole {
                                 self.served_segment_cache.borrow_mut().insert(
@@ -842,6 +837,10 @@ where
                 if header.offset >= source.entry.len || header.len == 0 {
                     return ChunkAttempt::Reply(None);
                 }
+                // A removal can run while a detached read does. The pass
+                // that gets its bytes checks here first, so a removed
+                // segment neither serves nor fills the cache that later
+                // chunks of the offer read first.
                 if !partition.holds_segment_log(source.entry.frontier) {
                     return ChunkAttempt::Removed {
                         log_path: source.log_path.clone(),
