@@ -1416,30 +1416,9 @@ mod tests {
             run(&mut sim, &mut checker, STEPS_PER_SEND);
         }
 
-        sim.replica_restart(OLD_PRIMARY);
-        let rejoining = usize::from(OLD_PRIMARY);
-        assert!(
-            (0..REJOIN_STEPS).any(|_| {
-                run(&mut sim, &mut checker, 1);
-                sim.metadata_consensus(rejoining).is_some_and(|consensus| {
-                    consensus.state_transfer_stage() == StateTransferStage::Fetching
-                })
-            }),
-            "the old primary never fetched a snapshot"
-        );
-        // With the checkpoint paired, the install would drop every entry below it.
-        sim.replicas[rejoining].superblock.set_fail_writes();
-        assert!(
-            (0..REJOIN_STEPS).any(|_| {
-                run(&mut sim, &mut checker, 1);
-                sim.transfer_history
-                    .metadata_counts(OLD_PRIMARY)
-                    .nonempty_completions
-                    > 0
-            }),
-            "the state transfer of the old primary never completed"
-        );
+        rejoin_with_failed_superblock_writes(&mut sim, &mut checker, OLD_PRIMARY, REJOIN_STEPS);
         run(&mut sim, &mut checker, STEPS_PER_SEND);
+        let rejoining = usize::from(OLD_PRIMARY);
 
         let rejoined = &sim.replicas[rejoining];
         assert!(
@@ -1466,6 +1445,40 @@ mod tests {
         assert!(
             canonical.witnesses.len() > 1,
             "no two survivors witnessed op {lost_op}, so the canonical entry compares nothing"
+        );
+    }
+
+    /// Restarts `replica` and fails its superblock writes from the moment it
+    /// fetches a snapshot until its state transfer completes, running `checker`
+    /// after every step. The writes still fail when this returns.
+    fn rejoin_with_failed_superblock_writes(
+        sim: &mut Simulator,
+        checker: &mut StateChecker,
+        replica: u8,
+        steps: usize,
+    ) {
+        sim.replica_restart(replica);
+        let index = usize::from(replica);
+        assert!(
+            (0..steps).any(|_| {
+                run(sim, checker, 1);
+                sim.metadata_consensus(index).is_some_and(|consensus| {
+                    consensus.state_transfer_stage() == StateTransferStage::Fetching
+                })
+            }),
+            "replica {replica} never fetched a snapshot"
+        );
+        // With the checkpoint paired, the install would drop every entry below it.
+        sim.replicas[index].superblock.set_fail_writes();
+        assert!(
+            (0..steps).any(|_| {
+                run(sim, checker, 1);
+                sim.transfer_history
+                    .metadata_counts(replica)
+                    .nonempty_completions
+                    > 0
+            }),
+            "the state transfer of replica {replica} never completed"
         );
     }
 
