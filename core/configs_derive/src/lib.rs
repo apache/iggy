@@ -61,9 +61,13 @@ use syn::{DeriveInput, parse_macro_input};
 /// - `#[config_env(skip)]` - Exclude this field from env var mapping
 /// - `#[config_env(secret)]` - Mark field as secret (masked in logs)
 /// - `#[config_env(leaf)]` - Treat as value type, not nested config (for custom types like enums)
+/// - `#[config_env(raw_string)]` - Keep the value as written (for leaf types that read a
+///   string). On a `Vec`, keep each element as written
 ///
 /// # Type Handling
 /// - **Primitives** (bool, u8-u128, i8-i128, f32, f64, String): automatically treated as leaves
+/// - **`String`** and **`Option<String>`**: the value is kept as written, so `2024` stays a string.
+///   The elements of a `Vec<String>` are not, so `[2024]` is refused without `raw_string`
 /// - **Non-primitives**: assumed to be nested configs that implement `ConfigEnvMappings`
 /// - Use `#[config_env(leaf)]` for value types that shouldn't be recursively expanded
 ///   (e.g., `IggyDuration`, `CompressionAlgorithm`, custom enums)

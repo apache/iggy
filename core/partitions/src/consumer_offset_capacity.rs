@@ -24,10 +24,16 @@ use iggy_common::ConsumerKind;
 use server_common::poll::AutoCommitReservation;
 use server_common::poll::AutoCommitReservationToken;
 
+use crate::LinkGeneration;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurableOffsetState {
     pub(crate) committed_offset: u64,
     pub(crate) persisted_high_water: u64,
+    /// The highest link generation that stored an external group's offset,
+    /// [`LinkGeneration::NONE`] for every other kind and for a store that
+    /// named none.
+    pub(crate) generation: LinkGeneration,
 }
 
 #[derive(Debug, Default)]
@@ -67,18 +73,27 @@ impl DurableConsumerOffsets {
         committed_offset: u64,
         persisted_high_water: u64,
     ) -> bool {
+        self.record_state(
+            kind,
+            id,
+            DurableOffsetState {
+                committed_offset,
+                persisted_high_water,
+                generation: LinkGeneration::NONE,
+            },
+        )
+    }
+
+    /// Record `state` for `id`, the explicit store that
+    /// [`Self::record_explicit`] makes with the generation it carries.
+    pub(crate) fn record_state(
+        &self,
+        kind: ConsumerKind,
+        id: u32,
+        state: DurableOffsetState,
+    ) -> bool {
         self.emptied_at.set(0);
-        let created = self
-            .entries(kind)
-            .borrow_mut()
-            .insert(
-                id,
-                DurableOffsetState {
-                    committed_offset,
-                    persisted_high_water,
-                },
-            )
-            .is_none();
+        let created = self.entries(kind).borrow_mut().insert(id, state).is_none();
         if created {
             self.bump_membership_epoch();
         }
@@ -104,6 +119,7 @@ impl DurableConsumerOffsets {
                 let _: &mut DurableOffsetState = entry.insert(DurableOffsetState {
                     committed_offset,
                     persisted_high_water,
+                    generation: LinkGeneration::NONE,
                 });
                 drop(entries);
                 self.bump_membership_epoch();
@@ -141,6 +157,27 @@ impl DurableConsumerOffsets {
             .iter()
             .map(|(id, state)| (*id, state.committed_offset))
             .collect()
+    }
+
+    /// The external groups whose offset a link generation stored, as
+    /// `(group id, generation)` ascending by group id.
+    pub(crate) fn link_generations(&self) -> Vec<(u32, LinkGeneration)> {
+        let mut generations: Vec<(u32, LinkGeneration)> = self
+            .external_groups
+            .borrow()
+            .iter()
+            .filter(|(_, state)| !state.generation.is_none())
+            .map(|(id, state)| (*id, state.generation))
+            .collect();
+        generations.sort_unstable_by_key(|(id, _)| *id);
+        generations
+    }
+
+    /// The link generation stored with the offset of external group `id`,
+    /// [`LinkGeneration::NONE`] when none is.
+    pub(crate) fn link_generation(&self, id: u32) -> LinkGeneration {
+        self.get(ConsumerKind::ExternalGroup, id)
+            .map_or(LinkGeneration::NONE, |state| state.generation)
     }
 
     pub(crate) fn with_entries<T>(
@@ -424,6 +461,11 @@ impl ConsumerOffsetCapacity {
     /// zero. Exported as a gauge so that refusal has a signal.
     pub(crate) fn stranded_count(&self) -> usize {
         self.stranded.borrow().len()
+    }
+
+    /// Whether `counts` holds for a stranded key.
+    pub(crate) fn any_stranded(&self, counts: impl Fn(u32) -> bool) -> bool {
+        self.stranded.borrow().iter().any(|&id| counts(id))
     }
 
     pub(crate) fn extend_stranded_ids(&self, ids: &mut HashSet<u32>) {
@@ -774,6 +816,7 @@ mod tests {
             Some(DurableOffsetState {
                 committed_offset: 11,
                 persisted_high_water: 11,
+                generation: LinkGeneration::NONE,
             })
         );
     }

@@ -511,6 +511,9 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			err = nil
 			continue
 		}
+		// Only an attempt with a bound session can report that session as lost.
+		// An unbound read can share the fence of a sign-in in flight, which
+		// binds its session at that same fence.
 		bound := c.session.Bound()
 		if bound {
 			if err = c.bindLink(ctx, link); err != nil {
@@ -579,7 +582,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 			}
 			if bound && isDetachedError(reply.err) {
 				reply.err = ierror.ErrTransientNotCommitted
-			} else if isSessionError(reply.err) {
+			} else if bound && isSessionError(reply.err) {
 				c.recoverSession(operation.fence)
 			}
 			if progress && sent {
@@ -761,7 +764,7 @@ func (c *IggyTcpClient) driveOperation(ctx, caller context.Context, operation *p
 					err = nil
 					continue
 				}
-			} else if isSessionError(err) {
+			} else if bound && isSessionError(err) {
 				c.recoverSession(operation.fence)
 			}
 			if operation.query != nil && needsRelookup(err) {
@@ -936,6 +939,12 @@ func (c *IggyTcpClient) readInSlot(ctx context.Context, link *tcpLink, code comm
 	if reply.err != nil {
 		if bound && isDetachedError(reply.err) {
 			return nil, &detachedLinkError{err: ierror.ErrTransientNotCommitted}
+		}
+		// A session loss closes its links with the shutdown error, also under a
+		// read that started after it. The client is still open, so the read can
+		// go again like one on any other lost link.
+		if errors.Is(reply.err, ierror.ErrClientShutdown) && !c.isClosed.Load() {
+			return nil, ierror.ErrTransientNotCommitted
 		}
 		return nil, reply.err
 	}

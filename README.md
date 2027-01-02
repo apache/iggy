@@ -160,9 +160,11 @@ The server, SDKs and CLI are versioned independently. For example, server 0.9.0 
 
 We also publish edge releases (versions with an `-edge.N` suffix, and `apache/iggy:edge`) for the SDKs and the Docker images. They track the latest changes, but are not guaranteed to be stable and are not recommended for production use.
 
-This checkout runs server 0.10.1-edge.17 on replica wire revision 32 with client protocol 0.12.7 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrading from an earlier development build requires a [manual coordinated restart](docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32). Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk.
+This checkout runs server 0.10.1-edge.20 on replica wire revision 36 with client protocol 0.12.8 and storage marker `IGGY-METADATA-SEGMENTS-1`. Upgrading from an earlier development build requires a [manual coordinated restart](docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36).
+Metadata snapshots use format 25 for ordinary state, format 28 with move or membership transition records, format 29 after activation, format 30 with a migration record, and format 31 with a released disk.
+Partition checkpoints that carry the link generation of a peer's position, such as the state transfer of a partition that holds one, use format 18.
 
-Revisions 17, 18 and 19 cannot read formats 28 through 30. To roll back, restore a consistent backup taken before the upgrade or migration. Never restart the source as a writer after granting the export.
+Revisions 17, 18 and 19 cannot read formats 28 through 30, and revisions 20 through 32 cannot read partition checkpoint format 18. To roll back, restore a consistent backup taken before the upgrade or migration. Never restart the source as a writer after granting the export.
 
 Moving from storage marker `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2` preserves existing data directories, but an older build refuses them afterwards. Upgrades from an older storage marker require fresh storage. When upgrading across the credential change introduced in revision 4, sign in again over HTTP. The server refuses access tokens issued before that change. See [Upgrade recovery](core/server/README.md#upgrade-recovery).
 
@@ -387,7 +389,7 @@ For configuration options and detailed help:
 
 `cargo run --bin iggy-server -- --help`
 
-You can also use environment variables to override any configuration setting:
+You can also use environment variables to override any configuration setting except `http.oidc.required_claims`:
 
 - Override TCP address
    `IGGY_TCP_ADDRESS=127.0.0.1:8090 cargo run --bin iggy-server`

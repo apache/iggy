@@ -499,8 +499,13 @@ async fn given_a_staged_learner_when_it_pulls_a_transfer_should_serve_its_node_a
     );
 
     let partition = partitions.get_by_ns(&namespace).unwrap();
-    partition.note_staged(LEARNER, partition.consensus().commit_min());
-    assert!(partition.learner_staged(LEARNER, 0));
+    let learner_epoch = partition
+        .consensus()
+        .message_bus()
+        .replica_link_epoch(LEARNER)
+        .expect("learner link");
+    partition.note_staged(LEARNER, partition.consensus().commit_min(), learner_epoch);
+    assert!(partition.learner_staged(LEARNER, 0, partitions::handover::TARGET_READY_LAG_MAX));
     owner
         .on_learner_pull(MessageBag::RequestStateTransfer(transfer(u8::MAX)), LEARNER)
         .await;
@@ -518,10 +523,11 @@ async fn given_a_staged_learner_when_it_pulls_a_transfer_should_serve_its_node_a
         "the offer goes to the learner's node"
     );
     let staged = || {
-        partitions
-            .get_by_ns(&namespace)
-            .unwrap()
-            .learner_staged(LEARNER, 0)
+        partitions.get_by_ns(&namespace).unwrap().learner_staged(
+            LEARNER,
+            0,
+            partitions::handover::TARGET_READY_LAG_MAX,
+        )
     };
     assert!(
         !staged(),
@@ -1365,7 +1371,12 @@ async fn given_a_parked_transfer_request_when_the_partition_enters_a_move_target
         record.operation_id + 1,
     );
     // The incoming node pulled the source, so the source primary enters at once.
-    partition.note_staged(INCOMING_NODE, applied.op);
+    let incoming_epoch = partition
+        .consensus()
+        .message_bus()
+        .replica_link_epoch(INCOMING_NODE)
+        .expect("incoming link");
+    partition.note_staged(INCOMING_NODE, applied.op, incoming_epoch);
     partitions.set_io_notifier(
         owner.partition_io.notifier(),
         owner.partition_io.limits.bytes_max(),

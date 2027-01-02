@@ -17,10 +17,11 @@
 
 use crate::{
     RUNTIME,
-    consumer::Consumer as ConsumerHandle,
+    batch::{SendPayloadBuffer, build_legacy_messages, parse_partitioning},
+    consumer::IggyConsumer as ConsumerHandle,
     ffi,
     geo_consumer::GeoConsumer,
-    messages::{Checkpoint, Continuation},
+    messages::{Checkpoint, Continuation, PolledBatch},
     pending_poll::PendingPoll,
     reader::PartitionReader,
     type_conversion::{ffi_options_to_raw, parse_message_expiry},
@@ -32,9 +33,9 @@ use iggy::prelude::{
     IggyClient as RustIggyClient, IggyClientBuilder as RustIggyClientBuilder, IggyConsumerBuilder,
     IggyDuration as RustIggyDuration, IggyMessage, MessageClient,
     NonZeroIggyDuration as RustNonZeroIggyDuration, OptionsScope as RustOptionsScope,
-    PartitionClient, Partitioning, Permissions as RustPermissions, PersonalAccessTokenClient,
-    PollOptions, PollingStrategy, SegmentClient, SnapshotCompression as RustSnapshotCompression,
-    StreamClient, StreamCreateOptions as RustStreamCreateOptions, StreamEncryptionKey,
+    PartitionClient, Permissions as RustPermissions, PersonalAccessTokenClient, PollOptions,
+    PollingStrategy, SegmentClient, SnapshotCompression as RustSnapshotCompression, StreamClient,
+    StreamCreateOptions as RustStreamCreateOptions, StreamEncryptionKey,
     StreamUpdateOptions as RustStreamUpdateOptions, SystemClient as RustSystemClient,
     SystemSnapshotType as RustSystemSnapshotType, TopicClient,
     TopicCreateOptions as RustTopicCreateOptions, TopicUpdateOptions as RustTopicUpdateOptions,
@@ -64,14 +65,6 @@ use std::time::{Duration, Instant};
 /// `partition_id`.
 const ANY_PARTITION_ID: u32 = u32::MAX;
 
-fn resolve_consumer(consumer_kind: &str, consumer_id: RustIdentifier) -> Result<Consumer, String> {
-    match consumer_kind {
-        "consumer" => Ok(Consumer::new(consumer_id)),
-        "consumer_group" => Ok(Consumer::group(consumer_id)),
-        _ => Err(format!("invalid consumer kind: {consumer_kind}")),
-    }
-}
-
 /// The resolved parts of a poll request.
 struct PollRequest {
     stream_id: RustIdentifier,
@@ -84,16 +77,14 @@ impl PollRequest {
     fn new(
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
-        consumer_kind: &str,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         options: ffi::PollOptions,
     ) -> Result<Self, String> {
         let fail = |error: String| format!("Could not poll messages: {error}");
-        let consumer_id = RustIdentifier::try_from(consumer_id).map_err(fail)?;
         Ok(Self {
             stream_id: RustIdentifier::try_from(stream_id).map_err(fail)?,
             topic_id: RustIdentifier::try_from(topic_id).map_err(fail)?,
-            consumer: resolve_consumer(consumer_kind, consumer_id).map_err(fail)?,
+            consumer: Consumer::try_from(consumer).map_err(fail)?,
             options: PollOptions::try_from(options).map_err(fail)?,
         })
     }
@@ -143,6 +134,26 @@ impl ffi::ErrorInfo {
 
 pub struct Client {
     pub inner: Arc<RustIggyClient>,
+    is_binary: bool,
+}
+
+impl Client {
+    #[cfg(test)]
+    pub(crate) fn from_test_client(client: RustIggyClient, is_binary: bool) -> Self {
+        Self {
+            inner: Arc::new(client),
+            is_binary,
+        }
+    }
+
+    fn into_raw(client: RustIggyClient) -> *mut Self {
+        let is_binary = RUNTIME.block_on(client.get_connection_info()).protocol
+            != iggy::prelude::TransportProtocol::Http;
+        Box::into_raw(Box::new(Self {
+            inner: Arc::new(client),
+            is_binary,
+        }))
+    }
 }
 
 /// Creates a new client connection and returns a raw pointer to the underlying [`Client`].
@@ -235,9 +246,7 @@ pub fn new_connection(config: ffi::IggyClientConfig) -> Result<*mut Client, Stri
         .build()
         .map_err(|error| format!("Could not build configured connection: {error}"))?;
 
-    Ok(Box::into_raw(Box::new(Client {
-        inner: Arc::new(client),
-    })))
+    Ok(Client::into_raw(client))
 }
 
 #[expect(
@@ -250,9 +259,7 @@ pub fn from_connection_string(connection_string: String) -> Result<*mut Client, 
     let client = RustIggyClient::from_connection_string(&connection_string)
         .map_err(|error| format!("Could not parse connection string: {error}"))?;
 
-    Ok(Box::into_raw(Box::new(Client {
-        inner: Arc::new(client),
-    })))
+    Ok(Client::into_raw(client))
 }
 
 #[expect(
@@ -486,54 +493,63 @@ impl Client {
             .map_err(|error| format!("Could not send messages: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not send messages: {error}"))?;
+        let partitioning = parse_partitioning(&partitioning_kind, &partitioning_value)?;
+        let mut iggy_messages = build_legacy_messages(messages, self.is_binary)?;
+        self.send_built_messages(
+            &rust_stream_id,
+            &rust_topic_id,
+            &partitioning,
+            &mut iggy_messages,
+            error_info,
+        )
+    }
 
-        let partitioning = match partitioning_kind.as_str() {
-            "balanced" => Partitioning::balanced(),
-            "partition_id" => {
-                if partitioning_value.len() != 4 {
-                    return Err(format!(
-                        "Could not send messages: partition_id requires exactly 4 bytes, got {}",
-                        partitioning_value.len()
-                    ));
-                }
-                let id =
-                    u32::from_le_bytes(partitioning_value.as_slice().try_into().map_err(|_| {
-                        "Could not send messages: invalid partition_id value".to_string()
-                    })?);
-                Partitioning::partition_id(id)
-            }
-            "messages_key" => {
-                if partitioning_value.is_empty() {
-                    return Err(
-                        "Could not send messages: messages_key requires a non-empty value"
-                            .to_string(),
-                    );
-                }
-                Partitioning::messages_key(&partitioning_value).map_err(|error| {
-                    format!("Could not send messages: invalid messages key: {error}")
-                })?
-            }
-            _ => {
-                return Err(format!(
-                    "Could not send messages: invalid partitioning kind: {partitioning_kind}"
-                ));
-            }
-        };
+    #[expect(
+        clippy::boxed_local,
+        clippy::too_many_arguments,
+        reason = "CXX transfers opaque Rust values inside a Box and passes flat slices separately"
+    )]
+    pub fn send_batch_flat(
+        &self,
+        stream_id: ffi::Identifier,
+        topic_id: ffi::Identifier,
+        partitioning_kind: &str,
+        partitioning_value: &[u8],
+        metas: &[ffi::FlatMessageMeta],
+        payloads: Box<SendPayloadBuffer>,
+        headers: &[ffi::FlatHeaderMeta],
+        header_bytes: &[u8],
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::SendMessagesResponse, String> {
+        *error_info = ffi::ErrorInfo::default();
+        let rust_stream_id = RustIdentifier::try_from(stream_id)
+            .map_err(|error| format!("Could not send messages: {error}"))?;
+        let rust_topic_id = RustIdentifier::try_from(topic_id)
+            .map_err(|error| format!("Could not send messages: {error}"))?;
+        let partitioning = parse_partitioning(partitioning_kind, partitioning_value)?;
+        let mut iggy_messages =
+            payloads.into_messages(metas, headers, header_bytes, self.is_binary)?;
+        self.send_built_messages(
+            &rust_stream_id,
+            &rust_topic_id,
+            &partitioning,
+            &mut iggy_messages,
+            error_info,
+        )
+    }
 
-        let mut iggy_messages: Vec<IggyMessage> = messages
-            .into_iter()
-            .map(IggyMessage::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-
+    fn send_built_messages(
+        &self,
+        stream_id: &RustIdentifier,
+        topic_id: &RustIdentifier,
+        partitioning: &iggy::prelude::Partitioning,
+        iggy_messages: &mut [IggyMessage],
+        error_info: &mut ffi::ErrorInfo,
+    ) -> Result<ffi::SendMessagesResponse, String> {
         RUNTIME.block_on(async {
             let response = self
                 .inner
-                .send_messages(
-                    &rust_stream_id,
-                    &rust_topic_id,
-                    &partitioning,
-                    &mut iggy_messages,
-                )
+                .send_messages(stream_id, topic_id, partitioning, iggy_messages)
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not send messages: {error}"))?;
@@ -550,12 +566,11 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         strategy: ffi::PollingStrategy,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::PolledMessages, String> {
+    ) -> Result<Box<PolledBatch>, String> {
         *error_info = ffi::ErrorInfo::default();
         let strategy = PollingStrategy::try_from(strategy)
             .map_err(|error| format!("Could not poll messages: {error}"))?;
@@ -563,8 +578,7 @@ impl Client {
             stream_id,
             topic_id,
             partition_id,
-            &consumer_kind,
-            consumer_id,
+            consumer,
             &strategy,
             options,
             error_info,
@@ -580,19 +594,17 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         continuation: &Continuation,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::PolledMessages, String> {
+    ) -> Result<Box<PolledBatch>, String> {
         *error_info = ffi::ErrorInfo::default();
         self.poll(
             stream_id,
             topic_id,
             partition_id,
-            &consumer_kind,
-            consumer_id,
+            consumer,
             &continuation.0,
             options,
             error_info,
@@ -608,13 +620,12 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: &str,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         strategy: &PollingStrategy,
         options: ffi::PollOptions,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::PolledMessages, String> {
-        let request = PollRequest::new(stream_id, topic_id, consumer_kind, consumer_id, options)?;
+    ) -> Result<Box<PolledBatch>, String> {
+        let request = PollRequest::new(stream_id, topic_id, consumer, options)?;
         RUNTIME.block_on(async {
             let polled = self
                 .inner
@@ -629,29 +640,25 @@ impl Client {
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not poll messages: {error}"))?;
-            Ok(ffi::PolledMessages::from(polled))
+            Ok(Box::new(PolledBatch::new(polled)))
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the C++ bridge exposes these arguments separately"
-    )]
     pub fn start_poll_messages(
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         strategy: ffi::PollingStrategy,
         options: ffi::PollOptions,
     ) -> Result<Box<PendingPoll>, String> {
         let strategy = PollingStrategy::try_from(strategy)
             .map_err(|error| format!("Could not poll messages: {error}"))?;
-        let request = PollRequest::new(stream_id, topic_id, &consumer_kind, consumer_id, options)?;
+        let request = PollRequest::new(stream_id, topic_id, consumer, options)?;
         let client = Arc::clone(&self.inner);
-        let task = RUNTIME.spawn(async move {
+        let is_committing = request.options.commit == iggy::prelude::CommitPolicy::OnRead;
+        let poll = async move {
             client
                 .poll_messages(
                     &request.stream_id,
@@ -662,8 +669,20 @@ impl Client {
                     request.options,
                 )
                 .await
-        });
-        Ok(Box::new(PendingPoll::new(task)))
+        };
+        let (task, cancel_committing) = if is_committing {
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let cancel_triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let task = RUNTIME.spawn(iggy::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&cancel_triggered),
+                poll,
+            ));
+            (task, Some((cancel_tx, cancel_triggered)))
+        } else {
+            (RUNTIME.spawn(poll), None)
+        };
+        Ok(Box::new(PendingPoll::new(task, cancel_committing)))
     }
 
     pub fn consumer(
@@ -766,8 +785,7 @@ impl Client {
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         options: ffi::ReaderOptions,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<Box<PartitionReader>, String> {
@@ -776,9 +794,7 @@ impl Client {
             .map_err(|error| format!("Could not build reader: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not build reader: {error}"))?;
-        let rust_consumer_id = RustIdentifier::try_from(consumer_id)
-            .map_err(|error| format!("Could not build reader: {error}"))?;
-        let consumer = resolve_consumer(&consumer_kind, rust_consumer_id)
+        let consumer = Consumer::try_from(consumer)
             .map_err(|error| format!("Could not build reader: {error}"))?;
 
         let mut builder = self
@@ -1278,17 +1294,12 @@ impl Client {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the C++ bridge exposes these arguments separately"
-    )]
     pub fn store_consumer_offset(
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         offset: u64,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<(), String> {
@@ -1297,15 +1308,13 @@ impl Client {
             .map_err(|error| format!("Could not store consumer offset: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not store consumer offset: {error}"))?;
-        let rust_consumer_id = RustIdentifier::try_from(consumer_id)
-            .map_err(|error| format!("Could not store consumer offset: {error}"))?;
-        let consumer = resolve_consumer(&consumer_kind, rust_consumer_id)
+        let rust_consumer = Consumer::try_from(consumer)
             .map_err(|error| format!("Could not store consumer offset: {error}"))?;
 
         RUNTIME.block_on(async {
             self.inner
                 .store_consumer_offset(
-                    &consumer,
+                    &rust_consumer,
                     &rust_stream_id,
                     &rust_topic_id,
                     opt_partition(partition_id),
@@ -1326,8 +1335,7 @@ impl Client {
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         checkpoint: &Checkpoint,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<(), String> {
@@ -1336,9 +1344,7 @@ impl Client {
             .map_err(|error| format!("Could not store consumer position: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not store consumer position: {error}"))?;
-        let rust_consumer_id = RustIdentifier::try_from(consumer_id)
-            .map_err(|error| format!("Could not store consumer position: {error}"))?;
-        let consumer = resolve_consumer(&consumer_kind, rust_consumer_id)
+        let consumer = Consumer::try_from(consumer)
             .map_err(|error| format!("Could not store consumer position: {error}"))?;
 
         RUNTIME.block_on(async {
@@ -1358,8 +1364,7 @@ impl Client {
         &self,
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         checkpoint: &Checkpoint,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<(), String> {
@@ -1368,9 +1373,7 @@ impl Client {
             .map_err(|error| format!("Could not delete consumer position: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not delete consumer position: {error}"))?;
-        let rust_consumer_id = RustIdentifier::try_from(consumer_id)
-            .map_err(|error| format!("Could not delete consumer position: {error}"))?;
-        let consumer = resolve_consumer(&consumer_kind, rust_consumer_id)
+        let consumer = Consumer::try_from(consumer)
             .map_err(|error| format!("Could not delete consumer position: {error}"))?;
 
         RUNTIME.block_on(async {
@@ -1391,8 +1394,7 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<Vec<ffi::ConsumerOffsetInfo>, String> {
         *error_info = ffi::ErrorInfo::default();
@@ -1400,16 +1402,14 @@ impl Client {
             .map_err(|error| format!("Could not get consumer offset: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not get consumer offset: {error}"))?;
-        let rust_consumer_id = RustIdentifier::try_from(consumer_id)
-            .map_err(|error| format!("Could not get consumer offset: {error}"))?;
-        let consumer = resolve_consumer(&consumer_kind, rust_consumer_id)
+        let rust_consumer = Consumer::try_from(consumer)
             .map_err(|error| format!("Could not get consumer offset: {error}"))?;
 
         RUNTIME.block_on(async {
             let offset = self
                 .inner
                 .get_consumer_offset(
-                    &consumer,
+                    &rust_consumer,
                     &rust_stream_id,
                     &rust_topic_id,
                     opt_partition(partition_id),
@@ -1433,8 +1433,7 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         partition_id: u32,
-        consumer_kind: String,
-        consumer_id: ffi::Identifier,
+        consumer: ffi::Consumer,
         error_info: &mut ffi::ErrorInfo,
     ) -> Result<(), String> {
         *error_info = ffi::ErrorInfo::default();
@@ -1442,15 +1441,13 @@ impl Client {
             .map_err(|error| format!("Could not delete consumer offset: {error}"))?;
         let rust_topic_id = RustIdentifier::try_from(topic_id)
             .map_err(|error| format!("Could not delete consumer offset: {error}"))?;
-        let rust_consumer_id = RustIdentifier::try_from(consumer_id)
-            .map_err(|error| format!("Could not delete consumer offset: {error}"))?;
-        let consumer = resolve_consumer(&consumer_kind, rust_consumer_id)
+        let rust_consumer = Consumer::try_from(consumer)
             .map_err(|error| format!("Could not delete consumer offset: {error}"))?;
 
         RUNTIME.block_on(async {
             self.inner
                 .delete_consumer_offset(
-                    &consumer,
+                    &rust_consumer,
                     &rust_stream_id,
                     &rust_topic_id,
                     opt_partition(partition_id),
@@ -2215,6 +2212,7 @@ mod tests {
     fn should_preserve_each_calls_exact_operation_identity_under_concurrent_recovery() {
         let client = Arc::new(Client {
             inner: Arc::new(RustIggyClient::default()),
+            is_binary: true,
         });
         let handles: Vec<_> = [(1u64 << 53) + 7, u64::MAX]
             .into_iter()
@@ -2344,6 +2342,7 @@ mod tests {
     fn should_clear_the_previous_error_info_when_a_poll_rejects_its_arguments() {
         let client = Client {
             inner: Arc::new(RustIggyClient::default()),
+            is_binary: true,
         };
         let continuation = Continuation(PollingStrategy::continuation(
             PARTITION,
@@ -2359,8 +2358,10 @@ mod tests {
                     invalid_identifier(),
                     invalid_identifier(),
                     PARTITION,
-                    "consumer".to_owned(),
-                    invalid_identifier(),
+                    ffi::Consumer {
+                        kind: ffi::ConsumerKind::Consumer,
+                        id: invalid_identifier(),
+                    },
                     &continuation,
                     default_poll_options(),
                     &mut info,
@@ -2370,8 +2371,10 @@ mod tests {
                     invalid_identifier(),
                     invalid_identifier(),
                     PARTITION,
-                    "consumer".to_owned(),
-                    invalid_identifier(),
+                    ffi::Consumer {
+                        kind: ffi::ConsumerKind::Consumer,
+                        id: invalid_identifier(),
+                    },
                     ffi::PollingStrategy {
                         kind: "next".to_owned(),
                         value: 0,
@@ -2392,17 +2395,23 @@ mod tests {
     fn should_refuse_invalid_reader_settings_before_any_request() {
         let client = Client {
             inner: Arc::new(RustIggyClient::default()),
+            is_binary: true,
         };
         let cases = [
             (
-                "consumer_group",
+                ffi::ConsumerKind::ConsumerGroup,
                 vec![PARTITION],
                 None,
                 IggyError::InvalidCommand,
             ),
-            ("consumer", Vec::new(), None, IggyError::InvalidCommand),
             (
-                "consumer",
+                ffi::ConsumerKind::Consumer,
+                Vec::new(),
+                None,
+                IggyError::InvalidCommand,
+            ),
+            (
+                ffi::ConsumerKind::Consumer,
                 vec![PARTITION],
                 Some(PollOptions {
                     count: 0,
@@ -2430,8 +2439,10 @@ mod tests {
             let reader = client.reader(
                 ffi::Identifier::from(RustIdentifier::numeric(1).unwrap()),
                 ffi::Identifier::from(RustIdentifier::numeric(1).unwrap()),
-                consumer_kind.to_owned(),
-                ffi::Identifier::from(RustIdentifier::numeric(1).unwrap()),
+                ffi::Consumer {
+                    kind: consumer_kind,
+                    id: ffi::Identifier::from(RustIdentifier::numeric(1).unwrap()),
+                },
                 options,
                 &mut info,
             );

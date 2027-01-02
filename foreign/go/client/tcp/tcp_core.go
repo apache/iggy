@@ -893,7 +893,12 @@ func (c *IggyTcpClient) connect(ctx context.Context) error {
 			err = c.establishSession(sessionCtx, link)
 			stop()
 			endSignIn()
-			if err != nil && !errors.As(err, &refusal) && !errors.As(err, &postBind) && lifetime.Err() != nil && ctx.Err() == nil && !epoch.over() {
+			// A slot link that comes up retires the bootstrap link, also while the
+			// bind or roster read of a bound session waits on it. The step goes
+			// again on the ready link. A sign-in does not, because its Register
+			// can have opened a session.
+			replaced := c.session.Bound() && !linkReady(link) && unanswered(err) && c.links.any() != nil
+			if err != nil && !errors.As(err, &refusal) && !errors.As(err, &postBind) && (lifetime.Err() != nil || replaced) && ctx.Err() == nil && !epoch.over() {
 				continue
 			}
 			break

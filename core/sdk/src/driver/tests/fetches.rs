@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use futures::{FutureExt, StreamExt};
 
 /// A partition that keeps its primary when [`PARTITION_ID`] moves.
 const STAYED: u32 = 0;
@@ -449,6 +450,357 @@ async fn given_a_refused_committing_fetch_when_cancelled_during_its_pause_should
         attempts,
         "no attempt follows the cancel"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_queued_committing_poll_waiting_for_deferred_slot_when_cancelled_should_not_send_initial_request()
+ {
+    let f = Fixture::new().await;
+    f.cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+    let options = DeferredPollOptions {
+        max_wait: Duration::from_secs(5).into(),
+        request_timeout: Duration::from_secs(10).into(),
+        ..DeferredPollOptions::default()
+    };
+    let filler_req = poll_request(false, WirePollingStrategy::offset(0));
+    let mut fillers = futures::stream::FuturesUnordered::new();
+    for _ in 0..MAX_DEFERRED_REQUESTS {
+        let driver = &f.driver;
+        let req = filler_req.clone();
+        fillers.push(async move {
+            let _: Option<Bytes> = driver
+                .poll_with_options(&req, None, Some(options))
+                .await
+                .ok();
+        });
+    }
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committing_req = poll_request(true, WirePollingStrategy::next());
+    let queued = crate::links::with_committing_cancel(
+        cancel_rx,
+        Arc::clone(&triggered),
+        f.driver
+            .poll_with_options(&committing_req, None, Some(options)),
+    );
+    tokio::pin!(queued);
+
+    // Drive fillers until all deferred slots are occupied, then poll queued once so it blocks
+    // inside DeferredLease::acquire, then cancel it before releasing the held slots.
+    let drive_fillers = async { while fillers.next().await.is_some() {} };
+    tokio::pin!(drive_fillers);
+    tokio::select! {
+        () = &mut drive_fillers => panic!("fillers finished while held"),
+        () = eventually("all deferred slots occupied", || {
+            f.cluster.count(POLL_MESSAGES_DEFERRED_CODE) == MAX_DEFERRED_REQUESTS
+        }) => {}
+    }
+    tokio::select! {
+        biased;
+        () = sleep(Duration::from_millis(50)) => {}
+        () = &mut drive_fillers => panic!("fillers finished while held"),
+        res = &mut queued => panic!("queued committing poll finished before cancel: {res:?}"),
+    }
+    cancel_tx.send_replace(true);
+    let cancelled_result = tokio::select! {
+        () = &mut drive_fillers => panic!("fillers finished while held"),
+        res = tokio::time::timeout(Duration::from_secs(1), &mut queued) => {
+            res.expect("cancelled queued poll must end immediately")
+        }
+    };
+    assert_eq!(
+        cancelled_result.err(),
+        Some(IggyError::TransientNotAccepted)
+    );
+    assert!(
+        triggered.load(Ordering::Acquire),
+        "cancellation flag must record pre-admission cancellation"
+    );
+
+    f.cluster.release(POLL_MESSAGES_DEFERRED_CODE);
+    drive_fillers.await;
+    assert_eq!(
+        f.cluster.count(POLL_MESSAGES_DEFERRED_CODE),
+        MAX_DEFERRED_REQUESTS,
+        "cancelled queued committing poll must never send its initial request"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_queued_committing_poll_and_reader_fetch_waiting_for_route_when_cancelled_should_not_send_initial_request()
+ {
+    let f = Fixture::new().await;
+    let fresh_partition = PARTITION_ID + 1;
+    f.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
+
+    // 1. Standalone committing deferred poll held on route lookup.
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut poll = poll_request(true, WirePollingStrategy::next());
+    poll.partition_id = Some(fresh_partition);
+    let options = DeferredPollOptions {
+        max_wait: Duration::from_secs(5).into(),
+        request_timeout: Duration::from_secs(10).into(),
+        ..DeferredPollOptions::default()
+    };
+    let queued_poll = crate::links::with_committing_cancel(
+        cancel_rx,
+        Arc::clone(&triggered),
+        f.driver.poll_with_options(&poll, None, Some(options)),
+    );
+    tokio::pin!(queued_poll);
+    tokio::select! {
+        res = &mut queued_poll => panic!("poll finished while route held: {res:?}"),
+        () = eventually("poll route lookup sent", || {
+            f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) >= 1
+        }) => {}
+    }
+    cancel_tx.send_replace(true);
+    let poll_result = tokio::time::timeout(Duration::from_secs(1), &mut queued_poll)
+        .await
+        .expect("cancelled poll waiting for route must end immediately");
+    assert_eq!(poll_result.err(), Some(IggyError::TransientNotAccepted));
+    assert!(triggered.load(Ordering::Acquire));
+
+    // 2. Reader committing fetch held on route lookup (timed-out reader Next()).
+    let (fetch_cancel_tx, fetch_cancel_rx) = watch::channel(false);
+    let fetch_triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let request = fetch([fresh_partition], true, &WirePollingStrategy::next());
+    let queued_fetch = crate::links::with_committing_cancel(
+        fetch_cancel_rx,
+        Arc::clone(&fetch_triggered),
+        f.driver.fetch_sections(&request),
+    );
+    tokio::pin!(queued_fetch);
+    tokio::select! {
+        res = &mut queued_fetch => panic!("fetch finished while route held: {res:?}"),
+        () = eventually("fetch route lookup sent", || {
+            f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) >= 2
+        }) => {}
+    }
+    fetch_cancel_tx.send_replace(true);
+    let fetch_result = tokio::time::timeout(Duration::from_secs(1), &mut queued_fetch)
+        .await
+        .expect("cancelled reader fetch waiting for route must end immediately");
+    assert_eq!(fetch_result.err(), Some(IggyError::TransientNotAccepted));
+    assert!(fetch_triggered.load(Ordering::Acquire));
+
+    f.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 0);
+    assert_eq!(f.cluster.count(FETCH_MESSAGES_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committing_poll_parked_on_session_wait_when_cancelled_should_not_send_request() {
+    let f = Fixture::new().await;
+    let fence = f.driver.session.fence();
+    *f.cluster.session.lock().unwrap() = None;
+    f.cluster.hold(LOGIN_REGISTER_CODE);
+    f.cluster.drop_connections(&endpoint(0));
+    eventually("session enters owed sign-in state", || {
+        f.driver.session.fence() > fence
+            && !f.driver.session.epoch().bound
+            && f.driver.session.epoch().sign_in_owed
+    })
+    .await;
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll = poll_request(true, WirePollingStrategy::next());
+    let options = DeferredPollOptions {
+        max_wait: Duration::from_secs(5).into(),
+        request_timeout: Duration::from_secs(10).into(),
+        ..DeferredPollOptions::default()
+    };
+    let queued = crate::links::with_committing_cancel(
+        cancel_rx,
+        Arc::clone(&triggered),
+        f.driver.poll_with_options(&poll, None, Some(options)),
+    );
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        () = sleep(Duration::from_millis(50)) => {}
+        res = &mut queued => panic!("poll finished while session wait held: {res:?}"),
+    }
+    cancel_tx.send_replace(true);
+    let result = tokio::time::timeout(Duration::from_secs(1), &mut queued)
+        .await
+        .expect("cancelled poll parked in session wait must end immediately");
+
+    assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+    assert!(triggered.load(Ordering::Acquire));
+    f.cluster.release(LOGIN_REGISTER_CODE);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committing_poll_parked_on_lane_wait_when_cancelled_should_not_send_request() {
+    let f = Fixture::new().await;
+    f.cluster.hold(STORE_CONSUMER_OFFSET_CODE);
+    let store_body = iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest {
+        consumer: WireConsumer {
+            kind: 1,
+            id: WireIdentifier::numeric(1),
+        },
+        stream_id: WireIdentifier::numeric(1),
+        topic_id: WireIdentifier::numeric(2),
+        partition_id: Some(PARTITION_ID),
+        offset: 1,
+        ack: iggy_binary_protocol::AckLevel::default(),
+    }
+    .to_bytes();
+    let holder = f.driver.send(
+        STORE_CONSUMER_OFFSET_CODE,
+        store_body,
+        RequestTarget::Partition(PartitionTarget {
+            stream_id: &f.stream_id,
+            topic_id: &f.topic_id,
+            partition_id: PARTITION_ID,
+            context: None,
+        }),
+    );
+    tokio::pin!(holder);
+    tokio::select! {
+        res = &mut holder => panic!("holder finished while store held: {res:?}"),
+        () = eventually("holder occupies partition lane", || {
+            f.cluster.count(STORE_CONSUMER_OFFSET_CODE) == 1
+        }) => {}
+    }
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll = poll_request(true, WirePollingStrategy::next());
+    let options = DeferredPollOptions {
+        max_wait: Duration::from_secs(5).into(),
+        request_timeout: Duration::from_secs(10).into(),
+        ..DeferredPollOptions::default()
+    };
+    let queued = crate::links::with_committing_cancel(
+        cancel_rx,
+        Arc::clone(&triggered),
+        f.driver.poll_with_options(&poll, None, Some(options)),
+    );
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        () = sleep(Duration::from_millis(50)) => {}
+        res = &mut holder => panic!("holder finished while store held: {res:?}"),
+        res = &mut queued => panic!("committing poll finished while lane held: {res:?}"),
+    }
+    cancel_tx.send_replace(true);
+    let result = tokio::select! {
+        res = &mut holder => panic!("holder finished while store held: {res:?}"),
+        res = tokio::time::timeout(Duration::from_secs(1), &mut queued) => {
+            res.expect("cancelled poll parked in lane wait must end immediately")
+        }
+    };
+
+    assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+    assert!(triggered.load(Ordering::Acquire));
+    f.cluster.release(STORE_CONSUMER_OFFSET_CODE);
+    holder.await.unwrap();
+    assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committing_poll_refused_before_retry_pause_when_cancelled_should_return_transient_not_accepted()
+ {
+    // 1. Cancel wins while parked inside Call::pause after DeferredPollCapacityExceeded.
+    {
+        let f = Fixture::new().await;
+        f.cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [Answer::Refuse(IggyError::DeferredPollCapacityExceeded)],
+        );
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poll = poll_request(true, WirePollingStrategy::next());
+        let options = DeferredPollOptions {
+            max_wait: Duration::from_secs(5).into(),
+            request_timeout: Duration::from_secs(10).into(),
+            ..DeferredPollOptions::default()
+        };
+        let queued = crate::links::with_committing_cancel(
+            cancel_rx,
+            Arc::clone(&triggered),
+            f.driver.poll_with_options(&poll, None, Some(options)),
+        );
+        tokio::pin!(queued);
+        // Timers fire on whole milliseconds. Off that boundary even a zero pause waits for the
+        // next one, so no pause ends before the sleep below.
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        // The paused clock moves only once every task is idle, so the poll is in its pause.
+        // Biased: a pause that ends on the same tick must not be polled before the cancel.
+        tokio::select! {
+            biased;
+            () = sleep(Duration::from_nanos(1)) => {}
+            res = &mut queued => panic!("poll ended before retry pause: {res:?}"),
+        }
+        assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+        cancel_tx.send_replace(true);
+        // A later guard returns the same error after the pause, so the result must be ready at
+        // once. A pause below 1 ms is already over here and cannot tell the two apart.
+        let result = queued
+            .as_mut()
+            .now_or_never()
+            .expect("cancelled poll during retry pause must end immediately");
+
+        assert_eq!(
+            result.err(),
+            Some(IggyError::TransientNotAccepted),
+            "cancelled retry pause must return TransientNotAccepted, not the stored refusal"
+        );
+        assert!(triggered.load(Ordering::Acquire));
+        assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+    }
+
+    // 2. Cancel is already set when DeferredPollCapacityExceeded returns Next::Pause to drive_attempts.
+    {
+        let f = Fixture::new().await;
+        f.cluster.script(
+            &endpoint(PRIMARY),
+            POLL_MESSAGES_DEFERRED_CODE,
+            [Answer::Refuse(IggyError::DeferredPollCapacityExceeded)],
+        );
+        f.cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poll = poll_request(true, WirePollingStrategy::next());
+        let options = DeferredPollOptions {
+            max_wait: Duration::from_secs(5).into(),
+            request_timeout: Duration::from_secs(10).into(),
+            ..DeferredPollOptions::default()
+        };
+        let queued = crate::links::with_committing_cancel(
+            cancel_rx,
+            Arc::clone(&triggered),
+            f.driver.poll_with_options(&poll, None, Some(options)),
+        );
+        tokio::pin!(queued);
+        tokio::select! {
+            res = &mut queued => panic!("poll ended while held: {res:?}"),
+            () = eventually("first attempt reached server", || {
+                f.cluster.count(POLL_MESSAGES_DEFERRED_CODE) == 1
+            }) => {}
+        }
+        cancel_tx.send_replace(true);
+        f.cluster.release(POLL_MESSAGES_DEFERRED_CODE);
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut queued)
+            .await
+            .expect("cancelled poll receiving refusal must end immediately");
+
+        assert_eq!(
+            result.err(),
+            Some(IggyError::TransientNotAccepted),
+            "cancelled drive_attempts pause arm must return TransientNotAccepted, not the stored refusal"
+        );
+        assert!(triggered.load(Ordering::Acquire));
+        assert_eq!(f.cluster.count(POLL_MESSAGES_DEFERRED_CODE), 1);
+    }
 }
 
 /// A first `NotPrimary` resends a deferred poll without a pause, and that resend leaves the

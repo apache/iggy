@@ -433,7 +433,7 @@ impl PartitionStatus {
                 || !consensus.is_normal()
                 || consensus.is_transferring()
                 || consensus.is_learner()
-                || partition.sealed_source(),
+                || partition.handover_blocks_reads(),
             view_started: consensus.applied_view_start() && !consensus.needs_superblock_persist(),
             primary: consensus.is_primary()
                 && !consensus.has_observed_newer_view()
@@ -2197,14 +2197,7 @@ where
         let first = self
             .plane
             .partitions()
-            .with_partition(&namespace, |partition| {
-                partition
-                    .log
-                    .segments()
-                    .first()
-                    .map(|segment| segment.start_offset)
-            })
-            .flatten();
+            .with_partition(&namespace, IggyPartition::first_retained_offset);
         Some(first.map_or(args.value, |first| first.max(args.value)))
     }
 

@@ -27,6 +27,7 @@ pub mod liveness;
 use crate::namespace::resolve_offset_write_group_id;
 use crate::shell::{ShellBus, ShellShard};
 use crate::wire::{request_body, rewrite_request_body};
+use bytes::BytesMut;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
@@ -141,7 +142,8 @@ where
     // in the group-offset directory.
     macro_rules! rewrite_group_offset {
         ($ty:ty) => {{
-            let mut wire = <$ty>::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
+            let (mut wire, consumed) =
+                <$ty>::decode(body).map_err(|_| IggyError::InvalidCommand)?;
             if !matches!(
                 wire.consumer.kind,
                 KIND_CONSUMER_GROUP | KIND_EXTERNAL_GROUP
@@ -159,7 +161,12 @@ where
             // ~4-billion-creates overflow rather than panic this live
             // client-driven path, matching `iggy_partition/polls.rs`'s identical cast.
             wire.consumer.id = WireIdentifier::Numeric(u32::try_from(group_id).unwrap_or(u32::MAX));
-            wire.to_bytes()
+            let trailing = &body[consumed..];
+            let mut rewritten = BytesMut::with_capacity(wire.encoded_size() + trailing.len());
+            wire.encode(&mut rewritten);
+            // A link's store ends with the revision of its shadow partition.
+            rewritten.extend_from_slice(trailing);
+            rewritten.freeze()
         }};
     }
     let rewritten = match operation {

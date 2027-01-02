@@ -38,7 +38,7 @@ After boot the server writes the effective configuration, including the addresse
 
 ### Environment variables
 
-Every configuration key can be overridden with an `IGGY_` variable. The name is the TOML path, uppercased, with dots turned into underscores:
+Every configuration key except [`http.oidc.required_claims`](#httpoidc) can be overridden with an `IGGY_` variable. The name is the TOML path, uppercased, with dots turned into underscores:
 
 ```bash
 export IGGY_TCP_ADDRESS=0.0.0.0:8090          # [tcp] address
@@ -49,18 +49,20 @@ export IGGY_LOGGING_LEVEL=debug              # [logging] level
 export IGGY_SHARDING_CPU_ALLOCATION=4        # [sharding] cpu_allocation
 ```
 
+A text setting keeps the value as written, so `IGGY_CLUSTER_NAME=2024` sets the name `2024`. The elements of a bracketed list do not, even in quotes: `IGGY_HTTP_JWT_VALID_ISSUERS=[2024,b]` stops the server at startup, because `2024` becomes a number. Set such a list in the config file. Only `IGGY_HTTP_OIDC_SCOPES` keeps its elements as written.
+
 Two variables live outside the config schema: `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` set the root credentials, always as a pair. They initialize the root user **only at first creation**. On an existing data directory the stored root user is recovered unchanged, but supplied environment credentials must still pass validation.
 
 ### Secrets
 
-Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_secret`, `encryption.key`, `encryption.previous_keys`, `external_auth.url`, `cluster.auth.shared_secret`, `cluster.auth.previous_shared_secret`, and `cluster.join.secret`.
+Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_secret`, `http.oidc.client_secret`, `encryption.key`, `encryption.previous_keys`, `external_auth.url`, `cluster.auth.shared_secret`, `cluster.auth.previous_shared_secret`, and `cluster.join.secret`.
 
 Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING_SECRET`, `IGGY_ENCRYPTION_KEY`, `IGGY_CLUSTER_AUTH_SHARED_SECRET`, `IGGY_CLUSTER_JOIN_SECRET`, and so on) instead of storing them in a file. Secret values are masked in logs and **never serialized** into `runtime/current_config.toml`.
 
 ### Validation at boot
 
 - Array-valued environment settings replace the corresponding TOML array. For an indexed array such as `cluster.nodes`, supply every entry and its required fields through environment variables. A single field override does not merge into the existing TOML roster.
-- Unknown top-level TOML fields and unknown server `IGGY_` environment names **reject startup**. Some nested tables can still ignore unknown fields, so compare the effective configuration with the intended settings.
+- Unknown top-level TOML fields **reject startup**. A release build prints unknown server `IGGY_` environment names and ignores them. On master (edge builds), an unknown name that starts with `IGGY_HTTP_OIDC_` rejects startup. A debug build rejects every unknown name. Some nested tables can still ignore unknown fields, so compare the effective configuration with the intended settings.
 - The old `[system]` table and its environment mappings are rejected. Removed placeholders such as `archive_expired` and `recreate_missing_state` must be removed, not set to `false`.
 - Several sections validate relationships between keys (QUIC windows, sharding shutdown budgets, metadata journal sizing, partition transfer floors). A violation aborts boot with an error naming the keys. The constraints are listed with their sections below.
 - The `RUST_LOG` environment variable takes precedence over `logging.level`. An invalid effective filter stops startup.
@@ -173,12 +175,39 @@ username = "service-account"
 
 Enabling an issuer opens an outbound JWKS fetch that is reachable before a token's signature is verified: a token naming the issuer with an unknown key id can trigger a fetch to `jwks_url`. The target is fixed (not attacker-chosen), concurrent misses coalesce onto one fetch, and repeats are rate-limited to one outbound request per issuer per short window. The same window bounds how quickly a freshly rotated signing key is picked up.
 
+On master (edge builds), the server uses a key set only under these conditions. Check them before an upgrade, because they apply with `http.oidc` off too:
+
+- The final response has a 2xx status.
+- The body holds at most 1 MiB.
+- The whole lookup, including the wait for a fetch that already runs, ends within 10 seconds.
+- Every RSA and EC key with a `kid` decodes. If one does not, the server keeps the keys that it has.
+
+A key of another type, such as `OKP` for Ed25519, or on a curve other than P-256, P-384 and P-521, is skipped, and the others stay usable. A token that such a key signed is refused with 401.
+
+### `[http.oidc]`
+
+On master (edge builds). Sign-in to the embedded Web UI through an OpenID Connect provider. See [Single sign-on](/docs/server/single-sign-on) for the setup.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `enabled` | `false` | Serve the sign-in routes under `/auth`. Requires a server built with the `iggy-web` feature, `http.web_ui = true`, a finite `http.jwt.access_token_expiry`, an `http.jwt.not_before` of at most `http.jwt.clock_skew` and, in a cluster, a shared JWT key. |
+| `display_name` | `"SSO"` | Name of the provider on the sign-in button. It cannot be empty. |
+| `issuer` | `""` (empty) | Issuer URL, exactly as the discovery document of the provider gives it. |
+| `client_id` | `""` (empty) | Client ID that the provider assigned. |
+| `client_secret` | `""` (empty) | Client secret that the provider assigned. Empty for a public client. Set it with `IGGY_HTTP_OIDC_CLIENT_SECRET`. |
+| `public_url` | `""` (empty) | Origin at which browsers reach the server, without a path. The redirect URL is this origin plus `/auth/callback`, with a lowercase host, no default port and no trailing slash. |
+| `scopes` | `["openid", "email", "profile"]` | Scopes to request. `openid` is required. |
+| `username_claim` | `"email"` | Claim whose value is the Iggy username. `email` also needs `email_verified = true` in the same response. |
+| `required_claims` | `{}` | Claims that must be present with the given value. A list claim must contain it. Write booleans and numbers as text, for example `{ admin = "true" }`. Can only be set in the config file. |
+
+An unknown key in this section stops the server from starting, and so does an unknown environment variable that starts with `IGGY_HTTP_OIDC_`.
+
 ### `[http.metrics]`
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `enabled` | `true` | Expose Prometheus metrics. |
-| `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. |
+| `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. It cannot be `/ping` or `/ready`. While `http.oidc` is enabled, it cannot be `/auth/login`, `/auth/callback`, `/ui/auth/sso` or `/ui/auth/sign-in` either. |
 | `topic_gauges` | `true` | On master (edge builds). Export the series for each topic: `topic_size_bytes`, `topic_messages`, `topic_max_size_bytes`, and the `topic_partition_long_term_lag_*` series of geo topics. `false` drops them and keeps the node totals, which makes a scrape cheaper on a node with many topics. |
 
 The metrics route **requires authentication**: a missing or invalid bearer credential is rejected with 401. Any authenticated user may scrape. The series for each topic and those about the server's disk are only in the reply to a user with the `read_servers` or `manage_servers` permission. Scrapers present a JWT or a personal access token as the bearer:
@@ -365,7 +394,7 @@ The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. |
+| `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition. For local storage, it can trigger sealing of a nonempty active segment once its newest message expires. Stored consumer and consumer-group offsets can hold back deletion. On each pass, a voter whose own retention trimmed a partition past its committed deletion floor reports the first offset it still holds, including for a topic that no longer has a retention policy. It reports before the pass removes anything, once no earlier removal of the partition is still in progress, so a voter that removes a segment on every pass reports the start that the previous pass left. The floor rises once every voter of the partition has reported and then repeated its start on a later pass. Learners do not report, and neither do partitions of tiered, long-term or `geo_link` topics, of a sealed migration source or of an import that has not opened. |
 | `interval` | `"1 m"` | Cleaner run interval. |
 
 ### `[heartbeat]`
@@ -474,6 +503,18 @@ This fallback preserves startup for small workloads. It does not guarantee that 
 | `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. Before boot-time lowering, the default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot logs the effective cap and warns when it drops below two. At most `"64 GiB"`. |
 | `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. All shards share the node's receive limit. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. If you raise `message_bus.max_message_size`, raise this value by the same amount in the same edit. At most `"64 GiB"`. |
 
+#### Unreadable offset files
+
+At boot the server reads one offset file per consumer and per consumer group of each partition. A file it cannot read, or whose checksum does not match, does not load. The server logs its path, keeps the file and does not know the position of that consumer or group, which polls as if it had stored no offset. A deleted offset whose file could not be removed is in the same state.
+
+Until that consumer or group stores or deletes its offset:
+
+- The file keeps its key under `consumer_offsets_max`, across restarts too.
+- On a topic with tiered storage, the primary deletes no segment object of the partition from the store, since a replica may keep a segment for that consumer. Removed segments wait in a bounded queue, and later ones wait for another listing of the store.
+- On a topic with tiered storage, no replica serves a state transfer of the partition, so a replica that needs one waits.
+
+To recover, store an offset for that consumer or group, or delete its offset. Boot removes the files of consumer groups that a checkpoint of the partition retired, which frees their keys. `iggy-server --storage-preflight` lists the files of a tiered partition that do not load under `Repairable by boot`.
+
 #### Direct I/O
 
 Direct I/O is experimental. Set `disk_io = "direct"` under `[partition]` and restart the node. The setting covers every topic, including existing topics, on that node. Replicas may use different modes. Index files, WAL frontiers, metadata, consumer offsets, staging writes and filesystem object stores stay buffered. The disk and transfer formats are unchanged.
@@ -558,6 +599,7 @@ attempts. A put that streams a sealed segment from its file is sent once.
 | `second_attempt_after_per_mib` | `"60 ms"` | What each MiB of the body adds to `second_attempt_after`. With it, about the 99th percentile of a put of each size measured on GCS, so about one put in a hundred costs a second request. Up to 1 h. |
 | `jobs.uploads` | `2` | Uploads of sealed segments, manifests and geo copies that stream through the node that run at once on one shard. Sealed segments take one slot less than there are, at least one and at most 8, and leave 64 MiB of `jobs.upload_bytes`, so the other puts do not wait behind them: keep it at 2 or more, and `jobs.upload_bytes` at least 64 MiB above the largest segment. That one is larger than the segment size, by up to `message_bus.max_message_size`, because a segment ends with the whole batch that fills it. A larger segment still uploads, but other puts may wait until it ends. A shard reads sealed segments from the disk a quarter faster than its partitions fill new ones, twice that for a partition with more than one segment waiting, and at least 16 MiB/s in all. At least 1. |
 | `jobs.deletes` | `2` | Per-shard limit for object delete jobs and, independently, for segment verification jobs. At the default, two deletes and two verifications can run at the same time. |
+| `jobs.fresh_uploads` | `16` | Uploads of fresh objects, which producers of geo topics wait for, that run at once on one shard. They have slots of their own and never wait behind `jobs.uploads`. The puts of the consumer positions of geo topics, which consumer offset stores wait for, have as many slots again, apart from these, on the shard that runs the position rounds. So that shard runs up to 16 fresh uploads and 16 position puts at once by default, and a round that stores many logs does not delay producers. At least 1. |
 | `jobs.second_attempts` | `4` | Second attempts that run at once on one shard. They take no slot of `jobs.fresh_uploads`, and a slow put that finds none free waits for its first attempt. At least 1. |
 | `part_size` | `"8 MiB"` | A long-term segment of at least twice this goes up in parts on `s3` and `gcs`, and one request then creates the object whole and create-only, with a CRC32C of all of it that the store checks: a multipart upload with a full object CRC32C on S3, temporary objects under `<prefix>/meta/uploads/` and a compose on GCS, through a temporary composite whose CRC32C the node checks first. Only an `https` endpoint of Google takes uploads in parts. Every other put goes whole, such as a fresh object that producers wait for. GCS composes at most 32 parts, so a part takes at least a 32nd of its object there. On GCS, a bucket with soft delete on keeps deleted objects billable for its retention, 7 days by default, so each long-term segment stored in parts is billed about twice for that time. Turning soft delete off on the bucket, or `part_size = "0"`, avoids it. A store that refuses multipart uploads makes the node put every object whole from then on. `"0"` puts every object whole. Otherwise from 5 MiB to 5 GiB. |
 | `jobs.parts_in_flight` | `8` | Parts of uploads in parts that run at once on one shard, and the part copies of the merged segments that the node builds from its copy of a geo peer with `keep_copy`. An upload or a build with no part in flight sends one even when they are all taken. At least 1. |

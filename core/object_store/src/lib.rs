@@ -63,6 +63,7 @@ mod manifest;
 mod memory;
 mod mock_s3;
 mod positions;
+mod pullers;
 mod read_only;
 mod recording;
 mod recovery;
@@ -75,7 +76,7 @@ mod topic;
 
 pub use backend::Backend;
 pub use byte_cache::{AHEAD_SHARE, Admission, ByteCache, Lookup, UNHELD_SHARE};
-pub use conditional_writes::check_conditional_writes;
+pub use conditional_writes::{check_conditional_writes, check_conditional_writes_for_recovery};
 pub use copy::{ComposeSource, CopiedObject, CopySource};
 pub use error::{ErrorClass, ObjectStoreError};
 pub use fresh::{FreshObject, FreshObjectId, is_fresh_object};
@@ -99,6 +100,7 @@ pub use positions::{
     MAX_POSITIONS_OBJECT_LEN, POSITIONS_PER_KIND_MAX, POSITIONS_PER_PARTITION_MAX, PositionHolder,
     PositionValue, PositionsKey, PositionsObject, PositionsObjectError,
 };
+pub use pullers::{list_every_puller, list_pullers, record_puller};
 pub use read_only::ReadOnlyStore;
 pub use recording::{RecordingStore, StoreCall, StoreCalls};
 pub use recovery::{

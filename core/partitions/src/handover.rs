@@ -37,7 +37,9 @@ use consensus::{
     ReplicaSet, Sequencer,
 };
 use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
-use iggy_binary_protocol::{HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_binary_protocol::{
+    CHECKSUM_UNSEALED, HEADER_SIZE, Operation, PrepareHeader, RoutedRequestHeader,
+};
 use iggy_common::StorageIncarnation;
 use iggy_object_store::ObjectPrefix;
 use journal::superblock::SuperblockStore;
@@ -65,6 +67,20 @@ pub const ABANDON_MOVE: CommandKind = CommandKind(16);
 /// How long the source primary waits for accepted work to settle before it
 /// gives up a drain and admits writes again.
 pub const HANDOVER_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Freshness window for checking target voters and staged learners before a cut.
+pub const TARGET_READY_LAG_MAX: Duration = Duration::from_secs(5);
+
+/// The latest applied prefix a staging learner confirmed on a live link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StagedLearner {
+    /// Highest applied op confirmed on this link incarnation.
+    pub(crate) through: u64,
+    /// Replica link epoch on which the confirmation arrived.
+    pub(crate) link_epoch: u32,
+    /// Monotonic time when the latest confirmation arrived.
+    pub(crate) observed_at: Instant,
+}
 
 /// Why a fresh store check cannot authorize the cut yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -820,27 +836,78 @@ where
                 })
     }
 
-    /// Advance to the cut only if every resident prepare above the commit
-    /// point through `cut_op` chains back from the cut recorded by metadata.
-    /// Repair can fill a missing prefix, even when the journal is empty.
-    pub fn commit_through_cut(&self, cut_op: u64, cut_checksum: u128) -> bool {
-        let journal = &self.log.journal().inner;
-        let first = self.consensus().commit_max().saturating_add(1);
-        let mut expected = cut_checksum;
-        for op in (first..=cut_op).rev() {
-            let Some(header) = journal.header_by_op(op) else {
-                if op > first && journal.holds_op_in(first..=op - 1) {
-                    return false;
+    /// Advance to the cut directly when every entry in `(fence_floor, cut_op]`
+    /// is resident and chains cleanly from `cut_checksum`. Otherwise, on a
+    /// replica that is not acting as a normal primary, install a cut-anchored
+    /// proof fence over `(fence_floor, cut_op]` and advance `commit_max` only
+    /// when no resident entry contradicts `cut_checksum`, so repair fetches
+    /// missing ops without applying unproven entries or letting a former
+    /// primary stamp `cut_op` onto divergent writes.
+    pub fn commit_through_cut(&mut self, cut_op: u64, cut_checksum: u128) -> bool {
+        if cut_checksum == CHECKSUM_UNSEALED || cut_op <= self.consensus().commit_min() {
+            return false;
+        }
+        let acting_primary = self.consensus().is_primary() && self.consensus().is_normal();
+        if !acting_primary
+            && self.has_cut_fence(cut_op, cut_checksum)
+            && self.consensus().commit_max() >= cut_op
+        {
+            return true;
+        }
+        let first = self.fence_floor().saturating_add(1);
+        let mut needs_fence = self.view_fenced() && !self.has_cut_fence(cut_op, cut_checksum);
+        let mut contradicted = false;
+        if first <= cut_op {
+            let journal = &self.log.journal().inner;
+            let mut expected = cut_checksum;
+            for op in (first..=cut_op).rev() {
+                let Some(header) = journal.header_by_op(op) else {
+                    needs_fence = true;
+                    break;
+                };
+                if header.checksum != expected {
+                    needs_fence = true;
+                    contradicted = true;
+                    break;
                 }
-                break;
-            };
-            if header.checksum != expected {
+                expected = header.parent;
+            }
+        }
+        if acting_primary && needs_fence {
+            return false;
+        }
+        self.remember_cut_fence(cut_op, cut_checksum);
+        if needs_fence {
+            self.fence_cut_window(cut_op, cut_checksum);
+            if contradicted {
                 return false;
             }
-            expected = header.parent;
         }
         self.consensus().advance_commit_max(cut_op);
         true
+    }
+
+    /// Whether this copy runs in a configuration epoch its handover state has
+    /// not confirmed yet, even without an open cut in local history.
+    #[must_use]
+    pub fn awaiting_epoch_confirmation(&self) -> bool {
+        self.handover().is_some_and(|handover| {
+            handover.epoch() != ConfigurationEpoch::from(self.consensus().configuration_epoch())
+        })
+    }
+
+    /// Whether handover state blocks reads and authority lookups on this copy:
+    /// either a cut sealed this source or its configuration epoch has not been
+    /// confirmed yet.
+    #[must_use]
+    pub fn handover_blocks_reads(&self) -> bool {
+        self.handover().is_some_and(|handover| {
+            let epoch = ConfigurationEpoch::from(self.consensus().configuration_epoch());
+            handover
+                .open_cut()
+                .is_some_and(|open| open.cut.source_epoch == epoch)
+                || handover.epoch() != epoch
+        })
     }
 
     /// Why the primary refuses `message` while its group moves, if it does.
@@ -864,6 +931,9 @@ where
                 return (!confirms).then_some("partition group waits for its move's confirmation");
             }
             return Some("partition group sealed its configuration for a move");
+        }
+        if handover.epoch() != epoch {
+            return Some("partition group has not confirmed its configuration epoch");
         }
         if let Some(command) = command
             && command.kind == ABANDON_MOVE
@@ -917,14 +987,17 @@ where
     }
 
     /// Whether this primary refuses a transfer of its primary only until its
-    /// move goes on: the drain runs, or the cut is open.
+    /// move goes on: the drain runs, a cut is open, or the target epoch awaits
+    /// confirmation without an open cut.
     #[must_use]
     pub fn move_refuses_transfer(&self) -> bool {
         let consensus = self.consensus();
         consensus.is_primary()
             && consensus.is_normal()
             && !consensus.has_ceded_primaryship()
-            && (self.handover_drain.is_some() || self.open_cut().is_some())
+            && (self.handover_drain.is_some()
+                || self.open_cut().is_some()
+                || self.awaiting_epoch_confirmation())
     }
 
     /// # Errors
@@ -972,14 +1045,25 @@ where
     }
 
     /// The confirmed cut, for this copy to report to metadata as its witness.
-    /// `None` until the group confirms its cut, and while
-    /// [`Self::history_is_busy`] or [`Self::read_history_is_changing`].
+    /// `None` until the confirmation and this copy's current view and
+    /// configuration are durable on disk, and while history is busy, changing,
+    /// or awaits a state transfer.
     #[must_use]
     pub fn witnessed_cut(&self) -> Option<AppliedCut> {
-        if self.history_is_busy() || self.read_history_is_changing() {
+        if self.history_is_busy()
+            || self.read_history_is_changing()
+            || self.requires_state_transfer()
+            || self.consensus().needs_superblock_persist()
+            || !self.wal_keeps_log_view()
+        {
             return None;
         }
-        self.handover()?.confirmed_cut()
+        let confirmed = self.handover()?.confirmed_cut()?;
+        let confirm_op = confirmed.op.checked_add(1)?;
+        self.persistence
+            .as_ref()
+            .is_none_or(|wal| wal.is_durable_through(confirm_op))
+            .then_some(confirmed)
     }
 
     /// Whether this copy is the source of a committed cut that it has not
@@ -1007,23 +1091,58 @@ where
                 .is_some_and(|open| open.cut.target.members().member(own).is_none())
     }
 
-    /// Records the applied prefix that learner `node` confirmed.
-    pub fn note_staged(&self, node: u8, op: u64) {
+    /// Records the applied prefix that learner `node` confirmed on `link_epoch`,
+    /// ignoring stale epochs that no longer match the current link.
+    pub fn note_staged(&self, node: u8, op: u64, link_epoch: u32) {
+        let bus = self.consensus().message_bus();
+        if bus.replica_link_epoch(node) != Some(link_epoch) {
+            return;
+        }
+        let now = bus.monotonic_now();
         let mut staged = self.staged_learners.borrow_mut();
-        let through = staged.get_or_insert_default().entry(node).or_default();
-        *through = (*through).max(op);
+        let map = staged.get_or_insert_default();
+        match map.get_mut(&node) {
+            Some(entry) if entry.link_epoch == link_epoch => {
+                entry.through = entry.through.max(op);
+                entry.observed_at = now;
+            }
+            _ => {
+                let _: Option<StagedLearner> = map.insert(
+                    node,
+                    StagedLearner {
+                        through: op,
+                        link_epoch,
+                        observed_at: now,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Forgets any staging progress recorded for learner `node`.
+    pub fn clear_staged(&self, node: u8) {
+        self.retain_staged(|staged| staged != node);
     }
 
     /// An empty prefix only confirms an empty group, even within the lag.
+    /// A report from an earlier link incarnation or older than `max_age` does not count.
     #[must_use]
-    pub fn learner_staged(&self, node: u8, lag: u64) -> bool {
+    pub fn learner_staged(&self, node: u8, lag: u64, max_age: Duration) -> bool {
+        let bus = self.consensus().message_bus();
+        let Some(link_epoch) = bus.replica_link_epoch(node) else {
+            return false;
+        };
+        let now = bus.monotonic_now();
         let commit = self.consensus().commit_min();
         self.staged_learners
             .borrow()
             .as_ref()
             .and_then(|staged| staged.get(&node))
-            .is_some_and(|through| {
-                commit == 0 || (*through > 0 && through.saturating_add(lag) >= commit)
+            .is_some_and(|entry| {
+                entry.link_epoch == link_epoch
+                    && now.saturating_duration_since(entry.observed_at) <= max_age
+                    && (commit == 0
+                        || (entry.through > 0 && entry.through.saturating_add(lag) >= commit))
             })
     }
 
@@ -1119,6 +1238,7 @@ where
         }
         self.consensus_mut()
             .enter_configuration(open.cut.target, target_view)?;
+        self.clear_cut_fence();
         self.drop_old_epoch_views();
         self.drop_tier_work_of_view();
         self.drop_served_transfers();

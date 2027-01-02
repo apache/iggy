@@ -421,16 +421,30 @@ impl HistoryRecovery {
 }
 
 impl VsrState {
-    /// Views are ordered only within the configuration epoch that recorded them.
+    /// The configuration epoch whose views this record holds,
+    /// [`ConfigurationEpoch::STATIC`] for a record of a static roster.
     #[must_use]
-    pub fn durable_view_for_epoch(&self, resolved_epoch: ConfigurationEpoch) -> Option<(u32, u32)> {
-        let recorded_epoch = self
-            .configuration
+    pub fn configuration_epoch(&self) -> ConfigurationEpoch {
+        self.configuration
             .as_deref()
             .map_or(ConfigurationEpoch::STATIC, |recorded| {
                 recorded.configuration.epoch()
-            });
-        (recorded_epoch == resolved_epoch).then_some((self.view, self.log_view))
+            })
+    }
+
+    /// Whether the log that this record adopted ends above `head`, so a WAL
+    /// whose last op is `head` holds only a prefix of it.
+    #[must_use]
+    pub fn adopted_log_ends_above(&self, head: u64) -> bool {
+        self.adopted_view
+            .as_ref()
+            .is_some_and(|adopted| adopted.op_head > head)
+    }
+
+    /// Views are ordered only within the configuration epoch that recorded them.
+    #[must_use]
+    pub fn durable_view_for_epoch(&self, resolved_epoch: ConfigurationEpoch) -> Option<(u32, u32)> {
+        (self.configuration_epoch() == resolved_epoch).then_some((self.view, self.log_view))
     }
 
     /// METADATA plane: the history certificate this record carries, `None` for a

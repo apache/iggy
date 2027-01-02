@@ -18,16 +18,18 @@
 use super::replication::PrepareSource;
 use super::{
     Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
-    committed_reply_body, segment_holding,
+    commits::link_store_revision, committed_reply_body, segment_holding,
 };
 use crate::journal::MessageLookup;
 use crate::migration_import::IMPORTED_OFFSET_GENERATION;
-use consensus::client_table::is_partition_receipt_operation;
+use crate::producer_state::ProducerAdmission;
+use consensus::client_table::{RequestStatus, is_partition_receipt_operation};
 use consensus::{
     Consensus, LocalRequestOrder, PartitionDiagEvent, Pipeline, PlaneKind, ReplicaLogContext,
-    RequestLogEvent, Sequencer, SimEventKind, build_reply_from_request, emit_partition_diag,
-    emit_sim_event,
+    RequestLogEvent, Sequencer, SimEventKind, build_deny_reply_from_request,
+    build_reply_from_request, emit_partition_diag, emit_sim_event,
 };
+use iggy_binary_protocol::batch::BatchHeader;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::{
     InstallConsumerGroupOwnerRequest, RetireConsumerGroupOwnersRequest,
@@ -89,7 +91,11 @@ where
                 let position = entry.map_or(0, |index| index.position);
                 (segment_index, position, entry.map(|index| index.offset))
             }
-            MessageLookup::Timestamp { timestamp, .. } => {
+            MessageLookup::Timestamp {
+                timestamp,
+                first_offset,
+                ..
+            } => {
                 // Resolve the starting SEGMENT from segment metadata, not from
                 // the per-segment index caches: sealed segments drop their
                 // cache at rotation, and a cache miss must not read as "the
@@ -97,15 +103,19 @@ where
                 // loses its messages). Timestamps are monotone across
                 // segments, so the first segment whose max timestamp reaches
                 // the query is the correct start; the walk filters precisely,
-                // so an early start is safe.
+                // so an early start is safe. A segment that ends below
+                // `first_offset` holds nothing the poll may read, and starting
+                // in it would spend the walked segments on it.
                 let segment_index = segments
                     .iter()
-                    .position(|segment| segment.max_timestamp >= *timestamp)
+                    .position(|segment| {
+                        segment.end_offset >= *first_offset && segment.max_timestamp >= *timestamp
+                    })
                     .unwrap_or_else(|| segments.len().saturating_sub(1));
                 let position = self
                     .log
                     .segment_indexes(segment_index)
-                    .and_then(|cache| cache.timestamp_lower_bound(*timestamp))
+                    .and_then(|cache| cache.timestamp_poll_start(*timestamp))
                     .map_or(0, |index| index.position);
                 (segment_index, position, None)
             }
@@ -214,6 +224,8 @@ where
     /// A group with an [open cut](Self::open_cut), or one draining for one,
     /// takes none: the object of a send staged before the cut would keep a
     /// claim on offsets of the partition under a view the cut moved past.
+    /// Neither does a group that drains for a history transition or whose
+    /// history is deleted, as admission refuses every send of those.
     ///
     /// It does not ask whether the partition places its next send: a send
     /// that was uploading when the partition stopped placing still commits
@@ -226,6 +238,8 @@ where
             && !self.holds_whole_batches_above_the_stored_floor()
             && self.handover_drain.is_none()
             && !self.has_open_cut()
+            && !self.awaiting_epoch_confirmation()
+            && self.keeps_its_history()
     }
 
     /// Whether a send would go to the object store for this partition but
@@ -240,6 +254,42 @@ where
             && self.holds_whole_batches_above_the_stored_floor()
             && self.handover_drain.is_none()
             && !self.has_open_cut()
+            && !self.awaiting_epoch_confirmation()
+            && self.keeps_its_history()
+    }
+
+    /// Whether the partition answers a copy of a send from its receipt
+    /// though it takes no send of the node's upload path: it drains for a
+    /// handover, holds an open cut, or awaits confirmation of its target epoch
+    /// without an open cut, and admission looks for copies before it refuses a
+    /// request for any of them.
+    #[must_use]
+    pub fn answers_copies_while_coordinating(&self) -> bool {
+        (self.handover_drain.is_some() || self.has_open_cut() || self.awaiting_epoch_confirmation())
+            && self.keeps_long_term_log()
+            && !self.refuses_requests()
+            && self.takes_messages_of_its_topic()
+            && self.keeps_its_history()
+    }
+
+    /// The refusal that admission gives `header`, a send that the node's
+    /// upload path takes, for the metadata it needs or the history it names.
+    /// The upload path asks before it stores the messages, so no object
+    /// holds a batch that the partition refuses for that. `None` while this
+    /// replica refuses every request, as admission checks that first, and
+    /// [`Self::takes_placed_sends`] says so.
+    #[must_use]
+    pub fn history_refusal(&self, header: &RoutedRequestHeader) -> Option<IggyError> {
+        if self.refuses_requests() {
+            return None;
+        }
+        self.unready_history(header).map(|(error, _)| error)
+    }
+
+    /// Whether the history of this incarnation goes on: no transition of it
+    /// is latched or committed.
+    const fn keeps_its_history(&self) -> bool {
+        self.pending_history_transition.get().is_none() && !self.history_deleted()
     }
 
     /// Whether this replica proves the placed batches its partition
@@ -300,6 +350,174 @@ where
             .with_pipeline(|pipeline| !pipeline.request_queue_full())
     }
 
+    /// The answer to a send that this partition holds already, committed or
+    /// not, so that the node's upload path stores its messages only once.
+    /// Also the refusal of a send whose client has another request in flight
+    /// here, or whose request number names a receipt of another operation,
+    /// which the partition refuses before it looks for a copy: staged, it
+    /// would count in the offsets that the objects sealed until then claim.
+    /// `message` is in the admitted form, with its messages, and `batch` the
+    /// header of its batch, which the upload path decoded already.
+    ///
+    /// `None` for a send that is new here, and while the partition would
+    /// refuse the request before it looks for an earlier copy.
+    #[must_use]
+    pub fn answer_to_copy(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
+    ) -> Option<Message<ReplyHeader>> {
+        let header = message.header();
+        let status = if is_auto_commit_client(header.client) {
+            RequestStatus::New
+        } else {
+            self.dedup.check_partition_request(
+                header.client,
+                header.user_id,
+                header.session,
+                header.request,
+                header.operation,
+            )
+        };
+        let answer = match status {
+            RequestStatus::New => self.answer_to_uncommitted_copy(message, batch),
+            RequestStatus::Duplicate(cached) => (cached.header().partition_incarnation
+                == self.created_revision())
+            .then(|| cached.into_message()),
+            RequestStatus::AlreadyApplied { .. } => {
+                Some(self.denial_of(header, &IggyError::RequestTooOld))
+            }
+            // The receipt under this request number is of another operation,
+            // which admission refuses before the producer check could answer
+            // the batch as a committed copy.
+            RequestStatus::OperationMismatch { .. } => {
+                Some(self.denial_of(header, &IggyError::InvalidCommand))
+            }
+            RequestStatus::NoSession
+            | RequestStatus::Fenced { .. }
+            | RequestStatus::EpochAhead { .. } => None,
+        }?;
+        self.looks_for_copies_of(message).then_some(answer)
+    }
+
+    /// The answer that the partition gives a send that it has yet to take
+    /// when [`Self::forecast_send`] tells `admission` for it: the refusal of
+    /// its admission or of the producer check at its promotion, or the
+    /// committed copy. `None` for a batch that the partition appends.
+    #[must_use]
+    pub fn answer_to_producer_check(
+        &self,
+        header: &RoutedRequestHeader,
+        admission: Result<ProducerAdmission, IggyError>,
+    ) -> Option<Message<ReplyHeader>> {
+        let error = match admission {
+            Ok(ProducerAdmission::Duplicate { base_offset }) => {
+                return Some(self.producer_duplicate_reply(header, base_offset));
+            }
+            Ok(admission) => admission.refusal()?,
+            Err(error) => error,
+        };
+        Some(self.denial_of(header, &error))
+    }
+
+    /// The answer to a send without a receipt here, when a request of its
+    /// client is in flight or its batch came with another request.
+    fn answer_to_uncommitted_copy(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
+    ) -> Option<Message<ReplyHeader>> {
+        let header = message.header();
+        if !is_auto_commit_client(header.client)
+            && let Some(error) = self.pending_request_refusal(header)
+        {
+            return Some(self.denial_of(header, &error));
+        }
+        self.answer_to_batch_copy(message, batch)
+    }
+
+    /// The error that [`Self::refuse_duplicate_request`] refuses a request
+    /// with while another request of its client is in flight here: one with
+    /// another number, or the same number in another session or for another
+    /// operation, or a retry of the request in flight. `None` while its
+    /// client has none in flight.
+    fn pending_request_refusal(&self, header: &RoutedRequestHeader) -> Option<IggyError> {
+        let (session, request, operation) = self.consensus.pending_request(header.client)?;
+        Some(if request != header.request {
+            IggyError::TransientNotAccepted
+        } else if session != header.session || operation != header.operation {
+            IggyError::InvalidCommand
+        } else {
+            IggyError::TransientNotCommitted
+        })
+    }
+
+    /// The answer to a batch of an idempotent producer that this partition
+    /// holds from another request. A handover or a seal refuses the request
+    /// before the batch is looked up, so neither lets a copy be answered.
+    /// Both are asked only once the batch turns out to be a copy, which most
+    /// sends are not.
+    fn answer_to_batch_copy(
+        &self,
+        message: &Message<RoutedRequestHeader>,
+        batch: &BatchHeader,
+    ) -> Option<Message<ReplyHeader>> {
+        // The offset the copy committed at, `None` for one in flight.
+        let committed_at = match self.check_producer_header(batch) {
+            Ok(ProducerAdmission::Duplicate { base_offset }) => Some(base_offset),
+            Ok(ProducerAdmission::DuplicateInFlight) => None,
+            Ok(
+                ProducerAdmission::Append
+                | ProducerAdmission::OutOfOrder
+                | ProducerAdmission::Unknown
+                | ProducerAdmission::StaleEpoch,
+            )
+            | Err(_) => return None,
+        };
+        if self.handover_refusal(message).is_some()
+            || self.migration_seal_refusal(message).is_some()
+        {
+            return None;
+        }
+        Some(committed_at.map_or_else(
+            || self.denial_of(message.header(), &IggyError::TransientNotCommitted),
+            |base_offset| self.producer_duplicate_reply(message.header(), base_offset),
+        ))
+    }
+
+    /// Whether the admission of `message`, a send, gets as far as the lookup
+    /// of an earlier copy: none of the checks that
+    /// [`Self::request_disposition`] makes before it refuses the request.
+    fn looks_for_copies_of(&self, message: &Message<RoutedRequestHeader>) -> bool {
+        let header = message.header();
+        let session_is_ready = is_auto_commit_client(header.client)
+            || (!self.owes_session_retirement()
+                && header.metadata_watermark >= self.required_metadata_frontier
+                && !self.pending_session_retirement(header.client, header.session));
+        session_is_ready
+            && !self.refuses_requests()
+            && !self.committed_history_pending()
+            && header.minimum_metadata_op <= header.metadata_watermark
+            && self.request_history_available(header)
+            && self.pending_history_transition.get().is_none()
+    }
+
+    fn denial_of(&self, header: &RoutedRequestHeader, error: &IggyError) -> Message<ReplyHeader> {
+        build_deny_reply_from_request(&self.consensus, header, error.as_code())
+    }
+
+    /// Whether a committed op is not applied here and its prepare left the
+    /// pipeline. Recovered commits need receipt restoration; live pipeline
+    /// entries already carry the pending identity and immutable capacity.
+    fn committed_history_pending(&self) -> bool {
+        let consensus = self.consensus();
+        consensus.commit_min() < consensus.commit_max()
+            && consensus.with_pipeline(|pipeline| {
+                pipeline.entry_by_op(consensus.commit_min() + 1).is_none()
+                    || pipeline.entry_by_op(consensus.commit_max()).is_none()
+            })
+    }
+
     /// Whether `message` is a request [`Self::on_placed_request`] takes: a
     /// `SendMessages` whose body is one placed batch for this partition.
     pub(super) fn is_placed_request(&self, message: &Message<RoutedRequestHeader>) -> bool {
@@ -341,12 +559,14 @@ where
                 kind,
                 consumer_id,
                 offset,
+                link_revision,
             } => {
                 self.apply_consumer_offset_no_ack(
                     request_header,
                     kind,
                     consumer_id,
                     offset,
+                    link_revision,
                     reply.take(),
                 )
                 .await;
@@ -545,13 +765,7 @@ where
             source == RequestSource::Placed,
             source == RequestSource::Linked,
         );
-        // Recovered commits need receipt restoration; live pipeline entries
-        // already carry the pending identity and immutable capacity.
-        let committed_history_pending = consensus.commit_min() < consensus.commit_max()
-            && consensus.with_pipeline(|pipeline| {
-                pipeline.entry_by_op(consensus.commit_min() + 1).is_none()
-                    || pipeline.entry_by_op(consensus.commit_max()).is_none()
-            });
+        let committed_history_pending = self.committed_history_pending();
         // State-dependent admission belongs to the primary. A backup can
         // lag the committed offset table or message frontier and would
         // otherwise turn a routing artifact into a terminal 404 or 400.
@@ -676,33 +890,39 @@ where
         message: &Message<RoutedRequestHeader>,
         reply: &mut Option<consensus::Sender<Message<ReplyHeader>>>,
     ) -> ControlFlow<()> {
-        let consensus = self.consensus();
-        // A caller context from a node ahead of the dispatching one can name
-        // an incarnation this replica has not materialized yet, so only a
-        // dispatch that applied the caller's metadata may refuse its history.
-        if message.header().minimum_metadata_op > message.header().metadata_watermark {
+        if let Some((error, refusal)) = self.unready_history(message.header()) {
             Self::send_partition_deny_or_log(
-                consensus,
+                self.consensus(),
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
-                "request requires newer metadata",
-                reply.take(),
-            )
-            .await;
-            return ControlFlow::Break(());
-        }
-        if !self.request_history_available(message.header()) {
-            Self::send_partition_deny_or_log(
-                consensus,
-                message.header(),
-                IggyError::HistoryUnavailable.as_code(),
-                "request history is no longer available",
+                error.as_code(),
+                refusal,
                 reply.take(),
             )
             .await;
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
+    }
+
+    /// Why a request that needs newer metadata or names a history this
+    /// replica no longer holds is refused, and with what.
+    fn unready_history(&self, header: &RoutedRequestHeader) -> Option<(IggyError, &'static str)> {
+        // A caller context from a node ahead of the dispatching one can name
+        // an incarnation this replica has not materialized yet, so only a
+        // dispatch that applied the caller's metadata may refuse its history.
+        if header.minimum_metadata_op > header.metadata_watermark {
+            return Some((
+                IggyError::TransientNotAccepted,
+                "request requires newer metadata",
+            ));
+        }
+        if !self.request_history_available(header) {
+            return Some((
+                IggyError::HistoryUnavailable,
+                "request history is no longer available",
+            ));
+        }
+        None
     }
 
     /// Deny an owner retirement catalog that is invalid, or that would retire
@@ -1132,18 +1352,7 @@ where
         let consensus = self.consensus();
         self.answer_dedup_status(message, reply, client_id, request)
             .await?;
-        if let Some((pending_session, pending_request, pending_operation)) =
-            consensus.pending_request(client_id)
-        {
-            let error = if pending_request != request {
-                IggyError::TransientNotAccepted
-            } else if pending_session != message.header().session
-                || pending_operation != message.header().operation
-            {
-                IggyError::InvalidCommand
-            } else {
-                IggyError::TransientNotCommitted
-            };
+        if let Some(error) = self.pending_request_refusal(message.header()) {
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
@@ -1196,8 +1405,8 @@ where
             request,
             message.header().operation,
         ) {
-            consensus::client_table::RequestStatus::New => {}
-            consensus::client_table::RequestStatus::Duplicate(cached) => {
+            RequestStatus::New => {}
+            RequestStatus::Duplicate(cached) => {
                 if cached.header().partition_incarnation != self.created_revision() {
                     Self::send_partition_deny_or_log(
                         consensus,
@@ -1219,13 +1428,13 @@ where
                 .await;
                 return ControlFlow::Break(());
             }
-            status @ (consensus::client_table::RequestStatus::AlreadyApplied { .. }
-            | consensus::client_table::RequestStatus::OperationMismatch { .. }
-            | consensus::client_table::RequestStatus::NoSession
-            | consensus::client_table::RequestStatus::Fenced { .. }
-            | consensus::client_table::RequestStatus::EpochAhead { .. }) => {
+            status @ (RequestStatus::AlreadyApplied { .. }
+            | RequestStatus::OperationMismatch { .. }
+            | RequestStatus::NoSession
+            | RequestStatus::Fenced { .. }
+            | RequestStatus::EpochAhead { .. }) => {
                 let error = match status {
-                    consensus::client_table::RequestStatus::AlreadyApplied { .. } => {
+                    RequestStatus::AlreadyApplied { .. } => {
                         emit_partition_diag(
                             tracing::Level::DEBUG,
                             &PartitionDiagEvent::new(
@@ -1238,16 +1447,12 @@ where
                         );
                         IggyError::RequestTooOld
                     }
-                    consensus::client_table::RequestStatus::OperationMismatch { .. } => {
-                        IggyError::InvalidCommand
-                    }
-                    consensus::client_table::RequestStatus::New
-                    | consensus::client_table::RequestStatus::Duplicate(_)
-                    | consensus::client_table::RequestStatus::NoSession
-                    | consensus::client_table::RequestStatus::Fenced { .. }
-                    | consensus::client_table::RequestStatus::EpochAhead { .. } => {
-                        IggyError::Unauthenticated
-                    }
+                    RequestStatus::OperationMismatch { .. } => IggyError::InvalidCommand,
+                    RequestStatus::New
+                    | RequestStatus::Duplicate(_)
+                    | RequestStatus::NoSession
+                    | RequestStatus::Fenced { .. }
+                    | RequestStatus::EpochAhead { .. } => IggyError::Unauthenticated,
                 };
                 Self::send_partition_deny_or_log(
                     consensus,
@@ -1367,14 +1572,14 @@ where
             _ => message,
         };
         if let Some((kind, consumer_id, _, _)) = consumer_offset
-            && !self.matches_consumer_owner(
+            && (!self.matches_consumer_owner(
                 kind,
                 consumer_id,
                 message.header().client,
                 message.header().session,
                 message.header().owner_generation,
                 message.header().operation,
-            )
+            ) || self.is_stale_link_store(kind, consumer_id, &message))
         {
             Self::send_partition_deny_or_log(
                 consensus,
@@ -1542,11 +1747,13 @@ where
         if let Some((kind, consumer_id, offset)) =
             self.local_no_ack_offset(message.header().operation, consumer_offset)
         {
+            let header = message.header();
             ControlFlow::Continue(Disposition::NoAck {
-                request_header: Box::new(*message.header()),
+                request_header: Box::new(*header),
                 kind,
                 consumer_id,
                 offset,
+                link_revision: link_store_revision(header.operation, kind, message.body()),
             })
         } else {
             let order = match self.next_local_request_order() {
@@ -1654,7 +1861,10 @@ where
             return;
         }
 
-        if self.handover_drain.is_some() || self.open_cut().is_some() {
+        if self.handover_drain.is_some()
+            || self.open_cut().is_some()
+            || self.awaiting_epoch_confirmation()
+        {
             self.deny_queued_requests("partition handover").await;
             return;
         }
@@ -1799,14 +2009,14 @@ where
         )
         .then(|| Self::parse_consumer_offset_request(header.operation, &request.message));
         if let Some(Ok((kind, consumer_id, _, _))) = offset_request
-            && !self.matches_consumer_owner(
+            && (!self.matches_consumer_owner(
                 kind,
                 consumer_id,
                 header.client,
                 header.session,
                 header.owner_generation,
                 header.operation,
-            )
+            ) || self.is_stale_link_store(kind, consumer_id, &request.message))
         {
             return ControlFlow::Break(
                 self.deny_queued_request(

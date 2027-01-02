@@ -27,11 +27,14 @@
 //! reads the first eight bytes and stops, and a file it wrote itself decodes
 //! here as unchecksummed.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
+use crate::LinkGeneration;
 use crate::offset_storage::{
-    OffsetRecord, decode_offset_record, offset_replacement_id, persist_emptied_marker_with_storage,
+    OffsetRecord, decode_offset_generation, decode_offset_record, offset_replacement_id,
+    persist_emptied_marker_with_storage,
 };
 use futures::StreamExt;
 use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
@@ -48,15 +51,27 @@ const EMPTIED_MARKER_LABEL: &str = "emptied offsets marker";
 pub struct RecoveredOffsets<T> {
     /// Every offset whose file decoded.
     pub entries: Vec<T>,
-    /// Consumer or group ids whose file could not be read, unlinked, or durably
-    /// unlinked; each keeps its capacity slot until the file is updated or
-    /// deleted.
+    /// Consumer or group ids whose file could not be read, did not decode, or
+    /// could not be durably removed; each keeps its capacity slot until the
+    /// file is updated or deleted.
     pub stranded_ids: Vec<u32>,
+    /// The external groups whose file holds a link generation, as
+    /// `(group id, generation)`.
+    pub link_generations: Vec<(u32, LinkGeneration)>,
 }
 
 enum OffsetFileLoad {
-    Loaded(AtomicU64),
+    /// The offset, and the link generation stored with it.
+    Loaded(AtomicU64, LinkGeneration),
+    /// An external group's file whose link generation is damaged, which the
+    /// load removed together with its offset.
     Removed,
+    /// The file did not read, or its record is torn or fails its checksum.
+    /// A load keeps the file and strands its key: a peer may hold the offset
+    /// that this replica lost, and the file records across restarts that it
+    /// is not known here, until a store of the key overwrites it. A file of
+    /// a damaged link generation that could not be durably removed is
+    /// stranded too.
     Stranded,
 }
 
@@ -65,6 +80,7 @@ impl<T> Default for RecoveredOffsets<T> {
         Self {
             entries: Vec::new(),
             stranded_ids: Vec::new(),
+            link_generations: Vec::new(),
         }
     }
 }
@@ -77,8 +93,8 @@ pub async fn load_consumer_offsets(
 }
 
 /// Recover consumer records, ordered by consumer ID, from a storage backend.
-/// Invalid records are removed when possible. Unreadable records or removals
-/// that cannot be made durable retain their IDs in `stranded_ids`.
+/// Unreadable, torn and corrupt records stay on disk and retain their IDs in
+/// `stranded_ids`.
 ///
 /// # Errors
 /// Returns [`IggyError::CannotReadConsumerOffsets`] if the directory cannot be
@@ -104,6 +120,7 @@ pub async fn load_consumer_group_offsets(
 
 /// Recover the records of a kind keyed by consumer group, `ConsumerGroup` or `ExternalGroup`,
 /// with the same cleanup and stranded file handling as [`load_consumer_offsets_with_storage`].
+/// An `ExternalGroup` record whose link generation is damaged is removed with its offset.
 ///
 /// # Errors
 /// Returns [`IggyError::CannotReadConsumerOffsets`] if the directory cannot be
@@ -118,6 +135,59 @@ pub async fn load_group_offsets_with_storage<S: DurableStorage>(
         (ConsumerGroupId(offset.consumer_id as usize), offset)
     })
     .await
+}
+
+/// Remove the files in the group offset directory `path` of the stranded
+/// groups in `recovered` that `retired` retires, and release their ids once
+/// a sync of the directory made the removal durable.
+///
+/// A retired group's id is never used again, so no store or delete of its
+/// offset follows to replace the file, and the file would keep its capacity
+/// slot across every restart. Its offset bounds nothing either. A failed
+/// removal or sync keeps the id stranded until the next load tries again.
+pub async fn reclaim_retired_group_files<S: DurableStorage, T>(
+    storage: &S,
+    path: &str,
+    recovered: &mut RecoveredOffsets<T>,
+    retired: impl Fn(u64) -> bool,
+) {
+    let mut removed = HashSet::new();
+    for &group_id in &recovered.stranded_ids {
+        if !retired(u64::from(group_id)) {
+            continue;
+        }
+        let file = Path::new(path).join(group_id.to_string());
+        match storage.remove_file(&file).await {
+            Ok(()) => {
+                let _: bool = removed.insert(group_id);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _: bool = removed.insert(group_id);
+            }
+            Err(error) => warn!(
+                group_id,
+                path = %file.display(),
+                %error,
+                "cannot remove the offset file of a retired consumer group, which keeps its \
+                 capacity slot"
+            ),
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    if let Err(error) = storage.sync_directory(Path::new(path)).await {
+        warn!(
+            path,
+            %error,
+            "cannot sync the removal of offset files of retired consumer groups, which keep \
+             their capacity slots"
+        );
+        return;
+    }
+    recovered
+        .stranded_ids
+        .retain(|group_id| !removed.contains(group_id));
 }
 
 /// Read the op that the emptied-table marker at `path` names, `0` when there is
@@ -140,8 +210,8 @@ pub async fn load_emptied_marker_with_storage<S: DurableStorage>(
     {
         return Ok(0);
     }
-    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL).await? {
-        OffsetFileLoad::Loaded(op) => Ok(op.into_inner()),
+    match read_offset_file(storage, path, EMPTIED_MARKER_LABEL, false).await? {
+        OffsetFileLoad::Loaded(op, _) => Ok(op.into_inner()),
         OffsetFileLoad::Removed => Ok(0),
         OffsetFileLoad::Stranded => persist_emptied_marker_with_storage(storage, path, 0)
             .await
@@ -197,10 +267,23 @@ async fn load_offsets<S: DurableStorage, T>(
             error!(?kind, name, "invalid consumer offset path");
             continue;
         };
-        let offset = match read_offset_file(storage, &path, offset_kind_label(kind)).await? {
-            OffsetFileLoad::Loaded(offset) => offset,
+        let linked = kind == ConsumerKind::ExternalGroup;
+        let offset = match read_offset_file(storage, &path, offset_kind_label(kind), linked).await?
+        {
+            OffsetFileLoad::Loaded(offset, generation) => {
+                if !generation.is_none() {
+                    recovered.link_generations.push((consumer_id, generation));
+                }
+                offset
+            }
             OffsetFileLoad::Removed => continue,
             OffsetFileLoad::Stranded => {
+                warn!(
+                    ?kind,
+                    path,
+                    "keeping the offset file until a store of this key overwrites it, and this \
+                     consumer resumes from the start"
+                );
                 recovered.stranded_ids.push(consumer_id);
                 continue;
             }
@@ -251,6 +334,7 @@ async fn read_offset_file<S: DurableStorage>(
     storage: &S,
     path: &str,
     offset_kind: &'static str,
+    linked: bool,
 ) -> Result<OffsetFileLoad, IggyError> {
     let bytes = match async {
         // Read-only, but a skipped record rewinds its consumer, so it counts
@@ -284,20 +368,31 @@ async fn read_offset_file<S: DurableStorage>(
         }
     };
     Ok(match decode_offset_record(&bytes) {
-        OffsetRecord::Value { offset, .. } => OffsetFileLoad::Loaded(AtomicU64::new(offset)),
+        OffsetRecord::Value { offset, .. } if !linked => {
+            OffsetFileLoad::Loaded(AtomicU64::new(offset), LinkGeneration::NONE)
+        }
+        // A damaged generation could let a deposed shadow primary move the
+        // position of its link back, so the offset goes with it.
+        OffsetRecord::Value { offset, .. } => {
+            if let Some(generation) = decode_offset_generation(&bytes) {
+                OffsetFileLoad::Loaded(AtomicU64::new(offset), generation)
+            } else {
+                error!(
+                    "{COMPONENT} - {offset_kind} file holds a damaged link generation \
+                     (offset: {offset}), path: {path}, removing it."
+                );
+                remove_invalid_offset_file(storage, path, offset_kind).await
+            }
+        }
         OffsetRecord::Torn => {
             warn!(
                 "{COMPONENT} - failed to read {offset_kind} from file (truncated), \
-                 path: {path}, removing invalid file."
+                 path: {path}, not loading it."
             );
-            remove_invalid_offset_file(storage, path, offset_kind).await
+            OffsetFileLoad::Stranded
         }
         // Skipped rather than loaded: resuming from a cursor provably not the one
         // written reads as ordinary redelivery or a gap, never as corruption.
-        //
-        // And unlinked, not just skipped: the offset map starts cold every boot, so a
-        // file left behind is re-read by the first auto-commit and trips the commit
-        // path again.
         OffsetRecord::Corrupt {
             offset,
             expected,
@@ -306,9 +401,9 @@ async fn read_offset_file<S: DurableStorage>(
             error!(
                 "{COMPONENT} - {offset_kind} file failed its checksum \
                  (offset: {offset}, expected: {expected}, found: {found}), \
-                 path: {path}, removing it and resuming this consumer from the start."
+                 path: {path}, not loading it."
             );
-            remove_invalid_offset_file(storage, path, offset_kind).await
+            OffsetFileLoad::Stranded
         }
     })
 }
@@ -438,6 +533,24 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_torn_or_corrupt_emptied_marker_when_loading_should_remove_it() {
+        let mut corrupt = crate::offset_storage::encode_offset_record(2).to_vec();
+        corrupt[0] ^= 1;
+        for record in [vec![1, 2], corrupt] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join(crate::offset_storage::EMPTIED_MARKER_FILE);
+            std::fs::write(&marker, record).unwrap();
+
+            let emptied_at =
+                load_emptied_marker_with_storage(&DiskStorage::default(), marker.to_str().unwrap())
+                    .await;
+
+            assert!(matches!(emptied_at, Ok(0)), "{emptied_at:?}");
+            assert!(!marker.exists());
+        }
+    }
+
+    #[compio::test]
     async fn given_missing_directory_when_loading_should_report_error_instead_of_empty_state() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
@@ -448,7 +561,8 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_numeric_directory_and_torn_file_when_loading_should_remove_only_invalid_file() {
+    async fn given_numeric_directory_and_torn_files_when_loading_should_strand_them_and_remove_only_the_stale_replacement()
+     {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("7")).unwrap();
         std::fs::write(dir.path().join("8"), [1, 2]).unwrap();
@@ -457,17 +571,19 @@ mod tests {
         std::fs::write(dir.path().join("9.tmp"), [0_u8; 4]).unwrap();
         std::fs::write(dir.path().join("notes.tmp"), b"unrelated").unwrap();
         let path = dir.path().to_str().unwrap();
-        let consumers = load_consumer_offsets(path).await.unwrap();
+        let mut consumers = load_consumer_offsets(path).await.unwrap();
         assert!(!dir.path().join("9.tmp").exists());
         assert!(dir.path().join("notes.tmp").exists());
         assert_eq!(consumers.entries.len(), 1);
         assert_eq!(consumers.entries[0].consumer_id, 9);
-        assert_eq!(consumers.stranded_ids, [] as [u32; 0]);
-        assert!(!dir.path().join("8").exists());
-        assert!(!dir.path().join("10").exists());
-        let groups = load_consumer_group_offsets(path).await.unwrap();
+        consumers.stranded_ids.sort_unstable();
+        assert_eq!(consumers.stranded_ids, [8, 10]);
+        assert!(dir.path().join("8").exists());
+        assert!(dir.path().join("10").exists());
+        let mut groups = load_consumer_group_offsets(path).await.unwrap();
         assert_eq!(groups.entries.len(), 1);
         assert_eq!(groups.entries[0].0, ConsumerGroupId(9));
-        assert_eq!(groups.stranded_ids, [] as [u32; 0]);
+        groups.stranded_ids.sort_unstable();
+        assert_eq!(groups.stranded_ids, [8, 10]);
     }
 }

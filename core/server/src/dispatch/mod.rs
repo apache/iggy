@@ -43,6 +43,7 @@ pub mod metadata_changes;
 pub mod migration;
 pub mod node_racks;
 pub mod partition;
+mod partition_end;
 pub mod reads;
 mod segment_delete;
 pub mod session_ops;

@@ -128,9 +128,15 @@ try {
 }
 ```
 
-`consumeMessages()` requires a finite limit. A callback exception ends the run. With automatic commits after processing, the failed message stays uncounted. `PollOptions` carries the commit policy. Use `CommitPolicy::manual()`, `CommitPolicy::onRead()` or `CommitPolicy::auto(...)`.
+`consumeMessages()` requires a finite limit. A callback exception ends the run. With automatic commits after processing, the failed message stays uncounted. Set the policy in `PollOptions` with `CommitPolicy::manual()`, `CommitPolicy::onRead()` or `CommitPolicy::auto(...)`.
 
-`reader()` reads batches from explicit partitions. `groupReader()` reads an existing group's assignment. Close a reader with `close()`. A timeout on `next(timeout_micros)` returns null and keeps a later batch available for the next call.
+With `iterMessages()`, `valid()` checks availability and `current()` takes a message. Neither `next()` nor `rewind()` reads ahead, so a `LimitIterator` can stop without losing the next message. This also applies to geo consumers. A successful seek replaces unread messages from the affected partition.
+
+Iterators on one consumer share progress. With automatic commits, `CommitAfter::Delivery` counts a message at `current()`. With `CommitAfter::Processing`, advancing the iterator, reading the next message through another iterator or calling `shutdown()` counts it. A nested callback run counts its own successful callbacks. Finish work on a message before another read can commit past it in the same partition.
+
+Call `shutdown()` to flush offsets and report store failures. Once the last reference to a `Consumer` and its iterators disappears, the extension makes a best-effort attempt to store already counted automatic offsets and leave the group within two seconds. It skips unfinished work and does not rewind `onRead()` prefetches.
+
+`reader()` reads batches from explicit partitions. `groupReader()` reads an existing group's assignment. A timeout on `next(timeout_micros)` returns null and keeps a later batch available. Each blocking offset write or seek has a ten-second deadline, including time spent waiting for a read on that partition. Call `close()` on a reader. After started seek writes and committing reads settle, final owner checks, offset writes and group leave share a ten-second budget.
 
 ## Geo topics and their shadow topics
 
@@ -192,7 +198,9 @@ Each topic is an ordinary group of the same name, with its own offsets and its o
 
 `getMetadataChanges()` follows the metadata log. `sendBinaryRequestToReplica()` sends supported non-replicated commands to a selected node. See [Metadata changes](/docs/sdk/metadata-changes).
 
-Retained mutation errors expose an operation ID. Use `resolveOperation()` on the same client to retry its retained identity, or `abandonOperation()` to accept the unknown result and release local state. A lost committing poll throws `FetchProgressUncertain` and blocks progress for the partition until a definitive late binary reply settles it or abandonment.
+`startPollMessages()` starts a background poll. `cancel()` keeps a completed result for one `wait()`. On binary transports, a parked `onRead()` poll that accepts cancellation stores nothing. If the server can still commit, `cancel()` waits up to two seconds. Call `wait()` to receive the batch or error even if the reply arrives later. The original poll deadline still applies. Over HTTP, cancellation stops the local wait and the server can still commit. Check the stored offset before you resume.
+
+Retained mutation errors expose an operation ID. Use `resolveOperation()` on the same client to retry its retained identity, or `abandonOperation()` to accept the unknown result and release local state. When a reader or consumer commit, seek, close or shutdown abandons an offset write with an unknown outcome, it throws `TransientNotCommitted` (57) without an operation ID, and a later commit can proceed. A lost committing poll throws `FetchProgressUncertain` and blocks progress for the partition until a definitive late binary reply settles it or abandonment.
 
 ## Examples
 

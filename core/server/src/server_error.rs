@@ -21,7 +21,8 @@ use iggy_binary_protocol::Operation;
 use iggy_common::IggyError;
 use metadata::impls::recovery::RecoveryError;
 use partitions::{
-    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, StoreViewRequest,
+    PartitionRecoveryError, PartitionRecoveryRefusal, SegmentInspectionError, SkippedOffsets,
+    StoreViewRequest,
 };
 use server_common::log::LogError;
 use server_common::sharding::IggyNamespace;
@@ -1035,6 +1036,12 @@ pub enum ServerError {
     /// The server could not print the list of config environment variables.
     #[error("Failed to list config environment variables")]
     ListConfigEnvVars(#[source] std::io::Error),
+    /// Boot could not set up single sign-on from `[http.oidc]`.
+    #[error("failed to set up http.oidc: {reason}")]
+    OidcSetup {
+        /// Why single sign-on cannot be served.
+        reason: String,
+    },
     /// Boot could not build the HTTP client of the external auth provider.
     #[error("failed to build the external auth HTTP client: {reason}")]
     ExternalAuthClient {
@@ -1294,15 +1301,50 @@ pub(crate) enum RefusalReason {
     ChainLost(PartitionRecoveryRefusal),
     #[error("the chain rebuild could not read local anchors")]
     ChainAnchors(#[source] Box<ServerError>),
-    #[error("the required remote objects were not inspected")]
-    StoreUnverified,
-    #[error("the chain rebuild could not read the store")]
-    StoreRead(#[source] iggy_object_store::ObjectStoreError),
-    #[error("the store could not verify the segment at offset {start}: {error}")]
-    SegmentUnread { start: u64, error: String },
+    /// The store that a rebuild of the missing chain reads was not
+    /// inspected. A rebuilt chain serves from the first offset retention
+    /// kept or later, so a stored consumer skips at least `skipped`.
+    #[error("the required remote objects were not inspected{}", EarliestSkip(*.skipped))]
+    StoreUnverified { skipped: Option<SkippedOffsets> },
+    /// As [`Self::StoreUnverified`], after a listing or a read of the store
+    /// failed.
+    #[error("the chain rebuild could not read the store{}", EarliestSkip(*.skipped))]
+    StoreRead {
+        #[source]
+        source: iggy_object_store::ObjectStoreError,
+        skipped: Option<SkippedOffsets>,
+    },
+    /// As [`Self::StoreUnverified`], after the store did not answer for a
+    /// segment that the rebuild needs.
+    #[error(
+        "the store could not verify the segment at offset {start}: {error}{}",
+        EarliestSkip(*.skipped)
+    )]
+    SegmentUnread {
+        start: u64,
+        error: String,
+        skipped: Option<SkippedOffsets>,
+    },
     /// A remote segment differs from what the filesystem store holds.
     #[error(transparent)]
     RemoteSegment(partitions::inspection::RemoteMismatch),
+}
+
+/// What a stored consumer skips at least once boot rebuilds a chain that
+/// preflight could not verify, as the refusals of such a rebuild end.
+struct EarliestSkip(Option<SkippedOffsets>);
+
+impl fmt::Display for EarliestSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(skipped) = self.0 else {
+            return Ok(());
+        };
+        write!(
+            f,
+            ", and a rebuilt chain serves from {} on at the earliest: {skipped}",
+            skipped.resume
+        )
+    }
 }
 
 impl RefusalReason {

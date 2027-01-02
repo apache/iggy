@@ -281,9 +281,9 @@ func (c *IggyConsumer) take(ctx context.Context, callbacks *[]handlerContext) (R
 			c.mu.Unlock()
 			return ReceivedMessage{}, ierror.ErrClientShutdown
 		}
-		if callbacks != nil && ctx.Err() != nil {
+		if err := ctx.Err(); err != nil {
 			c.mu.Unlock()
-			return ReceivedMessage{}, ctx.Err()
+			return ReceivedMessage{}, err
 		}
 		message, ok := c.takeHeldLocked()
 		if ok {

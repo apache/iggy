@@ -137,6 +137,14 @@ On the 0.10.1-edge.17 line, revision 28 adds `GeoNote::Forget`, versioned geo no
 
 Revision 32 combines the geo position changes with revision 31's expiry transfer. [Upgrade all geo peers together](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32).
 
+Revision 33 commits the trim point of a `geo_link` partition that a peer holds in the partition log and keeps the link generation of each stored link position, writing partition checkpoint format 18 for a checkpoint that carries one, such as the state transfer of the partition. Revision 32 refuses the trim command and that format. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-32-to-33).
+
+Revision 34 branches from revision 33. It records which cluster wrote the peer manifest that a shadow partition follows, and lets the shadow drop the segments that an origin recovery replaced. Revision 33 refuses both commands and cannot read the checkpoint of a shadow partition that dropped segments. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-33-to-34).
+
+Revision 35 branches from revision 34. It lets each voter report the first offset it still holds after local retention. Once every voter of a partition has reported, the metadata primary opens a candidate floor, and every voter must report again after that. Only then does the primary raise the partition's deletion floor to the offset below the lowest of the starts. Revision 34 and earlier builds cannot decode the report. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-34-to-35).
+
+Revision 36 ties learner readiness to the active partition move. The learner echoes the move ID and nonce from the source primary's probe and withdraws its report if it loses readiness. Revision 35 and 36 replicas cannot connect to each other. [Stop all replicas before upgrading](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36).
+
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
@@ -201,7 +209,7 @@ partition routes and refresh on `NotPrimary` (89); use their matching releases.
 
 Settings are read from [config.toml](config.toml), resolved relative to the working directory. Set `IGGY_CONFIG_PATH` to load a different file.
 
-Any single value can be overridden with an `IGGY_`-prefixed environment variable that mirrors the TOML path:
+Any single value except `http.oidc.required_claims` can be overridden with an `IGGY_`-prefixed environment variable that mirrors the TOML path:
 
 ```sh
 IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_HTTP_ENABLED=false cargo run --bin iggy-server
@@ -677,7 +685,20 @@ writes it on each run of the message cleaner, when a segment was uploaded or
 removed since the last one. The cluster reads its own manifests back only to
 check a chain file it rebuilds, as the next paragraphs describe, and to fence
 a deposed primary, and never takes a segment from one. The objects of a
-removed segment are deleted only once the manifest no longer lists it.
+removed segment are deleted only once the manifest no longer lists it, and
+only up to the lowest offset a consumer or a consumer group stored on the
+primary. While the offset file of one of them did not load at boot, the
+primary deletes no object, since a peer may keep a segment for that offset.
+Boot keeps such a file, torn or corrupt ones included, until a store or a
+delete of its consumer replaces it, or until the partition retires its
+consumer group. On a partition with peers, a primary that
+holds such a file refuses a delete of that offset, since it has no entry for
+it, so the consumer stores an offset first, or a primary that loaded the file
+accepts the delete. The gauge `partition_consumer_offsets_stranded` counts
+such files. The file of a consumer group that metadata deleted holds nothing
+back once the partition retires that group, and the next boot after a
+checkpoint that holds the retirement removes it. The files of groups managed
+outside the server hold nothing back either.
 
 The manifest names the primary that wrote it: the `cluster_uid` of the
 cluster and the view of the partition's consensus group. A primary replaces
@@ -707,6 +728,20 @@ record is gone, as on a disk restored from before it was written.
   record covers exactly the last offset of a full WAL checkpoint and the
   recovered WAL tail ends at that checkpoint. Otherwise it refuses the
   partition. The store alone cannot account for every acknowledged message.
+- A consumer or a consumer group stored an offset below the truncation that
+  metadata committed, the first `.log` starts above the offset after it, and
+  the partition has a tiered floor or an `.index` or `.anchor` left without
+  its `.log`: retention kept the segments that end above that offset, and
+  only the chain recorded which of them left the disk. Without such a trace
+  nothing left the disk, and the chain recorded none of them. An offset file
+  that did not load counts as an offset below every `.log`. A replicated partition sets its
+  files aside and rejoins by state transfer from a peer that kept its chain.
+  It is not judged again while it waits for that transfer, so a restart sets
+  nothing aside again. A partition with one replica goes on as the cases below
+  decide. Once it has loaded, the node logs an error that names the partition,
+  the lowest stored offset and the offset the partition serves from, when that
+  consumer skips the offsets between them. While an offset file did not load,
+  the error names the lowest offset among the files that loaded.
 - The first `.log` starts at the first offset that retention kept, so nothing
   can be missing: the partition starts a new chain, as when a topic turns
   tiering on. Its segments at or below the tiered floor stay on disk until the
@@ -1658,16 +1693,29 @@ longer holds the log. A new primary stores the partition at its first round.
 A `StoreConsumerOffset` that a consumer sends itself, with a quorum ack, on a
 geo or shadow partition, commits as any other and is answered only once the
 node's object of the log holds the position it stored. The consumer is a
-group, the external offsets of a group, or a plain consumer. Shard 0 then
-runs a round of that topic between the periodic ones: the primary folds the
-commit, and the node stores the object. A store that finds no round running
-and none started in the last `[geo] consumer_offset_upload_interval` (50 ms
-by default) starts one at once, and the stores that arrive meanwhile share the
+group, the external offsets of a group, or a plain consumer. The node's
+round shard then runs a round of that topic between the periodic ones: the
+primary folds the commit, and the node stores the object. The round shard,
+which runs the periodic rounds too, is the lowest shard that owns
+partitions: shard 0, or shard 1 when
+`[cluster.coordinator] skip_shard_zero_for_partitions` keeps the partitions
+off shard 0. Only it and the shards above it take part in a round, so with
+that setting no round waits for shard 0. A client connected to shard 0 still
+gets its reply through that shard. A stall of shard 0 longer than the
+metadata freshness limit `K` (8 seconds by default, see
+[Metadata freshness and counters](#metadata-freshness-and-counters)) still
+makes every shard of a multi-replica node refuse new stores with 58
+(`TransientNotAccepted`). A store that finds no round running and none
+started in the last `[geo] consumer_offset_upload_interval` (50 ms by
+default) starts one at once, and the stores that arrive meanwhile share the
 next one, so a busy log costs one put an interval and not one a store. The
-puts take the fresh upload slots of shard 0 (`[tiered_storage.jobs]
-fresh_uploads`), so they never wait for an idle shard. A put that fails is tried again in a later round, after a wait that doubles from
-twice the interval up to a second. A store whose position is not stored
-within 10 seconds, or whose partition stops being led here, is answered with
+puts take upload slots of their own on the round shard, as many as
+`[tiered_storage.jobs] fresh_uploads`, so they never wait for an idle shard,
+and a round that stores many logs does not delay the fresh uploads that the
+producers on that shard wait for. A put that fails is tried again in a later
+round, after a wait that doubles from twice the interval up to a second. A
+store whose position is not stored within 10 seconds, or whose partition
+stops being led here, is answered with
 `TransientNotCommitted` (57): its commit stands, and the SDK sends the same
 request again, which the partition answers from its dedup table and which
 waits again, on the current primary. `disabled` answers these stores at the
@@ -1836,7 +1884,9 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 through 0.12.7 at login. Servers check replica wire revision 32 when connecting to peers. When upgrading from an earlier build, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-to-replica-wire-revision-32) for all voters and learners. Back up all stopped replicas and object-store roots together before starting the target build.
+This checkout accepts client protocols 0.12.3 through 0.12.8 at login. Servers check replica wire revision 36 when connecting to peers. To upgrade from revisions 17 through 35, follow the [manual coordinated restart](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-35-to-36) for all voters and learners.
+
+Back up all stopped replicas and object-store roots together before starting the target build.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
@@ -1844,9 +1894,15 @@ Revisions 14 through 18 read metadata snapshot formats 21 through 26. They write
 
 Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32.
+A revision 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 or 22 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in the historical coordinated restart to revision 23.
 
-A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, and revisions 14 through 19 refuse formats 28 through 30.
+Those clusters and clusters on revisions 23 through 33 can also reuse them in a coordinated restart to revision 34. Run the [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) before moving those directories to revision 32, 33 or 34.
+
+Those clusters and clusters on revisions 23 through 34 can also reuse them in a coordinated restart to revision 35, after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight).
+
+Revision 36 keeps the storage formats of revision 35. Clusters that can reuse their directories on revision 35 can also reuse them on revision 36 after the same [storage preflight](../../docs/server/upgrading.mdx#storage-preflight) and a manual coordinated restart.
+
+A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, a revision 10 build fails when it decodes a format 24 snapshot, a revision 12 build refuses format 25, a revision 13 build refuses format 26, revisions 14 through 18 refuse format 27, revisions 14 through 19 refuse formats 28 through 30, and revisions 20 through 32 refuse partition checkpoint format 18.
 
 Revision 16 can open a revision 17 directory but cannot replay a new `CreateTopic` entry. To roll back, stop every replica and restore the [coordinated backup](../../docs/server/upgrading.mdx#upgrade-from-replica-wire-revision-16-to-17) of all data directories and object-store roots before starting revision 16.
 

@@ -623,7 +623,14 @@ where
 {
     let manage = ManageClusterRequest::decode_from(request_body(request))
         .map_err(|_| IggyError::InvalidCommand)?;
-    if manage.request_id == 0 {
+    // The metadata primary rewrites a new `BeginMigration` to this kind, so a
+    // client never sends it.
+    if manage.request_id == 0
+        || matches!(
+            manage.action,
+            WireClusterAction::BeginUntrimmedMigration { .. }
+        )
+    {
         return Err(IggyError::InvalidCommand);
     }
     let authorize = || {
@@ -1142,6 +1149,43 @@ mod tests {
                 "{setup}"
             );
         }
+    }
+
+    #[test]
+    fn given_a_client_begin_of_an_untrimmed_migration_when_bounding_should_refuse_the_kind_only_the_primary_commits()
+     {
+        let cluster = joining_cluster(true);
+        let begin = |untrimmed: bool| {
+            let (verifier, migration_id, generation, target_cluster) = (Some([7; 32]), 9, 1, 11);
+            ManageClusterRequest {
+                request_id: 7,
+                expected_revision: 0,
+                action: if untrimmed {
+                    WireClusterAction::BeginUntrimmedMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                } else {
+                    WireClusterAction::BeginMigration {
+                        verifier,
+                        migration_id,
+                        generation,
+                        target_cluster,
+                    }
+                },
+            }
+        };
+
+        assert_eq!(
+            bound(DEFAULT_ROOT_USER_ID, &cluster, &begin(false)),
+            Ok(begin(false))
+        );
+        assert_eq!(
+            bound(DEFAULT_ROOT_USER_ID, &cluster, &begin(true)),
+            Err(IggyError::InvalidCommand)
+        );
     }
 
     #[test]

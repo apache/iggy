@@ -299,6 +299,295 @@ fn given_a_dynamic_source_after_several_transitions_when_cancelling_should_keep_
 }
 
 #[test]
+fn given_a_placement_with_a_voter_change_when_cancelling_it_should_name_the_change_until_it_confirms()
+ {
+    let mut joining = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        joining.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started = reply(&apply_at(&mut joining, &redistribution, client(20)));
+    let cancel_of = |request_id, operation_id| ManageClusterRequest {
+        request_id,
+        expected_revision: 0,
+        action: WireClusterAction::CancelOperation { operation_id },
+    };
+    assert_eq!(
+        joining
+            .cluster
+            .placement_voter_change_to_cancel(&cancel_of(30, 20)),
+        None,
+        "no voter change yet"
+    );
+    assert!(
+        joining
+            .cluster
+            .placement_cancel_races_voter_change(&cancel_of(30, 20))
+    );
+    joining
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+
+    let confirmed = BootstrapPhase::Confirmed {
+        cut_op: 22,
+        target_view: 1,
+        confirm_op: 23,
+    };
+    for (phase, expected) in [
+        (BootstrapPhase::Authorized, Some(21)),
+        (
+            BootstrapPhase::Cut {
+                cut_op: 22,
+                cut_view: 0,
+                target_view: 1,
+            },
+            Some(21),
+        ),
+        (confirmed, None),
+        (BootstrapPhase::Cancelled, None),
+    ] {
+        let mut cluster = joining.cluster.clone();
+        cluster.metadata_transitions.get_mut(&21).unwrap().phase = phase;
+        assert_eq!(
+            cluster.placement_voter_change_to_cancel(&cancel_of(30, 20)),
+            expected,
+            "{phase:?}"
+        );
+    }
+
+    let mut cancelling = joining.clone();
+    let revision = cancelling.cluster.revision;
+    let redirected = cancel(30, revision, 21);
+    let _cancelled = reply(&apply_at(&mut cancelling, &redirected, client(24)));
+    assert_eq!(
+        cancelling.cluster.placement(20).map(|record| record.phase),
+        Some(PlacementPhase::Cancelled)
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&cancel_of(30, 20)),
+        Some(21),
+        "a retry names the change again"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&cancel_of(31, 20)),
+        None
+    );
+}
+
+#[test]
+fn given_a_redirected_cancel_whose_placement_left_the_history_when_retrying_it_should_name_the_change_again()
+ {
+    let mut cancelling = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        cancelling.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started = reply(&apply_at(&mut cancelling, &redistribution, client(20)));
+    cancelling
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+    let revision = cancelling.cluster.revision;
+    let first = reply(&apply_at(
+        &mut cancelling,
+        &cancel(30, revision, 21),
+        client(24),
+    ));
+    let retry = |operation_id| ManageClusterRequest {
+        request_id: 30,
+        expected_revision: revision,
+        action: WireClusterAction::CancelOperation { operation_id },
+    };
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(15)),
+        None,
+        "the history holds the placement"
+    );
+    // As a full placement history drops its oldest closed placement.
+    let _: Option<PlacementRecord> = cancelling.cluster.placements.remove(&20);
+    cancelling
+        .cluster
+        .requests
+        .retain(|_, record| record.operation_id != 20);
+
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(20)),
+        Some(21),
+        "the retry names the change again"
+    );
+    let again = reply(&apply_at(
+        &mut cancelling,
+        &cancel(30, revision, 21),
+        client(25),
+    ));
+    assert_eq!(
+        (again.operation_id, again.revision, again.existing),
+        (first.operation_id, first.revision, true),
+        "the reply of the first cancel"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(15)),
+        Some(21),
+        "no op below the change tells the placement apart"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(10)),
+        None,
+        "the history holds the admission"
+    );
+    assert_eq!(
+        cancelling
+            .cluster
+            .placement_voter_change_to_cancel(&retry(26)),
+        None,
+        "a placement starts its changes after its own op"
+    );
+    assert_refused(
+        &apply_at(&mut cancelling, &cancel(30, revision, 26), client(26)),
+        ManageClusterResult::RequestMismatch,
+    );
+}
+
+#[test]
+fn given_a_cancel_of_a_change_that_a_request_started_when_a_retry_names_an_unknown_op_should_name_no_change()
+ {
+    let mut inner = learner_fixture();
+    let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
+    let _cancelled = reply(&apply_at(&mut inner, &cancel(21, 20, 20), client(21)));
+    let retry = ManageClusterRequest {
+        request_id: 21,
+        expected_revision: 20,
+        action: WireClusterAction::CancelOperation { operation_id: 15 },
+    };
+
+    assert_eq!(
+        inner.cluster.placement_voter_change_to_cancel(&retry),
+        None,
+        "no placement started the change"
+    );
+}
+
+#[test]
+fn given_an_evacuation_whose_voter_removal_confirmed_when_cancelling_it_should_name_the_removal() {
+    let leaving = confirmed_evacuation();
+
+    assert_eq!(
+        leaving
+            .cluster
+            .placement_voter_change_to_cancel(&placement_cancel(20)),
+        Some(21),
+        "no cancel gives the node its vote back"
+    );
+}
+
+#[test]
+fn given_a_placement_voter_change_when_its_removal_is_cut_should_close_the_cancel() {
+    let leaving = confirmed_evacuation();
+    let with_phase = |inner: &StreamsInner, phase| {
+        let mut cluster = inner.cluster.clone();
+        cluster.metadata_transitions.get_mut(&21).unwrap().phase = phase;
+        cluster
+    };
+    let cut = BootstrapPhase::Cut {
+        cut_op: 22,
+        cut_view: 0,
+        target_view: 1,
+    };
+    let closed = |cluster: &ClusterState| cluster.placement_cancel_closed(&cluster.placements[&20]);
+
+    assert!(closed(&leaving.cluster), "the removal confirmed");
+    assert!(closed(&with_phase(&leaving, cut)), "the removal is cut");
+    assert!(!closed(&with_phase(&leaving, BootstrapPhase::Authorized)));
+
+    let mut joining = learner_fixture();
+    let redistribution = resolved_request(
+        20,
+        joining.cluster.revision,
+        WireClusterAction::RedistributeNodes { nodes: vec![3] },
+    );
+    let _started = reply(&apply_at(&mut joining, &redistribution, client(20)));
+    joining
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the promotion starts");
+    assert!(
+        !closed(&with_phase(&joining, cut)),
+        "a promotion takes no vote, so a cancel works again once it confirms"
+    );
+}
+
+#[test]
+fn given_an_active_placement_when_a_first_cancel_arrives_should_race_only_a_placement_that_changes_voters()
+ {
+    let mut maintained = movable();
+    let window = resolved_request(
+        20,
+        maintained.cluster.revision,
+        WireClusterAction::MaintainNode { node: 1 },
+    );
+    let _opened = reply(&apply_at(&mut maintained, &window, client(20)));
+    let mut moving = confirmed_evacuation();
+    moving.cluster.placements.get_mut(&20).unwrap().phase = PlacementPhase::Moving;
+
+    assert!(
+        moving
+            .cluster
+            .placement_cancel_races_voter_change(&placement_cancel(20)),
+        "a new primary may hold its voter change uncommitted"
+    );
+    assert!(
+        !maintained
+            .cluster
+            .placement_cancel_races_voter_change(&placement_cancel(20))
+    );
+}
+
+#[test]
+fn given_an_older_voter_change_with_the_request_id_of_a_placement_when_cancelling_it_should_name_the_placement()
+ {
+    let mut cluster = confirmed_evacuation().cluster;
+    let mut placement = cluster.placements.remove(&20).unwrap();
+    placement.operation_id = 24;
+    let _: Option<PlacementRecord> = cluster.placements.insert(24, placement);
+
+    assert_eq!(
+        cluster.placement_voter_change_to_cancel(&placement_cancel(24)),
+        None,
+        "the change only carries a pruned request id that the placement took again"
+    );
+}
+
+#[test]
 fn given_a_cancelled_promotion_when_activating_or_evacuating_should_accept_the_next_operation() {
     let mut inner = learner_fixture();
     let _promotion = reply(&promote(&mut inner, 20, &[3], 0));
@@ -862,4 +1151,49 @@ fn cancelled_promotion(inner: &mut StreamsInner, op: u64, nodes: &[u8]) {
         &cancel(u128::from(op + 1), revision, op),
         client(op + 1),
     ));
+}
+
+/// The evacuation 20 of node 3, whose removal of node 3 from the metadata
+/// voters, change 21, confirmed.
+fn confirmed_evacuation() -> StreamsInner {
+    let mut leaving = movable();
+    let evacuation = resolved_request(
+        20,
+        leaving.cluster.revision,
+        WireClusterAction::EvacuateNode { node: 3 },
+    );
+    let _started = reply(&apply_at(&mut leaving, &evacuation, client(20)));
+    leaving.cluster.placements.get_mut(&20).unwrap().phase =
+        PlacementPhase::AwaitingMetadataMembership {
+            include: 0,
+            exclude: node_mask(&[3]),
+        };
+    leaving
+        .advance_placement(
+            20,
+            20,
+            WirePlacementStep::MetadataVoters { primary: 0 },
+            21,
+            START_US,
+        )
+        .expect("the removal starts");
+    leaving
+        .cluster
+        .metadata_transitions
+        .get_mut(&21)
+        .unwrap()
+        .phase = BootstrapPhase::Confirmed {
+        cut_op: 22,
+        target_view: 1,
+        confirm_op: 23,
+    };
+    leaving
+}
+
+fn placement_cancel(operation_id: u64) -> ManageClusterRequest {
+    ManageClusterRequest {
+        request_id: 30,
+        expected_revision: 0,
+        action: WireClusterAction::CancelOperation { operation_id },
+    }
 }

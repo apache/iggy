@@ -24,9 +24,10 @@ use std::str::FromStr;
 
 /// [`DisplayFromStr`] that also takes a number, parsed from its decimal text.
 ///
-/// The environment provider hands every value that looks like a number over
-/// as one, so `IGGY_LOGGING_RETENTION=0` has to mean what `retention = "0"`
-/// means in the config file. Serializes exactly like [`DisplayFromStr`].
+/// The environment provider hands a value that looks like a number over as
+/// one, unless the setting is a `String`, so `IGGY_LOGGING_RETENTION=0` has
+/// to mean what `retention = "0"` means in the config file. Serializes
+/// exactly like [`DisplayFromStr`].
 pub struct DisplayFromStrOrNumber;
 
 impl<T> SerializeAs<T> for DisplayFromStrOrNumber

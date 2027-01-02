@@ -96,6 +96,13 @@ pub fn server_process_env_vars() -> impl Iterator<Item = &'static str> {
 pub(crate) const SERVER_ALLOWED_ENV_PREFIXES: &[&str] =
     &["IGGY_CONNECTORS_", "IGGY_KAFKA_", "IGGY_MCP_", "IGGY_TEST_"];
 
+/// `http.oidc.required_claims` has no variable, and a server that ignored one
+/// would let in the people whom the operator meant to keep out.
+const SERVER_STRICT_ENV_PREFIXES: &[&str] = &["IGGY_HTTP_OIDC_"];
+
+/// The keys that `#[config_env(skip)]` leaves without a variable.
+const SERVER_FILE_ONLY_KEYS: &[&str] = &["http.oidc.required_claims"];
+
 const DEFAULT_CONFIG_PATH: &str = "core/server/config.toml";
 
 /// Server config keys that became per-topic options, or went away with the
@@ -348,6 +355,8 @@ impl ServerConfig {
                 .collect(),
         )
         .with_allowed_env_prefixes(SERVER_ALLOWED_ENV_PREFIXES)
+        .with_strict_env_prefixes(SERVER_STRICT_ENV_PREFIXES)
+        .with_file_only_keys(SERVER_FILE_ONLY_KEYS)
     }
 
     /// All recognised env var names for [`ServerConfig`].
@@ -592,9 +601,10 @@ mod tests {
         );
     }
 
-    /// The environment provider hands every all-digit value over as a number,
-    /// so a setting that parses the same digits from text has to take the
-    /// number too. Settings that take any text are plain strings and exempt.
+    /// The environment provider hands an all-digit value over as a number,
+    /// unless the setting is a `String`, so a setting that parses the same
+    /// digits from text has to take the number too. The string lists that also
+    /// take one bare value accept any text and are exempt.
     #[test]
     #[serial_test::serial]
     fn given_digits_from_env_for_a_setting_parsing_them_as_text_when_loading_should_accept_them() {
@@ -1250,6 +1260,64 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn given_recover_link_env_vars_when_loading_should_set_a_link_that_only_the_recovery_dials() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            (
+                "IGGY_GEO_RECOVER_CLUSTER_UID",
+                "0000000000000000000000000000000a",
+            ),
+            ("IGGY_GEO_RECOVER_LINKS_0_ORIGIN", "dc-q"),
+            (
+                "IGGY_GEO_RECOVER_LINKS_0_LINK_ADDRESSES",
+                r#"["dc-q-1.example.com:8090"]"#,
+            ),
+            (
+                "IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN",
+                "recoverLinkTokenExample",
+            ),
+            ("IGGY_GEO_RECOVER_LINKS_0_LINK_TLS_ENABLED", "true"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [entry] = cfg.geo.active_recover_links() else {
+            panic!("one recover link: {}", cfg.geo);
+        };
+        assert_eq!(entry.origin, "dc-q");
+        assert_eq!(entry.link.addresses, ["dc-q-1.example.com:8090"]);
+        assert_eq!(entry.link.token, "recoverLinkTokenExample");
+        assert!(entry.link.tls.enabled);
+        assert!(cfg.geo.peers.is_empty());
+        cfg.validate()
+            .expect("a recover link from the environment validates");
+        assert!(!cfg.to_string().contains("recoverLinkTokenExample"));
+        assert!(
+            ServerConfig::secret_env_names().contains(&"IGGY_GEO_RECOVER_LINKS_0_LINK_TOKEN"),
+            "the token is a secret"
+        );
+        assert!(
+            !known.contains(&"IGGY_GEO_RECOVER_LINKS_16_ORIGIN"),
+            "env overrides stop at geo::MAX_RECOVER_LINKS"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn given_geo_env_vars_when_loading_should_set_the_origin_and_a_peer() {
         let vars = [
             ("IGGY_GEO_ORIGIN", "dc-a"),
@@ -1495,7 +1563,7 @@ mod tests {
     }
 
     /// Whether `file` deserializes with `text` written as a string at `path`,
-    /// the form the environment cannot produce for digits.
+    /// the form the environment produces for digits only in a `String` setting.
     fn loads_as_text(file: &Figment, path: &str, text: &str) -> bool {
         file.clone()
             .merge(Serialized::default(path, text))
@@ -1514,5 +1582,56 @@ mod tests {
             "the shipped file sets [ipc]"
         );
         shipped
+    }
+
+    #[test]
+    fn given_unknown_oidc_variable_when_starting_a_release_build_should_refuse_and_name_the_file_key()
+     {
+        let provider = ServerConfig::config_provider("nonexistent-config.toml");
+        let refusal = |name| provider.refusal_of_unknown_env_name(name, false);
+
+        for name in [
+            "IGGY_HTTP_OIDC_REQUIRED_CLAIMS",
+            "IGGY_HTTP_OIDC_REQUIRED_CLAIMS_HD",
+        ] {
+            let message = refusal(name).expect("an ignored restriction must stop the boot");
+            assert!(
+                message.contains("'http.oidc.required_claims' can only be set in the config file"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            refusal("IGGY_HTTP_OIDC_UNKNOWN").as_deref(),
+            Some("Unset it to boot.")
+        );
+        assert_eq!(refusal("IGGY_HTTP_UNKNOWN"), None);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_digits_in_oidc_text_variables_when_loading_should_keep_leading_zeros() {
+        let config = load_with_env_vars(&[
+            ("IGGY_HTTP_OIDC_DISPLAY_NAME", "007"),
+            ("IGGY_HTTP_OIDC_CLIENT_ID", "007"),
+            ("IGGY_HTTP_OIDC_CLIENT_SECRET", "007"),
+            ("IGGY_HTTP_OIDC_USERNAME_CLAIM", "007"),
+            ("IGGY_HTTP_OIDC_SCOPES", r#"["openid","007", true]"#),
+        ])
+        .expect("digits are text in these keys");
+        let oidc = config.http.oidc;
+        assert_eq!(oidc.display_name, "007");
+        assert_eq!(oidc.client_id, "007");
+        assert_eq!(oidc.client_secret, "007");
+        assert_eq!(oidc.username_claim, "007");
+        assert_eq!(oidc.scopes, ["openid", "007", "true"]);
+    }
+
+    #[test]
+    fn given_file_only_keys_when_listing_variables_should_have_none_for_them() {
+        let names = ServerConfig::all_env_var_names();
+        for key in SERVER_FILE_ONLY_KEYS {
+            let name = format!("IGGY_{}", key.replace('.', "_").to_uppercase());
+            assert!(!names.contains(&name.as_str()), "{key} has a variable");
+        }
     }
 }

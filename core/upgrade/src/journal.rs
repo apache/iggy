@@ -17,7 +17,7 @@
 
 mod store;
 
-use crate::cluster_control::{MembershipRevision, OperationId, RequestKey};
+use crate::cluster_control::{ControlError, MembershipRevision, OperationId, RequestKey};
 use crate::ids::{
     BootIdentity, Digest, DiskIncarnation, MetadataPosition, NodeSlot, PlanGeneration,
 };
@@ -64,6 +64,14 @@ pub trait PlanPayload: Serialize + DeserializeOwned + Clone + PartialEq + Eq + f
     /// Whether this plan retires a previously verified migration.
     fn retires_migration(&self) -> bool {
         false
+    }
+
+    /// Operator guidance for a forced or uncertain stop, replacing the default
+    /// that keeps the other replicas online and recovers the stopped copy. A
+    /// plan that discards every stopped disk, such as a restore, needs its own
+    /// wording so the detail does not contradict what the plan is about to do.
+    fn lost_stop_detail(&self, _slot: NodeSlot, _disposition: &str) -> Option<String> {
+        None
     }
 }
 
@@ -385,7 +393,7 @@ pub enum WithheldReason {
     AssessmentChanged,
     /// The server refused the request at a stale membership revision.
     RevisionChanged,
-    /// Another cluster operation holds the deployment.
+    /// Another cluster operation or an origin recovery holds the deployment.
     OperationActive,
     /// The slot runs a process the journal never started, which is never signaled.
     ForeignOccupant,
@@ -393,6 +401,28 @@ pub enum WithheldReason {
     StartFailed,
     /// The server refused the request for a reason a retry does not change.
     Refused,
+    /// The plan or the step's maintenance window was cancelled before the step
+    /// disrupted the slot. Distinct from [`Self::Refused`], which the server
+    /// confirmed, so a cancelled window is not read back as a refusal.
+    Cancelled,
+}
+
+impl From<&ControlError> for WithheldReason {
+    /// The reason that records a request the cluster refused with `error`.
+    fn from(error: &ControlError) -> Self {
+        match error {
+            ControlError::RevisionChanged => Self::RevisionChanged,
+            ControlError::OperationActive | ControlError::OriginRecoveryPending => {
+                Self::OperationActive
+            }
+            ControlError::NoPrimary(_)
+            | ControlError::Uncertain(_)
+            | ControlError::Refused(_)
+            | ControlError::RequestMismatch
+            | ControlError::OperationNotFound
+            | ControlError::Evidence(_) => Self::Refused,
+        }
+    }
 }
 
 /// Why a plan halted and the one choice that continues it.
@@ -486,6 +516,9 @@ pub enum RecoveryChoice {
     FixThenResume,
     /// Make the journal and the selectors agree, then resume. Every process stays stopped.
     ReconcileSelectionThenResume,
+    /// The plan cannot continue on the cluster as it is now. Cancel it, then
+    /// assess again and accept a new plan.
+    CancelThenReassess,
 }
 
 /// Every plan the journal keeps and what each one did, folded from the records.
@@ -1559,13 +1592,16 @@ impl<P: PlanPayload> PlanState<P> {
             } else {
                 "uncertain"
             };
+            let detail = self.plan.lost_stop_detail(slot, disposition).unwrap_or_else(|| {
+                format!(
+                    "{slot} reported a stop with {disposition} outcome. Keep the remaining replicas online and recover the stopped copy before another disruption."
+                )
+            });
             self.recovery = Some(RecoveryRequired {
                 slot: Some(slot),
                 cause: RecoveryCause::StopOutcomeUnknown,
                 choice: RecoveryChoice::ReconcileStopThenResume,
-                detail: format!(
-                    "{slot} reported a stop with {disposition} outcome. Keep the remaining replicas online and recover the stopped copy before another disruption."
-                ),
+                detail,
             });
         }
     }
@@ -1843,7 +1879,7 @@ impl<P: PlanPayload> JournalPrefix<P> {
             },
         );
         Some(format!(
-            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery."
+            "{damage}. Last trusted state includes {last}. Later outcomes are unknown. Preserve the journal and reconcile the cluster with a verified backup before recovery. A journal copy from before a migration reservation does not record a later grant, so never use one to restore a migration source."
         ))
     }
 

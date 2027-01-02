@@ -555,7 +555,14 @@ func newSignInEpoch() *signInEpoch {
 
 func (e *signInEpoch) over() bool { return e.err() != nil }
 
-func (e *signInEpoch) err() error { return context.Cause(e.ctx) }
+func (e *signInEpoch) err() error {
+	// Cause alone can miss the cause of an epoch that ends during the call, and
+	// then returns the plain context.Canceled.
+	if e.ctx.Err() == nil {
+		return nil
+	}
+	return context.Cause(e.ctx)
+}
 
 // endSignInEpochLocked also cancels registration waits of the old owner.
 func (c *IggyTcpClient) endSignInEpochLocked(cause error) {

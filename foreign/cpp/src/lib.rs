@@ -25,6 +25,7 @@
     reason = "the C++ API owns opaque Rust objects in boxes and fixes these method signatures"
 )]
 
+mod batch;
 mod client;
 mod cluster;
 use cluster::{
@@ -40,6 +41,9 @@ mod producer;
 mod reader;
 mod type_conversion;
 
+#[cfg(feature = "test-util")]
+use batch::send_payload_buffer_allocations;
+use batch::{SendPayloadBuffer, max_payload_size, new_send_payload_buffer, validate_payload_size};
 use client::{
     Client, decode_metadata_change_record, decode_metadata_changes, decode_metadata_current_item,
     delete_connection as delete_client, encode_metadata_changes_query, encryption_key_fingerprint,
@@ -47,9 +51,12 @@ use client::{
     parse_metadata_change_cursor, parse_metadata_current_page_token,
     validate_metadata_changes_query,
 };
-use consumer::Consumer;
+use consumer::IggyConsumer;
 use geo_consumer::{GeoConsumer, GeoOrigin};
-use messages::{BatchPositions, Checkpoint, Continuation, default_poll_options, make_message};
+use messages::{
+    Checkpoint, Continuation, GeoReceivedMessageHandle, PolledBatch, ReceivedMessageHandle,
+    copy_bytes, default_poll_options, make_message,
+};
 use pending_poll::PendingPoll;
 use producer::Producer;
 use reader::PartitionReader;
@@ -310,7 +317,31 @@ mod ffi {
         user_headers: Vec<HeaderEntry>,
     }
 
-    struct IggyMessagePolled {
+    /// Flat metadata for one message in a contiguous C++ send batch.
+    #[derive(Clone, Copy, Default)]
+    struct FlatMessageMeta {
+        id_lo: u64,
+        id_hi: u64,
+        payload_offset: usize,
+        payload_len: usize,
+        headers_offset: usize,
+        headers_count: usize,
+    }
+
+    /// Flat metadata for one user header entry in a contiguous C++ send batch.
+    #[derive(Clone, Copy, Default)]
+    struct FlatHeaderMeta {
+        key_kind: u8,
+        key_offset: usize,
+        key_len: usize,
+        value_kind: u8,
+        value_offset: usize,
+        value_len: usize,
+    }
+
+    /// Plain header fields of one polled message; payload bytes stay zero-copy in Rust.
+    #[derive(Clone, Copy, Default)]
+    struct PolledMessageHeader {
         checksum: u64,
         id_lo: u64,
         id_hi: u64,
@@ -320,8 +351,15 @@ mod ffi {
         user_headers_length: u32,
         payload_length: u32,
         reserved: u64,
-        payload: Vec<u8>,
-        user_headers: Vec<HeaderEntry>,
+    }
+
+    /// Metadata populated inline by `IggyConsumer::next` to avoid extra per-message FFI calls.
+    #[derive(Clone, Copy, Default)]
+    struct ReceivedMessageInfo {
+        present: bool,
+        partition_id: u32,
+        current_offset: u64,
+        header: PolledMessageHeader,
     }
 
     /// When the offsets of the messages that a read returns are stored.
@@ -403,16 +441,6 @@ mod ffi {
         value: u64,
     }
 
-    struct PolledMessages {
-        partition_id: u32,
-        current_offset: u64,
-        count: u32,
-        messages: Vec<IggyMessagePolled>,
-        /// The private part that `checkpoint`, `checkpoint_at` and
-        /// `continuation` read.
-        positions: Box<BatchPositions>,
-    }
-
     /// The settings of a reader. A setting whose `has_` flag is false keeps
     /// its default, so a zero-initialized value gives the default reader.
     struct ReaderOptions {
@@ -465,16 +493,6 @@ mod ffi {
         do_not_create_group: bool,
     }
 
-    /// One message that a consumer handed over.
-    struct ReceivedMessage {
-        partition_id: u32,
-        /// The offset of the newest message of the partition when it was polled.
-        current_offset: u64,
-        message: IggyMessagePolled,
-        /// The position after the message, to commit or mark it.
-        checkpoint: Box<Checkpoint>,
-    }
-
     /// The topics of a geo topic that a geo consumer reads.
     #[derive(Debug)]
     enum GeoSources {
@@ -492,20 +510,6 @@ mod ffi {
         /// away. Default five seconds.
         has_discovery_interval: bool,
         discovery_interval_micros: u64,
-    }
-
-    /// One message that a geo consumer handed over.
-    struct GeoReceivedMessage {
-        /// Where the message was written.
-        origin: Box<GeoOrigin>,
-        received: ReceivedMessage,
-    }
-
-    /// What a wait for a pending poll found. `batch` is empty and belongs to
-    /// no partition while `ready` is false.
-    struct PollOutcome {
-        ready: bool,
-        batch: PolledMessages,
     }
 
     /// Local to one `next` call of a reader. Read after a bridge exception.
@@ -630,6 +634,25 @@ mod ffi {
         partition_id: u32,
         current_offset: u64,
         stored_offset: u64,
+    }
+
+    /// Kind of the consumer a poll or a consumer-offset call names.
+    #[repr(u8)]
+    enum ConsumerKind {
+        Consumer = 1,
+        ConsumerGroup = 2,
+    }
+
+    /// The consumer a poll or a consumer-offset call names. It carries both the
+    /// kind and the identifier the server keys the stored offset on. Individual
+    /// consumers sharing one identifier share an offset on each partition. When
+    /// polling one partition with `Next` and `OnRead`, they advance the shared
+    /// offset as they read, so successive polls read successive batches. Failover
+    /// before offset replication can repeat a batch. Consumer-group members can
+    /// poll only partitions assigned to them.
+    struct Consumer {
+        kind: ConsumerKind,
+        id: Identifier,
     }
 
     struct ClientInfo {
@@ -1575,9 +1598,6 @@ mod ffi {
     }
 
     extern "Rust" {
-        /// The private part of a batch: the partition context and the reader
-        /// stamp of its checkpoints, and its continuation.
-        type BatchPositions;
         /// The position after one delivered message, from `checkpoint` or
         /// `checkpoint_at` of a batch. A commit stores its offset, which
         /// covers every earlier message of its partition. It keeps the
@@ -1586,7 +1606,7 @@ mod ffi {
         /// that it delivered.
         type Checkpoint;
         type Client;
-        type Consumer;
+        type IggyConsumer;
         /// The position after a batch, from `continuation` of the batch or
         /// `skip` of a read error. It keeps the partition and the context of
         /// its batch: a read of another partition refuses it, and a read after
@@ -1597,12 +1617,20 @@ mod ffi {
         /// Where a message of a geo consumer was written: the topic in this
         /// cluster, or the shadow topic of another datacenter.
         type GeoOrigin;
+        /// Zero-copy owner of a geo message returned by `GeoConsumer::next`.
+        type GeoReceivedMessageHandle;
         type JoinGrantSecret;
         type PartitionReader;
         /// A poll that runs in the background, from `start_poll_messages`.
         /// Destroying it cancels the poll.
         type PendingPoll;
+        /// Zero-copy owner of a polled batch returned by polls and readers.
+        type PolledBatch;
         type Producer;
+        /// Zero-copy owner of one message returned by `IggyConsumer::next`.
+        type ReceivedMessageHandle;
+        /// Single-allocation payload buffer filled directly from C++ in one pass.
+        type SendPayloadBuffer;
 
         // Client functions
         fn new_connection(config: IggyClientConfig) -> Result<*mut Client>;
@@ -1767,8 +1795,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             offset: u64,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
@@ -1778,8 +1805,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             error_info: &mut ErrorInfo,
         ) -> Result<Vec<ConsumerOffsetInfo>>;
         fn delete_consumer_offset(
@@ -1787,8 +1813,7 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         /// Stores the offset of `checkpoint` under its context. Every retry
@@ -1799,8 +1824,7 @@ mod ffi {
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             checkpoint: &Checkpoint,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
@@ -1814,8 +1838,7 @@ mod ffi {
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             checkpoint: &Checkpoint,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
@@ -1838,12 +1861,11 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             strategy: PollingStrategy,
             options: PollOptions,
             error_info: &mut ErrorInfo,
-        ) -> Result<PolledMessages>;
+        ) -> Result<Box<PolledBatch>>;
         /// Reads on from the continuation of a batch of the same partition.
         /// A continuation of another partition fails with InvalidCommand (3).
         #[cxx_name = "poll_messages"]
@@ -1852,24 +1874,43 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             continuation: &Continuation,
             options: PollOptions,
             error_info: &mut ErrorInfo,
-        ) -> Result<PolledMessages>;
+        ) -> Result<Box<PolledBatch>>;
+        fn is_present(self: &PolledBatch) -> bool;
+        fn partition_id(self: &PolledBatch) -> u32;
+        fn current_offset(self: &PolledBatch) -> u64;
+        fn count(self: &PolledBatch) -> u32;
+        fn len(self: &PolledBatch) -> usize;
+        fn message_header(self: &PolledBatch, index: usize) -> PolledMessageHeader;
+        fn message_payload(self: &PolledBatch, index: usize) -> &[u8];
+        fn message_user_headers(self: &PolledBatch, index: usize) -> Vec<HeaderEntry>;
         /// The position after the last message, to commit the whole batch.
         /// Fails for an empty batch.
-        fn checkpoint(self: &PolledMessages) -> Result<Box<Checkpoint>>;
+        fn checkpoint(self: &PolledBatch) -> Result<Box<Checkpoint>>;
         /// The position after `messages[index]`, to commit a processed part
-        /// of the batch. It names the message delivered at `index`, from
-        /// positions kept apart from `partition_id` and `messages`, so a
-        /// batch edited in C++ commits no offset the reader did not deliver.
-        /// Fails for an index out of range.
-        fn checkpoint_at(self: &PolledMessages, index: usize) -> Result<Box<Checkpoint>>;
+        /// of the batch. Fails for an index out of range.
+        fn checkpoint_at(self: &PolledBatch, index: usize) -> Result<Box<Checkpoint>>;
         /// The position after the batch, for the next read of its partition.
         /// An empty batch keeps the start of its request.
-        fn continuation(self: &PolledMessages) -> Box<Continuation>;
+        fn continuation(self: &PolledBatch) -> Box<Continuation>;
+        fn is_present(self: &ReceivedMessageHandle) -> bool;
+        fn partition_id(self: &ReceivedMessageHandle) -> u32;
+        fn current_offset(self: &ReceivedMessageHandle) -> u64;
+        fn header(self: &ReceivedMessageHandle) -> PolledMessageHeader;
+        fn payload(self: &ReceivedMessageHandle) -> &[u8];
+        fn user_headers(self: &ReceivedMessageHandle) -> Vec<HeaderEntry>;
+        fn checkpoint(self: &ReceivedMessageHandle) -> Result<Box<Checkpoint>>;
+        fn is_present(self: &GeoReceivedMessageHandle) -> bool;
+        fn partition_id(self: &GeoReceivedMessageHandle) -> u32;
+        fn current_offset(self: &GeoReceivedMessageHandle) -> u64;
+        fn header(self: &GeoReceivedMessageHandle) -> PolledMessageHeader;
+        fn payload(self: &GeoReceivedMessageHandle) -> &[u8];
+        fn user_headers(self: &GeoReceivedMessageHandle) -> Vec<HeaderEntry>;
+        fn checkpoint(self: &GeoReceivedMessageHandle) -> Result<Box<Checkpoint>>;
+        fn origin(self: &GeoReceivedMessageHandle) -> Result<Box<GeoOrigin>>;
         fn partition_id(self: &Checkpoint) -> u32;
         /// The offset of the delivered message, which a commit stores.
         fn offset(self: &Checkpoint) -> u64;
@@ -1890,21 +1931,28 @@ mod ffi {
             stream_id: Identifier,
             topic_id: Identifier,
             partition_id: u32,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             strategy: PollingStrategy,
             options: PollOptions,
         ) -> Result<Box<PendingPoll>>;
-        /// Waits up to `timeout_micros` for the batch of the poll. After the
-        /// batch or an error was returned, or after `cancel`, it fails.
+        /// Waits up to `timeout_micros` for the batch of the poll. Returns a
+        /// batch with `is_present() == false` while still running. Once a
+        /// completed batch or error has been delivered, or after a confirmed
+        /// cancellation ends without a reply, subsequent waits fail. A result
+        /// that completed before `cancel` (or arrived during a committing
+        /// cancel) is still delivered to one `wait`.
         fn wait(
             self: &PendingPoll,
             timeout_micros: u64,
             error_info: &mut ErrorInfo,
-        ) -> Result<PollOutcome>;
-        /// Drops the request, also while another thread waits for it. A parked
-        /// deferred poll is then cancelled on the server. It returns after the
-        /// request was dropped and does nothing after the poll ended.
+        ) -> Result<Box<PolledBatch>>;
+        /// Requests cancellation of the poll, also while another thread waits
+        /// for it. Non-committing polls abort immediately. Committing polls
+        /// cancel before dispatch when unsent, send a server cancel frame on
+        /// binary transports when parked, and wait up to 2 s for a definitive
+        /// reply; if the reply does not arrive within 2 s, the task stays
+        /// active until `wait` settles it or the handle drops. Already
+        /// completed batches and independent errors are kept for one `wait`.
         fn cancel(self: &PendingPoll);
 
         /// Builds a reader of the partitions of a topic, with routing and
@@ -1915,23 +1963,17 @@ mod ffi {
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
-            consumer_kind: String,
-            consumer_id: Identifier,
+            consumer: Consumer,
             options: ReaderOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<Box<PartitionReader>>;
         /// Waits up to `timeout_micros` for the next batch of one partition.
-        /// An empty batch means that the time ran out. It belongs to no
-        /// partition, so take no checkpoint and no continuation from it. A
-        /// batch that arrives later stays in the reader. The reader stays
-        /// usable after an error and retries by itself. Calls of one reader
-        /// from several threads run one at a time, so another call waits for
-        /// a running `next`, at most for its timeout.
+        /// A handle with `is_present() == false` means that the time ran out.
         fn next(
             self: &PartitionReader,
             timeout_micros: u64,
             error_info: &mut ReadErrorInfo,
-        ) -> Result<PolledMessages>;
+        ) -> Result<Box<PolledBatch>>;
         /// Stores the offset of a checkpoint that this reader delivered. A
         /// checkpoint of an older generation of its partition, or at or below
         /// the last commit, stores nothing. Refused with
@@ -1991,6 +2033,7 @@ mod ffi {
         /// without `close` moves no offset back.
         fn close(self: &PartitionReader, error_info: &mut ErrorInfo) -> Result<()>;
 
+        fn copy_bytes(bytes: &[u8], check_payload_size: bool) -> Result<Vec<u8>>;
         fn make_message(payload: Vec<u8>, user_headers: Vec<HeaderEntry>) -> IggyMessageToSend;
 
         fn send_messages(
@@ -2000,6 +2043,24 @@ mod ffi {
             partitioning_kind: String,
             partitioning_value: Vec<u8>,
             messages: Vec<IggyMessageToSend>,
+            error_info: &mut ErrorInfo,
+        ) -> Result<SendMessagesResponse>;
+        fn max_payload_size() -> usize;
+        fn validate_payload_size(len: usize) -> Result<()>;
+        #[cfg(feature = "test-util")]
+        fn send_payload_buffer_allocations() -> u64;
+        fn new_send_payload_buffer(total_payload_bytes: usize) -> Box<SendPayloadBuffer>;
+        fn as_mut_slice(self: &mut SendPayloadBuffer) -> &mut [u8];
+        fn send_batch_flat(
+            self: &Client,
+            stream_id: Identifier,
+            topic_id: Identifier,
+            partitioning_kind: &str,
+            partitioning_value: &[u8],
+            metas: &[FlatMessageMeta],
+            payloads: Box<SendPayloadBuffer>,
+            headers: &[FlatHeaderMeta],
+            header_bytes: &[u8],
             error_info: &mut ErrorInfo,
         ) -> Result<SendMessagesResponse>;
         fn get_stats(self: &Client, error_info: &mut ErrorInfo) -> Result<Stats>;
@@ -2270,28 +2331,32 @@ mod ffi {
             group: bool,
             options: ConsumerOptions,
             error_info: &mut ErrorInfo,
-        ) -> Result<Box<Consumer>>;
-        /// Waits up to `timeout_micros` for the next message. An empty vector
-        /// means that the time ran out. Under `CommitAfter::Processing` it
-        /// counts the message handed over before. The consumer stays usable
-        /// after an error and retries by itself.
+        ) -> Result<Box<IggyConsumer>>;
+        /// Waits up to `timeout_micros` for the next message. A handle with
+        /// `is_present() == false` means that the time ran out. Under
+        /// `CommitAfter::Processing` it counts the message handed over before.
+        /// The consumer stays usable after an error and retries by itself.
         fn next(
-            self: &Consumer,
+            self: &IggyConsumer,
             timeout_micros: u64,
+            info: &mut ReceivedMessageInfo,
             error_info: &mut ReadErrorInfo,
-        ) -> Result<Vec<ReceivedMessage>>;
+        ) -> Result<Box<ReceivedMessageHandle>>;
         /// Stores the offset of a checkpoint that this consumer handed over.
         /// Refused with `CommitPolicy::OnRead`. It ends at a deadline 10 s
         /// after its start, as the `commit` of a reader does.
         fn commit(
-            self: &Consumer,
+            self: &IggyConsumer,
             checkpoint: &Checkpoint,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         /// Counts a checkpoint that this consumer handed over, under
         /// `CommitPolicy::Auto`.
-        fn mark(self: &Consumer, checkpoint: &Checkpoint, error_info: &mut ErrorInfo)
-        -> Result<()>;
+        fn mark(
+            self: &IggyConsumer,
+            checkpoint: &Checkpoint,
+            error_info: &mut ErrorInfo,
+        ) -> Result<()>;
         /// Sets the next read position of a partition. With
         /// `CommitPolicy::OnRead` a seek to an offset above 0 first stores the
         /// offset before it, a seek to offset 0 or `first` deletes the stored
@@ -2301,21 +2366,21 @@ mod ffi {
         /// stores nothing. It ends at a deadline 10 s after its start, as the
         /// `commit` of a reader does.
         fn seek(
-            self: &Consumer,
+            self: &IggyConsumer,
             partition_id: u32,
             start: PollingStrategy,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         #[cxx_name = "seek"]
         fn seek_to(
-            self: &Consumer,
+            self: &IggyConsumer,
             partition_id: u32,
             continuation: &Continuation,
             error_info: &mut ErrorInfo,
         ) -> Result<()>;
         /// Stops the consumer. With Auto, returns an error if storing the final
         /// counted offsets fails or times out. A second call does nothing.
-        fn close(self: &Consumer, error_info: &mut ErrorInfo) -> Result<()>;
+        fn close(self: &IggyConsumer, error_info: &mut ErrorInfo) -> Result<()>;
 
         /// Builds and initializes a member of the consumer group `name` that
         /// reads a geo topic together with its shadow topics. `options` apply to
@@ -2336,7 +2401,7 @@ mod ffi {
             self: &GeoConsumer,
             timeout_micros: u64,
             error_info: &mut GeoReadErrorInfo,
-        ) -> Result<Vec<GeoReceivedMessage>>;
+        ) -> Result<Box<GeoReceivedMessageHandle>>;
         /// Stores the offset of a checkpoint in the topic that handed it over.
         fn commit(
             self: &GeoConsumer,

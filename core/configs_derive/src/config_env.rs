@@ -79,6 +79,8 @@ struct FieldOpts {
     secret: Option<bool>,
 
     /// Preserve the original spelling, even if it looks numeric or boolean.
+    /// On by default for `String` and `Option<String>`. On a `Vec` field, it
+    /// applies to each element.
     raw_string: Option<bool>,
 
     /// Treat this field as a leaf value (not a nested config struct)
@@ -98,6 +100,7 @@ struct EnvMapping {
     config_path: String,
     is_secret: bool,
     raw_string: bool,
+    raw_elements: bool,
     builder_method_name: Ident,
 }
 
@@ -201,6 +204,7 @@ fn generate_enum_impl(
                 config_path: #tag_name,
                 is_secret: false,
                 raw_string: false,
+                raw_elements: false,
                 max_elements: &[],
             });
         }
@@ -261,12 +265,14 @@ fn generate_struct_impl(
         let config_path = &mapping.config_path;
         let is_secret = mapping.is_secret;
         let raw_string = mapping.raw_string;
+        let raw_elements = mapping.raw_elements;
         quote! {
             configs::EnvVarTemplate {
                 env_name: #env_name,
                 config_path: #config_path,
                 is_secret: #is_secret,
                 raw_string: #raw_string,
+                raw_elements: #raw_elements,
                 max_elements: &[],
             }
         }
@@ -377,6 +383,7 @@ fn nested_template_extend(info: &NestedFieldInfo, prefix_str: &str) -> TokenStre
                 config_path,
                 is_secret: template.is_secret,
                 raw_string: template.raw_string,
+                raw_elements: template.raw_elements,
                 max_elements,
             });
         }
@@ -427,6 +434,10 @@ fn is_primitive_type(ty: &Type) -> bool {
     }
 
     false
+}
+
+fn is_string_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(type_path) if type_path.path.segments.last().is_some_and(|segment| segment.ident == "String"))
 }
 
 /// Extract type info, unwrapping Vec/Arc/Box/Option.
@@ -495,12 +506,16 @@ fn collect_mappings(fields: &[FieldOpts]) -> (Vec<EnvMapping>, Vec<NestedFieldIn
             let const_name = format_ident!("ENV_VAR_{}", field_env_segment);
             let builder_method_name = format_ident!("{}", field_name);
 
+            let keeps_spelling = field
+                .raw_string
+                .unwrap_or_else(|| !is_vec && is_string_type(&inner_type));
             mappings.push(EnvMapping {
                 const_name,
                 env_suffix,
                 config_path: field_name,
                 is_secret: field.secret.unwrap_or_default(),
-                raw_string: field.raw_string.unwrap_or_default(),
+                raw_string: keeps_spelling && !is_vec,
+                raw_elements: keeps_spelling && is_vec,
                 builder_method_name,
             });
         } else {

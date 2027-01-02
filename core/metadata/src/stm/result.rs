@@ -339,7 +339,10 @@ result_enum!(CreatePersonalAccessTokenResult {
 result_enum!(DeletePersonalAccessTokenResult { NotFound = 20 });
 
 // Consumer groups.
+// `HistoryUnavailable` is a request of a peer cluster's link that names a
+// topic revision that the topic of the id no longer has.
 result_enum!(CreateConsumerGroupResult {
+    HistoryUnavailable = 87,
     StreamNotFound = 1009,
     TopicNotFound = 2010,
     NameAlreadyExists = 5004,
@@ -1387,6 +1390,10 @@ mod tests {
         assert_eq!(
             u32::from(TruncatePartitionResult::HistoryChanged),
             IggyError::PartitionHistoryChanged.as_code(),
+        );
+        assert_eq!(
+            u32::from(CreateConsumerGroupResult::HistoryUnavailable),
+            IggyError::HistoryUnavailable.as_code(),
         );
     }
 }

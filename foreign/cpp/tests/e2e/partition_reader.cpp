@@ -17,6 +17,7 @@
  * under the License.
  */
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -57,14 +58,11 @@ class E2E_PartitionReader : public E2ETestFixture {
   protected:
     // One topic with one partition. The messages go to partition 0 and carry their index as payload.
     iggy::Identifier CreateTopicWithMessages(const std::uint32_t messages_count) {
-        iggy::ffi::ErrorInfo error_info{};
-        iggy::ffi::Client *client     = GetLoggedInClient();
-        const std::string stream_name = GetRandomName();
-        client->create_stream(stream_name, {}, error_info);
-        stream_id_ = require_found(client->get_stream(make_string_identifier(stream_name), error_info)).id;
+        auto client = GetLoggedInHighLevelClient();
+        stream_id_  = client.CreateStream(GetRandomName()).Id();
         TrackStream(stream_id_);
-        client->create_topic(make_numeric_identifier(stream_id_), GetRandomName(), make_topic_create_options(1),
-                             error_info);
+        client.CreateTopic(iggy::Identifier::Numeric(stream_id_), GetRandomName(),
+                           iggy::TopicCreateOptions().SetPartitionsCount(1));
         SendMessages(messages_count);
         return iggy::Identifier::Numeric(stream_id_);
     }
@@ -73,14 +71,14 @@ class E2E_PartitionReader : public E2ETestFixture {
         if (messages_count == 0) {
             return;
         }
-        iggy::ffi::ErrorInfo error_info{};
-        rust::Vec<iggy::ffi::IggyMessageToSend> messages;
-        for (std::uint32_t i = 0; i < messages_count; i++) {
-            messages.push_back(
-                iggy::ffi::make_message(to_payload(std::to_string(i)), rust::Vec<iggy::ffi::HeaderEntry>()));
+        auto client = GetLoggedInHighLevelClient();
+        std::vector<iggy::IggyMessageToSend> messages;
+        messages.reserve(messages_count);
+        for (std::uint32_t index = 0; index < messages_count; ++index) {
+            messages.push_back(iggy::IggyMessageToSend::Create(std::to_string(index)));
         }
-        GetLoggedInClient()->send_messages(make_numeric_identifier(stream_id_), make_numeric_identifier(0),
-                                           "partition_id", partition_id_bytes(0), std::move(messages), error_info);
+        client.SendMessages(iggy::Identifier::Numeric(stream_id_), iggy::Identifier::Numeric(0),
+                            iggy::Partitioning::PartitionId(0), messages);
     }
 
   private:
@@ -234,6 +232,192 @@ TEST_F(E2E_PartitionReader, OnReadCloseMovesTheOffsetBackAndASecondSessionResume
     resumed.Close();
 }
 
+TEST_F(E2E_PartitionReader, OnReadTimeoutStopsFurtherReadsUntilTheNextCall) {
+    RecordProperty("description",
+                   "With CommitPolicy::OnRead, a Next() timeout (non-zero or zero) cancels parked committing reads "
+                   "and stores no offset for later messages until the next Next() call.");
+    auto client                  = GetLoggedInHighLevelClient();
+    const auto stream            = CreateTopicWithMessages(0);
+    const auto topic             = iggy::Identifier::Numeric(0);
+    const std::string group_name = GetRandomName();
+    client.CreateConsumerGroup(stream, topic, group_name);
+    const auto group   = iggy::Consumer::Group(iggy::Identifier::String(group_name));
+    const auto on_read = iggy::PollOptions().SetCount(kBatchCount).SetCommit(iggy::CommitPolicy::OnRead);
+
+    auto reader = client.Reader(group, stream, topic, iggy::ReaderOptions().SetPollOptions(on_read));
+    EXPECT_FALSE(reader.Next(kIdleReadTimeout).has_value());
+    EXPECT_FALSE(reader.Next(std::chrono::microseconds(0)).has_value());
+
+    SendMessages(kBatchCount);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_FALSE(client.GetConsumerOffset(group, stream, topic, 0).has_value());
+
+    const auto batch = reader.Next(kReadTimeout);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(offsets_of(*batch), (std::vector<std::uint64_t>{0, 1, 2, 3}));
+    reader.Close();
+
+    const std::string consumer_group_name = GetRandomName();
+    const auto consumer_group             = iggy::Consumer::Group(iggy::Identifier::String(consumer_group_name));
+    auto consumer =
+        client.GroupConsumer(consumer_group_name, stream, topic, iggy::ConsumerOptions().SetPollOptions(on_read));
+    // Consume the existing 4 messages so the partition is caught up and empty.
+    for (std::uint32_t index = 0; index < kBatchCount; ++index) {
+        ASSERT_TRUE(consumer.Next(kReadTimeout).has_value());
+    }
+    EXPECT_FALSE(consumer.Next(kIdleReadTimeout).has_value());
+    EXPECT_FALSE(consumer.Next(std::chrono::microseconds(0)).has_value());
+
+    SendMessages(kBatchCount);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(client.GetConsumerOffset(consumer_group, stream, topic, 0).value().StoredOffset(), kBatchCount - 1);
+
+    const auto next = consumer.Next(kReadTimeout);
+    ASSERT_TRUE(next.has_value());
+    EXPECT_EQ(next->Message().Offset(), kBatchCount);
+    consumer.Close();
+}
+
+TEST_F(E2E_PartitionReader, ConcurrentCloseOfGroupReaderAndConsumerWaitsForGroupLeave) {
+    RecordProperty("description",
+                   "Two threads calling Close() concurrently on a live group reader and on a live group consumer "
+                   "that consumed only one message from a larger batch both wait until offsets are rewound and the "
+                   "member has left its consumer group.");
+    auto client        = GetLoggedInHighLevelClient();
+    auto observer1     = GetLoggedInHighLevelClient();
+    auto observer2     = GetLoggedInHighLevelClient();
+    const auto stream  = CreateTopicWithMessages(kMessagesCount);
+    const auto topic   = iggy::Identifier::Numeric(0);
+    const auto on_read = iggy::PollOptions().SetCount(kBatchCount).SetCommit(iggy::CommitPolicy::OnRead);
+
+    // 1. Live group reader.
+    {
+        const std::string group_name = GetRandomName();
+        client.CreateConsumerGroup(stream, topic, group_name);
+        const auto group = iggy::Consumer::Group(iggy::Identifier::String(group_name));
+        auto reader      = client.Reader(group, stream, topic, iggy::ReaderOptions().SetPollOptions(on_read));
+        const auto batch = reader.Next(kReadTimeout);
+        ASSERT_TRUE(batch.has_value());
+        ASSERT_EQ(
+            observer1.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 1u);
+
+        std::atomic<bool> start{false};
+        std::atomic<std::uint32_t> members_seen_by_t1{99};
+        std::atomic<std::uint32_t> members_seen_by_t2{99};
+        std::thread t1([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            reader.Close();
+            members_seen_by_t1.store(
+                observer1.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(),
+                std::memory_order_release);
+        });
+        std::thread t2([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            reader.Close();
+            members_seen_by_t2.store(
+                observer2.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(),
+                std::memory_order_release);
+        });
+        start.store(true, std::memory_order_release);
+        t1.join();
+        t2.join();
+
+        EXPECT_EQ(members_seen_by_t1.load(), 0u);
+        EXPECT_EQ(members_seen_by_t2.load(), 0u);
+        EXPECT_EQ(observer1.GetConsumerOffset(group, stream, topic, 0).value().StoredOffset(), kBatchCount - 1);
+    }
+
+    // 2. Live group consumer that delivered only one message from a 4-message OnRead batch (must rewind to 0 before
+    // leaving its group).
+    {
+        const std::string group_name = GetRandomName();
+        const auto group             = iggy::Consumer::Group(iggy::Identifier::String(group_name));
+        auto consumer =
+            client.GroupConsumer(group_name, stream, topic, iggy::ConsumerOptions().SetPollOptions(on_read));
+        const auto first = consumer.Next(kReadTimeout);
+        ASSERT_TRUE(first.has_value());
+        EXPECT_EQ(first->Message().Offset(), 0u);
+        ASSERT_EQ(
+            observer1.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 1u);
+
+        std::atomic<bool> start{false};
+        std::atomic<std::uint32_t> members_seen_by_t1{99};
+        std::atomic<std::uint32_t> members_seen_by_t2{99};
+        std::atomic<std::uint64_t> offset_seen_by_t1{99};
+        std::atomic<std::uint64_t> offset_seen_by_t2{99};
+        std::thread t1([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            consumer.Close();
+            members_seen_by_t1.store(
+                observer1.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(),
+                std::memory_order_release);
+            offset_seen_by_t1.store(observer1.GetConsumerOffset(group, stream, topic, 0).value().StoredOffset(),
+                                    std::memory_order_release);
+        });
+        std::thread t2([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            consumer.Close();
+            members_seen_by_t2.store(
+                observer2.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(),
+                std::memory_order_release);
+            offset_seen_by_t2.store(observer2.GetConsumerOffset(group, stream, topic, 0).value().StoredOffset(),
+                                    std::memory_order_release);
+        });
+        start.store(true, std::memory_order_release);
+        t1.join();
+        t2.join();
+
+        EXPECT_EQ(members_seen_by_t1.load(), 0u);
+        EXPECT_EQ(members_seen_by_t2.load(), 0u);
+        EXPECT_EQ(offset_seen_by_t1.load(), 0u);
+        EXPECT_EQ(offset_seen_by_t2.load(), 0u);
+    }
+}
+
+TEST_F(E2E_PartitionReader, CommitAndSeekDoNotWaitForLongNextTimeout) {
+    RecordProperty("description",
+                   "Commit(), Seek() and Close() do not block behind a long-running Next() waiting on an empty "
+                   "partition.");
+    auto client         = GetLoggedInHighLevelClient();
+    const auto consumer = iggy::Consumer::Single(iggy::Identifier::Numeric(11));
+    const auto stream   = CreateTopicWithMessages(1);
+    const auto topic    = iggy::Identifier::Numeric(0);
+    auto reader         = client.Reader(consumer, stream, topic, reader_options(iggy::PollOptions().SetCount(1)));
+
+    const auto batch = reader.Next(kReadTimeout);
+    ASSERT_TRUE(batch.has_value());
+
+    std::thread waiter([&] {
+        try {
+            (void)reader.Next(std::chrono::seconds(15));
+        } catch (const iggy::IggyException &) {
+            // Expected once Close() terminates the reader while Next() is waiting.
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const auto commit_start = std::chrono::steady_clock::now();
+    reader.Commit(batch->Checkpoint());
+    EXPECT_LT(std::chrono::steady_clock::now() - commit_start, std::chrono::seconds(2));
+
+    const auto seek_start = std::chrono::steady_clock::now();
+    reader.Seek(0, iggy::PollingStrategy::Offset(1));
+    EXPECT_LT(std::chrono::steady_clock::now() - seek_start, std::chrono::seconds(2));
+
+    const auto close_start = std::chrono::steady_clock::now();
+    reader.Close();
+    EXPECT_LT(std::chrono::steady_clock::now() - close_start, std::chrono::seconds(2));
+    waiter.join();
+}
+
 TEST_F(E2E_PartitionReader, AutoCommitStoresTheMarkedPositionWhenTheReaderCloses) {
     RecordProperty("description",
                    "Under auto commit after marked, Close stores the latest marked checkpoint and nothing past it.");
@@ -319,6 +503,37 @@ TEST_F(E2E_PartitionReader, CancelledPollThatCommitsOnReadStoresNoOffset) {
     // Past the max wait, after which an uncancelled poll would have stored its offset.
     std::this_thread::sleep_for(std::chrono::seconds(2));
     EXPECT_FALSE(client.GetConsumerOffset(consumer, stream, topic, 0).has_value());
+}
+
+TEST_F(E2E_PartitionReader, CancelledPollThatAlreadyAnsweredStillReturnsItsBatchOnWait) {
+    RecordProperty("description",
+                   "Cancelling a CommitPolicy::OnRead background poll after the server has already answered keeps "
+                   "its batch for one subsequent Wait() instead of skipping the committed messages.");
+    auto client         = GetLoggedInHighLevelClient();
+    const auto consumer = iggy::Consumer::Single(iggy::Identifier::Numeric(12));
+    const auto stream   = CreateTopicWithMessages(kBatchCount);
+    const auto topic    = iggy::Identifier::Numeric(0);
+    auto poll           = client.StartPollMessages(
+        consumer, stream, topic, 0, iggy::PollingStrategy::Next(),
+        iggy::PollOptions().SetCount(kBatchCount).SetMaxWait(kReadTimeout).SetCommit(iggy::CommitPolicy::OnRead));
+
+    // Wait until the server has stored the offset, proving the poll answered.
+    const auto deadline = std::chrono::steady_clock::now() + kReadTimeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (const auto offset = client.GetConsumerOffset(consumer, stream, topic, 0);
+            offset.has_value() && offset->StoredOffset() == kBatchCount - 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).value().StoredOffset(), kBatchCount - 1);
+
+    poll.Cancel();
+    poll.Cancel();
+    const auto batch = poll.Wait(kReadTimeout);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(offsets_of(*batch), (std::vector<std::uint64_t>{0, 1, 2, 3}));
+    EXPECT_THROW((void)poll.Wait(kIdleReadTimeout), iggy::IggyException);
 }
 
 TEST_F(E2E_PartitionReader, CommittingPollLostByADisconnectBlocksItsPartitionUntilAbandoned) {

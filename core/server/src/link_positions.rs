@@ -211,7 +211,7 @@ impl PositionsSource for VerifiedLink {
 /// [`IggyError::Unauthorized`] when the user may not read the consumer
 /// offsets of the topic that holds the log here, and
 /// [`IggyError::TransientNotAccepted`] until the node read the positions of
-/// its partitions once since it started.
+/// its partitions of the log once since it started.
 pub fn build_geo_positions_response<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     body: &[u8],
@@ -301,7 +301,7 @@ pub fn held_link_log(
 ///
 /// # Errors
 /// What `permitted` refuses, and [`IggyError::TransientNotAccepted`] until
-/// `board` is ready.
+/// `board` read the log.
 pub fn answer(
     held: Option<(usize, usize, LinkLog)>,
     permitted: impl FnOnce(usize, usize) -> Result<(), IggyError>,
@@ -813,7 +813,7 @@ struct HandOutBatch {
 }
 
 /// Hand every shard the positions of the peer `origin` for the partitions it
-/// owns of the logs that `pass` covered.
+/// owns of the logs that `pass` covered, see [`handed_positions`].
 fn hand_out<B, MJ, S, SB>(
     shard: &ShellShard<B, MJ, S, SB>,
     origin: &str,
@@ -863,17 +863,19 @@ fn collect_linked_log(
         }
         return;
     };
+    let held = peer_holds(&pass.answers, &linked.link);
     let target = if is_fresh { fresh } else { stale };
     for (partition_id, namespace, created_revision) in &linked.local.partitions {
         let owner = usize::from(partition_shards.shard_for(namespace));
         let Some(batch) = target.get_mut(owner) else {
             continue;
         };
-        let positions = snapshot
-            .positions
-            .get(partition_id)
-            .cloned()
-            .unwrap_or_default();
+        let Some(positions) = handed_positions(&snapshot.positions, held, *partition_id) else {
+            // No node of the peer read the partition since it started, so a
+            // view kept from an earlier answer may miss what it holds.
+            batch.invalidate_views.push(*namespace);
+            continue;
+        };
         batch
             .partitions
             .push((*namespace, *created_revision, positions));
@@ -934,6 +936,32 @@ fn send_batches<B, MJ, S, SB>(
     }
 }
 
+/// The positions of the partition `partition_id` of a log to hand out, from
+/// `positions`, what the peer's nodes answered of the log. `held` tells
+/// whether a node of the peer holds the log, see [`peer_holds`]. `None`
+/// leaves the partition out, so its resume wait goes on.
+///
+/// A node of the peer answers for each partition it leads, also one without
+/// positions. A partition that no node answers for was read by none of them,
+/// as after a start of the whole peer, and may hold positions. A peer whose
+/// nodes all hold no such log has no positions of it.
+fn handed_positions(
+    positions: &LogPositions,
+    held: bool,
+    partition_id: u32,
+) -> Option<BTreeMap<PositionHolder, GeoPosition>> {
+    positions
+        .get(&partition_id)
+        .cloned()
+        .or_else(|| (!held).then(BTreeMap::new))
+}
+
+/// Whether a node of the peer answered `link` with positions, so it holds
+/// the log, from what the nodes last answered, `answers`.
+fn peer_holds(answers: &NodeAnswers, link: &LinkLog) -> bool {
+    answers_of(answers, link).next().is_some()
+}
+
 #[cfg(test)]
 #[expect(
     clippy::shadow_unrelated,
@@ -955,6 +983,7 @@ mod tests {
     use metadata::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopic};
     use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Partition, Stream, Topic};
+    use shard::geo_positions::LocalLog;
 
     use super::*;
 
@@ -1197,6 +1226,7 @@ mod tests {
                 BTreeMap::from([(0, BTreeMap::from([(billing(), at(4))]))]),
             )]),
             &BTreeSet::from([link.clone()]),
+            &BTreeSet::new(),
         );
         board
     }
@@ -1568,6 +1598,146 @@ mod tests {
             .unwrap();
 
         assert_eq!(pass.covered[&shadow_link()], LinkLogSnapshot::default());
+    }
+
+    #[compio::test]
+    async fn given_a_partition_that_no_node_answered_for_when_handing_out_should_leave_it_out() {
+        let peer = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(positions(11, 5))
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let covered = &pass.covered[&shadow_link()].positions;
+        let held = peer_holds(&pass.answers, &shadow_link());
+
+        assert_eq!(
+            handed_positions(covered, held, 0),
+            Some(BTreeMap::from([(billing(), at(5))]))
+        );
+        assert_eq!(
+            handed_positions(covered, held, 1),
+            None,
+            "no node read the partition since it started"
+        );
+
+        let all_empty = FakePeer::new(|_, _| {
+            Ok(GeoPositionsResponse::Positions {
+                marker: 22,
+                partitions: Vec::new(),
+                next_partition_id: None,
+            })
+        });
+        let pass = read_peer(&all_empty, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let held = peer_holds(&pass.answers, &shadow_link());
+        assert!(held, "nodes answered Positions even with no led partitions");
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 0),
+            None,
+            "an empty Positions answer keeps the resume wait open"
+        );
+
+        let empty_led = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 33,
+                    partitions: vec![GeoPartitionPositions {
+                        partition_id: 0,
+                        entries: Vec::new(),
+                    }],
+                    next_partition_id: None,
+                })
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&empty_led, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let held = peer_holds(&pass.answers, &shadow_link());
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 0),
+            Some(BTreeMap::new()),
+            "a led partition with no positions closes its resume wait"
+        );
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 1),
+            None
+        );
+
+        let peer = FakePeer::new(|_, _| Ok(GeoPositionsResponse::NotHeld));
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        let held = peer_holds(&pass.answers, &shadow_link());
+        assert!(!held);
+        assert_eq!(
+            handed_positions(&pass.covered[&shadow_link()].positions, held, 1),
+            Some(BTreeMap::new()),
+            "the peer holds no positions of the log"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_partition_that_no_node_answered_for_when_collecting_a_hand_out_should_leave_it_out_and_drop_its_view()
+     {
+        let peer = FakePeer::new(|address, _| {
+            if address == node(1) {
+                Ok(positions(11, 5))
+            } else {
+                Ok(GeoPositionsResponse::Positions {
+                    marker: 22,
+                    partitions: Vec::new(),
+                    next_partition_id: None,
+                })
+            }
+        });
+        let pass = read_peer(&peer, PEER, &[shadow_link()], &NodeAnswers::new())
+            .await
+            .unwrap();
+        assert!(pass.fresh.contains(&shadow_link()));
+        let answered = IggyNamespace::new(1, 0, 0);
+        let unanswered = IggyNamespace::new(1, 0, 1);
+        let linked = LinkLocalLog {
+            link: shadow_link(),
+            local: LocalLog {
+                log: shadow_link().log,
+                stream_id: 1,
+                topic_id: 0,
+                partitions: vec![(0, answered, 3), (1, unanswered, 3)],
+            },
+        };
+        let mut fresh = vec![HandOutBatch::default()];
+
+        collect_linked_log(
+            &linked,
+            &pass,
+            PartitionShards::new(1, false),
+            &BTreeSet::new(),
+            &mut fresh,
+            &mut [HandOutBatch::default()],
+        );
+
+        assert_eq!(
+            fresh[0].partitions,
+            [(answered, 3, BTreeMap::from([(billing(), at(5))]))],
+            "a partition that no node read since it started keeps its resume wait"
+        );
+        assert_eq!(fresh[0].invalidate_views, [unanswered]);
     }
 
     #[compio::test]

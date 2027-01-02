@@ -16,8 +16,8 @@
 # under the License.
 
 # Builds iggy.apache.org with the docs/ of this pull request. apache/iggy-website
-# builds /docs from docs/ of this repository, and /docs/connectors from docs/
-# of apache/iggy-connectors.
+# builds /docs from docs/ and a few guides elsewhere in this repository, and
+# /docs/connectors from docs/ of apache/iggy-connectors.
 
 name: _test_docs
 on:
@@ -34,11 +34,19 @@ jobs:
     runs-on: ${{ (github.repository != 'apache/iggy' || vars.ASF_INFRA_RUNNER == 'false' || github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 30
     steps:
+      # The website skips a missing guide or screenshot, and only the links to
+      # the page then fail. scripts/docs-guides.mjs of apache/iggy-website names
+      # the guides. Each folder also brings the files of its parent folders, so
+      # core/server/docs includes core/server/README.md.
       - name: Checkout docs
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: docs
+          sparse-checkout: |
+            assets
+            core/server/docs
+            docs
+            foreign/java/external-processors/iggy-connector-flink/iggy-connector-library
 
       # The deploy record names the website commit and the docs commits of the
       # last deploy, which built together. A broken master in another

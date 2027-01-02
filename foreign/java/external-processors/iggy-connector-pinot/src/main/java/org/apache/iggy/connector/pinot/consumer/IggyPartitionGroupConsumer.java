@@ -34,6 +34,7 @@ import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -53,6 +54,7 @@ import java.util.Optional;
 public class IggyPartitionGroupConsumer implements PartitionGroupConsumer {
 
     private static final Logger log = LoggerFactory.getLogger(IggyPartitionGroupConsumer.class);
+    private static final BigInteger MICROS_PER_MILLI = BigInteger.valueOf(1_000);
 
     private final IggyStreamConfig config;
     private final int partitionId;
@@ -109,8 +111,7 @@ public class IggyPartitionGroupConsumer implements PartitionGroupConsumer {
                     partitionId);
 
             // Convert to Pinot MessageBatch
-            MessageBatch batch = convertToMessageBatch(polledMessages);
-            return batch;
+            return convertToMessageBatch(polledMessages);
 
         } catch (RuntimeException e) {
             log.error("Error fetching messages from partition {}: {}", partitionId, e.getMessage(), e);
@@ -166,7 +167,7 @@ public class IggyPartitionGroupConsumer implements PartitionGroupConsumer {
             Optional<Long> partition = Optional.of((long) partitionId);
 
             // Use explicit offset strategy to fetch from the offset Pinot requested
-            PollingStrategy strategy = PollingStrategy.offset(java.math.BigInteger.valueOf(fetchOffset));
+            PollingStrategy strategy = PollingStrategy.offset(BigInteger.valueOf(fetchOffset));
 
             log.debug(
                     "Polling messages: partition={}, offset={}, batchSize={}",
@@ -209,15 +210,17 @@ public class IggyPartitionGroupConsumer implements PartitionGroupConsumer {
     /**
      * Converts Iggy PolledMessages to Pinot MessageBatch.
      */
-    private MessageBatch convertToMessageBatch(PolledMessages polledMessages) {
+    static IggyMessageBatch convertToMessageBatch(PolledMessages polledMessages) {
         List<IggyMessageBatch.IggyMessageAndOffset> messages = new ArrayList<>();
 
         for (Message message : polledMessages.messages()) {
             long offset = message.header().offset().longValue();
+            long appendTimeMs =
+                    message.header().timestamp().divide(MICROS_PER_MILLI).longValueExact();
             byte[] payload = message.payload();
 
             IggyStreamPartitionMsgOffset msgOffset = new IggyStreamPartitionMsgOffset(offset);
-            messages.add(new IggyMessageBatch.IggyMessageAndOffset(payload, msgOffset));
+            messages.add(new IggyMessageBatch.IggyMessageAndOffset(payload, msgOffset, appendTimeMs));
         }
 
         return new IggyMessageBatch(messages);

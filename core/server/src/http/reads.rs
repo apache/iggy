@@ -1265,8 +1265,10 @@ pub(in crate::http) mod tests {
                         | PartitionRead::ConsumerOffset { .. }
                         | PartitionRead::ConsumerOffsetsOnPrimary { .. }
                         | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+                        | PartitionRead::EndOnPrimary { .. }
                         | PartitionRead::GroupOffsetState { .. }
-                        | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
+                        | PartitionRead::ResolveSegmentDeleteOffset { .. }
+                        | PartitionRead::Uncommitted => {
                             panic!("{uri} sent an unexpected partition read")
                         }
                     };
@@ -1416,6 +1418,46 @@ pub(in crate::http) mod tests {
                 service.call(request).await.unwrap().status(),
                 StatusCode::UNAUTHORIZED
             );
+        }
+    }
+
+    #[compio::test]
+    async fn given_metrics_on_a_sign_on_path_without_oidc_when_scraping_should_keep_the_applied_op()
+    {
+        let state = read_state();
+        commit_user_request(
+            &state,
+            READER_CREATED_AT,
+            Operation::CreateUser,
+            &create_reader_request().to_bytes(),
+        );
+        let token = state
+            .jwt
+            .generate(
+                READER_ID,
+                CredentialProof::account(READER_CREATED_AT, READER_CREATED_AT),
+                CLUSTER_UID,
+                u64::MAX,
+            )
+            .unwrap()
+            .access_token;
+        for path in ["/auth/login", "/auth/callback"] {
+            let service = TowerToHyperService::new(router(
+                state.clone(),
+                state.forward.body_limit,
+                None,
+                Some(path),
+                false,
+            ));
+            let request = Request::get(path)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = service.call(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            for header in ["iggy-applied-op", "iggy-view"] {
+                assert!(response.headers().contains_key(header), "{path}: {header}");
+            }
         }
     }
 
@@ -1750,34 +1792,7 @@ pub(in crate::http) mod tests {
         else {
             panic!("{uri} must wait for its partition data");
         };
-        let body = match read {
-            PartitionRead::UnboundPollOnPrimary { metadata, .. } => PartitionReadReply::Poll {
-                context: metadata.context(0),
-                empty_permit: None,
-                fragments: Vec::new().into(),
-                current_offset: 0,
-                encryptor: None,
-                next_offset: None,
-            },
-            PartitionRead::ConsumerOffsetOnPrimary { .. } => PartitionReadReply::ConsumerOffset {
-                stored: Some(0),
-                current_offset: 0,
-            },
-            PartitionRead::Primary
-            | PartitionRead::PrimaryNow
-            | PartitionRead::DeferredPoll(_)
-            | PartitionRead::SessionsRetired { .. }
-            | PartitionRead::RetirementDebt { .. }
-            | PartitionRead::PollOnPrimary { .. }
-            | PartitionRead::Poll { .. }
-            | PartitionRead::ConsumerOffset { .. }
-            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
-            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
-            | PartitionRead::GroupOffsetState { .. }
-            | PartitionRead::ResolveSegmentDeleteOffset { .. } => {
-                panic!("{uri} sent an unexpected partition read")
-            }
-        };
+        let body = empty_read_reply(uri, &read);
         let incarnation = metadata
             .mux_stm
             .streams()
@@ -1807,6 +1822,41 @@ pub(in crate::http) mod tests {
             body, expected,
             "{uri} must refuse the old data without retrying an admitted read"
         );
+    }
+
+    /// The answer of an owner that holds no message to the partition read
+    /// that `uri` sends.
+    fn empty_read_reply(uri: &str, read: &PartitionRead) -> PartitionReadReply {
+        match read {
+            PartitionRead::UnboundPollOnPrimary { metadata, .. } => PartitionReadReply::Poll {
+                context: metadata.context(0),
+                empty_permit: None,
+                fragments: Vec::new().into(),
+                current_offset: 0,
+                encryptor: None,
+                next_offset: None,
+            },
+            PartitionRead::ConsumerOffsetOnPrimary { .. } => PartitionReadReply::ConsumerOffset {
+                stored: Some(0),
+                current_offset: 0,
+            },
+            PartitionRead::Primary
+            | PartitionRead::PrimaryNow
+            | PartitionRead::DeferredPoll(_)
+            | PartitionRead::SessionsRetired { .. }
+            | PartitionRead::RetirementDebt { .. }
+            | PartitionRead::PollOnPrimary { .. }
+            | PartitionRead::Poll { .. }
+            | PartitionRead::ConsumerOffset { .. }
+            | PartitionRead::ConsumerOffsetsOnPrimary { .. }
+            | PartitionRead::ExternalGroupOffsetOnPrimary { .. }
+            | PartitionRead::EndOnPrimary { .. }
+            | PartitionRead::GroupOffsetState { .. }
+            | PartitionRead::ResolveSegmentDeleteOffset { .. }
+            | PartitionRead::Uncommitted => {
+                panic!("{uri} sent an unexpected partition read")
+            }
+        }
     }
 
     /// The account of [`create_reader_request`], the first one after root.
@@ -2342,6 +2392,7 @@ pub(in crate::http) mod tests {
             session_liveness: Rc::default(),
             shard,
             jwt: prepared.jwt,
+            oidc: prepared.oidc,
             server_config: config,
             sessions: RefCell::default(),
             registrations: RegistrationBarrier::default(),

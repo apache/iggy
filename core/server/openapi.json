@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Apache Iggy HTTP API",
-    "version": "0.10.1-edge.17",
+    "version": "0.10.1-edge.20",
     "description": "REST API of the Apache Iggy server. Most routes need a bearer credential: an access token from a login or refresh route, a raw personal access token, or a token from an issuer listed in `http.jwt.trusted_issuers`. A path segment that names a stream, topic, consumer group, user or consumer is read as a numeric ID when it parses as an unsigned 32-bit integer, and as a name otherwise, so a resource whose name parses that way, such as `42`, `007` or `+42`, can only be addressed by its ID. In a cluster, a follower forwards control plane writes to the metadata primary, and a node relays message sends, polls and consumer offset calls to the partition's primary. Forwarding and relaying need `http.jwt` secrets or `cluster.auth`, identical on every node. Without them, access tokens work only on the node that issued them, and a node that is not the primary answers 503 to those writes, sends, polls and offset calls. It still serves reads from its own state, and redirects a `linearizable` read to the primary with 307, or answers 503 when it has no address for the primary. The web UI routes under `/ui` and the internal node-to-node route `GET /cluster/metadata-floor` are not described here.",
     "license": {
       "name": "Apache-2.0",
@@ -761,7 +761,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, cancels a partition move or a metadata voter change that has not cut yet, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). An unknown operation ID answers 404. A move or a metadata voter change that has cut answers 409 `cluster_cut_committed`, and one that has finished answers 409 `cluster_operation_finished`. An admission that is bound, completed or cancelled, and a move already being cancelled, answer 409 `cluster_admission_refused`. A move that still holds source nodes of the move it replaced answers 409 `cluster_operation_active`. While a release activation runs, a cross-cluster export or import is in progress, or a metadata voter change has cut but not yet confirmed, cancelling any other operation answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. A retry with the same `request_id` and operation returns the operation the first attempt cancelled, with the current `revision`. For an admission, partition move, metadata voter change, evacuation, redistribution, replacement or maintenance window the retry is matched whatever its `expected_revision`; for a release activation `expected_revision` must match too. The same `request_id` with other fields answers 409, and so does a new request whose `expected_revision` is stale.",
+        "description": "Requires root or the global `manage_servers` permission. Cancels a pending or expired admission and revokes its grant, stops a placement operation from starting more moves, closes a maintenance window, cancels a partition move or a metadata voter change that has not cut yet, or cancels a release activation until the metadata primary authorises the dispatch of its group barriers, leaving the cluster at its current release level. Moves already started run on. Once the metadata primary has authorised the dispatch, the activation runs to completion and a cancel answers 409 `cluster_activation_cancellation_closed` (id 15055). An unknown operation ID answers 404. A move or a metadata voter change that has cut answers 409 `cluster_cut_committed`, and one that has finished answers 409 `cluster_operation_finished`. An admission that is bound, completed or cancelled, and a move already being cancelled, answer 409 `cluster_admission_refused`. A move that still holds source nodes of the move it replaced answers 409 `cluster_operation_active`. While a release activation runs, a cross-cluster export or import is in progress, or a metadata voter change has cut but not yet confirmed, cancelling any other operation answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. Cancelling an evacuation, redistribution or replacement while its metadata voter change is authorized cancels both in one step, and the answer names the voter change. Once the cut of that change committed, the cancel waits until the new voters confirm and answers 409 `cluster_revision_changed`. Once the cut of a change that removes the vote of the leaving node committed, the operation completes, and a new cancel answers 409 `cluster_operation_finished`. A retry of a cancel that stopped a voter change this way returns that change, also after the operation left the history. A retry with the same `request_id` and operation returns the operation the first attempt cancelled, with the current `revision`. For an admission, partition move, metadata voter change, evacuation, redistribution, replacement or maintenance window the retry is matched whatever its `expected_revision`; for a release activation `expected_revision` must match too. The same `request_id` with other fields answers 409, and so does a new request whose `expected_revision` is stale.",
         "parameters": [
           {
             "$ref": "#/components/parameters/OperationId"
@@ -882,7 +882,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy off one node, then retires it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404. A node with no recorded disk, a node already under another evacuation, redistribution, replacement or maintenance window, a node that an active metadata voter change promotes, and a node that is not a metadata voter and that a staging move brings in answer 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy off one node, then retires it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404. A node with no recorded disk, a node already under another evacuation, redistribution, replacement or maintenance window, a node that an active metadata voter change promotes, and a node that is not a metadata voter and that a staging move brings in answer 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While the geo topics of a lost cluster wait for their recovery from the object store, the metadata primary answers 409 `cluster_origin_recovery_pending` (id 15065). A primary that does not run the recovery still admits the evacuation of the node that runs it, until the first topic is restored. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -940,7 +940,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts spreading copies onto nodes that joined with their disks recorded. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. `node_ids` must be in strictly ascending order with no repeats, or the request answers 400. A node that is not a member answers 404. A node with no recorded disk, in a retired static slot or whose disk was removed from the metadata voters, and a node already under another placement operation, answer 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
+        "description": "Requires root or the global `manage_servers` permission. Starts spreading copies onto nodes that joined with their disks recorded. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. `node_ids` must be in strictly ascending order with no repeats, or the request answers 400. A node that is not a member answers 404. A node with no recorded disk, in a retired static slot or whose disk was removed from the metadata voters, and a node already under another placement operation, answer 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While the geo topics of a lost cluster wait for their recovery from the object store, the metadata primary answers 409 `cluster_origin_recovery_pending` (id 15065). While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -998,7 +998,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy of one node to a spare node that stores nothing yet. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A `spare_node_id` equal to `node_id` answers 400. A node that is not a member answers 404. A spare that stores a copy, sits in a retired static slot or whose disk was removed from the metadata voters, a node or spare with no recorded disk, and a node already under another placement operation answer 409. So does a node that an active metadata voter change promotes, and one that is not a metadata voter and that a staging move brings in. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
+        "description": "Requires root or the global `manage_servers` permission. Starts moving every copy of one node to a spare node that stores nothing yet. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A `spare_node_id` equal to `node_id` answers 400. A node that is not a member answers 404. A spare that stores a copy, sits in a retired static slot or whose disk was removed from the metadata voters, a node or spare with no recorded disk, and a node already under another placement operation answer 409. So does a node that an active metadata voter change promotes, and one that is not a metadata voter and that a staging move brings in. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While the geo topics of a lost cluster wait for their recovery from the object store, the metadata primary answers 409 `cluster_origin_recovery_pending` (id 15065). A primary that does not run the recovery still admits the replacement of the node that runs it, until the first topic is restored. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1056,7 +1056,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Opens a maintenance window on one node. Cancel the operation to close it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404, and a node already under another placement operation answers 409. While the window is open the node takes no new copies or primary duties: a move that brings it in or names it primary answers 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`.",
+        "description": "Requires root or the global `manage_servers` permission. Opens a maintenance window on one node. Cancel the operation to close it. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 evacuations, redistributions, replacements and maintenance windows. When that history is full, a new one drops the oldest one that has ended, except the latest completed one for each node that left, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a member answers 404, and a node already under another placement operation answers 409. While the window is open the node takes no new copies or primary duties: a move that brings it in or names it primary answers 409. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. Until a metadata voter change confirms, a window on a voter of its next group answers 409 `cluster_operation_active`, because that group may need the node. While the geo topics of a lost cluster wait for their recovery from the object store, the metadata primary answers 409 `cluster_origin_recovery_pending` (id 15065). A primary that does not run the recovery still admits a window on itself, which hands its lead on.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1114,7 +1114,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, the server drops a change that was confirmed or cancelled, except the newest one that has cut and the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change, a release activation, or a cross-cluster export or import runs. A cluster that granted a migration answers 409 `cluster_migrated`. While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale. A node whose disk was removed from the voters answers 409 `cluster_metadata_voter_removed`. The primary first probes the new voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`.",
+        "description": "Requires root or the global `manage_servers` permission. Makes bound learners voters of the metadata group. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, the server drops a change that was confirmed or cancelled, except the newest one that has cut and the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. An empty or repeated `nodes` list, and a `primary_node` outside the new voters, answer 400. A node that is already a voter, that is not a bound learner, that is leaving or whose certificate is not pinned answers 409, and so does a request while another metadata voter change, a release activation, or a cross-cluster export or import runs. A cluster that granted a migration answers 409 `cluster_migrated`. While the geo topics of a lost cluster wait for their recovery from the object store, the metadata primary answers 409 `cluster_origin_recovery_pending` (id 15065). While another membership change, a create or delete of a topic or partitions, or a delete of a stream is still being committed, the server retries the request for up to 30 seconds and then answers 503. If the change that commits is a membership change, the retried request answers 409, because its `expected_revision` is then stale. A node whose disk was removed from the voters answers 409 `cluster_metadata_voter_removed`. The primary first probes the new voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`. A voter in a maintenance window, or one that shuts down, does not count toward that quorum.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1169,7 +1169,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, the server drops a change that was confirmed or cancelled, except the newest one that has cut and the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. The primary first probes the remaining voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`. The disk of the removed node cannot vote again, serve as a spare or take redistributed copies.",
+        "description": "Requires root or the global `manage_servers` permission. Takes one node out of the voters of the metadata group. The node stays a member of the cluster. A retry with the same `request_id` and action returns the operation the first attempt started, whatever its `expected_revision`. The same `request_id` with another action answers 409, and so does a new request whose `expected_revision` is stale. The server keeps the last 1024 metadata voter changes. When that history is full, the server drops a change that was confirmed or cancelled, except the newest one that has cut and the one that records each removed voter, together with its `request_id`. A later retry of that request is then a new request: with its original `expected_revision` it answers 409. If none can be dropped, the request answers 409. A node that is not a voter, that still stores a copy or holds a duty in the object store, or that is the last voter answers 409. A `primary_node` that is not one of the remaining voters answers 400. While a metadata voter change has cut but not yet confirmed, a release activation runs, or a cross-cluster export or import is in progress, a new request answers 409 `cluster_operation_active`. A cluster that granted a migration answers 409 `cluster_migrated`. While the geo topics of a lost cluster wait for their recovery from the object store, the metadata primary answers 409 `cluster_origin_recovery_pending` (id 15065). A primary that does not run the recovery still admits the removal of the node that runs it, until the first topic is restored. The primary first probes the remaining voters: when they cannot form a quorum with a ready primary, the request answers 409 `cluster_metadata_quorum_unavailable`. A voter in a maintenance window, or one that shuts down, does not count toward that quorum. The disk of the removed node cannot vote again, serve as a spare or take redistributed copies.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1279,7 +1279,7 @@
         "tags": [
           "Cluster"
         ],
-        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Freezes the catalog and begins exporting this cluster to `target_cluster`. Application traffic continues until `POST /cluster/migrations/seal`. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. The cluster must be at release level 2 with no release activation running, or the request answers 409 `cluster_activation_level_mismatch`. Another migration, cluster operation, partition move, placement or object store handover in progress answers 409 `cluster_operation_active`. The metadata group must have exactly three voters: fewer answers 409 `cluster_metadata_group_too_small`, and more answers 409 `cluster_migration_unsupported_profile`. A voter with no recorded disk answers 409 `cluster_node_storage_unknown`. A cluster that already granted a migration answers 409 `cluster_migrated`. A pending stream, topic, partition or consumer group delete answers 400 `lifecycle_busy`. Every partition must have three replicas, or the request answers 400 `invalid_replication_factor`. An encrypted or shadow stream, a shadow topic, and a topic with tiered storage, geo replication, a long-term log or durability other than `persisted` for messages or offsets answer 409 `cluster_migration_unsupported_profile`, and so do topics with too many partitions or consumer groups. A partition inventory beyond the export's bound answers 409 `cluster_history_full`. A stream whose ID is more than 65,536 above its position in the stream list answers 409 `cluster_migration_unsupported_profile`. A cluster whose import was aborted answers 409 `cluster_operation_active` to every export. When the migration history is full and holds no finished export it can drop, the request answers 409 `cluster_history_full`.",
+        "description": "Requires the root user: any other user answers 403, even with the global `manage_servers` permission. A server with clustering off answers 400, and one that does not authenticate its replica links answers 409. Freezes the catalog and begins exporting this cluster to `target_cluster`. Application traffic continues until `POST /cluster/migrations/seal`. Reuse the same request on uncertain retries. A retry with the same `request_id`, fields and `expected_revision` returns the operation the first attempt started, even after the membership revision has moved on. The same `request_id` with other fields or another `expected_revision` answers 409, and so does a new request whose `expected_revision` is stale. The cluster must be at release level 2 with no release activation running, or the request answers 409 `cluster_activation_level_mismatch`. Another migration, cluster operation, partition move, placement or object store handover in progress answers 409 `cluster_operation_active`. The metadata group must have exactly three voters: fewer answers 409 `cluster_metadata_group_too_small`, and more answers 409 `cluster_migration_unsupported_profile`. A voter with no recorded disk answers 409 `cluster_node_storage_unknown`. A cluster that already granted a migration answers 409 `cluster_migrated`. A pending stream, topic, partition or consumer group delete answers 400 `lifecycle_busy`. Every partition must have three replicas, or the request answers 400 `invalid_replication_factor`. An encrypted or shadow stream, a shadow topic, and a topic with tiered storage, geo replication, a long-term log, a finite message expiry or size limit, or durability other than `persisted` for messages or offsets answer 409 `cluster_migration_unsupported_profile`, and so do topics with too many partitions or consumer groups. A partition inventory beyond the export's bound answers 409 `cluster_history_full`. A stream whose ID is more than 65,536 above its position in the stream list answers 409 `cluster_migration_unsupported_profile`. A cluster whose import was aborted answers 409 `cluster_operation_active` to every export. When the migration history is full and holds no finished export it can drop, the request answers 409 `cluster_history_full`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1905,7 +1905,7 @@
         "tags": [
           "Users"
         ],
-        "description": "Unauthenticated. The current access token is sent in the body. The presented token is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, or, for a token exchanged from a personal access token, that token is deleted. The new token expires no later than such a personal access token. A token issued by a node that this node has not caught up with answers 503 until it does. Tokens from trusted external issuers cannot be refreshed.",
+        "description": "Unauthenticated. The current access token is sent in the body. The presented token is not revoked. It stays valid until it expires unless the user changes their password, is deactivated or deleted, or, for a token exchanged from a personal access token, that token is deleted. The new token expires no later than such a personal access token. A token issued by a node that this node has not caught up with answers 503 until it does. Tokens from trusted external issuers and from a single sign-on cannot be refreshed.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1953,6 +1953,183 @@
           },
           "503": {
             "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/auth/login": {
+      "get": {
+        "operationId": "start_login",
+        "summary": "Start a single sign-on",
+        "tags": [
+          "Users"
+        ],
+        "description": "Unauthenticated. Registered only when `http.oidc.enabled` is true. A browser navigates here to sign in to the web UI through the OpenID Connect provider. The `Iggy-View` and `Iggy-Applied-Op` headers are never set on this route.",
+        "security": [],
+        "responses": {
+          "303": {
+            "description": "The provider, or the sign-in page of the web UI when the provider cannot be used.",
+            "headers": {
+              "Location": {
+                "description": "Authorization endpoint of the provider, or `/ui/auth/sign-in?error=<code>`.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                }
+              },
+              "Set-Cookie": {
+                "description": "The login attempt, for 10 minutes. Not set on a failure.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/callback": {
+      "get": {
+        "operationId": "finish_login",
+        "summary": "Finish a single sign-on",
+        "tags": [
+          "Users"
+        ],
+        "description": "Unauthenticated. Registered only when `http.oidc.enabled` is true. The provider sends the browser back here with the cookie of `/auth/login`. The user must exist in Iggy, be active and not be root. Every outcome is a redirect, because the browser shows the response. The `Iggy-View` and `Iggy-Applied-Op` headers are never set on this route.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "description": "The `state` of the login attempt in the cookie.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Authorization code of the provider.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "Error code of the provider, sent in place of `code`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "303": {
+            "description": "A page of the web UI, for a success and for a failure.",
+            "headers": {
+              "Location": {
+                "description": "`/ui/auth/sso?attempt=<id>` after a success, or `/ui/auth/sign-in?error=<code>`.",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                }
+              },
+              "Set-Cookie": {
+                "description": "After a success, the access token for `/auth/session`, for 60 seconds, in a cookie whose name ends with the `attempt` of the `Location`. The login cookie is cleared, unless the callback does not belong to it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/session": {
+      "post": {
+        "operationId": "take_session",
+        "summary": "Collect the access token of a single sign-on",
+        "tags": [
+          "Users"
+        ],
+        "description": "Registered only when `http.oidc.enabled` is true. Takes no bearer credential and no body. The caller proves itself with the cookie of `/auth/callback`, whose name depends on `attempt` and on the scheme of `http.oidc.public_url`. The token cannot be refreshed.",
+        "parameters": [
+          {
+            "name": "attempt",
+            "in": "query",
+            "required": true,
+            "description": "The `attempt` from the redirect of `/auth/callback`. It names the cookie and is no secret.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": true,
+            "style": "form",
+            "explode": true,
+            "description": "The cookie that `/auth/callback` set for 60 seconds. Each key is the name of a cookie and its value is the access token, so `session` itself is never sent. The name is `iggy_oidc_session_` and the `attempt`, with `__Host-` in front when `http.oidc.public_url` uses HTTPS.",
+            "schema": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {
+                "pattern": "^(__Host-)?iggy_oidc_session_[0-9A-Za-z]{16}$"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "example": {
+              "__Host-iggy_oidc_session_q7Rk2mXbT9cLw4Zs": "eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJl"
+            }
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The access token of the user who signed in.",
+            "headers": {
+              "Iggy-View": {
+                "$ref": "#/components/headers/IggyView"
+              },
+              "Iggy-Applied-Op": {
+                "$ref": "#/components/headers/IggyAppliedOp"
+              },
+              "Set-Cookie": {
+                "description": "Clears the cookie.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityInfo"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`attempt` or its cookie is missing, the cookie expired, or this node cannot verify its token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The `Origin` header names another origin than `http.oidc.public_url`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4897,7 +5074,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login` or `POST /users/refresh-token`, or a raw personal access token. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
+        "description": "`Authorization: Bearer <token>`, with `Bearer` written exactly so. The token is an access token from `POST /users/login`, `POST /personal-access-tokens/login`, `POST /users/refresh-token` or `POST /auth/session`, or a raw personal access token. A token from `POST /auth/session` cannot be refreshed. The server tries it as a JWT first and then as a personal access token. An access token stops working once its user is deleted, even if the ID is reused. Tokens from configured trusted external issuers are also accepted, and act as the user the issuer names, who must exist, be active, not be root and hold no critical options this build cannot read. If that user's credentials change while the token is being verified, the request answers 503. In a cluster, access tokens verify on every node only when the nodes share `http.jwt` secrets or `cluster.auth`. Otherwise another node answers 401."
       }
     },
     "parameters": {
@@ -5288,7 +5465,7 @@
     },
     "headers": {
       "IggyView": {
-        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping` or `/ready`.",
+        "description": "Current consensus view number of the node that served the request: on a relayed request, the primary's. Set on success and redirect responses when the node runs consensus. Never set on errors, `/ping` or `/ready`, or on the redirects of `/auth/login` and `/auth/callback` while `http.oidc.enabled` is true.",
         "schema": {
           "type": "integer",
           "format": "int64",
@@ -5296,7 +5473,7 @@
         }
       },
       "IggyAppliedOp": {
-        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`.",
+        "description": "Metadata operation number the serving node has applied: on a relayed request, the primary's. Set on success and redirect responses. Never set on errors, `/ping` or `/ready`, or on the redirects of `/auth/login` and `/auth/callback` while `http.oidc.enabled` is true.",
         "schema": {
           "type": "integer",
           "format": "uint64",
@@ -5858,7 +6035,7 @@
         "properties": {
           "token": {
             "type": "string",
-            "description": "A current, unexpired access token issued by this server. An empty token, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
+            "description": "A current, unexpired access token issued by this server. An empty token, a token from `POST /auth/session`, a token from a trusted external issuer and a token issued by another cluster are refused with 401."
           }
         },
         "required": [

@@ -21,7 +21,10 @@
 //! leaves nothing half read on the connection. The echoed request id must
 //! still match before its result can settle that request.
 
-use crate::links::{Frame, LateReply, Reply, committing_cancelled};
+use crate::links::{
+    Frame, LateReply, PreDispatchCancel, Reply, committing_cancel_requested, committing_cancelled,
+    mark_committing_cancelled,
+};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id};
 use bytes::Bytes;
 use futures_util::future::{AbortHandle, Abortable, BoxFuture};
@@ -100,22 +103,34 @@ impl QuicLink {
         deadline: Instant,
         sent: &mut bool,
         late: Option<LateReply>,
+        pre_dispatch_cancel: PreDispatchCancel,
     ) -> Result<Reply, IggyError> {
         let request = frame.header.request;
         let cancellation = frame.header.deferred_cancellation();
+        let cancel_unsent = matches!(pre_dispatch_cancel, PreDispatchCancel::Allow)
+            && cancellation.is_some()
+            && late.is_some();
+        if cancel_unsent && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
         // The send stream lives until the reply is read, as one stream carries both.
-        let (mut send_stream, mut recv_stream) = self.open_streams(request, deadline).await?;
+        let (mut send_stream, mut recv_stream) = tokio::select! {
+            biased;
+            () = committing_cancelled(), if cancel_unsent => {
+                mark_committing_cancelled();
+                return Err(IggyError::TransientNotAccepted);
+            }
+            streams = self.open_streams(request, deadline) => streams?,
+        };
+        if cancel_unsent && committing_cancel_requested() {
+            mark_committing_cancelled();
+            return Err(IggyError::TransientNotAccepted);
+        }
         *sent = true;
         self.write_request(&mut send_stream, &frame, deadline)
             .await?;
-        let response_limit =
-            frame
-                .response_body_limit()
-                .map_or(self.response_buffer_size, |limit| {
-                    limit
-                        .saturating_add(iggy_binary_protocol::HEADER_SIZE)
-                        .min(self.response_buffer_size)
-                });
+        let response_limit = self.response_limit(&frame);
         // A stopped stream cancels the request and loses its reply, so a committing request
         // whose caller leaves cancels on a new stream and keeps reading this one.
         let (cancel, late) = cancellation.zip(late).unzip();
@@ -144,7 +159,9 @@ impl QuicLink {
                 tokio::select! {
                     biased;
                     read = &mut *reply => return read,
-                    () = committing_cancelled() => {}
+                    () = committing_cancelled() => {
+                        mark_committing_cancelled();
+                    }
                 }
                 // The server answers the request once more on its own stream, which settles it.
                 if let Some(cancel_header) = pending_cancel.take()
@@ -211,6 +228,16 @@ impl QuicLink {
                 Err(IggyError::NotConnected)
             }
         }
+    }
+
+    fn response_limit(&self, frame: &Frame) -> usize {
+        frame
+            .response_body_limit()
+            .map_or(self.response_buffer_size, |limit| {
+                limit
+                    .saturating_add(iggy_binary_protocol::HEADER_SIZE)
+                    .min(self.response_buffer_size)
+            })
     }
 
     /// Writes `frame` to `send_stream` and finishes the stream within `deadline`.
@@ -378,8 +405,8 @@ fn decode_reply(
 mod tests {
     use super::*;
     use crate::links::test_support::{
-        CLIENT, LOCALHOST, SERVER_NAME, quic_server, read_request_header, reply, request,
-        request_with_body,
+        CLIENT, LOCALHOST, SERVER_NAME, quic_server, quic_server_with_max_bidi,
+        read_request_header, reply, request, request_with_body,
     };
     use crate::links::{CANCEL_COMMITTING, LateReply, Link};
     use iggy_binary_protocol::codes::{CANCEL_DEFERRED_REQUEST_CODE, POLL_MESSAGES_DEFERRED_CODE};
@@ -422,11 +449,14 @@ mod tests {
     }
 
     async fn send(link: &QuicLink, frame: Frame, deadline: Instant) -> Result<Reply, IggyError> {
-        link.send(frame, deadline, &mut false, None).await
+        link.send(frame, deadline, &mut false, None, PreDispatchCancel::Skip)
+            .await
     }
 
-    async fn quic_link() -> (QuicLink, Peer) {
-        let (server, certificate) = quic_server();
+    async fn quic_link_with_server(
+        server: Endpoint,
+        certificate: rustls::pki_types::CertificateDer<'static>,
+    ) -> (QuicLink, Peer) {
         let mut roots = RootCertStore::empty();
         roots.add(certificate).unwrap();
         let mut client = Endpoint::client(LOCALHOST).unwrap();
@@ -444,6 +474,11 @@ mod tests {
             _client: client,
         };
         (QuicLink::new(connection, RESPONSE_BUFFER_SIZE), peer)
+    }
+
+    async fn quic_link() -> (QuicLink, Peer) {
+        let (server, certificate) = quic_server();
+        quic_link_with_server(server, certificate).await
     }
 
     #[tokio::test]
@@ -489,8 +524,13 @@ mod tests {
         });
         let mut left = false;
         let stream = {
-            let sent =
-                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late));
+            let sent = link.send_settled(
+                frame,
+                Instant::now() + TEST_BUDGET,
+                &mut left,
+                Some(late),
+                PreDispatchCancel::Allow,
+            );
             tokio::pin!(sent);
             tokio::select! {
                 result = &mut sent => panic!("no reply was sent: {result:?}"),
@@ -527,7 +567,8 @@ mod tests {
                 frame,
                 Instant::now() + LOST_REPLY_BUDGET,
                 &mut left,
-                Some(late)
+                Some(late),
+                PreDispatchCancel::Allow,
             ),
             peer.read_request()
         );
@@ -559,7 +600,8 @@ mod tests {
                 frame,
                 Instant::now() + LOST_REPLY_BUDGET,
                 &mut left,
-                Some(late)
+                Some(late),
+                PreDispatchCancel::Allow,
             ),
             peer.read_request()
         );
@@ -593,8 +635,14 @@ mod tests {
             let link = Arc::clone(&link);
             async move {
                 let mut left = false;
-                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late))
-                    .await
+                link.send_settled(
+                    frame,
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                )
+                .await
             }
         });
         let stream = tokio::select! {
@@ -631,7 +679,13 @@ mod tests {
         let mut left = false;
         let sent = CANCEL_COMMITTING.scope(
             closing,
-            link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late)),
+            link.send_settled(
+                frame,
+                Instant::now() + TEST_BUDGET,
+                &mut left,
+                Some(late),
+                PreDispatchCancel::Allow,
+            ),
         );
         tokio::pin!(sent);
         let stream = tokio::select! {
@@ -656,6 +710,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_a_committing_quic_request_parked_on_open_streams_when_cancelled_should_not_open_or_write_a_stream()
+     {
+        let (server, certificate) = quic_server_with_max_bidi(1);
+        let (link, peer) = quic_link_with_server(server, certificate).await;
+        // Occupy the single bidirectional stream slot so the committing poll parks in open_streams.
+        let (mut held_send, _held_recv) = link.connection.open_bi().await.unwrap();
+        held_send.write_all(b"occupy").await.unwrap();
+        let (_peer_send, _peer_recv) = peer.connection.accept_bi().await.unwrap();
+
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let late: LateReply = Box::new(|_| panic!("unsent cancelled request must not invoke late"));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut left = false;
+        let result = {
+            let sent = crate::links::with_committing_cancel(
+                cancel_rx,
+                Arc::clone(&triggered),
+                link.send_settled(
+                    frame,
+                    Instant::now() + TEST_BUDGET,
+                    &mut left,
+                    Some(late),
+                    PreDispatchCancel::Allow,
+                ),
+            );
+            tokio::pin!(sent);
+            assert!(
+                timeout(Duration::from_millis(50), &mut sent).await.is_err(),
+                "committing QUIC send must park inside open_streams while stream limit is full"
+            );
+            cancel_tx.send_replace(true);
+            timeout(TEST_BUDGET, &mut sent).await.unwrap()
+        };
+        drop(held_send);
+
+        assert_eq!(result.err(), Some(IggyError::TransientNotAccepted));
+        assert!(!left, "request must not be marked sent");
+        assert!(triggered.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            timeout(Duration::from_millis(50), peer.read_request())
+                .await
+                .is_err(),
+            "no QUIC stream may reach the server after pre-dispatch cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_uncertain_quic_committing_replay_with_skip_pre_dispatch_cancel_when_cancel_is_set_should_still_send()
+     {
+        let (link, peer) = quic_link().await;
+        let link = Link::Quic(link);
+        let mut frame = request(1, BOUND_SESSION);
+        frame.header.reserved = POLL_MESSAGES_DEFERRED_CODE.to_le_bytes();
+        let late: LateReply = Box::new(|_| panic!("caller receives the reply"));
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut left = false;
+
+        let sent = crate::links::with_committing_cancel(
+            cancel_rx,
+            Arc::clone(&triggered),
+            link.send_settled(
+                frame,
+                Instant::now() + TEST_BUDGET,
+                &mut left,
+                Some(late),
+                PreDispatchCancel::Skip,
+            ),
+        );
+        let respond = async {
+            let (stream, header) = peer.read_request().await;
+            assert_eq!(header.request, 1);
+            answer(stream, &reply(1, b"replayed")).await;
+        };
+        let (result, ()) = tokio::join!(sent, respond);
+
+        assert!(left);
+        assert_eq!(result.unwrap().body[..], *b"replayed");
+    }
+
+    #[tokio::test]
     async fn given_a_partial_committing_reply_when_its_caller_leaves_should_keep_the_received_bytes()
      {
         let (link, peer) = quic_link().await;
@@ -668,8 +806,13 @@ mod tests {
         });
         let mut left = false;
         let mut stream = {
-            let sent =
-                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late));
+            let sent = link.send_settled(
+                frame,
+                Instant::now() + TEST_BUDGET,
+                &mut left,
+                Some(late),
+                PreDispatchCancel::Allow,
+            );
             tokio::pin!(sent);
             let mut stream = tokio::select! {
                 result = &mut sent => panic!("no reply was sent: {result:?}"),
@@ -809,8 +952,13 @@ mod tests {
         });
         let mut left = false;
         let stream = {
-            let sent =
-                link.send_settled(frame, Instant::now() + TEST_BUDGET, &mut left, Some(late));
+            let sent = link.send_settled(
+                frame,
+                Instant::now() + TEST_BUDGET,
+                &mut left,
+                Some(late),
+                PreDispatchCancel::Allow,
+            );
             tokio::pin!(sent);
             let mut stream = tokio::select! {
                 result = &mut sent => panic!("no reply was sent: {result:?}"),

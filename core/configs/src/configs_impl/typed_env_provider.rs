@@ -18,7 +18,7 @@
 use super::PLUGIN_CONFIG_ENV_SEGMENT;
 use super::env_mapping::ConfigEnvMappings;
 use super::error::ConfigurationError;
-use super::parsing::parse_env_value;
+use super::parsing::{parse_env_value, parse_text_list};
 use figment::{
     Profile, Provider,
     value::{Dict, Map as FigmentMap, Tag, Value as FigmentValue},
@@ -144,8 +144,9 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
     /// `env_name`, allowing for dynamic prefix construction at runtime.
     ///
     /// # Errors
-    /// None today: a value that does not parse as a number, bool or array is
-    /// kept as a string. The `Result` is part of the public signature.
+    /// None today: a `String` setting keeps its value as written, and any other
+    /// value that does not parse as a number, bool or array is kept as a
+    /// string. The `Result` is part of the public signature.
     pub fn deserialize_with_runtime_prefix(&self) -> Result<ProfileMap, ConfigurationError> {
         if self.check_unknown_env_vars {
             self.warn_unknown_env_vars_inner(&WarningContext::ConnectorConfig(&self.prefix));
@@ -161,8 +162,9 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
     /// 2. Iterates over compile-time generated mappings and applies set values
     ///
     /// # Errors
-    /// None today: a value that does not parse as a number, bool or array is
-    /// kept as a string. The `Result` is part of the public signature.
+    /// None today: a `String` setting keeps its value as written, and any other
+    /// value that does not parse as a number, bool or array is kept as a
+    /// string. The `Result` is part of the public signature.
     pub fn deserialize(&self) -> Result<ProfileMap, ConfigurationError> {
         if self.check_unknown_env_vars {
             self.warn_unknown_env_vars_inner(&WarningContext::MainConfig);
@@ -207,6 +209,8 @@ impl<T: ConfigEnvMappings> TypedEnvProvider<T> {
 
             let parsed_value = if mapping.raw_string {
                 FigmentValue::from(env_value)
+            } else if mapping.raw_elements {
+                parse_text_list(&env_value)
             } else {
                 parse_env_value(&env_value)
             };
@@ -476,6 +480,7 @@ impl<T: ConfigEnvMappings + Send + Sync> Provider for TypedEnvProvider<T> {
 mod tests {
     use super::*;
     use crate::ConfigEnv;
+    use figment::{Figment, providers::Serialized};
     use serde::{Deserialize, Serialize};
     use std::collections::HashSet;
 
@@ -488,7 +493,15 @@ mod tests {
         count: u32,
         #[config_env(leaf = false)]
         nested: NestedConfig,
+        label: Option<String>,
+        #[config_env(leaf, raw_string)]
+        token: Token,
+        tags: Vec<String>,
     }
+
+    /// A leaf type that reads a string, as `SecretString` does.
+    #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+    struct Token(String);
 
     #[derive(Debug, Default, Clone, Serialize, Deserialize, ConfigEnv)]
     struct NestedConfig {
@@ -652,6 +665,54 @@ mod tests {
         } else {
             panic!("count should be u64");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn string_settings_keep_values_that_look_like_other_types() {
+        for value in ["2024", "007", "-5", "1e3", "true", "FALSE", "NaN", "[a]"] {
+            // SAFETY: `serial_test::serial` prevents concurrent environment access.
+            unsafe {
+                env::set_var("TEST_NAME", value);
+                env::set_var("TEST_LABEL", value);
+                env::set_var("TEST_TOKEN", value);
+                env::set_var("TEST_NESTED_VALUE", value);
+            }
+
+            let config = Figment::from(Serialized::defaults(TestConfig::default()))
+                .merge(TypedEnvProvider::<TestConfig>::new("TEST_", &[]))
+                .extract::<TestConfig>();
+
+            // SAFETY: paired with the set above.
+            unsafe {
+                env::remove_var("TEST_NAME");
+                env::remove_var("TEST_LABEL");
+                env::remove_var("TEST_TOKEN");
+                env::remove_var("TEST_NESTED_VALUE");
+            }
+
+            let config = config.unwrap_or_else(|error| panic!("{value} was refused: {error}"));
+            assert_eq!(config.name, value);
+            assert_eq!(config.label.as_deref(), Some(value));
+            assert_eq!(config.token.0, value);
+            assert_eq!(config.nested.value, value);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn string_list_setting_is_still_parsed_as_a_list() {
+        // SAFETY: `serial_test::serial` prevents concurrent environment access.
+        unsafe { env::set_var("TEST_TAGS", "[a, \"b,c\"]") };
+
+        let config = Figment::from(Serialized::defaults(TestConfig::default()))
+            .merge(TypedEnvProvider::<TestConfig>::new("TEST_", &[]))
+            .extract::<TestConfig>();
+
+        // SAFETY: paired with the set above.
+        unsafe { env::remove_var("TEST_TAGS") };
+
+        assert_eq!(config.expect("list was refused").tags, ["a", "b,c"]);
     }
 
     /// Only the connectors runtime in apache/iggy-connectors calls

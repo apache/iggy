@@ -1391,6 +1391,8 @@ describe('primary auto-commit polling', () => {
 
   for (const failure of ['disconnect', 'not committed', 'timeout', 'partial reply', 'stale session', 'unauthenticated'] as const) {
     it(`replays only a refused primary poll after ${failure}`, async () => {
+      // Only these two polls get no whole reply and end at the deadline.
+      const pollLimit = failure === 'timeout' || failure === 'partial reply' ? 300 : WAIT_LIMIT_MS;
       let polls = 0;
       const cluster = await startPollCluster((frame, socket) => {
         if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.PollMessages)
@@ -1413,7 +1415,7 @@ describe('primary auto-commit polling', () => {
       onSessionReset(cluster.client, () => { resets += 1; });
       try {
         const first = cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload(),
-          { deadline: Date.now() + 300 });
+          { deadline: Date.now() + pollLimit });
         if (failure === 'unauthenticated') {
           await first;
           assert.equal(polls, 2);
@@ -5446,8 +5448,43 @@ describe('native replica resources and route floors', () => {
       await waitUntil(() => !failCa);
       await assert.rejects(client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0)), TypeError);
       client.heartbeat(20);
-      await waitUntil(() => countCommand(server, COMMAND_CODE.BindSession) >= 1);
+      // The slot keeps the TypeError and fails calls at once until the client reads the bind reply.
+      const slots = (client as unknown as { replicas: Map<number, { attached: boolean }> }).replicas;
+      await waitUntil(() => countCommand(server, COMMAND_CODE.BindSession) >= 1 && slots.get(0)?.attached === true);
       await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { deadline: Date.now() + 1_000 });
+    } finally { mockConnect.mock.restore(); client.destroy(); await server.close(); }
+  });
+
+  it('waits for the reconnect when a redial after a CA file TypeError fails on the network', async (context) => {
+    let dial: 'connect' | 'missing CA' | 'refused' = 'connect';
+    let refused = 0;
+    const originalConnect = IggyConnection.prototype.connect;
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream({
+      ...vsrConfig(server.port), heartbeatInterval: 0,
+      reconnect: { enabled: true, interval: 1, maxRetries: 10 }
+    });
+    const mockConnect = context.mock.method(IggyConnection.prototype, 'connect', function (this: IggyConnection, signal?: AbortSignal) {
+      if (dial === 'missing CA') return Promise.reject(new TypeError('cannot read tls_ca_file "/tmp/missing.pem"'));
+      if (dial === 'refused') {
+        refused += 1;
+        return Promise.reject(new Error('connect ECONNREFUSED'));
+      }
+      return originalConnect.call(this, signal);
+    });
+    try {
+      await client.authenticate(vsrConfig(server.port).credentials);
+      dial = 'missing CA';
+      for (const socket of server.sockets) socket.destroy();
+      const slots = (client as unknown as { replicas: Map<number, { failure?: unknown }> }).replicas;
+      await waitUntil(() => slots.get(0)?.failure instanceof TypeError);
+      dial = 'refused';
+      client.heartbeat(20);
+      // The second refused dial starts only after the client handled the first.
+      await waitUntil(() => refused >= 2);
+      const call = client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0), { deadline: Date.now() + WAIT_LIMIT_MS });
+      dial = 'connect';
+      await call;
     } finally { mockConnect.mock.restore(); client.destroy(); await server.close(); }
   });
 

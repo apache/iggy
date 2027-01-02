@@ -18,9 +18,10 @@
 use super::{
     BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
     LazyMaintenance, ObjectDeletes, OffsetSpace, PrimaryTenure, RetirementDebtStatus,
-    RetirementSlice, checkpoint_policy::CheckpointPolicy,
+    RetirementSlice, checkpoint_policy::CheckpointPolicy, commits::link_store_revision,
 };
 
+use crate::LinkGeneration;
 use crate::consumer_offset_capacity::{
     ConsumerOffsetCapacity, DurableConsumerOffsets, ExplicitOffsetStores,
 };
@@ -44,6 +45,7 @@ use iggy_common::{
 use journal::local_gate::LocalGate;
 use journal::superblock::SuperblockStore;
 use message_bus::{MessageBus, is_auto_commit_client};
+use server_common::Message;
 use server_common::poll::PollHistoryId;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -139,6 +141,7 @@ where
             pending_retry_checkpoint: None,
             materialization_missing: false,
             recovered_log_view: None,
+            wal_view_bound: super::persistence_state::WalViewBound::Unbounded,
             pending_persisted_acks: RefCell::new(BTreeMap::new()),
             acknowledged_op: Cell::new(0),
             repair: None,
@@ -156,6 +159,7 @@ where
             fatal: None,
             pending_consumer_offset_commits: HashMap::new(),
             view_fence: None,
+            cut_fence: None,
             recovered_unproven: false,
             recovered_commit: 0,
             unreplayed_commit: 0,
@@ -551,6 +555,11 @@ where
                 && operation == Operation::StoreConsumerOffset
                 && is_auto_commit_client(client_id);
         }
+        // A link names its generation on each store of its position, which
+        // `Self::is_stale_link_store` judges.
+        if kind == ConsumerKind::ExternalGroup {
+            return operation == Operation::StoreConsumerOffset || owner_generation == 0;
+        }
         if kind != ConsumerKind::ConsumerGroup {
             return owner_generation == 0;
         }
@@ -570,6 +579,27 @@ where
                     && is_auto_commit_client(client_id)))
             && (is_auto_commit_client(client_id)
                 || (owner.client_id == client_id && owner.session == session))
+    }
+
+    /// Whether `request` stores the offset of external group `consumer_id`
+    /// for an older link generation than the one that stored its offset. Such
+    /// a store comes from a shadow primary that a view change deposed after it
+    /// decided the store, and would move the position of its link back.
+    pub(super) fn is_stale_link_store(
+        &self,
+        kind: ConsumerKind,
+        consumer_id: u32,
+        request: &Message<RoutedRequestHeader>,
+    ) -> bool {
+        let header = request.header();
+        kind == ConsumerKind::ExternalGroup
+            && header.operation == Operation::StoreConsumerOffset
+            && !is_auto_commit_client(header.client)
+            && header.owner_generation != IMPORTED_OFFSET_GENERATION
+            && LinkGeneration::of_store(
+                header.owner_generation,
+                link_store_revision(header.operation, kind, request.body()),
+            ) < self.durable_consumer_offsets.link_generation(consumer_id)
     }
 
     /// Judges the installed owner, not the one metadata names: a successor
@@ -742,8 +772,8 @@ where
     /// and a stranded key gets no delete while the mark holds. A stranded key
     /// with no durable entry does not keep its group: the cleanup of a retired
     /// group deletes the offset once a primary that holds it leads. Until that
-    /// delete, a file that every boot fails to read, or fails to remove when
-    /// torn or corrupt, stays on disk with no row.
+    /// delete, a file that every boot fails to read, or finds torn or corrupt,
+    /// stays on disk with no row.
     #[must_use]
     pub fn retirement_kept_groups(&self, is_live: impl Fn(u64) -> bool) -> Option<Vec<u64>> {
         let capacity = self.consumer_offset_capacity_for(ConsumerKind::ConsumerGroup);
