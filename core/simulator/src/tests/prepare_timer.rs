@@ -51,11 +51,6 @@ fn drops_held_op_ack(packet: &Packet) -> bool {
 /// deadline, not the prepare retransmit of a primary.
 #[test]
 fn given_a_metadata_backup_holding_an_op_above_its_commit_should_not_arm_a_prepare_retransmit() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let options = packet::PacketSimulatorOptions {
         node_count: 3,
         client_count: 2,

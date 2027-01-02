@@ -155,6 +155,8 @@ compio = { version = "0.19.2", features = [
     "fs",
 ] }
 compio-buf = "0.8.4"
+# readv must use buffer capacity even when the initialized length is zero.
+compio-driver = { version = "0.12.8", default-features = false }
 compio-quic = { version = "0.8.3", default-features = false }
 compio-ws = "0.4.1"
 configs = { path = "core/configs", version = "0.1.0" }

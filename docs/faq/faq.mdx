@@ -17,7 +17,7 @@ For maximum throughput and lowest latency, use **TCP**. If you need built-in enc
 
 ## Q: What are the system requirements?
 
-Iggy runs as a single server process without an external coordination service. Native library requirements depend on the build. The provided Linux images include hwloc and udev libraries. The Linux shard runtime requires `io_uring` flags introduced in kernel 5.19. The server starts with around 20 MB of RAM. The default 4 GiB memory-pool setting is a budget, with buffers allocated on demand and fallback allocations outside the pool.
+Iggy runs as a single server process without an external coordination service. Native library requirements depend on the build. The provided Linux images include hwloc and udev libraries. The Linux shard runtime requires `io_uring` flags introduced in kernel 5.19. When sizing memory for direct I/O, account for the [read cache and idle buffers](/docs/server/storage-engine#disk-io) on each shard.
 
 Docker must allow the required `io_uring` calls and provide enough locked-memory allowance. The supplied Compose configuration uses `SYS_NICE`, `seccomp:unconfined` and unlimited memlock. Those settings are not universal requirements for every host. See [Docker](/docs/server/docker) and [configuration](/docs/server/configuration).
 

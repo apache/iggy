@@ -20,8 +20,9 @@
 
 use super::COMPONENT;
 use super::http::HttpOidcConfig;
-use super::server::{DataMaintenanceConfig, MessagesMaintenanceConfig, TelemetryConfig};
-use super::server::{MemoryPoolConfig, PersonalAccessTokenConfig};
+use super::server::{
+    DataMaintenanceConfig, MessagesMaintenanceConfig, PersonalAccessTokenConfig, TelemetryConfig,
+};
 use super::system::{EncryptionConfig, LoggingConfig};
 use crate::ConfigurationError;
 use cpu_allocation::{CpuAllocation, allowed_cpus};
@@ -231,57 +232,6 @@ impl Validatable<ConfigurationError> for LoggingConfig {
             eprintln!(
                 "Configured logging.max_total_size {} is less than logging.max_file_size {}",
                 self.max_total_size, self.max_file_size
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
-
-        Ok(())
-    }
-}
-
-impl Validatable<ConfigurationError> for MemoryPoolConfig {
-    fn validate(&self) -> Result<(), ConfigurationError> {
-        const MIN_POOL_SIZE: u64 = 512 * 1024 * 1024; // 512 MiB
-        const MIN_BUCKET_CAPACITY: u32 = 128;
-        const DEFAULT_PAGE_SIZE: u64 = 4096;
-
-        if self.enabled && self.size == 0 {
-            eprintln!("Configured memory_pool.enabled is true and memory_pool.size is 0");
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
-
-        if self.enabled && self.size < MIN_POOL_SIZE {
-            eprintln!(
-                "Configured memory_pool.size {} B ({} MiB) is less than minimum {} B, ({} MiB)",
-                self.size.as_bytes_u64(),
-                self.size.as_bytes_u64() / (1024 * 1024),
-                MIN_POOL_SIZE,
-                MIN_POOL_SIZE / (1024 * 1024),
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
-
-        if self.enabled && !self.size.as_bytes_u64().is_multiple_of(DEFAULT_PAGE_SIZE) {
-            eprintln!(
-                "Configured memory_pool.size {} B is not a multiple of default page size {} B",
-                self.size.as_bytes_u64(),
-                DEFAULT_PAGE_SIZE
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
-
-        if self.enabled && self.bucket_capacity < MIN_BUCKET_CAPACITY {
-            eprintln!(
-                "Configured memory_pool.buffers {} is less than minimum {}",
-                self.bucket_capacity, MIN_BUCKET_CAPACITY
-            );
-            return Err(ConfigurationError::InvalidConfigurationValue);
-        }
-
-        if self.enabled && !self.bucket_capacity.is_power_of_two() {
-            eprintln!(
-                "Configured memory_pool.buffers {} is not a power of 2",
-                self.bucket_capacity
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }

@@ -72,11 +72,6 @@ fn given_primary_elect_inheriting_a_committed_head_when_the_tick_probes_the_walk
             Command::Commit | Command::PrepareProgress
         )
     }
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut network = packet::PacketSimulatorOptions::swarm(SEED);
     network.node_count = REPLICAS;
     network.client_count = u8::try_from(CLIENTS.len()).expect("few clients");

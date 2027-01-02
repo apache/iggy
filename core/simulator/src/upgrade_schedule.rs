@@ -1295,11 +1295,6 @@ impl Cluster {
     }
 
     fn empty(seed: u64, patience: Patience, topology: Topology, start_ticks: usize) -> Self {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let data = tempfile::tempdir().expect("a directory for the snapshots");
         let network = PacketSimulatorOptions {
             node_count: NODES,

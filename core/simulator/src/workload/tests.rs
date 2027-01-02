@@ -47,12 +47,6 @@ use std::rc::Rc;
 /// coverage of the replicated PAT path for good.
 #[test]
 fn a_raw_eviction_is_recovered_by_re_registering() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let seed = 0xE71C_7100;
@@ -220,11 +214,6 @@ fn given_a_transport_eviction_when_rebinding_the_same_session_should_finish_the_
 /// A shell cluster of `replicas` replicas with one shard each and client
 /// `client_id`.
 fn shell_sim(replicas: u8, client_id: u128, seed: u64) -> Simulator {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     Simulator::with_shards_shell(
         usize::from(replicas),
         1,
@@ -303,11 +292,6 @@ fn given_different_plane_primaries_when_the_partition_transport_is_unbound_shoul
         is_commit_for(packet, IggyNamespace::new(1, 1, 0).inner())
     }
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         usize::from(REPLICAS),
         1,
@@ -406,11 +390,6 @@ fn given_independent_primaries_when_a_partition_request_retries_from_metadata_pr
         is_commit_for(packet, METADATA_GROUP)
     }
 
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         usize::from(REPLICAS),
         1,
@@ -510,11 +489,6 @@ fn given_a_late_handshake_from_another_replica_when_recovering_should_keep_the_a
     const UNBOUND_BACKUP: u8 = 1;
     const SAMPLE_ATTEMPTS: usize = 16;
     const ONE_TICK: u64 = 1;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         usize::from(REPLICAS),
         1,
@@ -653,11 +627,6 @@ fn given_a_bound_backup_when_draining_should_follow_the_primary_before_retry_tim
     const PRIMARY: u8 = 0;
     const BACKUP: u8 = 1;
     const SAMPLE_ATTEMPTS: usize = 16;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards_shell(
         usize::from(REPLICAS),
         1,
@@ -993,11 +962,6 @@ fn deliver(workload: &mut Workload, from: u8, reply: &Message<ReplyHeader>) {
 fn redirected_request_with_late_refusal()
 -> (Simulator, Workload, [SimClient; 1], Message<ReplyHeader>) {
     const REPLICAS: u8 = 3;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let (client, mut workload, request) = sample_only(Action::CreateStream, Vec::new());
     workload.options.replica_count = REPLICAS;
     let mut sim = Simulator::with_shards_shell(
@@ -1476,11 +1440,6 @@ fn given_fixture_replacements_under_traffic_when_restored_should_converge() {
     const CLIENTS: u8 = 2;
     const TICKS: u64 = 3_000;
     const PHASE_TICKS: u64 = 50_000;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let client_ids: Vec<u128> = (1..=u128::from(CLIENTS)).collect();
     let mut sim = Simulator::new(
         usize::from(REPLICAS),
@@ -1646,11 +1605,6 @@ fn given_fixture_group_handoffs_under_traffic_when_quiesced_should_agree_on_owne
     const CLIENTS: u8 = 3;
     const TICKS: u64 = 3_000;
     const PHASE_TICKS: u64 = 50_000;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let client_ids: Vec<u128> = (1..=u128::from(CLIENTS)).collect();
     let mut sim = Simulator::with_shards_shell(
         usize::from(REPLICAS),
@@ -1857,11 +1811,6 @@ fn step_until_owner_installed(
 fn given_consecutive_configuration_changes_when_the_source_leaves_before_its_last_heartbeat_should_recover_the_acked_prefix()
  {
     for (seed, shell) in [(7, false), (931, true)] {
-        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-            enabled: false,
-            size: iggy_common::IggyByteSize::from(0u64),
-            bucket_capacity: 1,
-        });
         let network = PacketSimulatorOptions {
             seed,
             node_count: 3,

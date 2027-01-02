@@ -852,11 +852,6 @@ fn given_a_partition_primary_holding_another_owner_when_converged_should_fail_th
 
 #[test]
 fn given_a_shard_that_stops_answering_when_gathering_clients_should_report_incomplete() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let network_options = packet::PacketSimulatorOptions {
         node_count: 1,
         client_count: 1,

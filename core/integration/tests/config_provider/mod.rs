@@ -16,7 +16,7 @@
 // under the License.
 
 use configs::server::ServerConfig;
-use configs::{ConfigEnvMappings, ConfigProvider, TypedEnvProvider};
+use configs::{ConfigEnvMappings, ConfigProvider, ConfigurationError, TypedEnvProvider};
 use configs_derive::ConfigEnv;
 use figment::providers::{Format, Toml};
 use figment::value::Dict;
@@ -25,6 +25,25 @@ use serde::{Deserialize, Serialize};
 use serial_test::serial;
 use std::env;
 use std::path::PathBuf;
+
+#[serial]
+#[tokio::test]
+async fn given_a_removed_memory_pool_when_loading_should_reject_even_a_disabled_pool() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(&path, "[memory_pool]\nenabled = false\n").unwrap();
+
+    let provider = ServerConfig::config_provider(&path.to_string_lossy());
+    assert!(matches!(
+        provider.load_config::<ServerConfig>().await,
+        Err(ConfigurationError::InvalidConfigurationValue)
+    ));
+    assert!(
+        ServerConfig::all_env_var_names()
+            .iter()
+            .all(|name| !name.starts_with("IGGY_MEMORY_POOL_"))
+    );
+}
 
 #[serial]
 #[tokio::test]

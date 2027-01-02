@@ -25,6 +25,7 @@ use server_common::{
     Message,
     disk_io::DiskIo,
     iobuf::{Frozen, Owned},
+    poll::metrics as poll_metrics,
     send_messages::{
         self, BatchRef, COMMAND_HEADER_SIZE, decode_prepare_batch, decode_prepare_batch_trusted,
         decode_prepare_slice_trusted,
@@ -2921,6 +2922,7 @@ pub fn push_selected_batch_fragments(
         fragments.push(Fragment::whole(send_messages::frozen_batch_header(
             &unlinked,
         )));
+        poll_metrics::HEADER_COPY_BYTES.update(|bytes| bytes + COMMAND_HEADER_SIZE as u64);
         fragments.push(Fragment::slice(
             source.clone(),
             batch_base + COMMAND_HEADER_SIZE,
@@ -2948,6 +2950,7 @@ pub fn push_selected_batch_fragments(
         fragments.push(Fragment::whole(send_messages::frozen_batch_header(
             &rewritten,
         )));
+        poll_metrics::HEADER_COPY_BYTES.update(|bytes| bytes + COMMAND_HEADER_SIZE as u64);
         fragments.push(Fragment::slice(
             source.clone(),
             batch_base + COMMAND_HEADER_SIZE + selection.start,
@@ -2983,13 +2986,14 @@ const RESIDENT_SPARSE_COPY_MAX_BYTES: usize = 64 * 1024;
 
 /// Rewrite the fragments pushed from index `pushed_from` on that slice
 /// `source` to slices of one compact copy when their combined length is a
-/// sparse fraction of `source` and at most `copy_max_bytes`. Fragments that
+/// sparse fraction of `retained_bytes` and at most `copy_max_bytes`. Fragments that
 /// own their bytes (rewritten batch headers) are left alone. See
 /// [`SPARSE_CHUNK_PIN_DIVISOR`].
 pub fn unpin_sparse_source(
     fragments: &mut PollFragments<4096>,
     pushed_from: usize,
     source: &Frozen<4096>,
+    retained_bytes: usize,
     copy_max_bytes: usize,
 ) {
     let pushed = &mut fragments[pushed_from..];
@@ -2999,12 +3003,13 @@ pub fn unpin_sparse_source(
         .map(Fragment::len)
         .sum();
     if borrowed == 0
-        || borrowed >= source.len() / SPARSE_CHUNK_PIN_DIVISOR
+        || borrowed >= retained_bytes / SPARSE_CHUNK_PIN_DIVISOR
         || borrowed > copy_max_bytes
     {
         return;
     }
 
+    poll_metrics::SPARSE_COPY_BYTES.update(|bytes| bytes + borrowed as u64);
     let mut compact = Owned::<4096>::with_capacity(borrowed);
     for fragment in pushed.iter().filter(|f| f.borrows_from(source)) {
         compact.extend_from_slice(fragment.as_slice());
@@ -3074,6 +3079,7 @@ fn try_push_resident_entry(
         fragments,
         pushed_from,
         prepare,
+        prepare.len(),
         RESIDENT_SPARSE_COPY_MAX_BYTES,
     );
 }

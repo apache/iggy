@@ -54,12 +54,6 @@ use message_bus::MessageBus;
 /// here with `set_yield_writes`.
 #[test]
 fn given_a_register_inside_the_view_start_persist_when_the_pipeline_rebuilds_should_commit_once() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let settled_client: u128 = 1;
     let straggler_client: u128 = 2;
@@ -220,12 +214,6 @@ fn metadata_forget(sim: &Simulator, replica: u8, op: u64) -> bool {
 
 #[test]
 fn given_committed_op_missing_on_next_primary_when_primary_crashes_should_survive_view_change() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let network_opts = packet::PacketSimulatorOptions {
@@ -709,11 +697,6 @@ pub fn registered_clients<const N: usize>(
     clients: [u128; N],
     client_count: u8,
 ) -> (Simulator, [SimClient; N]) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::new(
         usize::from(replica_count),
         clients.into_iter(),

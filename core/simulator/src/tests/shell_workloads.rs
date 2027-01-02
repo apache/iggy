@@ -57,12 +57,6 @@ fn shell_workload_with_ack_quorum_ratio(ack_quorum_ratio: f32) {
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let seed = 0x5E11_0001;
@@ -163,12 +157,6 @@ fn shell_workload_with_ack_quorum_ratio(ack_quorum_ratio: f32) {
 /// one.
 #[test]
 fn shell_workload_survives_result_framed_transient_rejections() {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let seed = 2;
@@ -518,11 +506,6 @@ fn given_a_previous_fixture_setup_reply_when_creating_another_group_should_wait_
 /// workload that sends there.
 fn client_logged_in_to_a_backup() -> (Simulator, crate::workload::Workload, [SimClient; 1]) {
     const BACKUP: u8 = 1;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     let seed = 0x4C45_4144;
@@ -568,12 +551,6 @@ fn view_change_waits_for_the_replica_that_prepared_the_head_and_completes_once_i
     };
     // Several heartbeat and status timeouts, short of the full drain budget.
     const WAIT_TICKS: u64 = 10_000;
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
     // `workload-fuzz --seed 211 --replicas 3 --ticks 4000 --plane metadata
@@ -680,12 +657,6 @@ fn committed_metadata_agrees_across_replicas() {
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
-
     let replica_count: u8 = 5;
     let client_id: u128 = 1;
     let seed = 0x57A7_E000;
@@ -771,12 +742,6 @@ fn committed_metadata_agrees_across_replicas() {
 #[test]
 fn lost_prepare_ok_is_recovered_by_retransmit() {
     use iggy_binary_protocol::Command;
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
@@ -864,12 +829,6 @@ fn lost_prepare_ok_is_recovered_by_retransmit() {
 #[test]
 fn unacked_prepare_commits_after_the_backup_restarts() {
     use iggy_binary_protocol::Command;
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 3;
     let client_id: u128 = 1;
@@ -1084,11 +1043,6 @@ fn two_partition_cluster(
     client_count: u8,
     namespaces: [IggyNamespace; 2],
 ) -> (Simulator, Vec<SimClient>) {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let network_opts = packet::PacketSimulatorOptions {
         node_count: replica_count,
         client_count,
@@ -1151,12 +1105,6 @@ fn multi_shard_workload_converges() {
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
-
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
 
     let replica_count: u8 = 3;
     let client_id: u128 = 1;

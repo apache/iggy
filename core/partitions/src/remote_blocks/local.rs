@@ -19,25 +19,28 @@
 //! An active tail can change while a read waits, so only its committed bytes
 //! are returned and none of its short block is retained.
 
+use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
 use iggy_object_store::ObjectPrefix;
 use journal::durable_storage::{DurableStorage, OpenMode};
-use server_common::disk_io::{BLOCK_SIZE, BytePermit, covering_extent};
-use server_common::iobuf::{Frozen, IOV_MAX, Owned};
+use server_common::disk_io::{BLOCK_SIZE, BytePermit, DataFile, DirectFile, covering_extent};
+use server_common::iobuf::{Frozen, IOV_MAX, MessageAllocator, Owned};
 use tracing::warn;
 
 use super::{
-    AheadFetch, BlockSender, BlockSource, FetchKind, Flight, HeldBlocks, NextSegment, OWN_STORE,
-    ObjectId, ObjectName, ReadCache, ReadOwner, RunOutcome, assemble, deliver,
+    AheadFetch, Block, BlockSender, BlockSource, CacheHit, FetchKind, Flight, HeldBlocks,
+    NextSegment, OWN_STORE, ObjectId, ObjectName, ReadCache, ReadOwner, RunOutcome, assemble,
+    deliver,
 };
 use crate::poll_plan::{DISK_POLL_CHUNK_MAX, DiskFault, LocalReads, REPLY_COPY_STRIDE};
 use crate::remote_segments::ReadPolicy;
 use crate::{WalFile, WalStorage};
+
+const IDLE_BUFFER_BYTES_MAX: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LocalSegmentId(u64);
@@ -152,7 +155,7 @@ impl LocalFile {
         next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
     ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
-        self.read_with_reservation(offset, length, next, poll_offset, 0)
+        self.read_with_reservation(offset, length, next, poll_offset, 0, &mut CacheHit::Copy)
             .await
     }
 
@@ -163,6 +166,7 @@ impl LocalFile {
         next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
         prepaid: usize,
+        hit: &mut CacheHit,
     ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
         let Some(Cached {
             cache,
@@ -198,10 +202,16 @@ impl LocalFile {
             let range = offset..cached_end;
             let source = BlockSource::Local(&self.file, reads.runtime());
             let object = segment.object();
+            let mut copy = CacheHit::Copy;
+            let hit = if segment.sealed && direct_file(&self.file).is_some() {
+                hit
+            } else {
+                &mut copy
+            };
             if cached_end == end
                 && length <= REPLY_COPY_STRIDE
                 && let Some(bytes) =
-                    cache.cached(&reading, object, source, &range, next, poll_offset)
+                    cache.cached(&reading, (object, source), &range, next, poll_offset, hit)
             {
                 return Ok(bytes);
             }
@@ -214,7 +224,7 @@ impl LocalFile {
                     let tail =
                         usize::try_from(end - cached_end).map_err(|_| DiskFault::Unreadable)?;
                     let (bytes, permit) = self.bypass(cache, cached_end, tail).await?;
-                    held.blocks.push(Bytes::from_owner(bytes));
+                    held.blocks.push(Block::Local(bytes));
                     Some(permit)
                 } else {
                     None
@@ -332,7 +342,7 @@ impl Flight {
                 }
             };
             let missing_range = self.object.bytes_of(&missing, block_bytes);
-            let blocks = read_blocks(&file, missing_range, block_bytes).await?;
+            let blocks = read_blocks(&file, missing_range, &self.cache).await?;
             if self.kind == FetchKind::Demand {
                 let mut fetching = self.cache.fetching.borrow_mut();
                 for index in missing.clone() {
@@ -393,26 +403,72 @@ async fn read_file(
     offset: u64,
     length: usize,
 ) -> Result<Frozen<BLOCK_SIZE>, DiskFault> {
-    file.read_range(offset, length).await.map_err(|error| {
-        warn!(target: "iggy.partitions.diag", plane = "partitions", offset, length, %error, "local segment read failed");
-        DiskFault::Retryable
-    })
+    file.read_range(offset, length)
+        .await
+        .map_err(|error| read_fault(offset, length as u64, &error))
 }
 
-// A submitted run must fit one readv. Bound the initialized memory compio
-// needs before that submission, even for thousands of small blocks.
+fn read_fault(offset: u64, length: u64, error: &io::Error) -> DiskFault {
+    warn!(target: "iggy.partitions.diag", plane = "partitions", offset, length, %error, "local segment read failed");
+    DiskFault::Retryable
+}
+
+// Bound both the bytes and the number of vectors in one readv.
 fn read_width(block_bytes: u64) -> u64 {
     (DISK_POLL_CHUNK_MAX / block_bytes).clamp(1, IOV_MAX as u64)
 }
 
-async fn read_blocks(file: &WalFile, range: Range<u64>, block_bytes: u64) -> RunOutcome {
+impl ReadCache {
+    /// Idle payload has its own per-shard limit, independent of the read run
+    /// and the live cache budget. Only whole cache blocks can be recycled.
+    #[must_use]
+    pub const fn idle_blocks(block_bytes: u64, cache_bytes: u64) -> u64 {
+        if block_bytes == 0
+            || cache_bytes < block_bytes
+            || !block_bytes.is_multiple_of(BLOCK_SIZE as u64)
+        {
+            return 0;
+        }
+        IDLE_BUFFER_BYTES_MAX / block_bytes
+    }
+
+    pub(super) fn allocator(block_bytes: u64, budget: usize) -> Option<MessageAllocator> {
+        let slots = Self::idle_blocks(block_bytes, budget as u64);
+        MessageAllocator::new(
+            usize::try_from(block_bytes).ok()?,
+            usize::try_from(slots).ok()?,
+        )
+    }
+}
+
+const fn direct_file(file: &WalFile) -> Option<&DirectFile> {
+    #[cfg(feature = "simulator")]
+    let WalFile::Disk(file) = file else {
+        return None;
+    };
+    match file {
+        DataFile::Direct(file) => Some(file),
+        DataFile::Buffered(_) => None,
+    }
+}
+
+async fn read_blocks(file: &WalFile, range: Range<u64>, cache: &ReadCache) -> RunOutcome {
+    let block_bytes = cache.block_bytes;
+    let direct = direct_file(file).zip(cache.allocator.as_ref());
     let count = (range.end - range.start).div_ceil(block_bytes);
-    // Sequential read-ahead usually advances by one block. A scalar read
-    // fills spare capacity without initializing a readv buffer first.
+    // Sequential read-ahead usually advances by one block.
     if count == 1 {
         let length = usize::try_from(range.end - range.start).map_err(|_| DiskFault::Unreadable)?;
-        let block = read_file(file, range.start, length).await?;
-        return Ok(vec![Bytes::from_owner(block)]);
+        let block = if let Some((disk, allocator)) = direct
+            && length as u64 == block_bytes
+        {
+            disk.read_block(range.start, allocator.checkout())
+                .await
+                .map_err(|error| read_fault(range.start, block_bytes, &error))?
+        } else {
+            read_file(file, range.start, length).await?
+        };
+        return Ok(vec![Block::Local(block)]);
     }
     debug_assert!(count <= read_width(block_bytes));
     #[cfg(feature = "simulator")]
@@ -424,7 +480,7 @@ async fn read_blocks(file: &WalFile, range: Range<u64>, block_bytes: u64) -> Run
         return Ok(bytes
             .as_slice()
             .chunks(width)
-            .map(Bytes::copy_from_slice)
+            .map(|part| Block::Local(Owned::copy_from_slice(part).into()))
             .collect());
     };
     let count = usize::try_from(count).map_err(|_| DiskFault::Unreadable)?;
@@ -432,29 +488,36 @@ async fn read_blocks(file: &WalFile, range: Range<u64>, block_bytes: u64) -> Run
     let mut buffers = Vec::with_capacity(count);
     for index in 0..count {
         let logical = block_bytes.min(range.end - start - index as u64 * block_bytes);
-        let capacity = usize::try_from(logical)
-            .map_err(|_| DiskFault::Unreadable)?
-            .next_multiple_of(BLOCK_SIZE);
-        // compio builds readv's iovecs from initialized slices.
-        buffers.push(Owned::zeroed(capacity));
+        let buffer = if let Some((_, allocator)) = direct
+            && logical == block_bytes
+        {
+            allocator.checkout()
+        } else {
+            let capacity = usize::try_from(logical)
+                .map_err(|_| DiskFault::Unreadable)?
+                .next_multiple_of(BLOCK_SIZE);
+            Owned::with_capacity(capacity)
+        };
+        buffers.push(buffer);
     }
-    let (read, buffers) = file.read_vectored_at(start, buffers).await.map_err(|error| {
-            warn!(target: "iggy.partitions.diag", plane = "partitions", start, %error, "direct segment read failed");
-            DiskFault::Retryable
-        })?;
+    let (read, buffers) = file
+        .read_vectored_at(start, buffers)
+        .await
+        .map_err(|error| read_fault(start, range.end - start, &error))?;
     if (read as u64) < range.end - start {
         warn!(target: "iggy.partitions.diag", plane = "partitions", start, read, required = range.end - start, "short direct segment read");
         return Err(DiskFault::Retryable);
     }
     let mut blocks = Vec::with_capacity(count);
-    for (index, buffer) in (0..).zip(buffers) {
+    for (index, mut buffer) in (0..).zip(buffers) {
         let at = start + index * block_bytes;
         let logical =
             usize::try_from(block_bytes.min(range.end - at)).map_err(|_| DiskFault::Unreadable)?;
         if buffer.as_slice().len() < logical {
             return Err(DiskFault::Retryable);
         }
-        blocks.push(Bytes::from_owner(buffer).slice(..logical));
+        buffer.truncate(logical);
+        blocks.push(Block::Local(buffer.into()));
     }
     Ok(blocks)
 }

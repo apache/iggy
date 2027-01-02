@@ -21,7 +21,7 @@
 use std::io;
 use std::path::Path;
 
-use compio::buf::{IntoInner, IoBuf};
+use compio::buf::{IntoInner, IoBuf, IoBufMut};
 use compio::fs::{File, OpenOptions};
 use compio::io::{AsyncReadAt, AsyncReadAtExt, AsyncWriteAt};
 use derive_more::{Display, FromStr};
@@ -173,7 +173,10 @@ impl DataFile {
         let end = skip + length;
         let bytes = match self {
             Self::Buffered(_) => self.read_aligned(start, extent).await?,
-            Self::Direct(file) => file.read_extent(start, extent, end).await?,
+            Self::Direct(file) => {
+                file.read_extent(start, Owned::with_capacity(extent), end)
+                    .await?
+            }
         };
         if bytes.as_slice().len() < end {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -237,30 +240,25 @@ impl DataFile {
         }
     }
 
-    /// Direct reads may return a short count at EOF.
+    /// Read up to each buffer's capacity, replacing its contents. A short
+    /// read leaves any buffers past the last byte empty.
     ///
     /// # Errors
     /// Rejects misaligned direct buffers and propagates read failures.
     pub async fn read_vectored_at(
         &self,
         offset: u64,
-        buffers: Vec<Owned<BLOCK_SIZE>>,
+        mut buffers: Vec<Owned<BLOCK_SIZE>>,
     ) -> io::Result<(usize, Vec<Owned<BLOCK_SIZE>>)> {
-        let file = match self {
-            Self::Buffered(file) => file,
-            Self::Direct(file) => {
-                for buffer in &buffers {
-                    let size = buffer.as_slice().len();
-                    if size == 0 {
-                        return Err(io::ErrorKind::InvalidInput.into());
-                    }
-                    check_extent(offset, size)?;
-                }
-                &file.0
+        for buffer in &mut buffers {
+            if matches!(self, Self::Direct(_)) {
+                check_read_block(offset, buffer.buf_capacity())?;
             }
-        };
-        let compio::BufResult(result, buffers) = file.read_vectored_at(buffers, offset).await;
-        // The caller knows how much of the last block is logical data.
+            // Compio only updates the lengths of vectors reached by the read.
+            buffer.truncate(0);
+        }
+        let compio::BufResult(result, buffers) =
+            self.file().read_vectored_at(buffers, offset).await;
         Ok((result?, buffers))
     }
 
@@ -343,17 +341,36 @@ impl DirectFile {
     /// Returns alignment or read errors without retrying.
     pub async fn read_aligned(&self, offset: u64, length: usize) -> io::Result<Owned<BLOCK_SIZE>> {
         check_extent(offset, length)?;
-        self.read_extent(offset, length, length).await
+        self.read_extent(offset, Owned::with_capacity(length), length)
+            .await
+    }
+
+    /// Fill one full block. A short read at EOF cannot populate the cache.
+    ///
+    /// # Errors
+    /// Rejects empty or misaligned requests, short reads and I/O errors.
+    pub async fn read_block(
+        &self,
+        offset: u64,
+        mut block: Owned<BLOCK_SIZE>,
+    ) -> io::Result<Frozen<BLOCK_SIZE>> {
+        let length = block.buf_capacity();
+        check_read_block(offset, length)?;
+        block.truncate(0);
+        let block = self.read_extent(offset, block, length).await?;
+        if block.as_slice().len() != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(block.into())
     }
 
     async fn read_extent(
         &self,
         offset: u64,
-        length: usize,
+        buffer: Owned<BLOCK_SIZE>,
         required: usize,
     ) -> io::Result<Owned<BLOCK_SIZE>> {
-        let compio::BufResult(result, bytes) =
-            self.0.read_at(Owned::with_capacity(length), offset).await;
+        let compio::BufResult(result, bytes) = self.0.read_at(buffer, offset).await;
         self.check_read(offset, required, result?).await?;
         Ok(bytes)
     }
@@ -444,6 +461,13 @@ pub fn covering_extent(offset: u64, length: usize) -> io::Result<(u64, usize, us
         .filter(|&len| isize::try_from(len).is_ok() && start.checked_add(len as u64).is_some())
         .ok_or(io::ErrorKind::InvalidInput)?;
     Ok((start, skip, extent))
+}
+
+fn check_read_block(offset: u64, capacity: usize) -> io::Result<()> {
+    if capacity == 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    check_extent(offset, capacity)
 }
 
 /// # Errors

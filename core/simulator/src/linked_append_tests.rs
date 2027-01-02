@@ -59,11 +59,6 @@ fn namespace() -> IggyNamespace {
 
 /// Three replicas whose partition [`namespace`] a link feeds.
 fn linked_cluster(seed: u64) -> Simulator {
-    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
-        enabled: false,
-        size: iggy_common::IggyByteSize::from(0u64),
-        bucket_capacity: 1,
-    });
     let mut sim = Simulator::with_shards(
         usize::from(REPLICAS),
         1,

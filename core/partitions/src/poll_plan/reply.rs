@@ -25,7 +25,7 @@ use iggy_common::IggyError;
 use server_common::MESSAGE_ALIGN;
 use server_common::disk_io::BytePermit;
 use server_common::iobuf::{Frozen, Owned};
-use server_common::poll::IMMEDIATE_REPLY_BYTES;
+use server_common::poll::{IMMEDIATE_REPLY_BYTES, metrics as poll_metrics};
 
 use super::{PollReadResult, REPLY_COPY_STRIDE, REPLY_TARGET, charge_allocations};
 use crate::read_runtime::yield_between_chunks;
@@ -64,6 +64,7 @@ impl ReservedPollReply {
             extend_reply(&mut records, fragment.as_slice(), &mut room).await;
         }
         permit.shrink_to(packed);
+        poll_metrics::REPLY_PACK_BYTES.update(|bytes| bytes + records.as_slice().len() as u64);
         let mut records = Frozen::from(records);
         records.hold_permit(Arc::new(permit));
         result.fragments.push(Fragment::whole(records));
@@ -93,8 +94,11 @@ impl PollReadResult {
     /// however many fragments slice it.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
-        self.fragments
-            .capacity()
+        self.retained_with_descriptors(self.fragments.capacity())
+    }
+
+    fn retained_with_descriptors(&self, descriptors: usize) -> usize {
+        descriptors
             .saturating_mul(size_of::<crate::Fragment>())
             .saturating_add(charge_allocations(&self.fragments))
     }
@@ -137,12 +141,13 @@ impl PollReadResult {
         let head = header_charge().ok_or(IggyError::InvalidSizeBytes)?;
         if self.fragments.is_empty() {
             if self.truncated && self.read_error.is_none() {
-                return Err(IggyError::TransientNotAccepted);
+                return Err(refused());
             }
             if self.permanent_read_failure().is_none() {
                 if !permit.try_resize(head) {
-                    return Err(IggyError::TransientNotAccepted);
+                    return Err(refused());
                 }
+                record_admission(head, false);
                 self.empty_permit = Some(Arc::new(permit));
             }
             return Ok(ReservedPollReply::Ready(self));
@@ -150,14 +155,18 @@ impl PollReadResult {
         let mut encoded = self.encoded_bytes();
         if encoded > TARGET_BYTES {
             let limit = RECORD_BYTES + POLL_RESPONSE_HEADER_SIZE;
-            let (selection, limited) =
+            (self, _) =
                 self.limit_bytes(limit, TARGET_BYTES + POLL_RESPONSE_HEADER_SIZE, || false)?;
-            self = selection;
-            self.truncated |= limited;
             encoded = self.encoded_bytes();
         }
-        let retained = self.retained_bytes().saturating_add(head);
+        // The writer prepends a private header even when every inline
+        // descriptor already holds a record.
+        let descriptors = self.fragments.capacity().max(self.fragments.len() + 1);
+        let retained = self
+            .retained_with_descriptors(descriptors)
+            .saturating_add(head);
         if (retained <= REPLY_TARGET || encoded > TARGET_BYTES) && permit.try_resize(retained) {
+            record_admission(retained, self.truncated);
             let permit = Arc::new(permit);
             for fragment in &mut self.fragments {
                 fragment.hold_permit(Arc::clone(&permit));
@@ -168,7 +177,7 @@ impl PollReadResult {
                 .saturating_add(size_of::<PollFragments>())
                 .saturating_add(head);
             if packed >= retained || !permit.try_resize(packed) {
-                return Err(IggyError::TransientNotAccepted);
+                return Err(refused());
             }
             if encoded > REPLY_COPY_STRIDE {
                 // A suspended copy may outlive the journal entries it borrows.
@@ -177,8 +186,9 @@ impl PollReadResult {
                 const COPY_LIMIT: usize = 2 * IMMEDIATE_REPLY_BYTES + 2 * MESSAGE_ALIGN;
                 let sources = retained - head;
                 if packed.saturating_add(sources) > COPY_LIMIT || !permit.try_grow(sources, true) {
-                    return Err(IggyError::TransientNotAccepted);
+                    return Err(refused());
                 }
+                record_admission(packed, self.truncated);
                 return Ok(ReservedPollReply::Pack {
                     result: self,
                     permit,
@@ -186,6 +196,7 @@ impl PollReadResult {
                 });
             }
             let mut records = self.copy_records();
+            record_admission(packed, self.truncated);
             records.hold_permit(Arc::new(permit));
             self.fragments = smallvec::smallvec![Fragment::whole(records)];
         }
@@ -197,6 +208,19 @@ impl PollReadResult {
         for fragment in &self.fragments {
             buffer.extend_from_slice(fragment.as_slice());
         }
+        poll_metrics::REPLY_PACK_BYTES.update(|bytes| bytes + buffer.as_slice().len() as u64);
         buffer.into()
+    }
+}
+
+fn refused() -> IggyError {
+    poll_metrics::REPLY_REFUSALS.update(|count| count + 1);
+    IggyError::TransientNotAccepted
+}
+
+fn record_admission(charge: usize, truncated: bool) {
+    poll_metrics::REPLY_CHARGED_BYTES.update(|bytes| bytes + charge as u64);
+    if truncated {
+        poll_metrics::REPLY_TRUNCATIONS.update(|count| count + 1);
     }
 }

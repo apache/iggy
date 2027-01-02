@@ -33,7 +33,7 @@ use iggy_binary_protocol::{
     AckLevel, Command, HEADER_SIZE, KIND_CONSUMER, PrepareHeader, PrepareOkHeader,
     PrepareProgressHeader, ReplyHeader, WireDecode, WireIdentifier, result_code,
 };
-use iggy_common::{ClusterNodeId, ClusterRequestId, IggyByteSize, IggyError, MoveClusterPartition};
+use iggy_common::{ClusterNodeId, ClusterRequestId, IggyError, MoveClusterPartition};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::placement_plan::group_movement;
 use metadata::stm::cluster::{MovePhase, MoveRecord};
@@ -41,7 +41,7 @@ use partitions::handover::{CUT_GROUP, Handover};
 use partitions::state_machine::MachineCommand;
 use partitions::{IggyPartition, Partition, PollingConsumer};
 use server_common::sharding::IggyNamespace;
-use server_common::{MemoryPool, MemoryPoolSettings, Message, MessageBag};
+use server_common::{Message, MessageBag};
 use shard::transfer_history::InstallResult;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -1432,11 +1432,6 @@ fn placed_with_copies(
 fn placed_with_writers(count: u8) -> (Moving, Vec<SimClient>) {
     const NODES: u8 = 4;
     const LEARNER_DELAY_STEPS: u64 = 1;
-    MemoryPool::init_pool(&MemoryPoolSettings {
-        enabled: false,
-        size: IggyByteSize::default(),
-        bucket_capacity: 1,
-    });
     let mut clients: Vec<SimClient> = (0..=u128::from(count))
         .map(|id| SimClient::new(id + 1))
         .collect();
